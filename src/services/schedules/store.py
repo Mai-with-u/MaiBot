@@ -3,7 +3,7 @@
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 import base64
 import hashlib
 import json
@@ -24,6 +24,7 @@ class TodoStore:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.RLock()
+        self._unsaved_receipts = False
         self._items: List[Dict[str, Any]] = self._load()
         for item in self._items:
             item.setdefault("session_id", "")
@@ -60,6 +61,11 @@ class TodoStore:
                 if include_completed or item["status"] not in {"completed", "cancelled"}
             ]
 
+    def get(self, todo_id: str) -> Optional[Dict[str, Any]]:
+        """返回单个事项的快照，避免为查找或确认一项复制整个会话。"""
+        with self._lock:
+            return next((dict(item) for item in self._items if item["id"] == todo_id), None)
+
     def add(self, text: str, **options: Any) -> Dict[str, Any]:
         text = self._validate_text(text)
         item = {
@@ -92,7 +98,7 @@ class TodoStore:
         if text is not None:
             text = self._validate_text(text)
         with self._lock:
-            item = next((item for item in self._items if item["id"] == todo_id), None)
+            item = self.get(todo_id)
             if item is None:
                 raise ValueError("待办不存在，请重新查询列表")
             if item["status"] in {"completed", "cancelled"}:
@@ -241,18 +247,25 @@ class TodoStore:
             mime = Image.MIME[image_format]
         return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
 
+    def _due_items(self, now: float, kind: Optional[str]) -> Iterator[Dict[str, Any]]:
+        for item in self._items:
+            if (
+                item["status"] == "pending"
+                and not item["condition"]
+                and item["due_at"] is not None
+                and item["due_at"] <= now
+                and (kind is None or item["kind"] == kind)
+            ):
+                yield item
+
+    def has_due(self, now: float, kind: Optional[str]) -> bool:
+        with self._lock:
+            return next(self._due_items(now, kind), None) is not None
+
     def claim_due(self, kind: Optional[str] = None) -> List[Dict[str, Any]]:
         """持锁领取到期事项；重启时重新投递未获得回执的事项。"""
         with self._lock:
-            due = [
-                dict(item, status="dispatching")
-                for item in self._items
-                if item["status"] == "pending"
-                and not item["condition"]
-                and item["due_at"] is not None
-                and item["due_at"] <= time.time()
-                and (kind is None or item["kind"] == kind)
-            ]
+            due = [dict(item, status="dispatching") for item in self._due_items(time.time(), kind)]
             claimed = {item["id"]: item for item in due}
             if due:
                 self._save([claimed.get(item["id"], item) for item in self._items])
@@ -263,7 +276,7 @@ class TodoStore:
         if not isinstance(evidence, str) or not 1 <= len(evidence.strip()) <= 1000:
             raise ValueError("请提供 1～1000 字的当前条件成立依据")
         with self._lock:
-            item = next((entry for entry in self._items if entry["id"] == todo_id), None)
+            item = self.get(todo_id)
             if item is None or item["revision"] != revision:
                 raise ValueError("待办已修改或删除，请重新查询")
             if not item["condition"] or item["status"] != "pending":
@@ -274,27 +287,33 @@ class TodoStore:
             self._save([claimed if entry["id"] == todo_id else entry for entry in self._items])
             return dict(claimed)
 
-    def finish(self, todo_id: str, revision: str, error: str = "", *, failed: bool = False) -> None:
-        is_failed = failed or bool(error)
-        if is_failed:
-            status = "failed"
-            error = error or "unknown error"
-        else:
-            status = "triggered"
-            error = ""
+    def finish(self, todo_id: str, revision: str, error: str) -> None:
+        """按实际投递结果确认事项。已经发生的投递无法随写盘失败一起回滚。"""
         with self._lock:
-            self._save(
-                [
-                    dict(item, status=status, error=error)
-                    if item["id"] == todo_id and item["revision"] == revision
-                    else item
-                    for item in self._items
-                ]
-            )
+            for index, item in enumerate(self._items):
+                if item["id"] == todo_id and item["revision"] == revision and item["status"] == "dispatching":
+                    items = self._items.copy()
+                    items[index] = dict(item, status="failed" if error else "triggered", error=error)
+                    try:
+                        self._save(items)
+                    except OSError:
+                        # 任意一次成功写入都会包含本次回执，补写时保留用户后续修改。
+                        self._items = items
+                        self._unsaved_receipts = True
+                        raise
+                    return
+            raise ValueError(f"无法确认日程，投递版本已失效: {todo_id}")
+
+    def flush_receipts(self) -> None:
+        """仅在回执写盘失败时补写当前会话快照。"""
+        with self._lock:
+            if self._unsaved_receipts:
+                self._save(self._items)
+                logger.info("日程回执已补写: session=%s", self._path.stem)
 
     def done(self, todo_id: str) -> None:
         with self._lock:
-            item = next((entry for entry in self._items if entry["id"] == todo_id), None)
+            item = self.get(todo_id)
             if item is None:
                 raise ValueError("待办不存在，请重新查询列表")
             if item["status"] == "completed":
@@ -306,7 +325,7 @@ class TodoStore:
     def cancel(self, todo_id: str) -> None:
         """取消日程并保留记录，更换版本使已领取的旧任务失效。"""
         with self._lock:
-            item = next((entry for entry in self._items if entry["id"] == todo_id), None)
+            item = self.get(todo_id)
             if item is None:
                 raise ValueError("待办不存在，请重新查询列表")
             if item["status"] in {"completed", "cancelled"}:
@@ -316,11 +335,12 @@ class TodoStore:
 
     def delete(self, todo_id: str) -> None:
         with self._lock:
-            if not any(item["id"] == todo_id for item in self._items):
+            if self.get(todo_id) is None:
                 raise ValueError("待办不存在，请重新查询列表")
             self._save([item for item in self._items if item["id"] != todo_id])
 
     def _save(self, items: List[Dict[str, Any]]) -> None:
-        # 先持久化再替换内存状态，写入失败不能显示为操作成功。
+        # 用户操作先持久化再替换内存状态，写入失败不能显示为操作成功。
         write_private(self._path, json.dumps(items, ensure_ascii=False))
         self._items = items
+        self._unsaved_receipts = False

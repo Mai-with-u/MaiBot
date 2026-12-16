@@ -16,9 +16,6 @@ vi.mock('@/lib/person-api', () => ({ getPersonList: vi.fn() }))
 vi.mock('@/lib/plugin-webui', () => ({ invokePluginWebUI: vi.fn() }))
 beforeEach(() => {
   vi.clearAllMocks()
-  Element.prototype.hasPointerCapture = () => false
-  Element.prototype.setPointerCapture = () => {}
-  Element.prototype.releasePointerCapture = () => {}
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(getPersonList).mockResolvedValue({
     data: [{ person_id: 'person', user_id: 'openid-123', nickname: '测试用户' } as PersonInfo],

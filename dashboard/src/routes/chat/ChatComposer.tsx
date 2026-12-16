@@ -1,5 +1,5 @@
 import { ImagePlus, Paperclip, Send, X } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useRef, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -9,6 +9,7 @@ import { MessageComposerFrame } from '@/components/ui/conversation'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 
 import type { ChatImageAttachment } from './types'
+import type { createChatDrafts } from './utils'
 import { ChatUserIdentity } from './ChatUserIdentity'
 import { UserEmojiManager } from './UserEmojiManager'
 
@@ -16,8 +17,8 @@ interface ChatComposerProps {
   files?: Array<{ file_ref: string; name: string }>
   onAddFiles?: (files: FileList) => void
   onRemoveFile?: (ref: string) => void
-  value: string
-  onChange: (value: string) => void
+  tabId: string
+  drafts: ReturnType<typeof createChatDrafts>
   onSend: () => void
   onAddImages: (files: FileList) => void
   onRemoveImage: (id: string) => void
@@ -40,8 +41,8 @@ export function ChatComposer({
   files = [],
   onAddFiles,
   onRemoveFile,
-  value,
-  onChange,
+  tabId,
+  drafts,
   onSend,
   onAddImages,
   onRemoveImage,
@@ -59,20 +60,13 @@ export function ChatComposer({
   const { t } = useTranslation()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const attachmentInputRef = useRef<HTMLInputElement>(null)
-  const [draft, setDraft] = useState(value)
+  const draft = useSyncExternalStore(drafts.subscribe, () => drafts.read(tabId))
   const composingRef = useRef(false)
-  // 首页带入的文字、发送后清空等外部变化同步到输入区。
-  const [seenValue, setSeenValue] = useState(value)
-  if (value !== seenValue) {
-    setSeenValue(value)
-    setDraft(value)
-  }
 
   const canSend = !disabled && (draft.trim().length > 0 || images.length > 0 || files.length > 0)
   const handleSend = () => {
     if (!canSend || composingRef.current) return
     onSend()
-    setDraft('')
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -222,17 +216,13 @@ export function ChatComposer({
         minHeight={56}
         placeholder={isConnected ? t('chat.input.placeholder') : t('chat.input.waiting')}
         value={draft}
-        onChange={(e) => {
-          setDraft(e.target.value)
-          onChange(e.target.value)
-        }}
+        onChange={(e) => drafts.write(tabId, e.target.value)}
         onCompositionStart={() => {
           composingRef.current = true
         }}
         onCompositionEnd={(e) => {
           composingRef.current = false
-          setDraft(e.currentTarget.value)
-          onChange(e.currentTarget.value)
+          drafts.write(tabId, e.currentTarget.value)
         }}
         onKeyDown={handleKeyDown}
       />

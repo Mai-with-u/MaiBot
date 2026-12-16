@@ -1,19 +1,24 @@
 """群聊连续思考、批次去重、定时与静默唤醒。"""
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Literal, Optional, Protocol, cast
+from typing import Any, Literal, Optional, Protocol, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
+import gc
+import weakref
 
 import pytest
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
+from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import CycleEnd, CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
-from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
-from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
+from src.maisaka.runtime import MAX_RETAINED_MESSAGE_CACHE_SIZE, MaisakaHeartFlowChatting, PlannerInterruptController
+from src.maisaka.scenes import group_scheduling as scheduling
+from src.maisaka.scenes.group_scheduling import GroupTurnScheduler
 from src.maisaka.turn_trigger.gates import WaitTimeoutTrigger
 from src.maisaka.turn_trigger.view_frequency import mean_message_interval, predict_message_interval
 
@@ -30,8 +35,12 @@ def _group_scheduler(runtime: MaisakaHeartFlowChatting) -> GroupTurnScheduler:
     return scheduler
 
 
-def _session_message(message_id: str) -> SessionMessage:
-    return cast(SessionMessage, SimpleNamespace(message_id=message_id))
+def _session_message(message_id: str, timestamp: Optional[float] = None, user_id: str = "user") -> SessionMessage:
+    return cast(SessionMessage, SimpleNamespace(
+        message_id=message_id, platform="qq",
+        received_at=datetime.fromtimestamp(timestamp, timezone.utc) if timestamp is not None else None,
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=user_id)),
+    ))
 
 
 def test_interval_uses_receive_order_and_two_context_means() -> None:
@@ -44,7 +53,9 @@ def test_interval_uses_receive_order_and_two_context_means() -> None:
 
 def make_scheduler() -> GroupTurnScheduler:
     runtime = SimpleNamespace(
-        message_cache=[SimpleNamespace(message_id="one", received_at=None)],
+        message_cache=[_session_message("one")],
+        _max_context_size=50,
+        _chat_history=[],
         _last_processed_index=0,
         log_prefix="test",
         chat_stream=SimpleNamespace(is_group_session=True),
@@ -58,9 +69,9 @@ def test_each_batch_is_sampled_once_and_new_batch_keeps_context(monkeypatch: pyt
     scheduler = make_scheduler()
     runtime = scheduler._runtime
     monkeypatch.setattr(scheduler, "_arm_silence_check", Mock())
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
     draw = Mock(side_effect=[0.9, 0.1])
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", draw)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", draw)
     assert scheduler._evaluate_scene(1, 0.5).decision == "wait"
     assert scheduler._evaluate_scene(1, 0.5).decision == "wait"
     draw.assert_called_once()
@@ -68,6 +79,91 @@ def test_each_batch_is_sampled_once_and_new_batch_keeps_context(monkeypatch: pyt
     assert scheduler._evaluate_scene(2, 0.5).decision == "trigger"
     assert len(runtime.message_cache) == 2
     assert cast(Mock, runtime._fixed_message_debouncer.consume).call_count == 2
+
+
+def test_pending_window_reads_each_message_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_scheduler()
+    runtime = scheduler._runtime
+    runtime.message_cache.clear()
+    monkeypatch.setattr(scheduler, "_arm_silence_check", lambda: None)
+    monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda platform: set())
+    monkeypatch.setattr(scheduling.random, "random", lambda: 0.9)
+    filtered = Mock(wraps=scheduling.filter_external_messages)
+    monkeypatch.setattr(scheduling, "filter_external_messages", filtered)
+
+    for i in range(1000):
+        runtime.message_cache.append(_session_message(str(i), 1000 + i))
+        assert scheduler._context_interval() == (1 if i else None)
+        assert not scheduler._evaluate_scene(i + 1, 0.01).should_trigger
+
+    assert sum(len(call.args[0]) for call in filtered.call_args_list) == 1000
+    assert cast(Mock, runtime._fixed_message_debouncer.consume).call_count == 1000
+
+
+def test_pending_times_follow_window_and_consumption(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_scheduler()
+    runtime = scheduler._runtime
+    monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda platform: {"self"})
+    cast(_RuntimeOverrides, runtime)._max_context_size = 3
+    runtime._chat_history = [
+        Mock(source="user", count_in_context=True, received_at=datetime.fromtimestamp(1040, timezone.utc)),
+        Mock(source="user", count_in_context=False, received_at=datetime.fromtimestamp(1100, timezone.utc)),
+    ]
+    runtime.message_cache = [_session_message("done", 1500), _session_message("a", 1010)]
+    runtime._last_processed_index = 1
+    assert scheduler._context_interval() == 30
+
+    # 同时刻的两条消息都占用上下文窗口，截取后再对时间去重。
+    for i, ts in enumerate((1020, 1000, 1020)):
+        runtime.message_cache.append(_session_message(str(i), ts))
+    runtime.message_cache.append(_session_message("bot", 1600, "self"))
+    assert scheduler._context_interval() == 20
+    cast(_RuntimeOverrides, runtime)._max_context_size = 5
+    assert scheduler._context_interval() == pytest.approx(40 / 3)
+
+    del runtime.message_cache[:1]
+    runtime._last_processed_index = 0
+    assert scheduler._context_interval() == pytest.approx(40 / 3)
+    runtime._last_processed_index = len(runtime.message_cache)
+    assert scheduler._context_interval() is None
+    runtime.message_cache.append(_session_message("new", 1050))
+    assert scheduler._context_interval() == 10
+    runtime.message_cache = [_session_message("reset", 1060)]
+    runtime._last_processed_index = 0
+    assert scheduler._context_interval() == 20
+
+
+def test_pending_accounts_change_and_batch_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_scheduler()
+    runtime = scheduler._runtime
+    runtime.message_cache = [_session_message("user", 1000)]
+    online = {"bot"}
+    monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda platform: set(online))
+    monkeypatch.setattr(scheduler, "_arm_silence_check", lambda: None)
+    draw = Mock(return_value=0.9)
+    monkeypatch.setattr(scheduling.random, "random", draw)
+
+    def evaluate() -> None:
+        scheduler._evaluate_scene(len(runtime.message_cache) - runtime._last_processed_index, 0.1)
+
+    evaluate()
+    runtime.message_cache.append(_session_message("bot", 1100, "bot"))
+    evaluate()
+    assert scheduler._context_interval() is None
+    draw.assert_called_once()
+    online.clear()
+    assert scheduler._context_interval() == 100
+    evaluate()
+    assert draw.call_count == 2
+    online.add("bot")
+    evaluate()
+    assert draw.call_count == 3
+    runtime.message_cache = [_session_message("user", 1200)]
+    evaluate()
+    assert draw.call_count == 3
+    runtime.message_cache = [_session_message("other", 1200)]
+    evaluate()
+    assert draw.call_count == 4
 
 
 @pytest.mark.asyncio
@@ -92,9 +188,9 @@ async def test_silence_samples_once_until_next_message(
     runtime._cancel_wait_timeout_task = Mock()
     runtime._schedule_message_turn = Mock()
     monkeypatch.setattr(scheduler, "_context_interval", lambda: 10.0)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.time.time", lambda: 120.0)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.time.time", lambda: 120.0)
     draw = Mock(return_value=0.3)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", draw)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", draw)
 
     scheduler.observe_message()
     silence_task = scheduler._silence_task
@@ -191,9 +287,9 @@ def test_message_after_thinking_uses_current_frequency(monkeypatch: pytest.Monke
     runtime._update_stage_status = Mock()
     runtime._last_processed_index = 0
     monkeypatch.setattr(scheduler, "_arm_silence_check", Mock())
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
     draw = Mock(side_effect=[0.2, 0.1])
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", draw)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", draw)
 
     scheduler.start_planner_turn("first")
     scheduler.record_planner_run()
@@ -267,7 +363,7 @@ def test_debt_carries_across_wait_and_frequency_changes(monkeypatch: pytest.Monk
     assert scheduler.start_planner_turn("next") == 0
     assert runtime._max_internal_rounds == 16
     runtime._last_processed_index = 0
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
     monkeypatch.setattr(scheduler, "_arm_silence_check", Mock())
     runtime._has_forced_turn_trigger = lambda: True
     assert scheduler._evaluate_scene(1, 1).should_trigger
@@ -305,7 +401,7 @@ async def test_wait_timeout_samples_current_frequency_once(
     runtime._end_planner_continuation = Mock()
     runtime._update_stage_status = Mock()
     sample = Mock(return_value=draw)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", sample)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", sample)
 
     MaisakaHeartFlowChatting._enter_wait_state(runtime, seconds=0, tool_call_id="timer", logical_turn_id="first")
     wait_task = runtime._wait_timeout_task
@@ -349,7 +445,7 @@ async def test_accepted_message_and_wait_timeout_share_wakeup(monkeypatch: pytes
     engine._build_wait_completed_message = Mock(return_value=SimpleNamespace(logical_turn_id="first"))
     engine._ingest_messages = AsyncMock()
     draw = Mock()
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", draw)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", draw)
 
     context = await engine._prepare_turn_start_context(WaitTimeoutTrigger("timer"))
     assert context.trigger_message is runtime.message_cache[-1]
@@ -382,8 +478,8 @@ async def test_round_debt_blocks_silence_and_queued_wait_timeout(monkeypatch: py
     assert context.trigger_message is None
     assert runtime._agent_state == runtime._STATE_WAIT
     assert scheduler._round_debt == 1
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", lambda: 0.99)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", lambda: 0.99)
     runtime._last_processed_index = 0
     assert not scheduler._evaluate_scene(1, 0.0625).should_trigger
     assert scheduler._round_debt == 1
@@ -448,3 +544,74 @@ async def test_silence_reuses_context_without_pending_messages(monkeypatch: pyte
     assert runtime.message_cache == original_cache
     assert not scheduler._silence_triggered
     runtime._enter_running_state.assert_called_once()
+
+
+def test_collect_pending_messages_prunes_consumed_cache_and_window() -> None:
+    runtime = MaisakaHeartFlowChatting.__new__(MaisakaHeartFlowChatting)
+    total = MAX_RETAINED_MESSAGE_CACHE_SIZE * 15 + 1
+    runtime.message_cache = [_session_message(str(i)) for i in range(total)]
+    runtime._last_processed_index = 0
+    runtime._fixed_message_debouncer = cast(Any, SimpleNamespace(consume=Mock()))
+    scheduler = SimpleNamespace(discard_pending_window=Mock())
+    runtime._message_turn_scheduler = cast(Any, scheduler)
+    runtime.log_prefix = "test"
+
+    batch = runtime._collect_pending_messages()
+
+    assert len(batch) == total
+    assert len(runtime.message_cache) == MAX_RETAINED_MESSAGE_CACHE_SIZE
+    assert runtime._last_processed_index == MAX_RETAINED_MESSAGE_CACHE_SIZE
+    assert runtime.message_cache == batch[-MAX_RETAINED_MESSAGE_CACHE_SIZE:]
+    scheduler.discard_pending_window.assert_called_once()
+
+
+def test_group_scheduler_discards_consumed_pending_window() -> None:
+    scheduler = make_scheduler()
+    scheduler._pending = cast(Any, SimpleNamespace(message_ids=["stale"]))
+    scheduler._last_batch = (["stale"], 1)
+
+    scheduler.discard_pending_window()
+
+    assert scheduler._pending is None
+    assert scheduler._last_batch == ([], 0)
+
+
+def test_collect_pending_messages_releases_old_messages_and_resets_group_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("src.maisaka.turn_trigger.messages.get_online_bot_accounts", lambda _platform: set())
+    runtime = MaisakaHeartFlowChatting.__new__(MaisakaHeartFlowChatting)
+    monkeypatch.setattr(MaisakaHeartFlowChatting, "_max_context_size", property(lambda _self: 120))
+    runtime._chat_history = []
+    runtime.log_prefix = "test"
+    runtime._last_processed_index = 0
+    runtime._fixed_message_debouncer = cast(Any, SimpleNamespace(consume=Mock()))
+    scheduler = GroupTurnScheduler(runtime)
+    runtime._message_turn_scheduler = scheduler
+
+    total = MAX_RETAINED_MESSAGE_CACHE_SIZE * 15 + 1
+    first_ts = datetime.fromtimestamp(1000.0, timezone.utc)
+    first_message = SessionMessage(message_id="0", platform="qq", timestamp=first_ts)
+    first_message.received_at = first_ts
+    first_message.message_info = MessageInfo(user_info=UserInfo(user_id="user", user_nickname="user"))
+    runtime.message_cache = [first_message, *(_session_message(str(i), 1000.0 + i) for i in range(1, total))]
+    first_ref = weakref.ref(first_message)
+    del first_message
+
+    assert scheduler._take_new_batch() is True
+    assert scheduler._pending is not None
+    assert len(scheduler._pending.message_ids) == total
+
+    batch = runtime._collect_pending_messages()
+    assert len(batch) == total
+    assert len(runtime.message_cache) == MAX_RETAINED_MESSAGE_CACHE_SIZE
+    assert runtime._last_processed_index == MAX_RETAINED_MESSAGE_CACHE_SIZE
+    assert scheduler._pending is None
+    assert scheduler._last_batch == ([], 0)
+
+    del batch
+    gc.collect()
+    assert first_ref() is None
+
+    runtime.message_cache.append(_session_message("after-prune", 5000.0))
+    assert scheduler._take_new_batch() is True

@@ -1,9 +1,10 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { setHostRuntime } from '@/host/state'
 
 import { VIRTUAL_TABS_STORAGE_KEY } from './types'
-import type { ChatTab, SavedVirtualTab } from './types'
+import type { ChatTab, SavedVirtualTab, UserMessageEvent } from './types'
 import {
   clearChatClearedAt,
   filterMessagesAfterClear,
@@ -17,6 +18,7 @@ import {
   saveUserName,
   saveVirtualTabs,
   setChatClearedAt,
+  userMessageFromEvent,
 } from './utils'
 
 const USER_NAME_STORAGE_KEY = 'maibot_webui_user_name'
@@ -67,6 +69,45 @@ function makeSavedTab(id: string): SavedVirtualTab {
 
 beforeEach(() => {
   localStorage.clear()
+})
+
+it('本人回显保留历史 ID、服务端时间和全部附件', () => {
+  const event: UserMessageEvent = {
+    type: 'user_message',
+    origin: 'conn:webui-default',
+    message_id: 'msg-1',
+    timestamp: 42,
+    content: '你好',
+    raw_content: '你好',
+    sender: { name: 'Alice', user_id: 'owner' },
+    images: [],
+    emojis: [],
+    voices: [],
+    files: [],
+  }
+  expect(userMessageFromEvent(event)).toMatchObject({
+    id: 'msg-1',
+    timestamp: 42,
+    message_type: 'text',
+    content: '你好',
+  })
+  const file = { file_ref: 'doc-1', name: '说明.txt', size: 8 }
+  const message = userMessageFromEvent({
+    ...event,
+    content: '你好 [图片] [表情] [语音] [文件]',
+    images: [{ mime_type: 'image/png', base64: 'QQ==' }],
+    emojis: [{ mime_type: 'image/gif', base64: 'Qg==' }],
+    voices: [{ mime_type: 'audio/mpeg', base64: 'Qw==' }],
+    files: [file],
+  })
+  expect(message.message_type).toBe('rich')
+  expect(message.segments).toEqual([
+    { type: 'text', data: '你好' },
+    { type: 'image', data: 'data:image/png;base64,QQ==' },
+    { type: 'emoji', data: 'data:image/gif;base64,Qg==' },
+    { type: 'voice', data: 'data:audio/mpeg;base64,Qw==' },
+    { type: 'file', data: file },
+  ])
 })
 
 it('历史回放和早于聊天消息的模型状态不会成为当前状态', () => {

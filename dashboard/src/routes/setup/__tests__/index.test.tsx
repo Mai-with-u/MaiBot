@@ -5,12 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { SetupPage } from '../index'
 import type { SetupStatus } from '../api'
-import type {
-  ApiProviderSetupConfig,
-  BotBasicConfig,
-  ModelSetupConfig,
-  PersonalityConfig,
-} from '../types'
+import type { ApiProviderSetupConfig, ModelSetupConfig } from '../types'
 
 const mocks = vi.hoisted(() => {
   // t 必须是稳定引用，返回 key（带参数时附加序列化参数）
@@ -24,9 +19,7 @@ const mocks = vi.hoisted(() => {
     resolvedLanguage: 'zh',
     language: 'zh',
     loadSetupStatus: vi.fn(),
-    loadBotBasicConfig: vi.fn(),
-    loadBasicSetupConfig: vi.fn(),
-    loadPersonalityConfig: vi.fn(),
+    loadSetupBotConfig: vi.fn(),
     loadApiProviderSetupConfig: vi.fn(),
     loadModelSetupConfig: vi.fn(),
     saveBotBasicConfig: vi.fn(),
@@ -34,7 +27,6 @@ const mocks = vi.hoisted(() => {
     saveDesktopPetEnabled: vi.fn(),
     updateThemeConfig: vi.fn(),
     savePersonalityConfig: vi.fn(),
-    saveApiProviderSetupConfig: vi.fn(),
     saveModelSetupConfig: vi.fn(),
     completeSetup: vi.fn(),
     updateAccessToken: vi.fn(),
@@ -81,16 +73,13 @@ vi.mock('@/components/use-theme', async (importOriginal) => {
 
 vi.mock('../api', () => ({
   loadSetupStatus: mocks.loadSetupStatus,
-  loadBotBasicConfig: mocks.loadBotBasicConfig,
-  loadBasicSetupConfig: mocks.loadBasicSetupConfig,
-  loadPersonalityConfig: mocks.loadPersonalityConfig,
+  loadSetupBotConfig: mocks.loadSetupBotConfig,
   loadApiProviderSetupConfig: mocks.loadApiProviderSetupConfig,
   loadModelSetupConfig: mocks.loadModelSetupConfig,
   saveBotBasicConfig: mocks.saveBotBasicConfig,
   saveBasicSetupConfig: mocks.saveBasicSetupConfig,
   saveDesktopPetEnabled: mocks.saveDesktopPetEnabled,
   savePersonalityConfig: mocks.savePersonalityConfig,
-  saveApiProviderSetupConfig: mocks.saveApiProviderSetupConfig,
   saveModelSetupConfig: mocks.saveModelSetupConfig,
   completeSetup: mocks.completeSetup,
   updateAccessToken: mocks.updateAccessToken,
@@ -137,20 +126,10 @@ const defaultStatus: SetupStatus = {
   requires_custom_token: false,
 }
 
-const defaultBotBasic: BotBasicConfig = {
-  platform: 'qq',
-  qq_account: '10001',
-  platforms: [],
+const defaultBot = {
   nickname: '麦麦',
-  alias_names: [],
-}
-
-const defaultPersonality: PersonalityConfig = {
-  personality: '活泼开朗',
-  behavior_style: '自然参与聊天',
-  reply_style: '简短口语',
-  multiple_reply_style: [],
-  multiple_probability: 0.2,
+  inevitable_at_reply: true,
+  desktop_pet_enabled: false,
 }
 
 const defaultApiProvider: ApiProviderSetupConfig = {
@@ -194,19 +173,13 @@ beforeEach(() => {
   mocks.language = 'zh'
   mocks.changeLanguage.mockReset()
   mocks.loadSetupStatus.mockResolvedValue({ ...defaultStatus })
-  mocks.loadBotBasicConfig.mockResolvedValue({ ...defaultBotBasic })
-  mocks.loadBasicSetupConfig.mockResolvedValue({
-    inevitable_at_reply: true,
-    desktop_pet_enabled: false,
-  })
-  mocks.loadPersonalityConfig.mockResolvedValue({ ...defaultPersonality })
+  mocks.loadSetupBotConfig.mockResolvedValue({ ...defaultBot })
   mocks.loadApiProviderSetupConfig.mockResolvedValue({ ...defaultApiProvider })
   mocks.loadModelSetupConfig.mockResolvedValue({ ...defaultModelSetup })
   mocks.saveBotBasicConfig.mockResolvedValue({ success: true })
   mocks.saveBasicSetupConfig.mockResolvedValue({ success: true })
   mocks.saveDesktopPetEnabled.mockResolvedValue({ success: true })
   mocks.savePersonalityConfig.mockResolvedValue({ success: true })
-  mocks.saveApiProviderSetupConfig.mockResolvedValue({ success: true })
   mocks.saveModelSetupConfig.mockImplementation(async (config: ModelSetupConfig) => ({
     planner: config.planner_model_identifier,
     replyer: config.replyer_model_identifier,
@@ -228,7 +201,7 @@ afterEach(() => {
 })
 
 describe('SetupPage 加载', () => {
-  it.skip('配置未返回前显示加载态，返回后渲染第一步并回显昵称', async () => {
+  it('配置未返回前显示加载态，返回后渲染第一步并回显昵称', async () => {
     let resolveStatus: (status: SetupStatus) => void = () => undefined
     mocks.loadSetupStatus.mockImplementation(
       () =>
@@ -244,94 +217,27 @@ describe('SetupPage 加载', () => {
     resolveStatus({ ...defaultStatus })
     await waitLoadingDone()
 
-    // 第一步同时渲染 Bot 基础表单与人格表单，并回显已加载配置
     expect(screen.getByLabelText('setupPage.forms.botBasic.nickname.label')).toHaveValue('麦麦')
-    expect(screen.getByLabelText('setupPage.forms.personality.personality.label')).toHaveValue(
-      '活泼开朗'
-    )
-  })
-
-  it.skip('任一配置加载失败时弹出错误提示并结束加载态', async () => {
-    mocks.loadBotBasicConfig.mockRejectedValue(new Error('网络炸了'))
-
-    render(<SetupPage />)
-    await waitLoadingDone()
-
-    expect(mocks.toast).toHaveBeenCalledWith({
-      title: 'setupPage.toast.loadFailedTitle',
-      description: '网络炸了',
-      variant: 'destructive',
-    })
-    // 加载失败后仍渲染向导本体（使用默认空配置）
-    expect(screen.getByText(stepCounterText(1, 3))).toBeInTheDocument()
   })
 })
 
 describe('SetupPage 步骤推进', () => {
-  it.skip('昵称为空时下一步被校验拦截且不触发保存', async () => {
-    mocks.loadBotBasicConfig.mockResolvedValue({ ...defaultBotBasic, nickname: '  ' })
-
+  it('昵称步骤仅保存用户编辑的昵称', async () => {
     render(<SetupPage />)
-    await waitLoadingDone()
+    const input = await screen.findByLabelText('setupPage.forms.botBasic.nickname.label')
+    fireEvent.change(input, { target: { value: '小麦' } })
+    await advanceTo('personality')
 
-    fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.next' }))
-
-    await waitFor(() => {
-      expect(mocks.toast).toHaveBeenCalledWith({
-        title: 'setupPage.toast.validationFailedTitle',
-        description: 'setupPage.validation.enterNickname',
-        variant: 'destructive',
-      })
-    })
-    expect(mocks.saveBotBasicConfig).not.toHaveBeenCalled()
-    expect(screen.getByText(stepCounterText(1, 3))).toBeInTheDocument()
+    expect(mocks.saveBotBasicConfig).toHaveBeenCalledExactlyOnceWith({ nickname: '小麦' })
+    expect(mocks.savePersonalityConfig).not.toHaveBeenCalled()
   })
 
-  it.skip('第一步通过校验后保存 Bot 与人格配置并推进到第二步', async () => {
-    render(<SetupPage />)
-    await waitLoadingDone()
-
-    await clickNextAndWaitStep(2)
-
-    expect(mocks.saveBotBasicConfig).toHaveBeenCalledWith(defaultBotBasic)
-    expect(mocks.savePersonalityConfig).toHaveBeenCalledWith(defaultPersonality)
-    expect(mocks.toast).toHaveBeenCalledWith({
-      title: 'setupPage.toast.saveSuccessTitle',
-      description: `setupPage.toast.saveSuccessDescription:${JSON.stringify({
-        step: 'setupPage.steps.botProfile.title',
-      })}`,
-      duration: 1000,
-    })
-    // 第二步渲染 API 提供商表单并回显配置
-    expect(screen.getByLabelText('setupPage.forms.apiProvider.providerName.label')).toHaveValue(
-      'DeepSeek'
-    )
-  })
-
-  it.skip('保存失败时提示错误并停留在当前步骤', async () => {
-    mocks.saveBotBasicConfig.mockRejectedValue(new Error('磁盘满了'))
-
-    render(<SetupPage />)
-    await waitLoadingDone()
-
-    fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.next' }))
-
-    await waitFor(() => {
-      expect(mocks.toast).toHaveBeenCalledWith({
-        title: 'setupPage.toast.saveFailedTitle',
-        description: '磁盘满了',
-        variant: 'destructive',
-      })
-    })
-    expect(screen.getByText(stepCounterText(1, 3))).toBeInTheDocument()
-  })
-
-  it.skip('第二步缺少接口地址时被校验拦截', async () => {
+  it('提供商缺少接口地址时被校验拦截', async () => {
     mocks.loadApiProviderSetupConfig.mockResolvedValue({ ...defaultApiProvider, base_url: '' })
 
     render(<SetupPage />)
     await waitLoadingDone()
-    await clickNextAndWaitStep(2)
+    await advanceTo('personality', 'defineModel')
 
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.actions.next' }))
 
@@ -342,8 +248,7 @@ describe('SetupPage 步骤推进', () => {
         variant: 'destructive',
       })
     })
-    expect(mocks.saveApiProviderSetupConfig).not.toHaveBeenCalled()
-    expect(screen.getByText(stepCounterText(2, 3))).toBeInTheDocument()
+    expect(mocks.saveModelSetupConfig).not.toHaveBeenCalled()
   })
 
   it.skip('第一步上一步按钮禁用，第二步可回退到第一步', async () => {
@@ -373,7 +278,7 @@ describe('SetupPage 完成与跳过', () => {
     await waitFor(() => {
       expect(mocks.navigate).toHaveBeenCalledWith({ to: '/' })
     })
-    expect(mocks.saveModelSetupConfig).toHaveBeenCalledWith(defaultModelSetup, 'DeepSeek')
+    expect(mocks.saveModelSetupConfig).toHaveBeenCalledWith(defaultModelSetup, defaultApiProvider)
     expect(mocks.completeSetup).toHaveBeenCalledTimes(1)
     expect(mocks.toast).toHaveBeenCalledWith(
       expect.objectContaining({ title: 'setupPage.toast.completeSuccessTitle' })
@@ -407,7 +312,9 @@ describe('SetupPage 完成与跳过', () => {
   it('确认跳过向导后标记完成并跳转首页', async () => {
     render(<SetupPage />)
     await waitLoadingDone()
-    expect(sessionStorage.getItem('maibot-setup-draft-v1:standalone')).not.toBeNull()
+    await waitFor(() => {
+      expect(sessionStorage.getItem('maibot-setup-draft-v1:standalone')).not.toBeNull()
+    })
 
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.skipDialog.confirm' }))
 
@@ -416,6 +323,7 @@ describe('SetupPage 完成与跳过', () => {
     })
     expect(mocks.completeSetup).toHaveBeenCalledTimes(1)
     expect(sessionStorage.getItem('maibot-setup-draft-v1:standalone')).toBeNull()
+    expect(screen.queryByText('setupPage.actions.next')).not.toBeInTheDocument()
   })
 
   it('跳过时标记完成失败则提示错误且不跳转', async () => {
@@ -585,33 +493,36 @@ describe('SetupPage 错误态与空态', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('任一配置加载失败时弹出错误提示并结束加载态', async () => {
-    mocks.loadBotBasicConfig.mockRejectedValue(new Error('网络炸了'))
+  it('配置加载失败时保留错误，重试成功再打开向导', async () => {
+    mocks.loadSetupBotConfig.mockRejectedValueOnce(new Error('网络断开'))
     render(<SetupPage />)
-    await waitLoadingDone()
 
-    expect(mocks.toast).toHaveBeenCalledWith({
-      title: 'setupPage.toast.loadFailedTitle',
-      description: '网络炸了',
-      variant: 'destructive',
-    })
-    expect(screen.getByLabelText('setupPage.forms.botBasic.nickname.label')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('网络断开')
+    expect(
+      screen.queryByLabelText('setupPage.forms.botBasic.nickname.label')
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText('setupPage.actions.skip')).not.toBeInTheDocument()
+    expect(screen.queryByText('setupPage.actions.next')).not.toBeInTheDocument()
+    expect(sessionStorage.getItem('maibot-setup-draft-v1:standalone')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }))
+    expect(await screen.findByLabelText('setupPage.forms.botBasic.nickname.label')).toHaveValue(
+      '麦麦'
+    )
   })
 
-  it('加载失败且错误不是 Error 时使用默认失败描述', async () => {
-    mocks.loadPersonalityConfig.mockRejectedValue('boom')
+  it('模型加载失败时保留原有草稿并显示失败原因', async () => {
+    const key = 'maibot-setup-draft-v1:standalone'
+    sessionStorage.setItem(key, '{"stepId":"nickname"}')
+    mocks.loadModelSetupConfig.mockRejectedValue('模型配置损坏')
     render(<SetupPage />)
-    await waitLoadingDone()
 
-    expect(mocks.toast).toHaveBeenCalledWith({
-      title: 'setupPage.toast.loadFailedTitle',
-      description: 'setupPage.toast.loadFailedDescription',
-      variant: 'destructive',
-    })
+    expect(await screen.findByRole('alert')).toHaveTextContent('模型配置损坏')
+    expect(sessionStorage.getItem(key)).toBe('{"stepId":"nickname"}')
   })
 
   it('昵称为空时下一步被校验拦截且不触发保存', async () => {
-    mocks.loadBotBasicConfig.mockResolvedValue({ ...defaultBotBasic, nickname: '  ' })
+    mocks.loadSetupBotConfig.mockResolvedValue({ ...defaultBot, nickname: '  ' })
     render(<SetupPage />)
     await waitLoadingDone()
 
@@ -851,6 +762,8 @@ it('展开当前阶段，保存基础设置后进入带试聊引导的聊天页'
     expect(mocks.navigate).toHaveBeenCalledWith({ to: '/chat', search: { setupTrial: true } })
   })
   expect(mocks.completeSetup).toHaveBeenCalledTimes(1)
+  expect(sessionStorage.getItem('maibot-setup-draft-v1:standalone')).toBeNull()
+  expect(screen.queryByText('setupPage.platform.startChat')).not.toBeInTheDocument()
   expect(mocks.saveBasicSetupConfig).toHaveBeenCalledExactlyOnceWith({ inevitable_at_reply: false })
   expect(mocks.saveDesktopPetEnabled).toHaveBeenCalledWith(true)
   expect(mocks.updateThemeConfig).toHaveBeenCalledWith({ dashboardStyle: 'future-retro' })
@@ -900,16 +813,14 @@ describe('SetupPage 连通性测试', () => {
       error: name === 'deepseek-v4' ? null : '401 invalid key',
     }))
     await goToModelStep('replyer')
-    mocks.saveApiProviderSetupConfig.mockClear()
     mocks.saveModelSetupConfig.mockClear()
 
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.connectionTest.button' }))
 
     expect(await screen.findByText('401 invalid key')).toBeInTheDocument()
-    expect(mocks.saveApiProviderSetupConfig).toHaveBeenCalledWith(customProvider)
     expect(mocks.saveModelSetupConfig).toHaveBeenCalledWith(
       defaultModelSetup,
-      'MyProvider',
+      customProvider,
       'replyer'
     )
     expect(mocks.testSetupModel).toHaveBeenCalledExactlyOnceWith('glm-5')
@@ -922,7 +833,7 @@ describe('SetupPage 连通性测试', () => {
     expect(await screen.findByText('setupPage.connectionTest.roles.planner')).toBeInTheDocument()
     expect(mocks.saveModelSetupConfig).toHaveBeenLastCalledWith(
       defaultModelSetup,
-      'MyProvider',
+      customProvider,
       'planner'
     )
     expect(mocks.testSetupModel).toHaveBeenNthCalledWith(2, 'deepseek-v4')
@@ -932,7 +843,7 @@ describe('SetupPage 连通性测试', () => {
 
   it('保存配置失败时提示错误且不调用模型测试', async () => {
     await goToModelStep()
-    mocks.saveApiProviderSetupConfig.mockRejectedValueOnce(new Error('磁盘只读'))
+    mocks.saveModelSetupConfig.mockRejectedValueOnce(new Error('磁盘只读'))
 
     fireEvent.click(screen.getByRole('button', { name: 'setupPage.connectionTest.button' }))
 

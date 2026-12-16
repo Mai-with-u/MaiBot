@@ -151,6 +151,7 @@
       "sendFailed": "发送失败",
       "todos": "待办",
       "todosLabel": "待办，{{count}} 条未完成",
+      "todosLoadFailed": "待办读取失败，请检查日程文件。",
       "todosEmpty": "没有未完成的待办",
       "todosMore": "还有 {{count}} 条，在桌宠里查看全部"
     },
@@ -981,6 +982,7 @@
       "retroPanelDepthDesc": "控制凹陷区域与阴影的可见程度。"
     },
     "security": {
+      "logoutFailed": "登出失败",
       "tokenManagement": "Access Token 管理",
       "currentToken": "当前 Access Token",
       "yourToken": "您的访问令牌",
@@ -1085,9 +1087,6 @@
       "storageItems": "{{count}} 个存储项",
       "logCacheSizeDesc": "控制日志查看器最多缓存的日志条数，较大的值会占用更多内存",
       "logCacheSizeUnit": "条",
-      "dataSyncIntervalLabel": "首页数据刷新间隔",
-      "dataSyncIntervalUnit": "秒",
-      "dataSyncIntervalDesc": "控制首页统计数据的自动刷新间隔",
       "wsReconnectLabel": "WebSocket 重连间隔",
       "wsReconnectUnit": "秒",
       "wsReconnectDesc": "日志 WebSocket 连接断开后的重连基础间隔",
@@ -1141,8 +1140,6 @@
       "exportFailedDesc": "无法导出设置",
       "importSuccessDesc": "成功导入 {{imported}} 项设置",
       "importSkippedSuffix": "，跳过 {{skipped}} 项",
-      "importRefreshHint": "提示",
-      "importRefreshHintDesc": "部分设置需要刷新页面才能完全生效",
       "importNoDataDesc": "没有有效的设置项可导入",
       "importInvalidDesc": "文件格式无效",
       "resetDone": "已重置",

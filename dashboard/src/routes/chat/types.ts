@@ -63,9 +63,16 @@ export interface ChatTab {
   label: string
   virtualConfig?: VirtualIdentityConfig
   messages: ChatMessage[]
+  rawHistoryMessages?: ChatMessage[]
+  clearedAt?: number | null
+  draftImages?: ChatImageAttachment[]
+  draftFiles?: Array<{ file_ref: string; name: string }>
+  uploadingFiles?: boolean
+  sending?: boolean
   isConnected: boolean
   isTyping: boolean
-  runtimeStatus?: ChatRuntimeStatus | null
+  wsRuntimeStatus?: ChatRuntimeStatus | null
+  wsRuntimeUpdatedAt?: number
   sessionInfo: {
     session_id?: string
     user_id?: string
@@ -137,20 +144,32 @@ export interface ChatImageAttachment {
   data_url: string
 }
 
-export interface ChatIncomingImage {
+interface ChatIncomingMedia {
   name?: string
-  mime_type?: string
-  mimeType?: string
-  base64?: string
-  data_url?: string
-  dataUrl?: string
+  mime_type: string
+  base64: string
 }
 
-export interface WsMessage {
-  type: string
+export interface UserMessageEvent {
+  type: 'user_message'
+  // 网页聊天室为逻辑会话 ID，插件界面为 plugin:<插件ID>。
+  origin: string
+  message_id: string
+  content: string
+  raw_content: string
+  timestamp: number
+  sender: ChatMessage['sender']
+  images: ChatIncomingMedia[]
+  emojis: ChatIncomingMedia[]
+  voices: ChatIncomingMedia[]
+  files: Array<{ file_ref: string; name: string; size: number }>
+}
+
+interface ChatSessionEvent {
+  type:
+    'session_info' | 'nickname_updated' | 'system' | 'bot_message' | 'typing' | 'error' | 'history'
+  code?: string
   content?: string
-  raw_content?: string
-  message_id?: string
   timestamp?: number
   is_typing?: boolean
   session_id?: string
@@ -160,16 +179,7 @@ export interface WsMessage {
   bot_qq?: string
   platform?: string
   virtual_mode?: boolean
-  // user_message 的发送端：网页聊天室为其逻辑会话 ID，插件界面为 plugin:<插件ID>
-  origin?: string
-  sender?: {
-    name: string
-    user_id?: string
-    is_bot?: boolean
-  }
-  images?: ChatIncomingImage[]
-  emojis?: ChatIncomingImage[]
-  files?: Array<{ file_ref: string; name: string; size: number }>
+  sender?: ChatMessage['sender']
   // 历史消息列表（用于 type: 'history'）
   messages?: Array<{
     id?: string
@@ -186,3 +196,5 @@ export interface WsMessage {
   message_type?: string
   segments?: MessageSegment[]
 }
+
+export type WsMessage = UserMessageEvent | ChatSessionEvent

@@ -1,12 +1,9 @@
-# raise RuntimeError("System Not Ready")
 from pathlib import Path
 from typing import TypeVar
 
 import asyncio
 import os
 import platform
-
-# import shutil
 import signal
 import sys
 import time
@@ -33,18 +30,7 @@ _active_main_loop: asyncio.AbstractEventLoop | None = None
 _active_main_task: asyncio.Task[None] | None = None
 _shutdown_signal_count: int = 0
 _shutdown_task: asyncio.Task[bool] | None = None
-_shutdown_deadline: float | None = None
-SHUTDOWN_TIMEOUT = 50.0  # 为宿主 60 秒的 Worker 关闭预算保留余量。
-IMAGE_SYNC_TIMEOUT = 5.0
-MEMORY_WRITER_TIMEOUT = 5.0
-MEMORY_KERNEL_TIMEOUT = 30.0
-FINAL_CLEANUP_TIMEOUT = 5.0
 _RunResultT = TypeVar("_RunResultT")
-# print("-----------------------------------------")
-# print("\n\n\n\n\n")
-# print(t("startup.dev_branch_warning"))
-# print("\n\n\n\n\n")
-# print("-----------------------------------------")
 
 
 def _print_interrupt_exit_notice() -> None:
@@ -111,11 +97,11 @@ if __name__ == "__main__":
     _install_early_worker_signal_handlers()
 
 
-from src.common.paths import get_instance_root  # noqa: E402
-from src.common.i18n import set_locale, t, tn  # noqa: E402
+from src.common.i18n import set_locale, t  # noqa: E402
 from src.common.logger import get_logger, initialize_logging, shutdown_logging  # noqa: E402
-from src.common.runtime_loop import set_main_loop  # noqa: E402
+from src.common.paths import get_instance_root  # noqa: E402
 from src.common.process_lease import ProcessLease, instance_lock_path  # noqa: E402
+from src.common.runtime_loop import set_main_loop  # noqa: E402
 from src.common.shutdown import application_signal_handlers, request_shutdown  # noqa: E402
 from src.common.update_notice import emit_terminal_update_notice_if_needed  # noqa: E402
 from src.config.legacy_upgrade_confirmation import require_legacy_upgrade_confirmation  # noqa: E402
@@ -138,28 +124,10 @@ asyncio.run(emit_terminal_update_notice_if_needed())
 
 logger.info(t("startup.worker_dir_set", script_dir=script_dir))
 
-from src.main import MainSystem  # noqa
-from src.manager.async_task_manager import async_task_manager  # noqa
+from src.main import MainSystem  # noqa: E402
 
 
-# logger = get_logger("main")
-
-
-# install(extra_lines=3)
-
-# 设置工作目录为实例目录
-# script_dir = str(get_instance_root())
-# os.chdir(script_dir)
-# 获取没有加载env时的环境变量
-env_mask = {key: os.getenv(key) for key in os.environ}
-
-uvicorn_server = None
-driver = None
-app = None
-loop = None
-
-
-def print_opensource_notice():
+def print_opensource_notice() -> None:
     """打印开源项目提示，防止倒卖"""
     from colorama import Fore, Style
 
@@ -174,7 +142,7 @@ def print_opensource_notice():
         "",
         f"{Fore.WHITE}{t('startup.opensource_repo')}{Fore.BLUE}{t('startup.opensource_repo_value')} {Style.RESET_ALL}",
         f"{Fore.WHITE}{t('startup.opensource_docs')}{Fore.BLUE}{t('startup.opensource_docs_value')} {Style.RESET_ALL}",
-        f"{Fore.WHITE}{t('startup.opensource_group')}{Fore.BLUE}{t('startup.opensource_group_value')}{Style.RESET_ALL}",
+        f"{Fore.WHITE}{t('startup.opensource_group')}{Fore.BLUE}{t('startup.opensource_group_value')} {Style.RESET_ALL}",
         f"{Fore.CYAN}{'─' * 70}{Style.RESET_ALL}",
         f"{Fore.RED}{t('startup.opensource_resale_warning')}{Style.RESET_ALL}",
         f"{Fore.CYAN}{'═' * 70}{Style.RESET_ALL}",
@@ -185,9 +153,10 @@ def print_opensource_notice():
         print(line)
 
 
-def easter_egg():
+def easter_egg() -> None:
     # 彩蛋
     from colorama import Fore, Style
+
     text = t("startup.easter_egg")
     rainbow_colors = [Fore.RED, Fore.YELLOW, Fore.GREEN, Fore.CYAN, Fore.BLUE, Fore.MAGENTA]
     rainbow_text = ""
@@ -197,204 +166,9 @@ def easter_egg():
 
 
 async def graceful_shutdown(main_system: MainSystem | None = None) -> bool:
-    global _shutdown_deadline
-    shutdown_deadline = time.monotonic() + SHUTDOWN_TIMEOUT
-    # 前置关闭（含图片同步）共享 10 秒，不能挤占写入者、内核和最终任务清理的预算。
-    _shutdown_deadline = shutdown_deadline - MEMORY_WRITER_TIMEOUT - MEMORY_KERNEL_TIMEOUT - FINAL_CLEANUP_TIMEOUT
-    try:
-        request_shutdown("graceful_shutdown")
-        report_phase("stopping")
-        logger.info(t("startup.shutdown_started"))
-        success = True
-
-        from src.common.logger import stop_ws_broadcasts
-        from src.chat.heart_flow.heartflow_manager import heartflow_manager
-        from src.desktop_pet.service import desktop_pet_service
-
-        # 先关闭广播入口，后续关停日志只写文件/终端，不再派生 WebSocket 任务。
-        success = (
-            await _await_shutdown_step(stop_ws_broadcasts(), timeout=2.0, step_name="停止日志广播") and success
-        )
-
-        if main_system is not None and main_system.app is not None:
-            success = (
-                await _await_shutdown_step(main_system.app.stop(), timeout=5.0, step_name="停止消息入口") and success
-            )
-        # 先停止桌宠轮询和主动唤醒，窗口退出时仍可调用插件关闭钩子。
-        success = (
-            await _await_shutdown_step(desktop_pet_service.stop(), timeout=6.0, step_name="停止桌宠") and success
-        )
-        # 消息生产者先于插件、电脑及存储关闭，避免在依赖销毁后继续调用工具。
-        success = (
-            await _await_shutdown_step(heartflow_manager.shutdown(), timeout=5.0, step_name="停止聊天循环")
-            and success
-        )
-
-        from src.agent.service import agent_service
-
-        # 实际 CLI 入口不经过 src.main.main 的 finally，在此停止外接 Agent。
-        success = (
-            await _await_shutdown_step(agent_service.stop(), timeout=8.0, step_name="停止外接 Agent")
-            and success
-        )
-
-        # 关闭公共 HTTP 服务器（包含文件传输和可选 WebUI）
-        if main_system is not None and main_system.http_server is not None:
-            success = (
-                await _await_shutdown_step(main_system.http_server.shutdown(), timeout=5.0, step_name="关闭 HTTP 服务")
-                and success
-            )
-
-        from src.config.config import config_manager
-
-        success = (
-            await _await_shutdown_step(config_manager.stop_file_watcher(), timeout=5.0, step_name="停止配置监听")
-            and success
-        )
-        from src.core.event_bus import event_bus
-        from src.core.types import EventType
-
-        # 触发 ON_STOP 事件
-        success = (
-            await _await_shutdown_step(
-                event_bus.emit(event_type=EventType.ON_STOP),
-                timeout=5.0,
-                step_name="触发 ON_STOP 事件",
-            )
-            and success
-        )
-
-        # 停止新版本插件运行时
-        from src.plugin_runtime.integration import get_plugin_runtime_manager
-
-        success = (
-            await _await_shutdown_step(
-                get_plugin_runtime_manager().stop(),
-                timeout=8.0,
-                step_name="停止插件运行时",
-            )
-            and success
-        )
-
-        # 与 src/main.py 一致：先等待图片描述写回，再停止记忆写入者及内核。
-        from src.chat.image_system.image_manager import image_manager
-
-        success = (
-            await _await_shutdown_step(
-                image_manager.shutdown(), timeout=IMAGE_SYNC_TIMEOUT, step_name="等待图片描述同步"
-            )
-            and success
-        )
-
-        # 先停止记忆写入者，再等待内核持久化、关闭存储和释放 writer lock。
-        # 必须早于 remaining_tasks 的粗粒度取消。
-        from src.A_memorix.host_service import a_memorix_host_service
-        from src.services.memory_flow_service import memory_automation_service
-        from src.emoji_system.emoji_manager import emoji_manager
-        from src.mcp_module.service import get_mcp_service
-
-        # 分阶段推进截止时间；前一阶段超时后，关键协程仍有非零执行窗口。
-        _shutdown_deadline += MEMORY_WRITER_TIMEOUT
-        success = (
-            await _await_shutdown_step(
-                memory_automation_service.shutdown(), timeout=MEMORY_WRITER_TIMEOUT, step_name="停止记忆自动写入"
-            )
-            and success
-        )
-        _shutdown_deadline += MEMORY_KERNEL_TIMEOUT
-        success = (
-            await _await_shutdown_step(
-                a_memorix_host_service.stop(), timeout=MEMORY_KERNEL_TIMEOUT, step_name="关闭 A_Memorix 并持久化"
-            )
-            and success
-        )
-        _shutdown_deadline = shutdown_deadline
-        try:
-            from src.common.shutdown_diagnostics import shutdown_step
-
-            with shutdown_step("关闭 Emoji"):
-                emoji_manager.shutdown()
-        except Exception:
-            logger.exception("Emoji 清理失败，继续后续关闭步骤")
-            success = False
-        success = await _await_shutdown_step(get_mcp_service().close(), timeout=5.0, step_name="关闭 MCP") and success
-
-        # 停止所有异步任务
-        success = (
-            await _await_shutdown_step(
-                async_task_manager.stop_and_wait_all_tasks(),
-                timeout=5.0,
-                step_name="停止异步任务管理器任务",
-            )
-            and success
-        )
-
-        # 获取所有剩余任务，排除当前任务
-        remaining_tasks = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
-
-        if remaining_tasks:
-            logger.info(tn("startup.remaining_tasks_cancelling", len(remaining_tasks)))
-
-            # 取消所有剩余任务
-            for task in remaining_tasks:
-                if not task.done():
-                    task.cancel()
-
-            # 等待所有任务完成，设置超时
-            try:
-                from src.common.shutdown_diagnostics import shutdown_step
-
-                with shutdown_step("取消剩余任务"):
-                    await asyncio.wait_for(
-                        asyncio.gather(*remaining_tasks, return_exceptions=True), timeout=_shutdown_time_left(5.0)
-                    )
-                logger.info(t("startup.remaining_tasks_cancelled"))
-            except asyncio.TimeoutError:
-                logger.warning(t("startup.remaining_tasks_cancel_timeout"))
-                success = False
-            except Exception as e:
-                logger.error(t("startup.remaining_tasks_cancel_error", error=e))
-                success = False
-
-        if success:
-            logger.info(t("startup.shutdown_completed"))
-        else:
-            logger.error("应用优雅关闭未完成；退出状态为失败")
-        return success
-
-    except Exception as e:
-        logger.error(t("startup.shutdown_failed", error=e), exc_info=True)
-        return False
-
-
-def _shutdown_time_left(step_timeout: float) -> float:
-    if _shutdown_deadline is None:
-        return step_timeout
-    return min(step_timeout, max(0.0, _shutdown_deadline - time.monotonic()))
-
-
-async def _await_shutdown_step(awaitable, *, timeout: float, step_name: str) -> bool:
-    """步骤共享当前阶段预算；不响应取消/阻塞事件循环的代码最终由宿主有界终止。"""
-
-    try:
-        from src.common.shutdown_diagnostics import shutdown_step
-
-        with shutdown_step(step_name):
-            await asyncio.wait_for(awaitable, timeout=_shutdown_time_left(timeout))
-        return True
-    except asyncio.TimeoutError:
-        logger.warning(f"{step_name} 超时，继续执行后续关停步骤")
-        return False
-    except asyncio.CancelledError:
-        # 当前关闭任务收到 cancel() 时仍向上传播；子步骤的取消不能跳过后续清理。
-        current_task = asyncio.current_task()
-        if current_task is not None and current_task.cancelling():
-            raise
-        logger.warning(f"{step_name} 内部任务被取消，继续执行后续关停步骤")
-        return False
-    except Exception as exc:
-        logger.warning(f"{step_name} 失败，继续执行后续关停步骤: {exc}", exc_info=True)
-        return False
+    """委托统一的 MainSystem.shutdown() 完成优雅停机。"""
+    system = main_system or MainSystem()
+    return await system.shutdown(reason="graceful_shutdown")
 
 
 def _cancel_main_task(main_loop: asyncio.AbstractEventLoop | None, main_task: asyncio.Task[None] | None) -> None:
@@ -457,7 +231,7 @@ def _run_graceful_shutdown(
     return False
 
 
-def raw_main():
+def raw_main() -> MainSystem:
     # 利用 TZ 环境变量设定程序工作的时区
     if platform.system().lower() != "windows":
         time.tzset()  # type: ignore
@@ -476,8 +250,7 @@ def raw_main():
 if __name__ == "__main__":
     exit_code = 0  # 用于记录程序最终的退出状态
     main_system: MainSystem | None = None
-    main_tasks: asyncio.Task[None] | None = None
-    shutdown_completed = False
+    loop: asyncio.AbstractEventLoop | None = None
     worker_signals = None
     try:
         # 获取MainSystem实例
@@ -504,28 +277,18 @@ if __name__ == "__main__":
             main_tasks = loop.create_task(main_system.schedule_tasks())
             _set_active_main_task(main_tasks)
             _run_until_complete(loop, main_tasks)
-
         except KeyboardInterrupt:
             request_shutdown("keyboard_interrupt")
             try:
                 logger.warning(t("startup.interrupt_received"))
             except KeyboardInterrupt:
-                raise
-
-            # 取消主任务
-            _cancel_main_task(loop, main_tasks)
-
-            # 执行优雅关闭
-            shutdown_completed = _run_graceful_shutdown(loop, main_system)
+                _print_interrupt_exit_notice()
         except asyncio.CancelledError:
             request_shutdown("task_cancelled")
             try:
                 logger.warning(t("startup.interrupt_received"))
             except KeyboardInterrupt:
                 pass
-
-            shutdown_completed = _run_graceful_shutdown(loop, main_system)
-        # 新增：检测外部请求关闭
 
     except SystemExit as e:
         # 捕获 SystemExit (例如 sys.exit()) 并保留退出代码
@@ -544,30 +307,31 @@ if __name__ == "__main__":
             logger.error(t("startup.main_error", error=f"{str(e)} {str(traceback.format_exc())}"))
         except KeyboardInterrupt:
             _print_interrupt_exit_notice()
-        if not shutdown_completed:
-            _cancel_main_task(loop, main_tasks)
-            shutdown_completed = _run_graceful_shutdown(loop, main_system)
         exit_code = 1  # 标记发生错误
     finally:
-        # 覆盖初始化异常、正常任务返回及 restart=42；关闭失败不得伪装成成功。
+        # 覆盖初始化异常、正常任务返回、中断及 restart=42；统一在此执行一次清理。
         if loop is not None and not loop.is_closed():
-            _cancel_main_task(loop, main_tasks)
+            _cancel_main_task(loop, _active_main_task)
             shutdown_completed = _run_graceful_shutdown(loop, main_system)
-            if not shutdown_completed:
+            if main_system is not None and main_system.requested_exit_code is not None:
+                exit_code = main_system.requested_exit_code
+            elif not shutdown_completed:
                 exit_code = 1
         try:
             # 确保 loop 在任何情况下都尝试关闭（如果存在且未关闭）
-            if "loop" in locals() and loop and not loop.is_closed():
+            if loop is not None and not loop.is_closed():
                 _active_main_task = None
                 _active_main_loop = None
                 set_main_loop(None)
                 loop.close()
                 print(t("startup.event_loop_closed"))
 
-            # 关闭日志系统，释放文件句柄
+            # 刷盘本地存储并关闭日志系统，释放文件句柄
             try:
                 from src.common.memory_diagnostics import stop_memory_diagnostics
+                from src.manager.local_store_manager import local_storage
 
+                local_storage.flush()
                 stop_memory_diagnostics()
                 shutdown_logging()
             except Exception as e:
@@ -580,6 +344,6 @@ if __name__ == "__main__":
         if worker_signals is not None:
             worker_signals.__exit__(None, None, None)
 
-        # 使用 os._exit() 强制退出，避免被阻塞
-        # 由于已经在 graceful_shutdown() 中完成了所有清理工作，这是安全的
+        # 使用 os._exit() 强制退出，避免被残留线程阻塞；
+        # 此时 local_storage.flush() 与 shutdown_logging() 均已完成。
         os._exit(exit_code)

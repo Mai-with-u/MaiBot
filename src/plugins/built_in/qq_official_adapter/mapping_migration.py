@@ -8,7 +8,8 @@ import sqlite3
 import tomlkit
 
 from src.person_info.identity import load_aliases, resolve_alias
-from src.services.person_migration_service import _atomic_write
+
+from .atomic_io import atomic_write_text
 
 
 def migration_candidates(root: Path, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -43,7 +44,7 @@ def save_mapping_mode(path: Path, enabled: bool) -> Dict[str, Any]:
     """仅保存用户映射模式，保留 QQ 号关系及静默同步配置。"""
     document = tomlkit.parse(path.read_text(encoding="utf-8"))
     document["qq_official"]["enable_mapping"] = enabled
-    _atomic_write(path, tomlkit.dumps(document))
+    atomic_write_text(path, tomlkit.dumps(document), newline="\n")
     return document.unwrap()
 
 

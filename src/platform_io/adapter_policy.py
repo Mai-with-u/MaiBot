@@ -1,15 +1,19 @@
 """统一适配器聊天名单策略。"""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from tomlkit.items import AoT, Table
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple
 
+import asyncio
+import threading
 import tomllib
+
+from tomlkit.items import AoT, Table
 import tomlkit
 
-from src.common.paths import get_instance_root
 from src.common.logger import get_logger
+from src.common.paths import get_instance_root
 from src.core.local_operator import LOCAL_PLATFORM_BOT_IDS
 
 logger = get_logger("platform_io.adapter_policy")
@@ -87,16 +91,80 @@ class AdapterPolicyManager:
 
     def __init__(self, policy_path: Path = _DEFAULT_POLICY_PATH) -> None:
         self._policy_path = policy_path
-        self._cache_signature: Optional[Tuple[int, int]] = None
-        self._cache_raw: Dict[str, Any] = {}
-        self._cache_compiled: Optional[_CompiledDocument] = None
-        self._cache_ready = False
+        self._edit_lock = threading.Lock()
+        self._cache: Optional[Tuple[Optional[Tuple[int, int]], Dict[str, Any], _CompiledDocument]] = None
 
     @property
     def policy_path(self) -> Path:
         """返回策略文件路径。"""
 
         return self._policy_path
+
+    def _precheck_evaluate(
+        self,
+        identity: AdapterIdentity,
+        *,
+        chat_type: str,
+        target_id: str,
+    ) -> Tuple[str, str, Optional[AdapterPolicyResult]]:
+        normalized_chat_type = self._normalize_chat_type(chat_type)
+        normalized_target_id = str(target_id or "").strip()
+        if not normalized_target_id:
+            return (
+                normalized_chat_type,
+                normalized_target_id,
+                AdapterPolicyResult(
+                    allowed=False,
+                    configured=True,
+                    chat_type=normalized_chat_type,
+                    target_id=normalized_target_id,
+                    reason="missing_target_id",
+                ),
+            )
+
+        # 内置聊天室与本地控制台不属于外部适配器，不能被适配器名单禁用。
+        if identity.platform in {"internal", "webui"} or identity.platform in LOCAL_PLATFORM_BOT_IDS:
+            return (
+                normalized_chat_type,
+                normalized_target_id,
+                AdapterPolicyResult(
+                    allowed=True,
+                    configured=False,
+                    chat_type=normalized_chat_type,
+                    target_id=normalized_target_id,
+                    source="internal_platform",
+                    reason="internal_platform_exempt",
+                ),
+            )
+
+        return normalized_chat_type, normalized_target_id, None
+
+    def _evaluate_compiled_document(
+        self,
+        compiled: _CompiledDocument,
+        identity: AdapterIdentity,
+        *,
+        chat_type: str,
+        target_id: str,
+    ) -> AdapterPolicyResult:
+        for policy, source in self._iter_compiled_policies(compiled, identity, chat_type):
+            policy_result = self._evaluate_policy(
+                policy,
+                source=source,
+                chat_type=chat_type,
+                target_id=target_id,
+            )
+            if policy_result is not None:
+                return policy_result
+
+        return AdapterPolicyResult(
+            allowed=_IMPLICIT_DEFAULT_ACTION == "allow",
+            configured=False,
+            chat_type=chat_type,
+            target_id=target_id,
+            source="implicit_default",
+            reason=f"default_{_IMPLICIT_DEFAULT_ACTION}",
+        )
 
     def evaluate(
         self,
@@ -107,46 +175,41 @@ class AdapterPolicyManager:
     ) -> AdapterPolicyResult:
         """判断某个聊天目标是否允许通过指定适配器。"""
 
-        normalized_chat_type = self._normalize_chat_type(chat_type)
-        normalized_target_id = str(target_id or "").strip()
-        if not normalized_target_id:
-            return AdapterPolicyResult(
-                allowed=False,
-                configured=True,
-                chat_type=normalized_chat_type,
-                target_id=normalized_target_id,
-                reason="missing_target_id",
-            )
-
-        # 内置聊天室与本地控制台不属于外部适配器，不能被适配器名单禁用。
-        if identity.platform in {"internal", "webui"} or identity.platform in LOCAL_PLATFORM_BOT_IDS:
-            return AdapterPolicyResult(
-                allowed=True,
-                configured=False,
-                chat_type=normalized_chat_type,
-                target_id=normalized_target_id,
-                source="internal_platform",
-                reason="internal_platform_exempt",
-            )
+        normalized_chat_type, normalized_target_id, immediate = self._precheck_evaluate(
+            identity, chat_type=chat_type, target_id=target_id
+        )
+        if immediate is not None:
+            return immediate
 
         _policy_data, compiled = self._cached_policy()
-        for policy, source in self._iter_compiled_policies(compiled, identity, normalized_chat_type):
-            policy_result = self._evaluate_policy(
-                policy,
-                source=source,
-                chat_type=normalized_chat_type,
-                target_id=normalized_target_id,
-            )
-            if policy_result is not None:
-                return policy_result
-
-        return AdapterPolicyResult(
-            allowed=_IMPLICIT_DEFAULT_ACTION == "allow",
-            configured=False,
+        return self._evaluate_compiled_document(
+            compiled,
+            identity,
             chat_type=normalized_chat_type,
             target_id=normalized_target_id,
-            source="implicit_default",
-            reason=f"default_{_IMPLICIT_DEFAULT_ACTION}",
+        )
+
+    async def evaluate_async(
+        self,
+        identity: AdapterIdentity,
+        *,
+        chat_type: str,
+        target_id: str,
+    ) -> AdapterPolicyResult:
+        """在异步路径判断聊天目标是否放行，将策略文件 stat 与 TOML 重载下沉到工作线程。"""
+
+        normalized_chat_type, normalized_target_id, immediate = self._precheck_evaluate(
+            identity, chat_type=chat_type, target_id=target_id
+        )
+        if immediate is not None:
+            return immediate
+
+        _policy_data, compiled = await asyncio.to_thread(self._cached_policy)
+        return self._evaluate_compiled_document(
+            compiled,
+            identity,
+            chat_type=normalized_chat_type,
+            target_id=normalized_target_id,
         )
 
     def get_default_actions(self) -> Dict[str, str]:
@@ -329,32 +392,33 @@ class AdapterPolicyManager:
         elif active_group is not None:
             raise ValueError("切换分组时必须提供策略分组")
 
-        policy_doc = self._load_policy_doc()
-        adapters = self._ensure_adapter_tables(policy_doc)
-        adapter_policy = self._find_or_create_adapter_policy(adapters, identity)
-        if normalized_groups is not None:
-            adapter_policy["policy_groups"] = normalized_groups
-            adapter_policy["active_group"] = active_group
-        for chat_type, normalized_policy in normalized_policies.items():
-            chat_policy = self._ensure_chat_policy_table(adapter_policy, chat_type)
-            # 完整保存后只保留新表示，避免读回时重新合入用户已经删除的旧名单。
-            for key in ("list_type", "ids", "disabled"):
-                if key in chat_policy:
-                    del chat_policy[key]
-            default_action = normalized_policy["default_action"]
-            if default_action == "inherit":
-                if "default_action" in chat_policy:
-                    del chat_policy["default_action"]
-            else:
-                chat_policy["default_action"] = default_action
-            self._set_or_remove_id_list(chat_policy, "allow_ids", normalized_policy["allow_ids"])
-            self._set_or_remove_id_list(chat_policy, "deny_ids", normalized_policy["deny_ids"])
-            self._set_or_remove_id_list(chat_policy, "disabled_ids", normalized_policy.get("disabled_ids", []))
-            self._prune_empty_ui_policy(adapter_policy, chat_type)
+        with self._edit_lock:
+            policy_doc = self._load_policy_doc()
+            adapters = self._ensure_adapter_tables(policy_doc)
+            adapter_policy = self._find_or_create_adapter_policy(adapters, identity)
+            if normalized_groups is not None:
+                adapter_policy["policy_groups"] = normalized_groups
+                adapter_policy["active_group"] = active_group
+            for chat_type, normalized_policy in normalized_policies.items():
+                chat_policy = self._ensure_chat_policy_table(adapter_policy, chat_type)
+                # 完整保存后只保留新表示，避免读回时重新合入用户已经删除的旧名单。
+                for key in ("list_type", "ids", "disabled"):
+                    if key in chat_policy:
+                        del chat_policy[key]
+                default_action = normalized_policy["default_action"]
+                if default_action == "inherit":
+                    if "default_action" in chat_policy:
+                        del chat_policy["default_action"]
+                else:
+                    chat_policy["default_action"] = default_action
+                self._set_or_remove_id_list(chat_policy, "allow_ids", normalized_policy["allow_ids"])
+                self._set_or_remove_id_list(chat_policy, "deny_ids", normalized_policy["deny_ids"])
+                self._set_or_remove_id_list(chat_policy, "disabled_ids", normalized_policy.get("disabled_ids", []))
+                self._prune_empty_ui_policy(adapter_policy, chat_type)
 
-        # 完整保存保留编辑归属；全 inherit 时运行时仍逐级解析，读回和再次保存不会切到下层条目。
-        self._sync_active_group(adapter_policy)
-        self._write_policy_doc(policy_doc)
+            # 完整保存保留编辑归属；全 inherit 时运行时仍逐级解析，读回和再次保存不会切到下层条目。
+            self._sync_active_group(adapter_policy)
+            self._write_policy_doc(policy_doc)
 
     def _normalize_editor_policies(self, policies: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
         """校验并规范化一组群聊、私聊编辑规则。"""
@@ -395,14 +459,15 @@ class AdapterPolicyManager:
         if normalized_action not in _SUPPORTED_DEFAULT_ACTIONS:
             raise ValueError("action 必须是 allow 或 block")
 
-        policy_doc = self._load_policy_doc()
-        defaults = policy_doc.get("defaults")
-        if not isinstance(defaults, Table):
-            defaults = tomlkit.table()
-            policy_doc["defaults"] = defaults
-        chat_policy = self._ensure_chat_policy_table(defaults, normalized_chat_type)
-        chat_policy["default_action"] = normalized_action
-        self._write_policy_doc(policy_doc)
+        with self._edit_lock:
+            policy_doc = self._load_policy_doc()
+            defaults = policy_doc.get("defaults")
+            if not isinstance(defaults, Table):
+                defaults = tomlkit.table()
+                policy_doc["defaults"] = defaults
+            chat_policy = self._ensure_chat_policy_table(defaults, normalized_chat_type)
+            chat_policy["default_action"] = normalized_action
+            self._write_policy_doc(policy_doc)
 
     def set_chat_override(
         self,
@@ -422,35 +487,36 @@ class AdapterPolicyManager:
         if normalized_action not in _SUPPORTED_OVERRIDE_ACTIONS:
             raise ValueError("action 必须是 allow、block 或 inherit")
 
-        policy_doc = self._load_policy_doc()
-        adapters = self._ensure_adapter_tables(policy_doc)
-        adapter_policy = self._find_or_create_adapter_policy(adapters, identity)
-        chat_policy = self._ensure_chat_policy_table(adapter_policy, normalized_chat_type)
+        with self._edit_lock:
+            policy_doc = self._load_policy_doc()
+            adapters = self._ensure_adapter_tables(policy_doc)
+            adapter_policy = self._find_or_create_adapter_policy(adapters, identity)
+            chat_policy = self._ensure_chat_policy_table(adapter_policy, normalized_chat_type)
 
-        allow_ids = self._normalize_id_list(chat_policy.get("allow_ids"))
-        deny_ids = self._normalize_id_list(chat_policy.get("deny_ids"))
-        if normalized_action == "allow":
-            allow_ids = self._append_unique_id(allow_ids, normalized_target_id)
-            deny_ids = [item for item in deny_ids if item != normalized_target_id]
-        elif normalized_action == "block":
-            deny_ids = self._append_unique_id(deny_ids, normalized_target_id)
-            allow_ids = [item for item in allow_ids if item != normalized_target_id]
-        else:
-            allow_ids = [item for item in allow_ids if item != normalized_target_id]
-            deny_ids = [item for item in deny_ids if item != normalized_target_id]
+            allow_ids = self._normalize_id_list(chat_policy.get("allow_ids"))
+            deny_ids = self._normalize_id_list(chat_policy.get("deny_ids"))
+            if normalized_action == "allow":
+                allow_ids = self._append_unique_id(allow_ids, normalized_target_id)
+                deny_ids = [item for item in deny_ids if item != normalized_target_id]
+            elif normalized_action == "block":
+                deny_ids = self._append_unique_id(deny_ids, normalized_target_id)
+                allow_ids = [item for item in allow_ids if item != normalized_target_id]
+            else:
+                allow_ids = [item for item in allow_ids if item != normalized_target_id]
+                deny_ids = [item for item in deny_ids if item != normalized_target_id]
 
-        # 显式修改聊天覆盖规则时恢复该条目，避免停用状态屏蔽用户的新选择。
-        self._set_or_remove_id_list(
-            chat_policy, "disabled_ids",
-            [item for item in self._normalize_id_list(chat_policy.get("disabled_ids")) if item != normalized_target_id],
-        )
-        self._set_or_remove_id_list(chat_policy, "allow_ids", allow_ids)
-        self._set_or_remove_id_list(chat_policy, "deny_ids", deny_ids)
-        self._prune_empty_ui_policy(adapter_policy, normalized_chat_type)
-        self._prune_empty_adapter_policy(adapters, adapter_policy)
-        self._sync_active_group(adapter_policy)
-        self._policy_path.parent.mkdir(parents=True, exist_ok=True)
-        self._write_policy_doc(policy_doc)
+            # 显式修改聊天覆盖规则时恢复该条目，避免停用状态屏蔽用户的新选择。
+            self._set_or_remove_id_list(
+                chat_policy, "disabled_ids",
+                [item for item in self._normalize_id_list(chat_policy.get("disabled_ids")) if item != normalized_target_id],
+            )
+            self._set_or_remove_id_list(chat_policy, "allow_ids", allow_ids)
+            self._set_or_remove_id_list(chat_policy, "deny_ids", deny_ids)
+            self._prune_empty_ui_policy(adapter_policy, normalized_chat_type)
+            self._prune_empty_adapter_policy(adapters, adapter_policy)
+            self._sync_active_group(adapter_policy)
+            self._policy_path.parent.mkdir(parents=True, exist_ok=True)
+            self._write_policy_doc(policy_doc)
 
     def remove_chat_overrides(
         self,
@@ -462,6 +528,22 @@ class AdapterPolicyManager:
         scope: Optional[str] = None,
     ) -> int:
         """删除指定聊天目标在匹配适配器策略中的显式覆盖规则。"""
+        with self.deleting_chat_overrides(
+            chat_type=chat_type, target_id=target_id, platform=platform, account_id=account_id, scope=scope
+        ) as count:
+            return count
+
+    @contextmanager
+    def deleting_chat_overrides(
+        self,
+        *,
+        chat_type: str,
+        target_id: str,
+        platform: str,
+        account_id: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> Iterator[int]:
+        """等待聊天流删除事务提交。提交失败时按原始字节恢复策略与缓存。"""
 
         normalized_chat_type = self._normalize_chat_type(chat_type)
         normalized_target_id = str(target_id or "").strip()
@@ -473,49 +555,63 @@ class AdapterPolicyManager:
         if not normalized_platform:
             raise ValueError("platform 不能为空")
 
-        policy_doc = self._load_policy_doc()
-        adapters = policy_doc.get("adapters")
-        if not isinstance(adapters, AoT):
-            return 0
+        with self._edit_lock:
+            original = self._policy_path.read_bytes() if self._policy_path.exists() else b""
+            policy_doc = tomlkit.parse(original)
+            adapters = policy_doc.get("adapters")
+            if not isinstance(adapters, AoT):
+                yield 0
+                return
 
-        removed_count = 0
-        for adapter_policy in list(adapters):
-            if not isinstance(adapter_policy, Table):
-                continue
-            if not self._policy_matches_chat_scope(
-                adapter_policy,
-                platform=normalized_platform,
-                account_id=normalized_account_id,
-                scope=normalized_scope,
-            ):
-                continue
-
-            # 同时清理未启用分组，避免删除聊天流后切换策略又恢复其旧覆盖规则。
-            policy_sources = [adapter_policy]
-            groups = adapter_policy.get("policy_groups", [])
-            policy_sources.extend(group for group in groups if group["id"] != adapter_policy.get("active_group"))
-            for policy_source in policy_sources:
-                chat_policy = policy_source.get(normalized_chat_type)
-                if not isinstance(chat_policy, Table):
+            removed_count = 0
+            for adapter_policy in list(adapters):
+                if not isinstance(adapter_policy, Table):
                     continue
-                for key in ("allow_ids", "deny_ids"):
-                    ids = self._normalize_id_list(chat_policy.get(key))
-                    next_ids = [item for item in ids if item != normalized_target_id]
-                    if len(next_ids) == len(ids):
+                if not self._policy_matches_chat_scope(
+                    adapter_policy,
+                    platform=normalized_platform,
+                    account_id=normalized_account_id,
+                    scope=normalized_scope,
+                ):
+                    continue
+
+                # 同时清理未启用分组，避免删除聊天流后切换策略又恢复其旧覆盖规则。
+                policy_sources = [adapter_policy]
+                groups = adapter_policy.get("policy_groups", [])
+                policy_sources.extend(group for group in groups if group["id"] != adapter_policy.get("active_group"))
+                for policy_source in policy_sources:
+                    chat_policy = policy_source.get(normalized_chat_type)
+                    if not isinstance(chat_policy, Table):
                         continue
-                    removed_count += 1
-                    if policy_source is adapter_policy:
-                        self._set_or_remove_id_list(chat_policy, key, next_ids)
-                    else:
-                        chat_policy[key] = next_ids
+                    for key in ("allow_ids", "deny_ids", "disabled_ids"):
+                        ids = self._normalize_id_list(chat_policy.get(key))
+                        next_ids = [item for item in ids if item != normalized_target_id]
+                        if len(next_ids) == len(ids):
+                            continue
+                        if key != "disabled_ids":
+                            removed_count += 1
+                        if policy_source is adapter_policy or key == "disabled_ids":
+                            self._set_or_remove_id_list(chat_policy, key, next_ids)
+                        else:
+                            chat_policy[key] = next_ids
 
-            self._prune_empty_ui_policy(adapter_policy, normalized_chat_type)
-            self._prune_empty_adapter_policy(adapters, adapter_policy)
-            self._sync_active_group(adapter_policy)
+                self._prune_empty_ui_policy(adapter_policy, normalized_chat_type)
+                self._prune_empty_adapter_policy(adapters, adapter_policy)
+                self._sync_active_group(adapter_policy)
 
-        if removed_count:
-            self._write_policy_doc(policy_doc)
-        return removed_count
+            if not removed_count:
+                yield 0
+                return
+            updated = tomlkit.dumps(policy_doc).encode("utf-8")
+            self._replace_policy(updated)
+            try:
+                yield removed_count
+            except BaseException as exc:
+                if self._policy_path.read_bytes() != updated:
+                    raise RuntimeError(f"删除失败且策略已被其他程序更改，请检查 {self._policy_path}") from exc
+                self._replace_policy(original)
+                logger.warning(f"聊天流删除提交失败，已恢复适配器策略: platform={platform} target_id={target_id}")
+                raise
 
     def _evaluate_policy(
         self,
@@ -535,10 +631,8 @@ class AdapterPolicyManager:
                 reason="adapter_disabled",
             )
 
-        # 停用条目仍保存在名单中，但不参与运行时匹配（包括通配符）。
-        disabled_ids = self._id_set(policy.get("disabled_ids"))
-        deny_ids = self._id_set(policy.get("deny_ids")) - disabled_ids
-        allow_ids = self._id_set(policy.get("allow_ids")) - disabled_ids
+        deny_ids: FrozenSet[str] = policy["deny_ids"]
+        allow_ids: FrozenSet[str] = policy["allow_ids"]
         if target_id in deny_ids or "*" in deny_ids:
             return AdapterPolicyResult(
                 allowed=False,
@@ -580,7 +674,7 @@ class AdapterPolicyManager:
         if list_type not in _SUPPORTED_LIST_TYPES:
             list_type = "whitelist"
 
-        ids = self._id_set(policy.get("ids"))
+        ids: FrozenSet[str] = policy.get("ids", frozenset())
         wildcard_matched = "*" in ids
         target_matched = target_id in ids or wildcard_matched
         if list_type == "whitelist":
@@ -601,16 +695,11 @@ class AdapterPolicyManager:
             matched_ids=["*"] if wildcard_matched else ([target_id] if target_matched else []),
         )
 
-    def _id_set(self, value: Any) -> FrozenSet[str]:
-        if isinstance(value, frozenset):
-            return value
-        return frozenset(self._normalize_id_list(value))
-
     def _compile_chat_policy(self, chat_policy: Mapping[str, Any]) -> Dict[str, Any]:
+        # 停用条目仍保存在配置文件中，但编译期已从覆盖集合剔除（包括通配符）。
         disabled_ids = frozenset(self._normalize_id_list(chat_policy.get("disabled_ids")))
         compiled: Dict[str, Any] = {
             "disabled": bool(chat_policy.get("disabled", False)),
-            "disabled_ids": frozenset(),
             "deny_ids": frozenset(self._normalize_id_list(chat_policy.get("deny_ids"))) - disabled_ids,
             "allow_ids": frozenset(self._normalize_id_list(chat_policy.get("allow_ids"))) - disabled_ids,
         }
@@ -698,41 +787,28 @@ class AdapterPolicyManager:
             resolved.append((default_policy, "defaults"))
         return resolved
 
-    def _store_policy_cache(
-        self,
-        signature: Optional[Tuple[int, int]],
-        raw: Dict[str, Any],
-        compiled: _CompiledDocument,
-    ) -> None:
-        self._cache_signature = signature
-        self._cache_raw = raw
-        self._cache_compiled = compiled
-        self._cache_ready = True
-
     def _invalidate_policy_cache(self) -> None:
-        self._cache_ready = False
-        self._cache_compiled = None
-        self._cache_signature = None
-        self._cache_raw = {}
+        self._cache = None
 
     def _cached_policy(self) -> Tuple[Dict[str, Any], _CompiledDocument]:
         """按 mtime 与大小复用已编译规则；文件没变时不再解析 TOML。"""
+        cache = self._cache
         try:
             info = self._policy_path.stat()
         except FileNotFoundError:
-            if self._cache_ready and self._cache_signature is None and self._cache_compiled is not None:
-                return self._cache_raw, self._cache_compiled
+            if cache is not None and cache[0] is None:
+                return cache[1], cache[2]
             compiled = self._compile_policy({})
-            self._store_policy_cache(None, {}, compiled)
+            self._cache = (None, {}, compiled)
             return {}, compiled
         signature = (info.st_mtime_ns, info.st_size)
-        if self._cache_ready and self._cache_signature == signature and self._cache_compiled is not None:
-            return self._cache_raw, self._cache_compiled
+        if cache is not None and cache[0] == signature:
+            return cache[1], cache[2]
         with self._policy_path.open("rb") as policy_file:
             loaded = tomllib.load(policy_file)
         raw = loaded if isinstance(loaded, dict) else {}
         compiled = self._compile_policy(raw)
-        self._store_policy_cache(signature, raw, compiled)
+        self._cache = (signature, raw, compiled)
         return raw, compiled
 
     def _load_policy_data(self) -> Dict[str, Any]:
@@ -749,51 +825,6 @@ class AdapterPolicyManager:
 
         with self._policy_path.open("r", encoding="utf-8") as policy_file:
             return tomlkit.load(policy_file)
-
-    def _iter_resolved_policies(
-        self,
-        policy_data: Mapping[str, Any],
-        identity: AdapterIdentity,
-        chat_type: str,
-    ) -> List[tuple[Dict[str, Any], str]]:
-        """按适配器实例到默认模板的顺序解析策略。"""
-
-        resolved_policies = [
-            (policy, "adapter") for policy in self._resolve_adapter_policies(policy_data, identity, chat_type)
-        ]
-
-        defaults = policy_data.get("defaults")
-        if isinstance(defaults, Mapping):
-            default_policy = self._resolve_typed_policy(defaults, chat_type)
-            if default_policy is not None:
-                resolved_policies.append((default_policy, "defaults"))
-
-        return resolved_policies
-
-    def _resolve_adapter_policies(
-        self,
-        policy_data: Mapping[str, Any],
-        identity: AdapterIdentity,
-        chat_type: str,
-    ) -> List[Dict[str, Any]]:
-        adapters = policy_data.get("adapters")
-        if not isinstance(adapters, list):
-            return []
-
-        matched_policies: List[tuple[int, Dict[str, Any]]] = []
-        for item in adapters:
-            if not isinstance(item, Mapping):
-                continue
-            if not self._adapter_policy_matches(item, identity):
-                continue
-
-            if bool(item.get("disabled", False)):
-                matched_policies.append((self._adapter_policy_specificity(item), {"disabled": True}))
-                continue
-            typed_policy = self._resolve_typed_policy(item, chat_type)
-            if typed_policy is not None:
-                matched_policies.append((self._adapter_policy_specificity(item), typed_policy))
-        return [policy for _, policy in sorted(matched_policies, key=lambda pair: pair[0], reverse=True)]
 
     def _adapter_policy_matches(self, policy: Mapping[str, Any], identity: AdapterIdentity) -> bool:
         adapter_id = str(policy.get("adapter_id") or "").strip()
@@ -841,11 +872,12 @@ class AdapterPolicyManager:
 
     def _write_policy_doc(self, policy_doc: Any) -> None:
         """原子写入策略文档，避免进程中断留下半份配置。"""
+        self._replace_policy(tomlkit.dumps(policy_doc).encode("utf-8"))
 
+    def _replace_policy(self, content: bytes) -> None:
         self._policy_path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path = self._policy_path.with_suffix(f"{self._policy_path.suffix}.tmp")
-        with temporary_path.open("w", encoding="utf-8") as policy_file:
-            policy_file.write(tomlkit.dumps(policy_doc))
+        temporary_path.write_bytes(content)
         temporary_path.replace(self._policy_path)
         self._invalidate_policy_cache()
 
@@ -894,9 +926,9 @@ class AdapterPolicyManager:
         policy_scope = str(policy.get("scope") or "").strip()
         if policy_platform and policy_platform != platform:
             return False
-        if policy_account_id and account_id and policy_account_id != account_id:
+        if policy_account_id and policy_account_id != account_id:
             return False
-        if policy_scope and scope and policy_scope != scope:
+        if policy_scope and policy_scope != scope:
             return False
         return True
 

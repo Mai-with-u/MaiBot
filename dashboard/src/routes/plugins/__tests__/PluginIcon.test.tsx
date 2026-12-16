@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -6,7 +7,6 @@ import { PluginIcon } from '../PluginIcon'
 vi.mock('@/lib/plugin-api', () => ({
   checkGitStatus: vi.fn(),
   checkPluginInstalled: vi.fn(),
-  connectPluginProgressWebSocket: vi.fn(),
   fetchPluginList: vi.fn(),
   getCachedPluginList: vi.fn(),
   getInstalledPluginVersion: vi.fn(),

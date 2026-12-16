@@ -9,18 +9,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { BatchAddModelsDialog } from '../BatchAddModelsDialog'
 
-function installPointerCaptureStub() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => undefined
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => undefined
-  }
-}
-
 function makeModel(name: string, provider: string, identifier = name): ModelInfo {
   return {
     name,
@@ -45,7 +33,6 @@ const existingModels = [makeModel('gpt-4o', 'openai'), makeModel('deepseek-chat'
 type DialogProps = ComponentProps<typeof BatchAddModelsDialog>
 
 function renderDialog(overrides: Partial<DialogProps> = {}) {
-  installPointerCaptureStub()
   const onConfirm: DialogProps['onConfirm'] = vi.fn()
   const props: DialogProps = {
     open: true,

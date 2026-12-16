@@ -10,7 +10,7 @@ from src.common.runtime_context import report_phase
 from .exceptions import DatabaseMigrationExecutionError
 from .models import DatabaseMigrationState, MigrationExecutionContext, MigrationPlan
 from .planner import MigrationPlanner
-from .progress import BaseMigrationProgressReporter, create_rich_migration_progress_reporter
+from .progress import RichMigrationProgressReporter
 from .registry import MigrationRegistry
 from .resolver import SchemaVersionResolver
 from .version_store import SQLiteUserVersionStore
@@ -37,7 +37,7 @@ class DatabaseMigrationManager:
         planner: Optional[MigrationPlanner] = None,
         resolver: Optional[SchemaVersionResolver] = None,
         version_store: Optional[SQLiteUserVersionStore] = None,
-        progress_reporter_factory: Optional[Callable[[], BaseMigrationProgressReporter]] = None,
+        progress_reporter_factory: Optional[Callable[[], RichMigrationProgressReporter]] = None,
     ) -> None:
         """初始化数据库迁移编排器。
 
@@ -54,7 +54,7 @@ class DatabaseMigrationManager:
         self.planner = planner or MigrationPlanner()
         self.resolver = resolver or SchemaVersionResolver()
         self.version_store = version_store or SQLiteUserVersionStore()
-        self.progress_reporter_factory = progress_reporter_factory or create_rich_migration_progress_reporter
+        self.progress_reporter_factory = progress_reporter_factory or RichMigrationProgressReporter
 
     def describe_state(self, target_version: Optional[int] = None) -> DatabaseMigrationState:
         """描述当前数据库的迁移状态。
@@ -186,7 +186,7 @@ class DatabaseMigrationManager:
         step_index: int,
         step_name: str,
         total_steps: int,
-        progress_reporter: BaseMigrationProgressReporter,
+        progress_reporter: RichMigrationProgressReporter,
     ) -> MigrationExecutionContext:
         """构建单个迁移步骤的执行上下文。
 

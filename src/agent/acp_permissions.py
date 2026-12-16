@@ -1,6 +1,5 @@
-"""ACP 工具安全证据追踪、权限审批请求处理、写锁守卫与 WebUI 审批应答。"""
+"""ACP 在途工具调用补全、权限审批请求处理、写锁守卫与 WebUI 审批应答。"""
 
-from collections import OrderedDict
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
@@ -9,13 +8,13 @@ import asyncio
 
 from src.common.logger import get_logger
 
+from . import policy as policy_mod
 from .acp_helpers import format_permission_detail
 from .policy import (
     MUTATION_TOOL_KINDS,
     READ_TOOL_KINDS,
     ChangedPaths,
     PermissionDecision,
-    auto_allow_decision,
     extract_changed_paths,
     has_exec_evidence,
     has_write_or_exec_evidence,
@@ -26,37 +25,31 @@ from .policy import (
 )
 
 if TYPE_CHECKING:
-    from .acp_helpers import _AcpAgentTypingBase as _MixinBase
-else:
-    _MixinBase = object
+    from .acp_agent import AcpAgent
 
 logger = get_logger("agent.acp")
 
-_MAX_SECURITY_EVIDENCE_IDS = 8192
+_MAX_TRACKED_TOOL_CALLS = 256
 
 
-class _AcpPermissionMixin(_MixinBase):
-    """封装 ACP 工具调用安全证据追踪、权限策略判定、写锁复核与 WebUI 人工审批流程。"""
+class AcpPermissionController:
+    """组合式 ACP 权限审批控制器，集中管理在途工具补全、审批等待与写锁复核。"""
 
-    def _clear_session_tool_state(self, session_id: Optional[str] = None) -> None:
-        if session_id is None:
-            self._tracked_tool_calls.clear()
-            self._session_write_exec_calls.clear()
-            self._session_exec_calls.clear()
-            self._session_evicted_path_calls.clear()
-            self._session_security_evicted.clear()
-            return
-        self._tracked_tool_calls.pop(session_id, None)
-        self._session_write_exec_calls.pop(session_id, None)
-        self._session_exec_calls.pop(session_id, None)
-        self._session_evicted_path_calls.pop(session_id, None)
-        self._session_security_evicted.discard(session_id)
+    def __init__(self, agent: "AcpAgent") -> None:
+        self._agent = agent
+        self.waiters: Dict[
+            str, Tuple[str, asyncio.Future[Tuple[PermissionDecision, str]], List[Dict[str, Any]]]
+        ] = {}
 
-    def _record_tracked_tool_call(self, session_id: str, update: Dict[str, Any]) -> Dict[str, Any]:
+    def record_tool_call(self, session_id: str, update: Dict[str, Any]) -> Dict[str, Any]:
+        """按会话缓存最近在途 toolCall 以便补全权限请求与增量 tool_call_update。"""
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str) or not tool_call_id:
             return dict(update)
-        bucket = self._tracked_tool_calls.setdefault(session_id, OrderedDict())
+        session = self._agent._find_session_by_id(session_id)
+        if session is None:
+            return dict(update)
+        bucket = session.tracked_tool_calls
         existing = bucket.get(tool_call_id)
         merged: Dict[str, Any] = dict(existing) if existing is not None else {"toolCallId": tool_call_id}
         for key in ("kind", "title", "name", "status", "locations", "content", "rawInput"):
@@ -67,48 +60,24 @@ class _AcpPermissionMixin(_MixinBase):
         update_paths = extract_changed_paths(update)
         merged["_changed_paths"] = merge_changed_paths(prev_paths, update_paths)
         explicit_kind = update.get("kind")
-        normalized_explicit_kind = explicit_kind.strip().lower() if isinstance(explicit_kind, str) else ""
-        explicit_non_read = bool(normalized_explicit_kind) and normalized_explicit_kind not in READ_TOOL_KINDS
-        explicit_non_mutation = bool(normalized_explicit_kind) and normalized_explicit_kind not in (
-            READ_TOOL_KINDS | MUTATION_TOOL_KINDS
-        )
-        has_write_exec = (
+        normalized_kind = explicit_kind.strip().lower() if isinstance(explicit_kind, str) else ""
+        explicit_non_read = bool(normalized_kind) and normalized_kind not in READ_TOOL_KINDS
+        explicit_non_mutation = bool(normalized_kind) and normalized_kind not in (READ_TOOL_KINDS | MUTATION_TOOL_KINDS)
+        merged["_has_write_or_exec"] = (
             bool(merged.get("_has_write_or_exec"))
             or explicit_non_read
             or has_write_or_exec_evidence(update, None, update_paths)
         )
-        has_exec = bool(merged.get("_has_exec")) or explicit_non_mutation or has_exec_evidence(update, None)
-        merged["_has_write_or_exec"] = has_write_exec
-        merged["_has_exec"] = has_exec
-        if has_write_exec:
-            write_set = self._session_write_exec_calls.setdefault(session_id, set())
-            if tool_call_id not in write_set:
-                if len(write_set) >= _MAX_SECURITY_EVIDENCE_IDS:
-                    self._session_security_evicted.add(session_id)
-                else:
-                    write_set.add(tool_call_id)
-        if has_exec:
-            exec_set = self._session_exec_calls.setdefault(session_id, set())
-            if tool_call_id not in exec_set:
-                if len(exec_set) >= _MAX_SECURITY_EVIDENCE_IDS:
-                    self._session_security_evicted.add(session_id)
-                else:
-                    exec_set.add(tool_call_id)
+        merged["_has_exec"] = (
+            bool(merged.get("_has_exec")) or explicit_non_mutation or has_exec_evidence(update, None)
+        )
         bucket[tool_call_id] = merged
         bucket.move_to_end(tool_call_id)
-        while len(bucket) > 256:
-            evicted_id, evicted_data = bucket.popitem(last=False)
-            evicted_paths = evicted_data.get("_changed_paths")
-            if evicted_paths == "unknown" or (isinstance(evicted_paths, list) and len(evicted_paths) > 0):
-                path_set = self._session_evicted_path_calls.setdefault(session_id, set())
-                if evicted_id not in path_set:
-                    if len(path_set) >= _MAX_SECURITY_EVIDENCE_IDS:
-                        self._session_security_evicted.add(session_id)
-                    else:
-                        path_set.add(evicted_id)
+        while len(bucket) > _MAX_TRACKED_TOOL_CALLS:
+            bucket.popitem(last=False)
         return merged
 
-    def _enrich_permission_tool_call(
+    def _enrich_tool_call(
         self,
         session_id: str,
         tool_call: Dict[str, Any],
@@ -116,7 +85,8 @@ class _AcpPermissionMixin(_MixinBase):
         enriched = dict(tool_call)
         raw_call_id = enriched.get("toolCallId")
         call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
-        tracked = self._tracked_tool_calls.get(session_id, {}).get(call_id) if call_id is not None else None
+        session = self._agent._find_session_by_id(session_id)
+        tracked = session.tracked_tool_calls.get(call_id) if (session is not None and call_id is not None) else None
         tracked_paths: Optional[ChangedPaths] = None
         prior_write_exec = False
         prior_exec = False
@@ -127,171 +97,24 @@ class _AcpPermissionMixin(_MixinBase):
             tracked_paths = tracked.get("_changed_paths")
             prior_write_exec = bool(tracked.get("_has_write_or_exec"))
             prior_exec = bool(tracked.get("_has_exec"))
-        if call_id is not None:
-            if call_id in self._session_write_exec_calls.get(session_id, ()):
-                prior_write_exec = True
-            if call_id in self._session_exec_calls.get(session_id, ()):
-                prior_exec = True
-            if call_id in self._session_evicted_path_calls.get(session_id, ()):
-                tracked_paths = "unknown"
-        if session_id in self._session_security_evicted:
-            # 一旦该会话出现过安全证据集合溢出，无论显示缓存是否再次出现该 toolCallId，持续保守判定。
-            prior_write_exec = True
-            prior_exec = True
-            tracked_paths = "unknown"
         request_paths = extract_changed_paths(enriched)
         return enriched, merge_changed_paths(tracked_paths, request_paths), prior_write_exec, prior_exec
 
-    def _make_permission_delivery_failure_handler(
-        self,
-        connection: Any,
-        params: Dict[str, Any],
-    ) -> Callable[[str], Awaitable[None]]:
-        """在收到权限请求当下同步捕获 (connection, session_id, scope_key, turn_token, turn_seq)，防止陈旧回调误伤新回合。"""
-        session_id = str(params.get("sessionId") or "").strip()
-        captured_scope = self._session_to_scope.get(session_id) if session_id else None
-        captured_token = self._scope_turn_tokens.get(captured_scope) if captured_scope is not None else None
-        captured_turn_seq = self._scope_turn_seq.get(captured_scope, 0) if captured_scope is not None else 0
-
-        async def _on_failure(reason: str) -> None:
-            await self._handle_permission_delivery_failed(
-                session_id,
-                reason,
-                expected_connection=connection,
-                expected_scope=captured_scope,
-                expected_turn_token=captured_token,
-                expected_turn_seq=captured_turn_seq,
-                strict_turn_match=True,
-            )
-
-        return _on_failure
-
-    async def _handle_permission_delivery_failed(
-        self,
-        session_id: str,
-        reason: str,
-        *,
-        expected_connection: Any = None,
-        expected_scope: Optional[str] = None,
-        expected_turn_token: Optional[str] = None,
-        expected_turn_seq: Optional[int] = None,
-        strict_turn_match: bool = False,
-    ) -> None:
-        """审批回执因写锁长时间竞争无法送达时，按捕获的连接/作用域/回合序号精确处置，不误伤新回合或已收尾回合。"""
-        if expected_connection is not None and self.connection is not expected_connection:
-            return
-        if not session_id:
-            return
-        scope_key = self._session_to_scope.get(session_id)
-        if scope_key is None:
-            return
-        if expected_scope is not None and scope_key != expected_scope:
-            return
-        if self._open_sessions.get(scope_key) != session_id:
-            return
-
-        if strict_turn_match:
-            if expected_turn_seq is not None and self._scope_turn_seq.get(scope_key, 0) != expected_turn_seq:
-                # 捕获之后该作用域已开启后续新回合（无论进行中还是已完成），忽略更早的陈旧失败回调。
-                logger.debug(
-                    "忽略陈旧审批投递失败回调（会话已进入新回合）: scope=%s session=%s expected_seq=%s current_seq=%s",
-                    scope_key,
-                    session_id,
-                    expected_turn_seq,
-                    self._scope_turn_seq.get(scope_key, 0),
-                )
-                return
-
-        prompt_token = self._prompt_active_tokens.get(scope_key)
-        current_turn_token = self._scope_turn_tokens.get(scope_key)
-        turn_task = self.service._active_turns.get(scope_key)
-        already_cancelling = (
-            scope_key in self.service._cancelled_scopes
-            or (prompt_token is not None and prompt_token in self._cancelling_turn_tokens)
-            or (current_turn_token is not None and current_turn_token in self._cancelling_turn_tokens)
-            or (expected_turn_token is not None and expected_turn_token in self._cancelling_turn_tokens)
-        )
-        if already_cancelling and turn_task is not None and not turn_task.done():
-            logger.warning(
-                "ACP 审批回执未能送达，受影响回合已在取消收尾中，跳过重复 cancel(): scope=%s session=%s reason=%s",
-                scope_key,
-                session_id,
-                reason,
-            )
-            self.mark_scope_cancelling(scope_key)
-            self.service._cancelled_scopes.add(scope_key)
-            return
-        # 仅当对应 ACP session/prompt 仍在远端执行中时才取消回合；
-        # 若已收到 end_turn 正在落盘或仅剩 history.flush() 收尾，绝不 cancel() 破坏已完成结果，改走摘除 SID。
-        prompt_in_flight = (
-            prompt_token is not None
-            and turn_task is not None
-            and not turn_task.done()
-            and (not strict_turn_match or expected_turn_token is None or prompt_token == expected_turn_token)
-        )
-        if prompt_in_flight and turn_task is not None:
-            logger.warning(
-                "ACP 审批回执未能送达，主动中止受影响会话回合: scope=%s session=%s reason=%s",
-                scope_key,
-                session_id,
-                reason,
-            )
-            self.mark_scope_cancelling(scope_key)
-            self.service._cancelled_scopes.add(scope_key)
-            turn_task.cancel()
-            return
-
-        # ACP 回合已不在执行中（空闲或仅剩本地收尾）：完整摘除 SID、保留 _unclosed_remote_sessions 计数并有界重试落盘。
-        logger.warning(
-            "ACP 审批回执未能送达，完整摘除受影响会话并保留远端容量计数: scope=%s session=%s reason=%s",
-            scope_key,
-            session_id,
-            reason,
-        )
-        self._detach_abandoned_session(scope_key, session_id)
-        saved_ok = await self._save_rollback_best_effort(retries=2)
-        if not saved_ok:
-            logger.warning(
-                "摘除审批投递失败的 ACP 会话后落盘失败: scope=%s session=%s",
-                scope_key,
-                session_id,
-            )
-        self.service._wake.set()
-
-    def _can_send_permission_outcome(
-        self,
-        params: Dict[str, Any],
-        result: Dict[str, Any],
-        *,
-        expected_scope: Optional[str] = None,
-        expected_turn_token: Optional[str] = None,
-    ) -> bool:
-        """写锁内最终复核：必须与发起审批时的会话及回合令牌完全一致且未取消，禁止写出陈旧 selected 授权。"""
-        outcome = result.get("outcome") if isinstance(result, dict) else None
-        if not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
+    def _is_stale(self, session_id: str, scope_key: str, captured_turn_token: str) -> bool:
+        agent = self._agent
+        if session_id in agent._abandoned_sessions:
             return True
-        session_id = str(params.get("sessionId") or "").strip()
-        if not session_id or session_id in self._abandoned_sessions:
-            return False
-        scope_key = self._session_to_scope.get(session_id)
-        if scope_key is None:
-            return False
-        if expected_scope is not None and scope_key != expected_scope:
-            return False
-        current_token = self._scope_turn_tokens.get(scope_key)
-        if current_token is None or current_token in self._cancelling_turn_tokens:
-            return False
-        if expected_turn_token is not None and (
-            current_token != expected_turn_token or expected_turn_token in self._cancelling_turn_tokens
-        ):
-            return False
-        return True
+        session = agent._sessions.get(scope_key)
+        if session is None or session.session_id != session_id:
+            return True
+        return session.turn_token != captured_turn_token or session.cancelling
 
-    def _make_permission_write_guard(self, params: Dict[str, Any]) -> Callable[[Dict[str, Any]], bool]:
-        """在收到权限请求当下同步捕获 (sessionId, scope_key, turn_token)，供写锁内精确核验。"""
+    def make_write_guard(self, params: Dict[str, Any]) -> Callable[[Dict[str, Any]], bool]:
+        """在收到权限请求当下同步捕获 (sessionId, scope_key, turn_token)，供写锁内精确复核。"""
         session_id = str(params.get("sessionId") or "").strip()
-        captured_scope = self._session_to_scope.get(session_id) if session_id else None
-        captured_token = self._scope_turn_tokens.get(captured_scope) if captured_scope is not None else None
+        session = self._agent._find_session_by_id(session_id) if session_id else None
+        captured_scope = session.scope_key if session is not None else None
+        captured_token = session.turn_token if session is not None else None
 
         def _guard(result: Dict[str, Any]) -> bool:
             outcome = result.get("outcome") if isinstance(result, dict) else None
@@ -299,34 +122,117 @@ class _AcpPermissionMixin(_MixinBase):
                 return True
             if captured_scope is None or captured_token is None:
                 return False
-            return self._can_send_permission_outcome(
-                params,
-                result,
-                expected_scope=captured_scope,
-                expected_turn_token=captured_token,
-            )
+            return not self._is_stale(session_id, captured_scope, captured_token)
 
         return _guard
 
-    def _is_permission_stale(self, session_id: str, scope_key: str, captured_turn_token: str) -> bool:
-        return (
-            session_id in self._abandoned_sessions
-            or self._session_to_scope.get(session_id) != scope_key
-            or self._scope_turn_tokens.get(scope_key) != captured_turn_token
-            or captured_turn_token in self._cancelling_turn_tokens
-        )
-
-    async def _handle_permission_request(self, params: Dict[str, Any]) -> Dict[str, Any]:
+    def make_delivery_failure_handler(
+        self,
+        connection: Any,
+        params: Dict[str, Any],
+    ) -> Callable[[str], Awaitable[None]]:
+        """捕获当前连接、作用域与回合序号，确保审批投递失败回调不误伤新回合或已收尾回合。"""
         session_id = str(params.get("sessionId") or "").strip()
-        # 缺失 sessionId、已摘除、未知会话或缺少有效在途回合的权限请求一律 fail-closed 返回 cancelled。
-        if not session_id or session_id in self._abandoned_sessions:
+        session = self._agent._find_session_by_id(session_id) if session_id else None
+        captured_scope = session.scope_key if session is not None else None
+        captured_token = session.turn_token if session is not None else None
+        captured_turn_seq = session.turn_seq if session is not None else 0
+
+        async def _on_failure(reason: str) -> None:
+            await self._handle_delivery_failed(
+                session_id,
+                reason,
+                expected_connection=connection,
+                expected_scope=captured_scope,
+                expected_turn_token=captured_token,
+                expected_turn_seq=captured_turn_seq,
+            )
+
+        return _on_failure
+
+    async def _handle_delivery_failed(
+        self,
+        session_id: str,
+        reason: str,
+        *,
+        expected_connection: Any,
+        expected_scope: Optional[str],
+        expected_turn_token: Optional[str],
+        expected_turn_seq: int,
+    ) -> None:
+        agent = self._agent
+        if agent.connection is not expected_connection or not session_id or expected_scope is None:
+            return
+        session = agent._sessions.get(expected_scope)
+        if session is None or session.session_id != session_id:
+            return
+        if session.turn_seq != expected_turn_seq:
+            logger.debug(
+                "忽略陈旧审批投递失败回调（会话已进入新回合）: scope=%s session=%s expected_seq=%s current_seq=%s",
+                expected_scope,
+                session_id,
+                expected_turn_seq,
+                session.turn_seq,
+            )
+            return
+
+        active_turn = agent.service._active_turns.get(expected_scope)
+        turn_task = active_turn.task if active_turn is not None else None
+        already_cancelling = (active_turn is not None and active_turn.cancelled) or session.cancelling
+        if already_cancelling and turn_task is not None and not turn_task.done():
+            logger.warning(
+                "ACP 审批回执未能送达，受影响回合已在取消收尾中，跳过重复 cancel(): scope=%s session=%s reason=%s",
+                expected_scope,
+                session_id,
+                reason,
+            )
+            agent.mark_scope_cancelling(expected_scope)
+            if active_turn is not None:
+                active_turn.cancelled = True
+            return
+
+        # 仅当对应 ACP session/prompt 仍在远端执行中时才取消回合；已完成落盘/刷盘阶段仅摘除 SID。
+        prompt_in_flight = (
+            session.prompt_active_token is not None
+            and turn_task is not None
+            and not turn_task.done()
+            and (expected_turn_token is None or session.prompt_active_token == expected_turn_token)
+        )
+        if prompt_in_flight and turn_task is not None:
+            logger.warning(
+                "ACP 审批回执未能送达，主动中止受影响会话回合: scope=%s session=%s reason=%s",
+                expected_scope,
+                session_id,
+                reason,
+            )
+            agent.mark_scope_cancelling(expected_scope)
+            if active_turn is not None:
+                active_turn.cancelled = True
+            turn_task.cancel()
+            return
+
+        logger.warning(
+            "ACP 审批回执未能送达，完整摘除受影响会话并保留远端容量计数: scope=%s session=%s reason=%s",
+            expected_scope,
+            session_id,
+            reason,
+        )
+        agent._detach_abandoned_session(expected_scope, session_id)
+        if not await agent._save_rollback_best_effort(retries=2):
+            logger.warning("摘除审批投递失败的 ACP 会话后落盘失败: scope=%s session=%s", expected_scope, session_id)
+        agent.service._wake.set()
+
+    async def handle_request(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent = self._agent
+        session_id = str(params.get("sessionId") or "").strip()
+        if not session_id or session_id in agent._abandoned_sessions:
             return {"outcome": {"outcome": "cancelled"}}
-        mapped_scope = self._session_to_scope.get(session_id)
-        if mapped_scope is None:
+        session = agent._find_session_by_id(session_id)
+        if session is None:
             return {"outcome": {"outcome": "cancelled"}}
-        scope_key = mapped_scope
-        captured_turn_token = self._scope_turn_tokens.get(scope_key)
-        if captured_turn_token is None or captured_turn_token in self._cancelling_turn_tokens:
+        scope_key = session.scope_key
+        captured_turn_token = session.turn_token
+        if captured_turn_token is None or session.cancelling:
             return {"outcome": {"outcome": "cancelled"}}
 
         options_raw = params.get("options")
@@ -338,42 +244,40 @@ class _AcpPermissionMixin(_MixinBase):
         raw_subject = params.get("subject")
         subject_dict = raw_subject if isinstance(raw_subject, dict) else None
 
-        enriched_call, changed_paths, prior_write_exec, prior_exec = self._enrich_permission_tool_call(
-            session_id, tool_call_dict
-        )
-        pending_turn = self.pending_turns.get(scope_key)
+        enriched_call, changed_paths, prior_write_exec, prior_exec = self._enrich_tool_call(session_id, tool_call_dict)
+        pending_turn = agent.pending_turns.get(scope_key)
         reply_chat_id = str((pending_turn or {}).get("chat_id") or "").strip()
         if not reply_chat_id:
-            active_chats = self.service._active_turn_chats.get(scope_key) or ()
+            active_turn = agent.service._active_turns.get(scope_key)
+            active_chats = active_turn.chats if active_turn is not None else ()
             reply_chat_id = next((str(cid).strip() for cid in active_chats if str(cid).strip()), "")
-        cwd = self._remote_cwd or str(self.service.workspace)
-        policy = self.service.config.acp_permission_policy
+        cwd = agent._remote_cwd or str(agent.service.workspace)
+        policy_mode = agent.service.config.acp_permission_policy
 
-        eval_policy = self._evaluate_permission_policy_fn()
         disposition, within_ws = await asyncio.to_thread(
-            eval_policy,
-            policy,
+            policy_mod.evaluate_permission_policy,
+            policy_mode,
             deepcopy(enriched_call),
             subject=deepcopy(subject_dict) if subject_dict is not None else None,
             changed_paths=list(changed_paths) if isinstance(changed_paths, list) else changed_paths,
             cwd=cwd,
-            remote_workspace=bool(self.config.acp_remote_cwd),
+            remote_workspace=bool(agent.config.acp_remote_cwd),
             has_prior_write_exec=prior_write_exec,
             has_prior_exec=prior_exec,
         )
-        if self._is_permission_stale(session_id, scope_key, captured_turn_token):
+        if self._is_stale(session_id, scope_key, captured_turn_token):
             return {"outcome": {"outcome": "cancelled"}}
         if disposition == "allow":
-            # 自动放行始终使用 allow_once，绝不静默向外部 CLI 写入持久授权。
-            response, _matched_kind = select_permission_option(options, auto_allow_decision(policy))
+            # 自动放行始终使用 allow_once，不静默向外部 CLI 写入持久授权。
+            response, _matched_kind = select_permission_option(options, "allow_once")
             return response
         if disposition == "deny":
             return pick_permission_option(options, "reject_once")
 
         request_id = uuid4().hex
-        loop = asyncio.get_running_loop()
-        waiter: asyncio.Future[Tuple[PermissionDecision, str]] = loop.create_future()
-        self._permission_waiters[request_id] = (scope_key, waiter, options)
+        waiter: asyncio.Future[Tuple[PermissionDecision, str]] = asyncio.get_running_loop().create_future()
+        self.waiters[request_id] = (scope_key, waiter, options)
+        session.pending_permission_ids.add(request_id)
         title = str(
             enriched_call.get("title")
             or enriched_call.get("name")
@@ -381,7 +285,7 @@ class _AcpPermissionMixin(_MixinBase):
             or enriched_call.get("kind")
             or "外部工具调用"
         )
-        self.tracker.add_pending_permission(
+        agent.tracker.add_pending_permission(
             request_id=request_id,
             scope_key=scope_key,
             chat_id=reply_chat_id,
@@ -395,11 +299,9 @@ class _AcpPermissionMixin(_MixinBase):
             within_workspace=within_ws,
             options=options,
         )
-        # 立即唤醒看门狗进入“等待审批暂停态”（同时暂停 acp_turn_timeout 与 acp_idle_timeout）。
-        self._pulse_prompt_activity(scope_key)
-        # 若该回合源自 IM 聊天，每轮主动提醒一次避免用户在聊天端无感知干等。
-        if reply_chat_id and captured_turn_token not in self._turn_approval_notified:
-            self._turn_approval_notified.add(captured_turn_token)
+        agent._pulse_prompt_activity(scope_key)
+        if reply_chat_id and not session.approval_notified:
+            session.approval_notified = True
 
             async def _notify_im_approval_pending(
                 target_chat: str, op_title: str, req_id: str, req_scope: str, req_turn_token: str
@@ -408,7 +310,7 @@ class _AcpPermissionMixin(_MixinBase):
                     from .messaging import report_approval_pending
 
                     await report_approval_pending(
-                        self.service,
+                        agent.service,
                         target_chat,
                         op_title,
                         request_id=req_id,
@@ -428,12 +330,12 @@ class _AcpPermissionMixin(_MixinBase):
         except asyncio.CancelledError:
             return {"outcome": {"outcome": "cancelled"}}
         finally:
-            self._permission_waiters.pop(request_id, None)
-            self.tracker.remove_pending_permission(request_id)
-            self._pulse_prompt_activity(scope_key)
+            self.waiters.pop(request_id, None)
+            session.pending_permission_ids.discard(request_id)
+            agent.tracker.remove_pending_permission(request_id)
+            agent._pulse_prompt_activity(scope_key)
 
-        # 审批 Future 已完成但协程恢复前若触发了取消、会话摘除或回合结束，绝不发回放行决定。
-        if self._is_permission_stale(session_id, scope_key, captured_turn_token):
+        if self._is_stale(session_id, scope_key, captured_turn_token):
             return {"outcome": {"outcome": "cancelled"}}
 
         if chosen_option_id:
@@ -441,7 +343,7 @@ class _AcpPermissionMixin(_MixinBase):
         response, _matched_kind = select_permission_option(options, decision)
         return response
 
-    def resolve_permission(
+    def resolve(
         self,
         request_id: str,
         decision: PermissionDecision,
@@ -449,7 +351,7 @@ class _AcpPermissionMixin(_MixinBase):
         option_id: str = "",
     ) -> Dict[str, Any]:
         """响应一条挂起的 ACP 工具权限请求（保留原始 optionId 且严格校验其 kind 与 decision 一致）。"""
-        entry = self._permission_waiters.get(request_id)
+        entry = self.waiters.get(request_id)
         if entry is None:
             raise ValueError("该权限审批请求不存在或已处理。")
         scope_key, future, options = entry
@@ -466,38 +368,48 @@ class _AcpPermissionMixin(_MixinBase):
             if opt_kind != decision:
                 raise ValueError(f"权限审批选项 {option_id} 的类型（{opt_kind}）与提交决策 {decision} 不一致。")
         future.set_result((decision, option_id))
-        self.tracker.remove_pending_permission(request_id)
-        if not self.tracker.has_pending_permissions(scope_key):
-            active_token = self._scope_turn_tokens.get(scope_key)
-            if active_token is not None:
-                self._turn_approval_notified.discard(active_token)
-        self._pulse_prompt_activity(scope_key)
+        agent = self._agent
+        agent.tracker.remove_pending_permission(request_id)
+        session = agent._sessions.get(scope_key)
+        if session is not None:
+            session.pending_permission_ids.discard(request_id)
+            if not agent.tracker.has_pending_permissions(scope_key):
+                session.approval_notified = False
+        agent._pulse_prompt_activity(scope_key)
         return {
             "resolved": True,
             "request_id": request_id,
             "decision": decision,
             "option_id": option_id,
             "scope_key": scope_key,
-            "chat_id": self.chat_id_for_scope(scope_key),
+            "chat_id": agent.chat_id_for_scope(scope_key),
         }
 
-    def _cancel_scope_permissions(self, scope_key: str) -> None:
-        for req_id, (req_scope, future, _options) in list(self._permission_waiters.items()):
+    def cancel_scope(self, scope_key: str) -> None:
+        agent = self._agent
+        for req_id, (req_scope, future, _options) in list(self.waiters.items()):
             if req_scope != scope_key:
                 continue
-            self._permission_waiters.pop(req_id, None)
+            self.waiters.pop(req_id, None)
             if not future.done():
                 future.cancel()
-        self.tracker.clear_scope_permissions(scope_key)
-        self._pulse_prompt_activity(scope_key)
+        session = agent._sessions.get(scope_key)
+        if session is not None:
+            session.pending_permission_ids.clear()
+        agent.tracker.clear_scope_permissions(scope_key)
+        agent._pulse_prompt_activity(scope_key)
 
-    def _cancel_all_permissions(self) -> None:
+    def cancel_all(self) -> None:
+        agent = self._agent
         affected_scopes: Set[str] = set()
-        for req_id, (req_scope, future, _options) in list(self._permission_waiters.items()):
+        for req_id, (req_scope, future, _options) in list(self.waiters.items()):
             affected_scopes.add(req_scope)
-            self._permission_waiters.pop(req_id, None)
+            self.waiters.pop(req_id, None)
             if not future.done():
                 future.cancel()
-            self.tracker.remove_pending_permission(req_id)
+            agent.tracker.remove_pending_permission(req_id)
         for req_scope in affected_scopes:
-            self._pulse_prompt_activity(req_scope)
+            session = agent._sessions.get(req_scope)
+            if session is not None:
+                session.pending_permission_ids.clear()
+            agent._pulse_prompt_activity(req_scope)

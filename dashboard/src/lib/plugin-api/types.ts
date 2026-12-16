@@ -116,6 +116,7 @@ export interface ItemFieldDefinition {
   type: string
   label?: string
   placeholder?: string
+  hint?: string
   default?: unknown
   multiple?: boolean
   choices?: unknown[]

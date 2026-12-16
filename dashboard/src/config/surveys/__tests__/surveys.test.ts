@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * 问卷静态配置结构合法性测试
  * 覆盖 webui-feedback 与 maibot-feedback 两份问卷定义：

@@ -96,25 +96,44 @@ vi.mock('@/lib/http', async (importOriginal) => {
   }
 })
 
-const requestMock = vi.mocked(backendApi.request)
+const methodMocks = {
+  GET: vi.mocked(backendApi.get),
+  POST: vi.mocked(backendApi.post),
+  PUT: vi.mocked(backendApi.put),
+  PATCH: vi.mocked(backendApi.patch),
+  DELETE: vi.mocked(backendApi.delete),
+} as const
+
+type MethodName = keyof typeof methodMocks
 
 /** 记忆 API 的统一路径前缀 */
 const BASE = '/api/webui/memory'
 
 /**
- * 拆解 backendApi.request 的第 index 次调用参数，
- * 把路径拆成 pathname 与结构化的 query，便于对编码后的参数做语义断言。
+ * 拆解 backendApi.{get,post,put,patch,delete} 的调用参数，
+ * 构造等价的 URLSearchParams 以便沿用语义断言。
  */
-function parseRequestCall(index: number = 0): {
+function parseRequestCall(method: MethodName, index: number = 0): {
   method: string
   pathname: string
   search: URLSearchParams
   body: unknown
 } {
-  expect(requestMock.mock.calls.length).toBeGreaterThan(index)
-  const [method, path, options] = requestMock.mock.calls[index]
-  const [pathname = '', search = ''] = path.split('?')
-  return { method, pathname, search: new URLSearchParams(search), body: options?.body }
+  const mock = methodMocks[method]
+  expect(mock.mock.calls.length).toBeGreaterThan(index)
+  const [path, options] = mock.mock.calls[index]
+  const [pathname = '', inlineSearch = ''] = path.split('?')
+  const search = new URLSearchParams(inlineSearch)
+  if (options?.query) {
+    for (const [key, value] of Object.entries(options.query)) {
+      const values = Array.isArray(value) ? value : [value]
+      for (const item of values) {
+        if (item === undefined || item === null) continue
+        search.append(key, String(item))
+      }
+    }
+  }
+  return { method, pathname, search, body: options?.body }
 }
 
 type QueryCheck =
@@ -130,7 +149,7 @@ type BodyCheck =
 interface ApiCase {
   name: string
   call: () => Promise<unknown>
-  method?: string
+  method: MethodName
   pathname?: string
   query?: QueryCheck
   body?: BodyCheck
@@ -153,14 +172,14 @@ type ExpectSpec = {
 
 function s(
   name: string,
-  method: string,
+  method: MethodName,
   path: string,
   call: () => Promise<unknown>,
   spec: ExpectSpec = {}
 ): ApiCase {
   if (spec.reject) {
     const [message, status, instance] = spec.reject
-    return { name, call, reject: { message, status, instance: Boolean(instance) } }
+    return { name, method, call, reject: { message, status, instance: Boolean(instance) } }
   }
   let query: QueryCheck | undefined
   if (spec.q) query = { kind: 'exact', value: spec.q }
@@ -191,17 +210,18 @@ function testApi(title: string, cases: ApiCase[]) {
 }
 
 async function runApiCase(row: ApiCase) {
+  const mock = methodMocks[row.method]
   if (row.reject) {
-    requestMock.mockRejectedValue(new ApiError(row.reject.message, { status: row.reject.status }))
+    mock.mockRejectedValue(new ApiError(row.reject.message, { status: row.reject.status }))
     if (row.reject.instance) await expect(row.call()).rejects.toBeInstanceOf(ApiError)
     await expect(row.call()).rejects.toMatchObject({ status: row.reject.status })
     return
   }
   const response = row.response ?? { success: true }
-  requestMock.mockResolvedValue(response)
+  mock.mockResolvedValue(response)
   const result = await row.call()
   if (row.returnsSame) expect(result).toBe(response)
-  const parsed = parseRequestCall()
+  const parsed = parseRequestCall(row.method)
   expect(parsed.method).toBe(row.method)
   expect(parsed.pathname).toBe(row.pathname)
   if (!row.query || row.query.kind === 'exact') {
@@ -235,7 +255,7 @@ async function runApiCase(row: ApiCase) {
 }
 
 beforeEach(() => {
-  requestMock.mockReset()
+  Object.values(methodMocks).forEach((mock) => mock.mockReset())
 })
 
 const graphResponse = { success: true, nodes: [], edges: [], total_nodes: 0, total_edges: 0 }

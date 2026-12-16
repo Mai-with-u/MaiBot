@@ -97,7 +97,7 @@ export function DataTransferWorkspace({
           <TransferJobProgress
             job={model.exportJob}
             actions={
-              isTransferJobRunning(model.exportJob) ? (
+              isTransferJobRunning(model.exportJob) && model.exportJob.progress < 100 ? (
                 <Button
                   variant="outline"
                   size="sm"
@@ -173,6 +173,9 @@ export function DataTransferWorkspace({
                             ? `保留至 ${new Date(job.expires_at * 1000).toLocaleString()}`
                             : '文件已过期或已删除'}
                         </span>
+                        {job.error && job.job_id !== model.exportJob?.job_id && (
+                          <span className="text-destructive block">{job.error}</span>
+                        )}
                       </span>
                     }
                     actions={

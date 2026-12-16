@@ -8,6 +8,7 @@ import ipaddress
 import json
 import subprocess
 
+from fastapi import HTTPException
 import pytest
 
 from src.webui.services import git_mirror_service as git
@@ -67,17 +68,17 @@ def test_download_uses_only_selected_source_even_on_failure(monkeypatch, tmp_pat
     market.save_source_settings(market.PluginSourceSettings(
         information_source=information, download_source=download, custom_download_prefix="https://127.0.0.1",
     ))
-    service = git.GitMirrorService()
-    calls = []
-
-    async def clone(url, *args, **kwargs):
-        calls.append(url)
-        return {"success": False, "error": "selected source failed", "mirror_used": download}
-
-    monkeypatch.setattr(service, "_clone_with_url", clone)
-    result = asyncio.run(service.clone_repository("Owner", "Plugin", tmp_path, branch="v1.2.3", mirror_id="obsolete"))
-    assert not result["success"] and result["error"] == "selected source failed"
-    assert len(calls) == 1 and urlsplit(calls[0]).hostname == host
+    run = AsyncMock(return_value=subprocess.CompletedProcess([], 128, "", "selected source failed"))
+    monkeypatch.setattr(git, "_run_git_process", run)
+    target = tmp_path / "repo"
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(git.clone_repository("Owner", "Plugin", target, branch="v1.2.3"))
+    assert exc_info.value.status_code == 502 and "selected source failed" in str(exc_info.value.detail)
+    run.assert_awaited_once()
+    cmd = run.call_args.args[0]
+    assert cmd[:4] == ["git", "clone", "-b", "v1.2.3"]
+    assert urlsplit(cmd[-2]).hostname == host
+    assert not target.exists()
 
 
 @pytest.mark.parametrize("url", ["http://localhost:3000/owner/repo.git", "https://192.168.1.10/owner/repo.git"])
@@ -85,14 +86,13 @@ def test_download_uses_only_selected_source_even_on_failure(monkeypatch, tmp_pat
 def test_direct_git_url_allows_private_network(monkeypatch, tmp_path, url, operation):
     run = AsyncMock(return_value=subprocess.CompletedProcess([], 0, "", ""))
     monkeypatch.setattr(git, "_run_git_process", run)
-    service = git.GitMirrorService()
     if operation == "clone":
-        result = asyncio.run(service.clone_repository("owner", "repo", tmp_path / "repo", custom_url=url))
+        result = asyncio.run(git.clone_repository("owner", "repo", tmp_path / "repo", custom_url=url))
         assert url in run.call_args.args[0]
     else:
         (tmp_path / ".git").mkdir()
-        monkeypatch.setattr(service, "_apply_plugin_code", AsyncMock(return_value={"success": True, "path": str(tmp_path)}))
-        result = asyncio.run(service.pull_repository(tmp_path, remote_url=url))
+        monkeypatch.setattr(git, "_apply_plugin_code", AsyncMock(return_value={"success": True, "path": str(tmp_path)}))
+        result = asyncio.run(git.pull_repository(tmp_path, remote_url=url))
         assert run.call_args_list[0].args[0] == ["git", "remote", "set-url", "origin", url]
     assert result["success"]
 

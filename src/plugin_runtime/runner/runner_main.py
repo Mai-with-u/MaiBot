@@ -11,6 +11,7 @@
 
 from collections.abc import Mapping
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from functools import wraps
@@ -28,7 +29,6 @@ import sys
 import time
 import tomllib
 
-from pydantic import TypeAdapter, ValidationError
 import tomlkit
 
 from src.common.paths import get_instance_root, resolve_plugin_config_path
@@ -66,8 +66,6 @@ from src.plugin_runtime.protocol.envelope import (
     LLMProviderInvokePayload,
     RegisterPluginPayload,
     RegisterPluginResultPayload,
-    ReloadPluginPayload,
-    ReloadPluginResultPayload,
     ReloadPluginsPayload,
     ReloadPluginsResultPayload,
     RunnerReadyPayload,
@@ -80,7 +78,8 @@ from src.plugin_runtime.protocol.envelope import (
 )
 from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
 from src.plugin_runtime.runner.log_handler import RunnerIPCLogHandler
-from src.plugin_runtime.runner.plugin_paths import PluginPaths, build_plugin_paths
+from src.plugin_runtime.runner.plugin_enabled import is_plugin_config_enabled, parse_plugin_enabled
+from src.plugin_runtime.runner.plugin_paths import build_plugin_paths
 from src.plugin_runtime.runner.plugin_loader import PluginCandidate, PluginLoader, PluginMeta
 from src.plugin_runtime.runner.rpc_client import RPCClient
 from src.plugin_runtime.config_widgets import ConfigWidgetProvider, invoke_widget_action, read_widget_snapshot
@@ -125,9 +124,6 @@ def _rotate_debug_file(path: Path) -> None:
 
 # 只并发异步初始化，不并发修改 sys.path / sys.modules 的插件导入。
 _PLUGIN_STARTUP_CONCURRENCY = 4
-
-# 宿主保留键 [plugin].enabled 的校验器，规则与配置模型声明 ``enabled: bool`` 时一致
-_PLUGIN_ENABLED_VALIDATOR: TypeAdapter[bool] = TypeAdapter(bool)
 
 
 class _ContextAwarePlugin(Protocol):
@@ -240,36 +236,6 @@ class PluginConfigVersionError(ValueError):
     """插件配置版本不合法时抛出的异常。"""
 
 
-def _deep_copy_plugin_config_value(value: Any) -> Any:
-    """递归复制插件配置值。
-
-    Args:
-        value: 待复制的任意配置值。
-
-    Returns:
-        Any: 深复制后的配置值。
-    """
-
-    if isinstance(value, Mapping):
-        return _deep_copy_plugin_config_mapping(value)
-    if isinstance(value, list):
-        return [_deep_copy_plugin_config_value(item) for item in value]
-    return value
-
-
-def _deep_copy_plugin_config_mapping(value: Mapping[str, Any]) -> Dict[str, Any]:
-    """递归复制插件配置字典。
-
-    Args:
-        value: 待复制的插件配置映射。
-
-    Returns:
-        Dict[str, Any]: 深复制后的插件配置字典。
-    """
-
-    return {str(key): _deep_copy_plugin_config_value(item) for key, item in value.items()}
-
-
 def _is_plugin_config_value_type_compatible(target_value: Any, source_value: Any) -> bool:
     """判断旧配置值是否可回填到新默认配置字段。"""
 
@@ -310,7 +276,7 @@ def _overlay_plugin_config_fields(target: Dict[str, Any], source: Mapping[str, A
         if not _is_plugin_config_value_type_compatible(target_value, source_value):
             continue
 
-        target[key] = _deep_copy_plugin_config_value(source_value)
+        target[key] = deepcopy(dict(source_value) if isinstance(source_value, Mapping) else source_value)
 
 
 def extract_plugin_config_version(config_data: Mapping[str, Any]) -> str:
@@ -359,7 +325,7 @@ def rebuild_plugin_config_data(
         Dict[str, Any]: 按最新结构重建后的配置字典。
     """
 
-    rebuilt_config = _deep_copy_plugin_config_mapping(default_config)
+    rebuilt_config = deepcopy(dict(default_config))
     _overlay_plugin_config_fields(rebuilt_config, current_config)
     return rebuilt_config
 
@@ -395,11 +361,11 @@ def _restore_host_reserved_plugin_config(
     if not isinstance(normalized_plugin_section, Mapping) or "enabled" in normalized_plugin_section:
         return normalized_config
 
-    restored_plugin_section = _deep_copy_plugin_config_mapping(normalized_plugin_section)
+    restored_plugin_section = deepcopy(dict(normalized_plugin_section))
     raw_enabled = raw_plugin_section["enabled"]
     try:
-        restored_plugin_section["enabled"] = _PLUGIN_ENABLED_VALIDATOR.validate_python(raw_enabled)
-    except ValidationError as exc:
+        restored_plugin_section["enabled"] = parse_plugin_enabled(raw_enabled, strict=True)
+    except ValueError as exc:
         raise ValueError(f"插件配置 plugin.enabled 不是合法的布尔值: {raw_enabled!r}") from exc
     return {**normalized_config, "plugin": restored_plugin_section}
 
@@ -969,41 +935,15 @@ class PluginRunner:
                 payload=request_payload,
                 timeout_ms=request_timeout_ms,
             )
-            if resp.error:
-                raise RuntimeError(resp.error.get("message", "能力调用失败"))
             if normalized_method == "cap.call" and isinstance(resp.payload, dict) and "result" in resp.payload:
                 return resp.payload.get("result")
             return resp.payload
 
         plugin_paths = build_plugin_paths(plugin_id, _PROJECT_ROOT)
-        ctx = self._create_plugin_context(
-            PluginContext,
-            plugin_id=plugin_id,
-            rpc_call=_rpc_call,
-            plugin_paths=plugin_paths,
-        )
+        ctx = PluginContext(plugin_id=plugin_id, rpc_call=_rpc_call, paths=plugin_paths)
         self._warn_legacy_plugin_data_dir(plugin_id, plugin_dir, plugin_paths.data_dir)
-        self._ensure_context_llm_helpers(ctx)
         cast(_ContextAwarePlugin, instance)._set_context(ctx)
         logger.debug(f"已为插件 {plugin_id} 注入 PluginContext")
-
-    @staticmethod
-    def _create_plugin_context(
-        context_class: Any,
-        *,
-        plugin_id: str,
-        rpc_call: Callable[..., Any],
-        plugin_paths: PluginPaths,
-    ) -> Any:
-        """创建 PluginContext，并兼容尚未正式支持 paths 参数的 SDK。"""
-
-        context_signature = inspect.signature(context_class)
-        if "paths" in context_signature.parameters:
-            return context_class(plugin_id=plugin_id, rpc_call=rpc_call, paths=plugin_paths)
-
-        ctx = context_class(plugin_id=plugin_id, rpc_call=rpc_call)
-        ctx.paths = plugin_paths
-        return ctx
 
     @staticmethod
     def _warn_legacy_plugin_data_dir(plugin_id: str, plugin_dir: Optional[str], data_dir: Path) -> None:
@@ -1020,67 +960,6 @@ class PluginRunner:
             f"插件 {plugin_id} 检测到旧式数据目录 {legacy_data_dir}，"
             f"建议迁移到统一持久化目录 {data_dir}"
         )
-
-    @staticmethod
-    def _ensure_context_llm_helpers(ctx: Any) -> None:
-        """为旧版 SDK 的 LLM 代理补齐新增便捷方法。"""
-
-        llm_proxy = getattr(ctx, "llm", None)
-        if llm_proxy is None:
-            return
-
-        if not hasattr(llm_proxy, "embed"):
-            async def _embed(
-                text: str | None = None,
-                texts: List[str] | None = None,
-                task_name: str = "",
-                model: str = "",
-                model_name: str = "",
-                max_concurrent: int | None = None,
-                **kwargs: Any,
-            ) -> Any:
-                payload: Dict[str, Any] = dict(kwargs)
-                if text is not None:
-                    payload["text"] = text
-                if texts is not None:
-                    payload["texts"] = texts
-                if task_name:
-                    payload["task_name"] = task_name
-                if model:
-                    payload["model"] = model
-                if model_name:
-                    payload["model_name"] = model_name
-                if max_concurrent is not None:
-                    payload["max_concurrent"] = max_concurrent
-                return await ctx.call_capability("llm.embed", **payload)
-
-            llm_proxy.embed = _embed
-
-        if hasattr(llm_proxy, "transcribe_audio"):
-            return
-
-        async def _transcribe_audio(
-            audio_base64: str = "",
-            voice_base64: str = "",
-            task_name: str = "voice",
-            model: str = "",
-            model_name: str = "",
-            **kwargs: Any,
-        ) -> Any:
-            payload: Dict[str, Any] = dict(kwargs)
-            if audio_base64:
-                payload["audio_base64"] = audio_base64
-            if voice_base64:
-                payload["voice_base64"] = voice_base64
-            if task_name:
-                payload["task_name"] = task_name
-            if model:
-                payload["model"] = model
-            if model_name:
-                payload["model_name"] = model_name
-            return await ctx.call_capability("llm.transcribe_audio", **payload)
-
-        llm_proxy.transcribe_audio = _transcribe_audio
 
     def _apply_plugin_config(self, meta: PluginMeta, config_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """在 Runner 侧为插件实例注入当前插件配置。
@@ -1279,30 +1158,8 @@ class PluginRunner:
 
     @staticmethod
     def _is_plugin_enabled(config_data: Optional[Mapping[str, Any]]) -> bool:
-        """根据配置内容判断插件是否应被视为启用。
-
-        Args:
-            config_data: 当前插件配置。
-
-        Returns:
-            bool: 插件是否启用。
-        """
-
-        if not isinstance(config_data, Mapping):
-            return True
-
-        plugin_section = config_data.get("plugin")
-        if not isinstance(plugin_section, Mapping):
-            return True
-
-        enabled_value = plugin_section.get("enabled", True)
-        if isinstance(enabled_value, str):
-            normalized_value = enabled_value.strip().lower()
-            if normalized_value in {"0", "false", "no", "off"}:
-                return False
-            if normalized_value in {"1", "true", "yes", "on"}:
-                return True
-        return bool(enabled_value)
+        """根据配置内容判断插件是否应被视为启用。"""
+        return is_plugin_config_enabled(config_data)
 
     @staticmethod
     def _save_plugin_config(plugin_dir: str, config_data: Dict[str, Any]) -> None:
@@ -1456,7 +1313,6 @@ class PluginRunner:
         self._rpc_client.register_method("plugin.desktop_pet_buttons", self._handle_desktop_pet_buttons)
         self._rpc_client.register_method("plugin.inspect_config", self._handle_inspect_plugin_config)
         self._rpc_client.register_method("plugin.validate_config", self._handle_validate_plugin_config)
-        self._rpc_client.register_method("plugin.reload", self._handle_reload_plugin)
         self._rpc_client.register_method("plugin.webui.reload_documents", self._handle_reload_webui_documents)
         self._rpc_client.register_method("plugin.reload_batch", self._handle_reload_plugins)
         self._rpc_client.register_method("plugin.recover", self._handle_reload_plugins)
@@ -1491,11 +1347,6 @@ class PluginRunner:
         if handler_method is not None:
             return handler_method
 
-        if handler_name != component_name:
-            legacy_style_handler = getattr(instance, f"handle_{component_name}", None)
-            if legacy_style_handler is not None:
-                return legacy_style_handler
-
         prefixed_handler = getattr(instance, f"handle_{component_name}", None)
         if prefixed_handler is not None:
             return prefixed_handler
@@ -1511,11 +1362,9 @@ class PluginRunner:
             plugin_type=meta.plugin_type if capabilities_required is None or capabilities_required else "extension",
             capabilities_required=meta.capabilities_required if capabilities_required is None else capabilities_required,
         )
-        response = await self._rpc_client.send_request(
+        await self._rpc_client.send_request(
             "plugin.bootstrap", plugin_id=meta.plugin_id, payload=payload.model_dump(), timeout_ms=30000,
         )
-        if response.error:
-            raise RuntimeError(response.error["message"])
 
     async def _bootstrap_plugin(self, meta: PluginMeta, capabilities_required: Optional[List[str]] = None) -> bool:
         """初始化插件能力令牌，并记录这个阶段的加载错误。"""
@@ -1647,8 +1496,6 @@ class PluginRunner:
                 payload=reg_payload.model_dump(),
                 timeout_ms=10000,
             )
-            if response.error:
-                raise RuntimeError(response.error["message"])
             result = RegisterPluginResultPayload.model_validate(response.payload)
             if not result.accepted:
                 if result.reason is None or not result.reason.strip():
@@ -2028,37 +1875,6 @@ class PluginRunner:
 
         return finalized_failures
 
-    async def _reload_plugin_by_id(
-        self,
-        plugin_id: str,
-        reason: str,
-        external_available_plugins: Optional[Dict[str, str]] = None,
-    ) -> ReloadPluginResultPayload:
-        """按插件 ID 在 Runner 进程内执行精确重载。
-
-        Args:
-            plugin_id: 目标插件 ID。
-            reason: 重载原因。
-            external_available_plugins: 视为已满足的外部依赖插件版本映射。
-
-        Returns:
-            ReloadPluginResultPayload: 结构化重载结果。
-        """
-        batch_result = await self._reload_plugins_by_ids(
-            [plugin_id],
-            reason,
-            external_available_plugins=external_available_plugins,
-        )
-        return ReloadPluginResultPayload(
-            success=batch_result.success,
-            requested_plugin_id=plugin_id,
-            reloaded_plugins=batch_result.reloaded_plugins,
-            unloaded_plugins=batch_result.unloaded_plugins,
-            inactive_plugins=batch_result.inactive_plugins,
-            explicitly_disabled_plugins=batch_result.explicitly_disabled_plugins,
-            failed_plugins=batch_result.failed_plugins,
-        )
-
     async def _unload_plugins_by_ids(
         self,
         plugin_ids: List[str],
@@ -2187,21 +2003,6 @@ class PluginRunner:
                 continue
             reload_candidates[target_plugin_id] = candidate
 
-        load_order, dependency_failures = self._loader.resolve_dependencies(
-            reload_candidates,
-            extra_available={
-                **normalized_external_available,
-                **{
-                    retained_plugin_id: retained_meta.version
-                    for retained_plugin_id in retained_plugin_ids
-                    if (retained_meta := self._loader.get_plugin(retained_plugin_id)) is not None
-                    and not retained_meta.config_error
-                    and not self._plugin_tasks.is_stopping(retained_plugin_id)
-                },
-            },
-        )
-        failed_plugins.update(dependency_failures)
-
         available_plugins = {
             **normalized_external_available,
             **{
@@ -2212,6 +2013,12 @@ class PluginRunner:
                 and not self._plugin_tasks.is_stopping(retained_plugin_id)
             },
         }
+        load_order, dependency_failures = self._loader.resolve_dependencies(
+            reload_candidates,
+            extra_available=available_plugins,
+        )
+        failed_plugins.update(dependency_failures)
+
         reloaded_plugins: List[str] = []
         inactive_plugins: List[str] = []
         explicitly_disabled_plugins: List[str] = []
@@ -2250,19 +2057,22 @@ class PluginRunner:
                 continue
 
             _, manifest, _ = candidate
-            unsatisfied_dependency_ids = [
-                dependency.id
-                for dependency in manifest.plugin_dependencies
-                if dependency.id not in available_plugins
-                or not self._loader.manifest_validator.is_plugin_dependency_satisfied(
+            unsatisfied_dependency_ids: List[str] = []
+            unsatisfied_dependencies: List[str] = []
+            for dependency in manifest.plugin_dependencies:
+                dependency_version = available_plugins.get(dependency.id)
+                if not dependency_version:
+                    unsatisfied_dependency_ids.append(dependency.id)
+                    unsatisfied_dependencies.append(f"{dependency.id} (未找到依赖插件)")
+                elif not self._loader.manifest_validator.is_plugin_dependency_satisfied(
                     dependency,
-                    available_plugins[dependency.id],
-                )
-            ]
-            if unsatisfied_dependencies := self._loader.manifest_validator.get_unsatisfied_plugin_dependencies(
-                manifest,
-                available_plugin_versions=available_plugins,
-            ):
+                    dependency_version,
+                ):
+                    unsatisfied_dependency_ids.append(dependency.id)
+                    unsatisfied_dependencies.append(
+                        f"{dependency.id} (需要 {dependency.version_spec}，当前 {dependency_version})"
+                    )
+            if unsatisfied_dependencies:
                 self._loader.purge_plugin_modules(meta.plugin_id, meta.plugin_dir)
                 if load_plugin_id not in reload_root_ids and any(
                     dependency_id in inactive_plugin_ids for dependency_id in unsatisfied_dependency_ids
@@ -2869,36 +2679,6 @@ class PluginRunner:
             except (ValueError, OSError) as exc:
                 return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
 
-    async def _handle_reload_plugin(self, envelope: Envelope) -> Envelope:
-        """处理按插件 ID 的精确重载请求。
-
-        Args:
-            envelope: RPC 请求信封。
-
-        Returns:
-            Envelope: 结构化重载结果。
-        """
-        try:
-            payload = ReloadPluginPayload.model_validate(envelope.payload)
-        except Exception as exc:
-            return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
-
-        if self._lifecycle_lock.locked():
-            return envelope.make_error_response(
-                ErrorCode.E_RELOAD_IN_PROGRESS.value,
-                f"插件 {payload.plugin_id} 重载请求被拒绝：插件正在加载或停止",
-            )
-
-        async with self._lifecycle_lock:
-            if self._shutting_down:
-                return envelope.make_error_response(ErrorCode.E_SHUTTING_DOWN.value, "Runner 已进入关停流程")
-            result = await self._reload_plugin_by_id(
-                payload.plugin_id,
-                payload.reason,
-                external_available_plugins=dict(payload.external_available_plugins),
-            )
-            return envelope.make_response(payload=result.model_dump())
-
     async def _handle_unload_plugins(self, envelope: Envelope) -> Envelope:
         """处理批量插件卸载请求。"""
 
@@ -2945,10 +2725,6 @@ class PluginRunner:
                 recover_missing_only=envelope.method == "plugin.recover",
             )
             return envelope.make_response(payload=result.model_dump())
-
-    def request_capability(self) -> RPCClient:
-        """获取 RPC 客户端（供 SDK 使用，发起能力调用）"""
-        return self._rpc_client
 
 
 # ─── 进程入口 ──────────────────────────────────────────────

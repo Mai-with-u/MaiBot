@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import json
 import os
@@ -19,9 +19,11 @@ import time
 
 from src.common.logger import get_logger
 from src.common.operation_timing import log_operation, timed_operation
+from src.config.config import global_config
+from src.llm_models.request_snapshot import PROMPT_PREVIEW_STORAGE_LOCK, timed_prompt_preview_storage_lock
 
 from .preview_path_utils import REPO_ROOT, build_preview_chat_dir_name, normalize_preview_name
-from .reasoning_steps import reasoning_trace_id, register_reasoning_step, remove_reasoning_step
+from .reasoning_steps import reasoning_trace_id, register_reasoning_step, remove_reasoning_steps
 
 logger = get_logger("maisaka_prompt_preview")
 _image_assets: ContextVar[Optional[Dict[Path, bytes]]] = ContextVar("prompt_preview_image_assets", default=None)
@@ -63,8 +65,7 @@ class PromptPreviewLogger:
     _IMAGE_DIR = REPO_ROOT / "data" / "prompt_imgs"
     _IMAGE_NAME_PATTERN = re.compile(r"prompt_imgs(?:[/\\]|%2[fF]|%5[cC])+([0-9a-f]{64}\.[A-Za-z0-9]+)")
     _CACHE_IMAGE_NAME_PATTERN = re.compile(r"[0-9a-f]{64}\.[A-Za-z0-9]+")
-    _storage_lock = threading.RLock()
-    _storage_operation: str = ""
+    _storage_lock = PROMPT_PREVIEW_STORAGE_LOCK
     _image_index_ready = False
     _images_by_preview: Dict[Path, Set[str]] = {}
     _previews_by_image: Dict[str, Set[Path]] = {}
@@ -74,35 +75,9 @@ class PromptPreviewLogger:
     _index_last_saved_at = 0.0
 
     @classmethod
-    @contextmanager
-    def _timed_storage_lock(cls, operation: str, *, quiet: bool = False) -> Iterator[None]:
-        """记录锁等待与持有时间，让主循环等待后台清理的原因可见。"""
-        started_at = time.perf_counter()
-        thread_name = threading.current_thread().name
-        previous_operation = cls._storage_operation
-        waiting_owner = previous_operation or "空闲"
-        if not quiet:
-            logger.debug(f"存储锁等待开始: operation={operation} thread={thread_name} owner={waiting_owner}")
-        with cls._storage_lock:
-            acquired_at = time.perf_counter()
-            wait_seconds = acquired_at - started_at
-            # 获取锁后再读取，兼容同线程 RLock 的嵌套调用。
-            previous_operation = cls._storage_operation
-            cls._storage_operation = f"{operation} thread={thread_name}"
-            log = logger.warning if wait_seconds >= 0.5 else logger.debug
-            if not quiet or wait_seconds >= 0.5:
-                log(
-                    f"存储锁已获取: operation={operation} thread={thread_name} "
-                    f"等待={wait_seconds:.3f}s waiting_owner={waiting_owner}"
-                )
-            try:
-                yield
-            finally:
-                hold_seconds = time.perf_counter() - acquired_at
-                cls._storage_operation = previous_operation
-                # 总耗时由外层操作告警，锁持有时间仅供诊断，避免重复告警。
-                if not quiet:
-                    logger.debug(f"存储锁操作结束: operation={operation} thread={thread_name} 持有={hold_seconds:.3f}s")
+    def _timed_storage_lock(cls, operation: str, *, quiet: bool = False) -> AbstractContextManager[None]:
+        """委托共享存储锁，保持与 request_snapshot 使用完全同一把 RLock 实例。"""
+        return timed_prompt_preview_storage_lock(operation, quiet=quiet)
 
     @classmethod
     @contextmanager
@@ -234,11 +209,14 @@ class PromptPreviewLogger:
                 return 0
             cls._ensure_image_index()
             # 历史记录视为不可变；无需遍历十万份日志，只检查持有图片引用的路径。
+            missing_records: List[Path] = []
             for record in list(cls._images_by_preview):
                 try:
                     record.stat()
                 except FileNotFoundError:
-                    cls._release_record_index(record)
+                    missing_records.append(record)
+            if missing_records:
+                cls._release_record_indexes(missing_records)
             cls._persist_image_index(force=True)
             deleted_count = 0
             deleted_bytes = 0
@@ -302,21 +280,23 @@ class PromptPreviewLogger:
             file_path.parent.mkdir(parents=True, exist_ok=True)
             temporary_path = file_path.with_name(f".{file_path.name}.tmp")
             temporary_path.write_text(content, encoding="utf-8")
-            # 先持久化引用，再发布记录。进程中断最多留下多余引用，不能漏记而误删图片。
-            previous_names = cls._images_by_preview.get(file_path, set()).copy()
-            cls._index_preview(file_path, content)
-            stat = temporary_path.stat()
-            cls._record_signatures[file_path] = (stat.st_mtime_ns, stat.st_size)
-            cls._index_pending.add(file_path)
-            cls._persist_image_index(force=True)
-            os.replace(temporary_path, file_path)
             current_names = set(cls._IMAGE_NAME_PATTERN.findall(content))
-            if previous_names - current_names:
-                # 覆盖失败时旧引用仍被保留；只有新文件发布成功后才释放旧引用。
-                cls._release_record_index(file_path)
-                cls._index_preview(file_path, content)
-                cls._record_signatures[file_path] = (stat.st_mtime_ns, stat.st_size)
+            previous_names = cls._images_by_preview.get(file_path, set())
+            added_names = current_names - previous_names
+            removed_names = previous_names - current_names
+            stat = temporary_path.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+            # 先持久化新增引用，再发布记录。进程中断最多留下多余引用，不能漏记而误删图片。
+            if added_names:
+                cls._set_preview_images(file_path, previous_names | current_names, signature)
+                cls._persist_image_index(force=True)
+            else:
+                cls._record_signatures[file_path] = signature
                 cls._index_pending.add(file_path)
+            os.replace(temporary_path, file_path)
+            if removed_names:
+                # 覆盖失败时旧引用仍被保留；只有新文件发布成功后才释放旧引用。
+                cls._set_preview_images(file_path, current_names, signature)
                 cls._persist_image_index(force=True)
 
     @classmethod
@@ -329,11 +309,16 @@ class PromptPreviewLogger:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if not path.exists():
                     path.write_bytes(content_bytes)
-            cls._index_preview(file_path, content)
-            # 事件流只追加，因此引用需要取并集。
-            cls._record_signatures[file_path] = (time.time_ns(), 0)
-            cls._index_pending.add(file_path)
-            cls._persist_image_index(force=True)
+            current_names = set(cls._IMAGE_NAME_PATTERN.findall(content))
+            previous_names = cls._images_by_preview.get(file_path, set())
+            signature = (time.time_ns(), 0)
+            if current_names - previous_names:
+                # 事件流只追加，因此引用需要取并集。
+                cls._set_preview_images(file_path, previous_names | current_names, signature)
+                cls._persist_image_index(force=True)
+            else:
+                cls._record_signatures[file_path] = signature
+                cls._index_pending.add(file_path)
             with file_path.open("a", encoding="utf-8") as stream:
                 stream.write(content + "\n")
 
@@ -347,26 +332,43 @@ class PromptPreviewLogger:
             cls._persist_image_index(force=True)
 
     @classmethod
-    def _release_record_index(cls, path: Path) -> None:
-        """更新记录前移除旧索引；孤立图片交给巡检回收，避免删除新记录仍需的图片。"""
-        remove_reasoning_step(cls._BASE_DIR, path)
-        cls._record_signatures.pop(path, None)
+    def _set_preview_images(cls, path: Path, names: Set[str], signature: Tuple[int, int]) -> None:
+        """同步更新单条预览文件的图片引用集合与文件签名。"""
+        previous = cls._images_by_preview.get(path, set())
+        for removed in previous - names:
+            previews = cls._previews_by_image.get(removed)
+            if previews is not None:
+                previews.discard(path)
+                if not previews:
+                    del cls._previews_by_image[removed]
+        for added in names - previous:
+            cls._previews_by_image.setdefault(added, set()).add(path)
+        if names:
+            cls._images_by_preview[path] = set(names)
+        else:
+            cls._images_by_preview.pop(path, None)
+        cls._record_signatures[path] = signature
         cls._index_pending.add(path)
-        for name in cls._images_by_preview.pop(path, set()):
-            previews = cls._previews_by_image[name]
-            previews.discard(path)
-            if not previews:
-                del cls._previews_by_image[name]
 
     @classmethod
-    def _index_preview(cls, path: Path, content: str) -> None:
-        # 哈希文件名在相对路径、绝对路径和 file URI 中一致，也兼容旧 HTML/TXT 预览。
-        names = set(cls._IMAGE_NAME_PATTERN.findall(content))
-        if not names:
+    def _release_record_indexes(cls, paths: Sequence[Path]) -> None:
+        """批量移除记录索引与推理步骤记录；孤立图片交给巡检回收。"""
+        if not paths:
             return
-        cls._images_by_preview.setdefault(path, set()).update(names)
-        for name in names:
-            cls._previews_by_image.setdefault(name, set()).add(path)
+        remove_reasoning_steps(cls._BASE_DIR, paths)
+        for path in paths:
+            cls._record_signatures.pop(path, None)
+            cls._index_pending.add(path)
+            for name in cls._images_by_preview.pop(path, set()):
+                previews = cls._previews_by_image[name]
+                previews.discard(path)
+                if not previews:
+                    del cls._previews_by_image[name]
+
+    @classmethod
+    def _release_record_index(cls, path: Path) -> None:
+        """更新记录前移除旧索引；孤立图片交给巡检回收，避免删除新记录仍需的图片。"""
+        cls._release_record_indexes((path,))
 
     @classmethod
     def _ensure_image_index(cls) -> None:
@@ -472,15 +474,10 @@ class PromptPreviewLogger:
                             )
                             next_progress = now + 10
             # 完整扫描失败时保留旧索引，调用方不会进入图片删除阶段。
-            removed = cls._record_signatures.keys() - inventory.keys()
-            for path in removed:
-                cls._release_record_index(path)
-            for path, (_, names) in updates.items():
-                cls._release_record_index(path)
-                if names:
-                    cls._images_by_preview[path] = names
-                    for name in names:
-                        cls._previews_by_image.setdefault(name, set()).add(path)
+            removed = list(cls._record_signatures.keys() - inventory.keys())
+            cls._release_record_indexes(removed)
+            for path, (signature, names) in updates.items():
+                cls._set_preview_images(path, names, signature)
             cls._record_signatures = inventory
             stats.update(files=len(inventory), changed=len(updates), removed=len(removed))
 
@@ -539,11 +536,6 @@ class PromptPreviewLogger:
             stats.update(updated=len(upserts), deleted=len(deletes))
 
     @classmethod
-    def _release_preview_images(cls, path: Path) -> None:
-        # 删除日志仅更新引用，图片留给巡检回收，避免影响排队中的新记录。
-        cls._release_record_index(path)
-
-    @classmethod
     @timed_operation(logger, "preview.clear_stage")
     def clear_stage(cls, stage_dir: Path) -> int:
         """与后台写入互斥地清空推理类型，并释放不再被其他记录引用的图片。"""
@@ -560,8 +552,7 @@ class PromptPreviewLogger:
             with log_operation(logger, "preview.delete_stage", directory=str(stage_dir), files=len(paths)):
                 shutil.rmtree(stage_dir)
             with log_operation(logger, "preview.release_stage_images", files=len(paths)):
-                for path in paths:
-                    cls._release_preview_images(path)
+                cls._release_record_indexes(paths)
             cls._persist_image_index(force=True)
             return len(paths)
 
@@ -589,20 +580,16 @@ class PromptPreviewLogger:
         cls._ensure_image_index()
         with log_operation(logger, "preview.delete_overflow", directory=str(chat_dir), records=len(names) - max_preview_groups):
             names.sort()
-            for name in names[: len(names) - max_preview_groups]:
+            removed_paths = [chat_dir / name for name in names[: len(names) - max_preview_groups]]
+            for path in removed_paths:
                 try:
-                    (chat_dir / name).unlink()
+                    path.unlink()
                 except FileNotFoundError:
                     pass
-                cls._release_preview_images(chat_dir / name)
+            cls._release_record_indexes(removed_paths)
             cls._persist_image_index(force=True)
 
     @classmethod
     def _get_max_preview_groups_per_chat(cls) -> int:
-        try:
-            from src.config.config import global_config
-
-            configured_limit = global_config.log.maisaka_prompt_preview_limit
-            return max(1, int(configured_limit or cls._DEFAULT_MAX_PREVIEW_GROUPS_PER_CHAT))
-        except Exception:
-            return cls._DEFAULT_MAX_PREVIEW_GROUPS_PER_CHAT
+        configured_limit = global_config.log.maisaka_prompt_preview_limit
+        return max(1, int(configured_limit or cls._DEFAULT_MAX_PREVIEW_GROUPS_PER_CHAT))

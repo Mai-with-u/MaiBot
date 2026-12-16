@@ -2,7 +2,6 @@ from datetime import datetime
 from typing import Any, Literal
 
 import json
-import traceback
 
 from sqlalchemy import and_, func, not_, or_
 from sqlmodel import col, select
@@ -170,7 +169,7 @@ def find_messages(
         limit_mode: 当 limit > 0 时生效。 'earliest' 表示获取最早的记录， 'latest' 表示获取最新的记录（结果仍按时间正序排列）。默认为 'latest'。
 
     Returns:
-        消息字典列表，如果出错则返回空列表。
+        符合条件的消息列表。查询或解析失败时抛出原始异常。
     """
     try:
         conditions = _build_message_conditions(
@@ -240,16 +239,14 @@ def find_messages(
                 results = filtered_results
 
             return [_message_to_instance(msg) for msg in results]
-    except Exception as e:
-        log_message = (
+    except Exception:
+        logger.exception(
             "使用 SQLModel 查找消息失败 "
             f"(session_id={session_id}, user_id={user_id}, group_id={group_id}, platform={platform}, "
             f"message_id={message_id}, reply_to={reply_to}, start_time={start_time}, end_time={end_time}, "
-            f"before_time={before_time}, after_time={after_time}, sort={sort}, limit={limit}, limit_mode={limit_mode}): {e}\n"
-            + traceback.format_exc()
+            f"before_time={before_time}, after_time={after_time}, sort={sort}, limit={limit}, limit_mode={limit_mode})"
         )
-        logger.error(log_message)
-        return []
+        raise
 
 
 def count_messages(
@@ -285,7 +282,7 @@ def count_messages(
         time_field: 时间筛选口径；received_at 排除未知接收时间，statistics_time 兼容历史计数。
 
     Returns:
-        符合条件的消息数量，如果出错则返回 0。
+        符合条件的消息数量。查询失败时抛出原始异常。
     """
     try:
         conditions = _build_message_conditions(
@@ -303,15 +300,14 @@ def count_messages(
             time_field=time_field,
         )
         statement = select(func.count()).select_from(Messages).where(*conditions)
-        with get_db_session() as session:
+        with get_db_session(auto_commit=False) as session:
             result = session.exec(statement).one()
-        return int(result or 0)
-    except Exception as e:
-        log_message = (
+        return int(result)
+    except Exception:
+        logger.exception(
             "使用 SQLModel 计数消息失败 "
             f"(session_id={session_id}, user_id={user_id}, group_id={group_id}, platform={platform}, "
             f"message_id={message_id}, reply_to={reply_to}, start_time={start_time}, end_time={end_time}, "
-            f"before_time={before_time}, after_time={after_time}, has_reply_to={has_reply_to}): {e}\n{traceback.format_exc()}"
+            f"before_time={before_time}, after_time={after_time}, has_reply_to={has_reply_to})"
         )
-        logger.error(log_message)
-        return 0
+        raise

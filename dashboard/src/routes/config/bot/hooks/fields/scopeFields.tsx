@@ -62,72 +62,33 @@ export type ChatTargetResolutionState =
   | { status: 'idle' | 'loading' | 'missing' | 'error'; session?: undefined }
   | { status: 'found'; session: ChatStream }
 
-export const CHAT_TARGET_RESOLUTION_CACHE = new Map<string, ChatTargetResolutionState>()
+// 只合并同一批验证请求。聊天流新建或删除后，再打开配置页应重新解析。
 let chatTargetResolutionQueue: Array<{
-  key: string
   request: ChatTargetResolveRequest
   reject: (error: unknown) => void
   resolve: (state: ChatTargetResolutionState) => void
 }> = []
-let chatTargetResolutionTimer: number | null = null
 
-export const chatTargetResolutionKey = (
-  platform: string,
-  itemId: string,
-  ruleType: ExpressionRuleType
-) => {
-  return `${platform}\u0000${itemId}\u0000${ruleType}`
-}
-
-export function enqueueChatTargetResolution(
+function enqueueChatTargetResolution(
   request: ChatTargetResolveRequest
 ): Promise<ChatTargetResolutionState> {
-  const key = chatTargetResolutionKey(
-    request.platform,
-    request.item_id,
-    request.rule_type as ExpressionRuleType
-  )
-  const cachedState = CHAT_TARGET_RESOLUTION_CACHE.get(key)
-  if (cachedState) {
-    return Promise.resolve(cachedState)
-  }
-
   return new Promise((resolve, reject) => {
-    chatTargetResolutionQueue.push({ key, request, resolve, reject })
-    if (chatTargetResolutionTimer !== null) {
-      return
-    }
+    chatTargetResolutionQueue.push({ request, resolve, reject })
+    if (chatTargetResolutionQueue.length > 1) return
 
-    chatTargetResolutionTimer = window.setTimeout(() => {
-      const pendingQueue = chatTargetResolutionQueue
+    window.setTimeout(async () => {
+      const batch = chatTargetResolutionQueue
       chatTargetResolutionQueue = []
-      chatTargetResolutionTimer = null
-
-      const uniqueRequests: ChatTargetResolveRequest[] = []
-      const uniqueKeyIndex = new Map<string, number>()
-      pendingQueue.forEach((entry) => {
-        if (uniqueKeyIndex.has(entry.key)) {
-          return
-        }
-        uniqueKeyIndex.set(entry.key, uniqueRequests.length)
-        uniqueRequests.push(entry.request)
-      })
-
-      resolveChatTargets(uniqueRequests)
-        .then((results) => {
-          pendingQueue.forEach((entry) => {
-            const result = results[uniqueKeyIndex.get(entry.key) ?? -1]
-            const state: ChatTargetResolutionState =
-              result?.found && result.session
-                ? { status: 'found', session: result.session }
-                : { status: 'missing' }
-            CHAT_TARGET_RESOLUTION_CACHE.set(entry.key, state)
-            entry.resolve(state)
-          })
+      try {
+        const results = await resolveChatTargets(batch.map((entry) => entry.request))
+        results.forEach((result, index) => {
+          batch[index].resolve(
+            result.found ? { status: 'found', session: result.session } : { status: 'missing' }
+          )
         })
-        .catch((error: unknown) => {
-          pendingQueue.forEach((entry) => entry.reject(error))
-        })
+      } catch (error) {
+        batch.forEach((entry) => entry.reject(error))
+      }
     }, 40)
   })
 }

@@ -7,7 +7,7 @@ import {
   getModelConfigSchema,
   getModelConfigVersions,
   updateModelConfig,
-  updateModelConfigSection,
+  type ModelSaveResult,
 } from '@/lib/config-api'
 
 import { useModelConfig } from './useModelConfig'
@@ -29,7 +29,6 @@ vi.mock('@/lib/config-api', () => ({
   testModelCapability: vi.fn(),
   testProviderConnection: vi.fn(),
   updateModelConfig: vi.fn(),
-  updateModelConfigSection: vi.fn(),
 }))
 
 const getModelConfigMock = vi.mocked(getModelConfig)
@@ -37,7 +36,11 @@ const getModelConfigCachedMock = vi.mocked(getModelConfigCached)
 const getModelConfigSchemaMock = vi.mocked(getModelConfigSchema)
 const getModelConfigVersionsMock = vi.mocked(getModelConfigVersions)
 const updateModelConfigMock = vi.mocked(updateModelConfig)
-const updateModelConfigSectionMock = vi.mocked(updateModelConfigSection)
+const saved: ModelSaveResult = {
+  success: true,
+  catalog_revision: 'catalog-1',
+  task_revision: 'tasks-1',
+}
 
 function createDeferred<T>() {
   let resolve: (value: T | PromiseLike<T>) => void = () => {}
@@ -56,6 +59,8 @@ const provider = (name: string) => ({
 
 function modelConfig() {
   return {
+    _shared_catalog: { revision: 'catalog-1' },
+    _task_revision: 'tasks-1',
     models: [
       {
         name: 'model',
@@ -78,13 +83,13 @@ beforeEach(() => {
   getModelConfigMock.mockResolvedValue(config as never)
   getModelConfigCachedMock.mockResolvedValue(config as never)
   getModelConfigSchemaMock.mockResolvedValue({
-    schema: { nested: {} },
+    nested: {},
   } as never)
   getModelConfigVersionsMock.mockResolvedValue({
     active_version: null,
     versions: [],
   } as never)
-  updateModelConfigMock.mockResolvedValue(config as never)
+  updateModelConfigMock.mockResolvedValue(saved)
 })
 
 afterEach(() => {
@@ -92,15 +97,13 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-describe('useModelConfig provider 自动保存', () => {
+describe('useModelConfig 提供商与模型保存', () => {
   it('公共模型保存后使用返回的版本继续编辑', async () => {
     getModelConfigCachedMock.mockResolvedValue({
       ...modelConfig(),
       _shared_catalog: { revision: 'revision-1' },
     })
-    updateModelConfigSectionMock
-      .mockResolvedValueOnce({ catalog_revision: 'revision-2' })
-      .mockResolvedValueOnce({ catalog_revision: 'revision-3' })
+    updateModelConfigMock.mockResolvedValueOnce({ ...saved, catalog_revision: 'revision-2' })
     const { result, unmount } = renderHook(() => useModelConfig())
     await waitFor(() => expect(result.current.loading).toBe(false))
     await act(async () => {
@@ -115,7 +118,7 @@ describe('useModelConfig provider 自动保存', () => {
         0
       )
     })
-    expect(updateModelConfigSectionMock.mock.calls.map((call) => call[2])).toEqual([
+    expect(updateModelConfigMock.mock.calls.map((call) => call[1])).toEqual([
       'revision-1',
       'revision-2',
     ])
@@ -126,7 +129,6 @@ describe('useModelConfig provider 自动保存', () => {
     const config = modelConfig()
     config.models.push({ ...config.models[0], name: 'unused', model_identifier: 'unused' })
     getModelConfigCachedMock.mockResolvedValue(config)
-    updateModelConfigSectionMock.mockResolvedValue({})
     const { result, unmount } = renderHook(() => useModelConfig())
     await waitFor(() => expect(result.current.loading).toBe(false))
     vi.useFakeTimers()
@@ -143,30 +145,33 @@ describe('useModelConfig provider 自动保存', () => {
         0
       )
     })
-    expect(updateModelConfigMock).not.toHaveBeenCalled()
-    expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(1)
+    expect(updateModelConfigMock).toHaveBeenCalledTimes(1)
+    expect(updateModelConfigMock.mock.calls[0][0]).toEqual({ api_providers: expect.any(Array) })
     expect(result.current.hasUnsavedChanges).toBe(true)
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000)
     })
-    expect(updateModelConfigSectionMock).toHaveBeenCalledWith('models', [
-      expect.objectContaining({ name: 'model' }),
-    ])
-    expect(updateModelConfigSectionMock).toHaveBeenCalledWith('model_task_config', {
-      replyer: { model_list: ['model'], temperature: 0.7 },
-    })
+    expect(updateModelConfigMock).toHaveBeenCalledWith(
+      {
+        models: [expect.objectContaining({ name: 'model' })],
+        model_task_config: { replyer: { model_list: ['model'], temperature: 0.7 } },
+        _task_revision: 'tasks-1',
+      },
+      'catalog-1'
+    )
     expect(result.current.hasUnsavedChanges).toBe(false)
     unmount()
   })
 
-  it('手动保存提供商期间的新编辑会保留并在该请求之后自动保存', async () => {
-    const manualSave = createDeferred<Record<string, unknown>>()
-    updateModelConfigSectionMock.mockResolvedValue({}).mockReturnValueOnce(manualSave.promise)
+  it('提供商保存期间保持弹窗打开，随后删除其他提供商时沿用新密钥和版本', async () => {
+    const manualSave = createDeferred<ModelSaveResult>()
+    updateModelConfigMock.mockReturnValueOnce(manualSave.promise)
     const { result, unmount } = renderHook(() => useModelConfig())
     await waitFor(() => expect(result.current.loading).toBe(false))
     vi.useFakeTimers()
 
+    act(() => result.current.openProviderDialog(result.current.apiProviders[0], 0))
     let pending: ReturnType<typeof result.current.handleSaveProviderEdit> =
       Promise.resolve(undefined)
     await act(async () => {
@@ -175,85 +180,129 @@ describe('useModelConfig provider 自动保存', () => {
         0
       )
     })
-    expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(1)
+    expect(updateModelConfigMock).toHaveBeenCalledTimes(1)
+    act(() => result.current.handleProviderDialogOpenChange(false))
+    expect(result.current.providerDialogOpen).toBe(true)
+
+    await act(async () => {
+      manualSave.resolve({ ...saved, catalog_revision: 'catalog-2' })
+      await pending
+    })
+    expect(result.current.providerDialogOpen).toBe(false)
     act(() => result.current.openProviderDeleteDialog(1))
     await act(async () => {
       await result.current.handleConfirmProviderDelete()
-      await vi.advanceTimersByTimeAsync(2000)
-    })
-    expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(1)
-
-    await act(async () => {
-      manualSave.resolve({})
-      await pending
     })
     expect(result.current.apiProviders.map(({ name }) => name)).toEqual(['main', 'spare-b'])
+    expect(result.current.apiProviders[0].api_key).toBe('rotated')
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000)
     })
-    expect(updateModelConfigSectionMock).toHaveBeenLastCalledWith('api_providers', [
-      expect.objectContaining({ name: 'main', api_key: 'key-main' }),
-      expect.objectContaining({ name: 'spare-b' }),
-    ])
+    expect(updateModelConfigMock).toHaveBeenCalledTimes(2)
+    expect(updateModelConfigMock).toHaveBeenLastCalledWith(
+      {
+        api_providers: [
+          expect.objectContaining({ name: 'main', api_key: 'rotated' }),
+          expect.objectContaining({ name: 'spare-b' }),
+        ],
+      },
+      'catalog-2'
+    )
     expect(result.current.hasUnsavedChanges).toBe(false)
     unmount()
   })
 
-  it('旧请求完成时不会把请求期间的新 provider 编辑回退', async () => {
-    const firstSave = createDeferred<Record<string, unknown>>()
-    const secondSave = createDeferred<Record<string, unknown>>()
-    updateModelConfigSectionMock
-      .mockImplementationOnce(() => firstSave.promise)
-      .mockImplementationOnce(() => secondSave.promise)
-    const { result } = renderHook(() => useModelConfig())
+  it('模型改名期间保持弹窗打开，随后删除其他模型时沿用新名称和版本', async () => {
+    const config = modelConfig()
+    config.models.push({ ...config.models[0], name: 'unused', model_identifier: 'unused' })
+    getModelConfigCachedMock.mockResolvedValue(config)
+    const manualSave = createDeferred<ModelSaveResult>()
+    updateModelConfigMock.mockReturnValueOnce(manualSave.promise)
+    const { result, unmount } = renderHook(() => useModelConfig())
     await waitFor(() => expect(result.current.loading).toBe(false))
     vi.useFakeTimers()
 
-    act(() => result.current.openProviderDeleteDialog(1))
-    await act(async () => {
-      await result.current.handleConfirmProviderDelete()
+    act(() => {
+      result.current.openEditDialog(result.current.models[0], 0)
+      result.current.setEditingModel({ ...result.current.models[0], name: 'renamed' })
     })
-    expect(result.current.apiProviders.map(({ name }) => name)).toEqual(['main', 'spare-b'])
-
+    let pending: Promise<void>
     await act(async () => {
-      vi.advanceTimersByTime(2000)
-      await Promise.resolve()
-      await Promise.resolve()
+      pending = result.current.handleSaveEdit()
     })
-    expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(1)
-
-    act(() => result.current.openProviderDeleteDialog(1))
+    act(() => result.current.handleEditDialogClose(false))
+    expect(result.current.editDialogOpen).toBe(true)
     await act(async () => {
-      await result.current.handleConfirmProviderDelete()
+      manualSave.resolve({ ...saved, catalog_revision: 'catalog-2', task_revision: 'tasks-2' })
+      await pending
     })
-    expect(result.current.apiProviders.map(({ name }) => name)).toEqual(['main'])
-
+    expect(result.current.editDialogOpen).toBe(false)
+    act(() => result.current.openDeleteDialog(1))
+    act(() => result.current.handleConfirmDelete())
     await act(async () => {
-      vi.advanceTimersByTime(2000)
-      await Promise.resolve()
-      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(2000)
     })
-    expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(1)
-
-    await act(async () => {
-      firstSave.resolve({})
-      await firstSave.promise
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(result.current.apiProviders.map(({ name }) => name)).toEqual(['main'])
-    expect(updateModelConfigSectionMock).toHaveBeenCalledTimes(2)
-    expect(updateModelConfigSectionMock).toHaveBeenLastCalledWith('api_providers', [
-      expect.objectContaining({ name: 'main' }),
-    ])
-
-    await act(async () => {
-      secondSave.resolve({})
-      await secondSave.promise
-      await Promise.resolve()
-    })
+    expect(result.current.taskConfig?.replyer.model_list).toEqual(['renamed'])
+    expect(updateModelConfigMock).toHaveBeenLastCalledWith(
+      { models: [expect.objectContaining({ name: 'renamed' })] },
+      'catalog-2'
+    )
     expect(result.current.hasUnsavedChanges).toBe(false)
-    expect(result.current.autoSaving).toBe(false)
+    unmount()
+  })
+
+  it('删除结果确认前保留提供商，成功后仅写一次', async () => {
+    const deletion = createDeferred<ModelSaveResult>()
+    updateModelConfigMock.mockReturnValueOnce(deletion.promise)
+    const { result, unmount } = renderHook(() => useModelConfig())
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    vi.useFakeTimers()
+    act(() => result.current.openProviderDeleteDialog(1))
+    let pending: Promise<void>
+    await act(async () => {
+      pending = result.current.handleConfirmProviderDelete()
+    })
+    act(() => result.current.cancelProviderDelete())
+    expect(result.current.providerDeletion?.name).toBe('spare-a')
+    expect(result.current.saving).toBe(true)
+    expect(result.current.providers).toEqual(['main', 'spare-a', 'spare-b'])
+    expect(toastMock).not.toHaveBeenCalled()
+    await act(async () => {
+      deletion.resolve(saved)
+      await pending
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(result.current.providers).toEqual(['main', 'spare-b'])
+    expect(result.current.providerDeletion).toBeNull()
+    expect(updateModelConfigMock).toHaveBeenCalledTimes(1)
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '删除成功' }))
+    unmount()
+  })
+
+  it('只改分工时保留原目录版本，下一次编辑供应商仍能发现冲突', async () => {
+    updateModelConfigMock.mockResolvedValueOnce({
+      ...saved,
+      catalog_revision: 'catalog-2',
+      task_revision: 'tasks-2',
+    })
+    const { result, unmount } = renderHook(() => useModelConfig())
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    vi.useFakeTimers()
+    act(() => result.current.updateTaskConfig('replyer', 'temperature', 0.4))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(updateModelConfigMock).toHaveBeenCalledWith(
+      { model_task_config: expect.any(Object), _task_revision: 'tasks-1' },
+      'catalog-1'
+    )
+    await act(async () => {
+      await result.current.handleSaveProviderEdit(provider('new'), null)
+    })
+    expect(updateModelConfigMock).toHaveBeenLastCalledWith(
+      { api_providers: expect.any(Array) },
+      'catalog-1'
+    )
+    unmount()
   })
 })

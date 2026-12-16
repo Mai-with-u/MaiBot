@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { chatWsClient as ChatWsClientType } from '../chat-ws-client'
@@ -15,9 +16,6 @@ const wsMocks = vi.hoisted(() => ({
   call: vi.fn(),
   getStatus: vi.fn(() => 'connected' as ConnectionStatus),
   onConnectionChange: vi.fn(),
-  onReconnect: vi.fn(),
-  onStatusChange: vi.fn(),
-  restart: vi.fn(),
 }))
 
 vi.mock('../unified-ws', () => ({
@@ -53,20 +51,14 @@ const defaultPayload = {
 
 describe('chatWsClient', () => {
   let eventListener: ((message: TestWsEvent) => void) | null
-  let reconnectListener: (() => void) | null
   let connectionListener: ((connected: boolean) => void) | null
 
   beforeEach(() => {
     vi.resetModules()
     eventListener = null
-    reconnectListener = null
     connectionListener = null
     wsMocks.addEventListener.mockImplementation((listener: (message: TestWsEvent) => void) => {
       eventListener = listener
-      return vi.fn()
-    })
-    wsMocks.onReconnect.mockImplementation((listener: () => void) => {
-      reconnectListener = listener
       return vi.fn()
     })
     wsMocks.onConnectionChange.mockImplementation((listener: (connected: boolean) => void) => {
@@ -76,10 +68,8 @@ describe('chatWsClient', () => {
       }
       return vi.fn()
     })
-    wsMocks.onStatusChange.mockImplementation(() => vi.fn())
     wsMocks.call.mockResolvedValue({})
     wsMocks.getStatus.mockReturnValue('connected')
-    wsMocks.restart.mockResolvedValue(undefined)
   })
 
   afterEach(() => {
@@ -189,6 +179,33 @@ describe('chatWsClient', () => {
     })
   })
 
+  it('重连时跳过待释放会话，返回页面后才同步一次历史', async () => {
+    vi.useFakeTimers()
+    const client = await loadClient()
+    const unsubscribe = client.onSessionMessage('away', vi.fn())
+    await client.openSession('away', defaultPayload)
+    await client.openSession('expired', defaultPayload)
+    unsubscribe()
+    client.releaseSession('away')
+    client.releaseSession('expired')
+    wsMocks.call.mockClear()
+
+    connectionListener?.(false)
+    connectionListener?.(true)
+    expect(wsMocks.call).not.toHaveBeenCalled()
+
+    client.onSessionMessage('away', vi.fn())
+    await client.openSession('away', defaultPayload)
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(wsMocks.call).toHaveBeenCalledTimes(1)
+    expect(wsMocks.call).toHaveBeenCalledWith({
+      domain: 'chat',
+      method: 'session.open',
+      session: 'away',
+      data: { ...defaultPayload, restore: true },
+    })
+  })
+
   it('同一会话进行中的打开请求会复用 inflight Promise', async () => {
     const client = await loadClient()
     const deferred = createDeferred<Record<string, unknown>>()
@@ -264,6 +281,7 @@ describe('chatWsClient', () => {
     expect(wsMocks.call).not.toHaveBeenCalled()
 
     wsMocks.getStatus.mockReturnValue('connected')
+    await client.openSession('online-tab', defaultPayload)
     wsMocks.call.mockRejectedValueOnce(new Error('关闭失败'))
     await client.closeSession('online-tab')
     expect(consoleWarnSpy).toHaveBeenCalledWith('关闭聊天会话失败 (online-tab):', expect.any(Error))
@@ -364,10 +382,10 @@ describe('chatWsClient', () => {
       return {}
     })
 
-    reconnectListener?.()
-    await vi.waitFor(() => {
-      expect(wsMocks.call).toHaveBeenCalledTimes(2)
-    })
+    connectionListener?.(false)
+    connectionListener?.(true)
+    await flushMicrotasks()
+    expect(wsMocks.call).toHaveBeenCalledTimes(2)
     expect(wsMocks.call).toHaveBeenCalledWith({
       domain: 'chat',
       method: 'session.open',
@@ -423,17 +441,12 @@ describe('chatWsClient', () => {
     expect(wsMocks.call).not.toHaveBeenCalled()
   })
 
-  it('onConnectionChange / onStatusChange / restart 直接转发给统一连接层', async () => {
+  it('onConnectionChange 直接转发给统一连接层', async () => {
     const client = await loadClient()
     const connectionCb = vi.fn()
-    const statusCb = vi.fn()
 
     client.onConnectionChange(connectionCb)
-    client.onStatusChange(statusCb)
-    await client.restart()
 
     expect(wsMocks.onConnectionChange).toHaveBeenCalledWith(connectionCb)
-    expect(wsMocks.onStatusChange).toHaveBeenCalledWith(statusCb)
-    expect(wsMocks.restart).toHaveBeenCalledTimes(1)
   })
 })

@@ -210,17 +210,17 @@ def test_chat_manager_saves_only_dirty_sessions_in_one_transaction_and_bounds_la
 def test_replyer_lru_evicts_oldest_and_session() -> None:
     manager = ReplyerManager(max_repliers=2)
     assert MAX_REPLIERS == 256
-    manager._cache_replyer("maisaka:s1", "first")
-    manager._cache_replyer("maisaka:s2", "second")
-    assert "maisaka:s1" in manager._repliers
-    manager._repliers.move_to_end("maisaka:s1")
-    manager._cache_replyer("default:s3", "third")
-    assert list(manager._repliers) == ["maisaka:s1", "default:s3"]
-    assert "maisaka:s2" not in manager._repliers
-    assert manager._repliers["maisaka:s1"] == "first"
+    manager._cache_replyer("s1", "first")
+    manager._cache_replyer("s2", "second")
+    assert "s1" in manager._repliers
+    manager._repliers.move_to_end("s1")
+    manager._cache_replyer("s3", "third")
+    assert list(manager._repliers) == ["s1", "s3"]
+    assert "s2" not in manager._repliers
+    assert manager._repliers["s1"] == "first"
     manager.evict("s1")
-    assert "maisaka:s1" not in manager._repliers
-    assert manager._repliers["default:s3"] == "third"
+    assert "s1" not in manager._repliers
+    assert manager._repliers["s3"] == "third"
 
 
 @pytest.mark.asyncio
@@ -250,7 +250,7 @@ async def test_hard_limit_evicts_recent_sessions_and_cascades(monkeypatch: pytes
 
     for session_id in session_ids:
         global_tool_result_store.save(session_id, "search", f"payload-{session_id}")
-        global_replyer_manager._repliers[f"maisaka:{session_id}"] = session_id
+        global_replyer_manager._repliers[session_id] = session_id
         global_chat_manager.last_messages[session_id] = SimpleNamespace(session_id=session_id)  # type: ignore[assignment]
 
     try:
@@ -265,8 +265,8 @@ async def test_hard_limit_evicts_recent_sessions_and_cascades(monkeypatch: pytes
         assert created[session_ids[-1]].stopped is False
         assert global_tool_result_store.get(session_ids[0], "r1") is None
         assert global_tool_result_store.get(session_ids[1], "r1") is not None
-        assert f"maisaka:{session_ids[0]}" not in global_replyer_manager._repliers
-        assert global_replyer_manager._repliers[f"maisaka:{session_ids[1]}"] == session_ids[1]
+        assert session_ids[0] not in global_replyer_manager._repliers
+        assert global_replyer_manager._repliers[session_ids[1]] == session_ids[1]
         assert session_ids[0] not in global_chat_manager.last_messages
         assert session_ids[1] in global_chat_manager.last_messages
 

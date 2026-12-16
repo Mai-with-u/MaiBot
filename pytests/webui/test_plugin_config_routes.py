@@ -403,6 +403,36 @@ def test_invalid_config_bundle_preserves_source_and_reports_error(tmp_path, monk
         assert response.json()["detail"] == bundle["config_error"]
 
 
+@pytest.mark.parametrize(
+    "runtime_status, message, note",
+    [
+        ("pending_dependencies", "已启用，正在准备依赖", "宿主正在准备插件依赖，完成后自动恢复"),
+        ("config_error", "配置错误，插件业务暂停", "请在插件设置中修正配置"),
+        ("stopped", "插件启用配置已保存", "运行时尚未启动"),
+    ],
+)
+def test_toggle_reports_actual_runtime_state(tmp_path, monkeypatch, runtime_status, message, note):
+    from src.plugin_runtime import integration
+
+    client, config_path = _build_client(tmp_path, monkeypatch, _FlatFieldsPlugin(), "[plugin]\nenabled = false\n")
+
+    async def apply(plugin_id, write_config):
+        await write_config()
+        return runtime_status
+
+    async def run_direct(coroutine):
+        return await coroutine
+
+    monkeypatch.setattr(integration, "get_plugin_runtime_manager", lambda: SimpleNamespace(apply_plugin_config=apply))
+    monkeypatch.setattr(config_routes_module, "run_on_main_loop", run_direct)
+    response = client.post(f"/api/webui/plugins/config/{_PLUGIN_ID}/toggle")
+    assert response.status_code == 200
+    assert _load_disk_config(config_path)["plugin"]["enabled"] is True
+    assert response.json() == {
+        "success": True, "enabled": True, "runtime_status": runtime_status, "message": message, "note": note,
+    }
+
+
 def test_raw_save_applies_and_refreshes_repaired_config(tmp_path, monkeypatch):
     from src.plugin_runtime import integration
 

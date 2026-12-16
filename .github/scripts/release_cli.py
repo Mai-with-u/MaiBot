@@ -38,6 +38,7 @@ from release_version import (
     read_package_json_version,
     read_pyproject_version,
     read_pyproject_version_at_ref,
+    release_branch_matches_dev,
     resolve_and_validate_webui_version,
     resolve_auto_target_version,
     validate_attachments,
@@ -649,16 +650,9 @@ def _stage_prepare_dev(ctx: ReleaseContext, options: ReleaseOptions) -> str:
     return _git(ctx.repo_root, "rev-parse", "HEAD").stdout.strip()
 
 
-def _release_pr_matches_dev(repo_root: Path, pr_head_sha: str, dev_head: str) -> bool:
-    """判断发布分支 HEAD 是否直接基于当前 dev HEAD（允许仅含锁定依赖的单个提交）。"""
-    if pr_head_sha == dev_head:
-        return True
-    _git(repo_root, "fetch", "origin", pr_head_sha, check=False)
-    parent = _git(repo_root, "rev-parse", f"{pr_head_sha}^1", check=False)
-    if parent.returncode != 0 or parent.stdout.strip() != dev_head:
-        return False
-    changed = _git(repo_root, "diff", "--name-only", dev_head, pr_head_sha, check=False).stdout.splitlines()
-    return all(line.strip() in ("pyproject.toml", "requirements.txt") for line in changed if line.strip())
+def _release_pr_matches_dev(repo_root: Path, pr_head_sha: str, dev_head: str, main_head: str) -> bool:
+    """判断发布分支 HEAD 是否与当前 dev HEAD 严格一致（支持线性直切与基于 main 的线性快照提交）。"""
+    return release_branch_matches_dev(repo_root, pr_head_sha, dev_head, main_head)
 
 
 def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_head: str) -> Dict[str, Any]:
@@ -668,7 +662,7 @@ def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_
     if open_prs:
         pr = open_prs[0]
         pr_sha = str(pr.get("headRefOid", ""))
-        if _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head):
+        if _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head, ctx.main_head):
             if not _unmet_release_checks(ctx.repo_root, ctx.repo_slug, pr_sha):
                 print(
                     f"[跳过] Release PR #{pr['number']} 已匹配当前 dev 且两项发布检查均已通过: {pr['url']}",
@@ -722,7 +716,7 @@ def _stage_prepare_release_pr(ctx: ReleaseContext, options: ReleaseOptions, dev_
         raise RuntimeError(f"Prepare Main Release 已完成，但未找到 open 的 release/{version} -> main PR")
     pr = open_prs[0]
     pr_sha = str(pr["headRefOid"])
-    if not _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head):
+    if not _release_pr_matches_dev(ctx.repo_root, pr_sha, dev_head, ctx.main_head):
         raise RuntimeError(
             f"Release PR #{pr['number']} 的提交 ({pr_sha[:10]}) 与当前 dev ({dev_head[:10]}) 不匹配，拒绝自动合并"
         )

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { defaultParseSearch, defaultStringifySearch } from '@tanstack/react-router'
 import { expect, it } from 'vitest'
 import { migrationUserId } from '../person-migration-navigation'

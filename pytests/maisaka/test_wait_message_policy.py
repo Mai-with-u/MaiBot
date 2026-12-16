@@ -14,16 +14,22 @@ from src.maisaka.builtin_tool.wait import handle_tool
 from src.maisaka.chat_loop_service import ChatResponse
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
 from src.maisaka.runtime import MaisakaHeartFlowChatting
-from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
+from src.maisaka.scenes.group_scheduling import GroupTurnScheduler
 
 
 @pytest.mark.parametrize("draw,accepted", [(0.1, True), (0.9, False)])
 def test_group_wait_uses_view_frequency(monkeypatch, draw, accepted):
-    messages = [SimpleNamespace(message_id="one")]
+    messages = [SimpleNamespace(message_id="one", platform="qq", received_at=None)]
     runtime = SimpleNamespace(
+        _STATE_WAIT="wait",
+        _agent_state="wait",
+        _pending_wait_started_at=None,
+        _get_message_quiet_period_remaining_seconds=lambda: 0.0,
+        _is_reply_frequency_silent=lambda: False,
         _get_pending_message_count=lambda: len(messages),
         _get_effective_reply_frequency=lambda: 0.5,
         _has_forced_turn_trigger=lambda: False,
+        _max_context_size=50,
         message_cache=messages,
         _last_processed_index=0,
         log_prefix="test",
@@ -31,10 +37,10 @@ def test_group_wait_uses_view_frequency(monkeypatch, draw, accepted):
     )
     scheduler = GroupTurnScheduler(cast(MaisakaHeartFlowChatting, runtime))
     monkeypatch.setattr(scheduler, "_arm_silence_check", Mock())
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.filter_external_messages", lambda messages, **kw: messages)
-    monkeypatch.setattr("src.maisaka.scenes.group.scheduling.random.random", lambda: draw)
-    assert scheduler._resume_wait_on_message() is accepted
-    assert not scheduler._resume_wait_on_message()
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.filter_external_messages", lambda messages, **kw: messages)
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.random.random", lambda: draw)
+    assert scheduler._evaluate(len(messages)).should_trigger is accepted
+    assert not scheduler._evaluate(len(messages)).should_trigger
 
 
 @pytest.mark.asyncio
@@ -151,7 +157,7 @@ async def test_private_resume_wait_filters_self_messages_and_defers_running_stat
 ) -> None:
     from typing import Any
 
-    from src.maisaka.scenes.private.scheduling import PrivateTurnScheduler
+    from src.maisaka.scenes.private_scene import PrivateTurnScheduler
 
     monkeypatch.setattr(
         "src.maisaka.turn_trigger.messages.get_online_bot_accounts",

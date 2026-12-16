@@ -5,7 +5,6 @@ import type { PluginStatsStatus } from '@/lib/plugin-stats'
 
 import type {
   GitStatus,
-  MaimaiVersion,
   MarketplaceSortKey,
   PluginInfo,
   PluginProgressById,
@@ -41,7 +40,7 @@ interface MarketplaceTabProps {
   plugins: PluginInfo[]
   sortBy: MarketplaceSortKey
   gitStatus: GitStatus | null
-  maimaiVersion: MaimaiVersion | null
+  installedListReady: boolean
   pluginStats: Record<string, Partial<PluginStatsData>>
   statsStatus?: PluginStatsStatus
   /** 排序快照不随本次会话内的点赞变化，避免卡片在点击后当场换位。 */
@@ -256,7 +255,7 @@ export const MarketplaceTab = memo(function MarketplaceTab({
   plugins,
   sortBy,
   gitStatus,
-  maimaiVersion,
+  installedListReady,
   pluginStats,
   statsStatus = 'ready',
   sortPluginStats,
@@ -391,7 +390,7 @@ export const MarketplaceTab = memo(function MarketplaceTab({
       key={plugin.id}
       plugin={plugin}
       gitStatus={gitStatus}
-      maimaiVersion={maimaiVersion}
+      installedListReady={installedListReady}
       stats={plugin.manifest?.id ? pluginStats[plugin.manifest.id] : undefined}
       statsStatus={statsStatus}
       loadProgress={pluginProgressById[plugin.id] ?? null}

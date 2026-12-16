@@ -15,6 +15,10 @@ from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.context.messages import ReferenceMessage
 
 
+def _sent_message(message_id: str) -> SessionMessage:
+    return SessionMessage(message_id=message_id, timestamp=datetime.now(), platform="qq")
+
+
 @pytest.fixture
 def delivery(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     target = SessionMessage(message_id="incoming", timestamp=datetime.now(), platform="qq")
@@ -31,7 +35,7 @@ def delivery(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     generation = ReplyGenerationResult(success=True, completion=LLMCompletionResult(response_text="正文"))
     generate = AsyncMock(return_value=(True, generation))
-    send = AsyncMock(return_value=SimpleNamespace(message_id="sent"))
+    send = AsyncMock(return_value=_sent_message("sent"))
     monkeypatch.setattr(reply, "get_bot_account", lambda *_: "bot")
     monkeypatch.setattr(reply, "is_bot_self", lambda *_: False)
     monkeypatch.setattr(reply, "get_reply_extensions", lambda _: {})
@@ -113,9 +117,9 @@ async def test_supplemental_image_failure_is_independent_of_body_delivery(monkey
         return reply_supplement.resolve_supplement(plan, resources, {})
 
     if failure_stage == "send_before":
-        delivery.send.side_effect = [None, SimpleNamespace(message_id="body")]
+        delivery.send.side_effect = [None, _sent_message("body")]
     elif failure_stage in {"send_after", "body"}:
-        delivery.send.side_effect = [SimpleNamespace(message_id="first"), None]
+        delivery.send.side_effect = [_sent_message("first"), None]
 
     result = await reply.execute_reply(
         BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "incoming"},
@@ -129,6 +133,21 @@ async def test_supplemental_image_failure_is_independent_of_body_delivery(monkey
         return
     assert result.success and result.structured_content["reply_text"] == "正文"
     assert result.metadata["reply_supplement"] == {"status": "partial", "failed_items": ["图片"]}
+
+
+@pytest.mark.asyncio
+async def test_reply_keeps_delivered_segment_when_storage_fails(delivery: SimpleNamespace) -> None:
+    delivery.send.return_value.post_delivery_errors = ("storage",)
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime),
+        {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply",
+        target_message=delivery.target,
+    )
+    assert result.success
+    assert result.metadata["sent_message_ids"] == ["sent"]
+    (receipt,) = result.metadata["send_results"]
+    assert receipt["success"] and receipt["post_delivery_errors"] == ["storage"]
 
 
 @pytest.mark.asyncio

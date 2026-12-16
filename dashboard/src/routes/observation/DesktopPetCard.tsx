@@ -221,59 +221,66 @@ export function DesktopPetCardBody({
               {sending ? <Loader2 className="animate-spin" /> : <Send />}
               {t('observation.pet.send')}
             </Button>
-            <Popover>
-              <PopoverTrigger asChild>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon-sm"
-                  className="relative"
-                  aria-label={t('observation.pet.todosLabel', { count: status.todos.pending })}
-                  title={t('observation.pet.todos')}
-                >
-                  <ListTodo />
-                  {status.todos.pending > 0 && (
-                    <span data-desktop-pet-todo-badge="true" aria-hidden="true">
-                      {status.todos.pending > 99 ? '99+' : status.todos.pending}
-                    </span>
+            {status.todos && (
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-sm"
+                    className="relative"
+                    aria-label={t('observation.pet.todosLabel', { count: status.todos.pending })}
+                    title={t('observation.pet.todos')}
+                  >
+                    <ListTodo />
+                    {status.todos.pending > 0 && (
+                      <span data-desktop-pet-todo-badge="true" aria-hidden="true">
+                        {status.todos.pending > 99 ? '99+' : status.todos.pending}
+                      </span>
+                    )}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-72 p-0">
+                  <div className="border-b px-3 py-2 text-xs font-semibold">
+                    {t('observation.pet.todos')} · {status.todos.pending}
+                  </div>
+                  {status.todos.items.length === 0 ? (
+                    <p className="text-muted-foreground px-3 py-4 text-xs">
+                      {t('observation.pet.todosEmpty')}
+                    </p>
+                  ) : (
+                    <ul className="max-h-64 overflow-y-auto text-sm">
+                      {status.todos.items.map((item) => (
+                        <li
+                          key={item.id}
+                          className="border-b border-dashed px-3 py-2 break-words last:border-b-0"
+                        >
+                          {item.text}
+                          {item.due_at && (
+                            <span className="text-muted-foreground mt-0.5 block font-mono text-[11px]">
+                              {new Date(item.due_at * 1000).toLocaleString()}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
                   )}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent align="end" className="w-72 p-0">
-                <div className="border-b px-3 py-2 text-xs font-semibold">
-                  {t('observation.pet.todos')} · {status.todos.pending}
-                </div>
-                {status.todos.items.length === 0 ? (
-                  <p className="text-muted-foreground px-3 py-4 text-xs">
-                    {t('observation.pet.todosEmpty')}
-                  </p>
-                ) : (
-                  <ul className="max-h-64 overflow-y-auto text-sm">
-                    {status.todos.items.map((item) => (
-                      <li
-                        key={item.id}
-                        className="border-b border-dashed px-3 py-2 break-words last:border-b-0"
-                      >
-                        {item.text}
-                        {item.due_at && (
-                          <span className="text-muted-foreground mt-0.5 block font-mono text-[11px]">
-                            {new Date(item.due_at * 1000).toLocaleString()}
-                          </span>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {status.todos.pending > status.todos.items.length && (
-                  <p className="text-muted-foreground border-t px-3 py-2 text-[11px]">
-                    {t('observation.pet.todosMore', {
-                      count: status.todos.pending - status.todos.items.length,
-                    })}
-                  </p>
-                )}
-              </PopoverContent>
-            </Popover>
+                  {status.todos.pending > status.todos.items.length && (
+                    <p className="text-muted-foreground border-t px-3 py-2 text-[11px]">
+                      {t('observation.pet.todosMore', {
+                        count: status.todos.pending - status.todos.items.length,
+                      })}
+                    </p>
+                  )}
+                </PopoverContent>
+              </Popover>
+            )}
           </form>
+        )}
+        {status.enabled && status.todos === null && (
+          <p role="alert" className="text-destructive text-xs">
+            {t('observation.pet.todosLoadFailed')}
+          </p>
         )}
         {(actionError || (composerEnabled && status.error)) && (
           <p role="alert" className="text-destructive text-xs break-words">

@@ -11,6 +11,17 @@ import tempfile
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ERROR_LINE_PATTERN = re.compile(r"^  - (.+)$")
+BASELINE_ARCHIVE_PATHS = (
+    "locales",
+    "prompts",
+    "dashboard/src/i18n",
+    "scripts/i18n_validate.py",
+    "src/__init__.py",
+    "src/common/__init__.py",
+    "src/common/paths.py",
+    "src/common/i18n",
+    "src/common/prompt_i18n.py",
+)
 
 
 def _run_validator(project_root: Path) -> tuple[set[str], str]:
@@ -47,7 +58,7 @@ def _extract_revision(revision: str, destination: Path) -> None:
     archive_path = destination.parent / "baseline.tar"
     with archive_path.open("wb") as archive_file:
         result = subprocess.run(
-            ["git", "archive", "--format=tar", revision],
+            ["git", "archive", "--format=tar", revision, "--", *BASELINE_ARCHIVE_PATHS],
             cwd=PROJECT_ROOT,
             check=False,
             stdout=archive_file,

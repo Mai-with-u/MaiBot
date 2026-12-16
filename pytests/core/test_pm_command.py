@@ -53,7 +53,6 @@ async def test_pm_dispatch_checks_permission_without_registered_plugin(monkeypat
     )
     monkeypatch.setattr(bot, "global_config", config)
     monkeypatch.setattr(bot, "can_use_plugin", lambda *args, **kwargs: pytest.fail("检查了插件使用权限"))
-    monkeypatch.setattr(bot.global_announcement_manager, "get_disabled_chat_commands", lambda _: [])
     monkeypatch.setattr(bot.component_query_service, "find_command_by_text", lambda _: pytest.fail("查询了插件注册表"))
     hook = SimpleNamespace(aborted=False, kwargs={})
     monkeypatch.setattr(handler, "_invoke_message_hook", AsyncMock(return_value=(hook, message)))

@@ -11,6 +11,7 @@ from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
+    ContextImagePart,
     ContextItem,
     ContextItemBuilder,
     ContextItemMeta,
@@ -34,6 +35,7 @@ from src.maisaka.context.messages import (
 )
 from src.maisaka.focus.group_runtime import FocusChatLoopService
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
+from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 
 
 def _make_user_history_message(text: str = "今天天气真好") -> SessionBackedMessage:
@@ -111,17 +113,19 @@ def _setup_loop_service(
     monkeypatch.setattr(chat_loop_module.global_config.experimental, "passive_replyer", passive_replyer)
     monkeypatch.setattr(chat_loop_module.global_config.debug, "save_maisaka_reasoning", False)
     monkeypatch.setattr(chat_loop_module.global_config.agent, "planner_enabled", False)
-    monkeypatch.setattr(chat_loop_module, "query_runtime_hook_handlers", lambda _mgr, _name: False)
     monkeypatch.setattr(chat_loop_module, "complete_missing_planner_action", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_resolve_enable_visual_message", lambda _kind: False)
     monkeypatch.setattr(
         service,
         "_get_runtime_manager",
-        lambda: SimpleNamespace(invoke_hook=AsyncMock(return_value=SimpleNamespace(kwargs={}))),
+        lambda: SimpleNamespace(
+            has_hook_handlers=lambda _name: False,
+            invoke_hook=AsyncMock(side_effect=lambda name, **kwargs: HookDispatchResult(name, kwargs)),
+        ),
     )
 
     seen_requests: List[List[ContextItem]] = []
-    client_stub = SimpleNamespace(api_provider=SimpleNamespace(client_type="openai"))
+    client_stub = SimpleNamespace(supports_reasoning_continuation=False)
 
     async def generate_response_with_context(*, context_factory: Any, options: Any) -> Any:
         del options
@@ -156,6 +160,40 @@ def _setup_loop_service(
 
 def _tools() -> List[ToolOption]:
     return [ToolOption(name="wait", description="wait", parameters_schema_override={"type": "object"})]
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+@pytest.mark.asyncio
+async def test_planner_only_reapplies_image_limit_to_changed_items(
+    monkeypatch: pytest.MonkeyPatch, rewrite: bool
+) -> None:
+    service = MaisakaChatLoopService(session_id="session-visual", is_group_chat=False)
+    seen = _setup_loop_service(monkeypatch, service=service, strip_enabled=False)
+    monkeypatch.setattr(service, "_resolve_enable_visual_message", lambda _: True)
+    monkeypatch.setattr(chat_loop_module.global_config.visual, "max_image_num", 1)
+    limit = Mock(wraps=chat_loop_module.limit_latest_images_in_messages)
+    monkeypatch.setattr(chat_loop_module, "limit_latest_images_in_messages", limit)
+
+    async def hook(name: str, **kwargs: Any) -> HookDispatchResult:
+        if name == "maisaka.planner.before_request" and rewrite:
+            user = ContextItemBuilder().set_role(RoleType.User)
+            user.add_image_content("png", "YQ==").add_image_content("png", "Yg==")
+            kwargs["items"] = chat_loop_module.serialize_prompt_items([user.build()])
+            return HookDispatchResult(name, kwargs, modified=True)
+        return HookDispatchResult(name, kwargs)
+
+    runtime = SimpleNamespace(has_hook_handlers=lambda _: True, invoke_hook=hook)
+    monkeypatch.setattr(service, "_get_runtime_manager", lambda: runtime)
+    await service.chat_loop_step([], preselected_history=([], "test"), system_prompt="测试", tool_definitions=_tools())
+    assert limit.call_count == (2 if rewrite else 1)
+    if rewrite:
+        assert [
+            part.image_base64
+            for item in seen[0]
+            if isinstance(item, UserMessageItem)
+            for part in item.parts
+            if isinstance(part, ContextImagePart)
+        ] == ["Yg=="]
 
 
 @pytest.mark.parametrize("service_cls", [MaisakaChatLoopService, FocusChatLoopService])

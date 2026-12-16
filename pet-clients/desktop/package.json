@@ -1,6 +1,6 @@
 {
   "name": "maibot-desktop-pet",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "MaiBot 轻量桌宠：连接本机或远端机器人",
   "author": "MaiBot contributors",
   "license": "GPL-3.0-only",
@@ -14,7 +14,9 @@
     "dist:mac": "node scripts/dist.cjs dmg",
     "dist:linux": "node scripts/dist.cjs deb,rpm,appimage"
   },
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.0",
     "playwright-core": "1.65.2",

@@ -87,8 +87,6 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { HelpTooltip } from '@/components/ui/help-tooltip'
 import { MobileAddMenu } from '@/components/layout/MobileAddMenu'
 import { MobileHeaderActions } from '@/components/layout/MobileHeaderActions'
-import { RestartOverlay } from '@/components/restart-overlay'
-import { RestartProvider } from '@/lib/restart-context'
 import { ExtraParamsDialog } from '@/components/ui/extra-params-dialog'
 import { ModelTable, ModelCardList } from './model/components'
 import { TaskAssignmentBoard } from './model/components/TaskAssignmentBoard'
@@ -140,6 +138,13 @@ import type { ModelInfo, ModelPricePeriod } from './model/types'
 const MODEL_CONFIG_TABS = ['configuration', 'tasks'] as const
 type ModelConfigTab = (typeof MODEL_CONFIG_TABS)[number]
 
+function parseExcludedDatesInput(raw: string): string[] {
+  return raw
+    .split(/[\s,，;；]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
 function getInitialModelConfigTab(): ModelConfigTab {
   if (typeof window === 'undefined') {
     return 'tasks'
@@ -152,7 +157,6 @@ function getInitialModelConfigTab(): ModelConfigTab {
   return 'tasks'
 }
 
-// 主导出组件：包装 RestartProvider
 type ModelKindFilter = 'all' | 'used' | 'visual' | 'embedding'
 
 const MODEL_KIND_FILTERS: Array<{ value: ModelKindFilter; label: string }> = [
@@ -163,24 +167,16 @@ const MODEL_KIND_FILTERS: Array<{ value: ModelKindFilter; label: string }> = [
 ]
 
 export function ModelConfigPage() {
-  return (
-    <RestartProvider>
-      <ModelConfigPageContent />
-    </RestartProvider>
-  )
-}
-
-// 内部实现组件
-function ModelConfigPageContent() {
   const { i18n } = useTranslation()
   const routeSearch = useRouterState({ select: (state) => state.location.searchStr })
   const searchFieldPath = getConfigSearchField(routeSearch)
   const scrolledSearchFieldRef = useRef('')
   const modelConfigurationRef = useRef<HTMLDivElement>(null)
 
-  // 核心领域 hook：models / apiProviders / model_task_config 三份草稿及其全部编排
+  // 模型和任务草稿与已保存的提供商列表共用配置写入队列。
   const mc = useModelConfig()
   const [speechProviderDraft, setSpeechProviderDraft] = useState<APIProvider | null>(null)
+  const [excludedDatesDraft, setExcludedDatesDraft] = useState('')
   const [webSearchEditor, setWebSearchEditor] = useState<{ name: string | null } | null>(null)
   const {
     // 草稿态
@@ -191,6 +187,8 @@ function ModelConfigPageContent() {
     taskConfigSchema,
     // 加载 / 保存
     loading,
+    loadError,
+    loadConfig,
     saving,
     autoSaving,
     activeConfigVersion,
@@ -208,7 +206,6 @@ function ModelConfigPageContent() {
     handleRemoveInvalidRefs,
     // 模型编辑
     editDialogOpen,
-    setEditDialogOpen,
     editingModel,
     setEditingModel,
     editingIndex,
@@ -224,20 +221,16 @@ function ModelConfigPageContent() {
     handleConfirmDelete,
     // 提供商编辑
     providerDialogOpen,
-    setProviderDialogOpen,
+    handleProviderDialogOpenChange,
     editingProvider,
     editingProviderIndex,
     openProviderDialog: openProviderDialogBase,
     handleSaveProviderEdit: saveProviderEdit,
-    providerDeleteDialogOpen,
-    setProviderDeleteDialogOpen,
-    deletingProviderIndex,
+    providerDeletion,
+    affectedModels,
     openProviderDeleteDialog,
     handleConfirmProviderDelete,
-    // 级联删除确认
-    deleteConfirmState,
-    handleConfirmDeleteProviderImpact,
-    handleCancelDeleteProviderImpact,
+    cancelProviderDelete,
     // 连接测试
     testingProviders,
     testResults,
@@ -264,7 +257,6 @@ function ModelConfigPageContent() {
     filteredModels,
     isModelUsed,
     providerSnapshot,
-    modelIndexMap,
     taskUsageMap,
     getProviderConfig,
     // embedding 警告
@@ -278,6 +270,11 @@ function ModelConfigPageContent() {
   const [visibleModelCount, setVisibleModelCount] = useState(20)
   // 模型列表上方的筛选键：全部 / 使用中 / 视觉 / 嵌入，只影响显示
   const [modelKindFilter, setModelKindFilter] = useState<ModelKindFilter>('all')
+  const changeModelKindFilter = (kind: ModelKindFilter) => {
+    if (kind === modelKindFilter) return
+    setModelKindFilter(kind)
+    mc.setSelectedModels(new Set())
+  }
   const shownModels = useMemo(
     () =>
       filteredModels.filter((model) => {
@@ -293,16 +290,6 @@ function ModelConfigPageContent() {
     () => shownModels.slice(0, visibleModelCount),
     [shownModels, visibleModelCount]
   )
-  // 全选只作用于当前筛选出的模型
-  const toggleShownSelectAll = () => {
-    const indices = shownModels.flatMap((shown) => {
-      const index = modelIndexMap.get(shown)
-      return index === undefined ? [] : [index]
-    })
-    const allSelected = indices.length > 0 && indices.every((index) => selectedModels.has(index))
-    mc.setSelectedModels(allSelected ? new Set() : new Set(indices))
-  }
-
   const modelListFilterKey = `${modelProviderFilter}:${searchQuery}:${modelKindFilter}`
   const [seenModelListFilterKey, setSeenModelListFilterKey] = useState(modelListFilterKey)
   if (seenModelListFilterKey !== modelListFilterKey) {
@@ -318,8 +305,6 @@ function ModelConfigPageContent() {
   }
 
   const [advancedModelSettingsVisible, setAdvancedModelSettingsVisible] = useState(false)
-  const [advancedTaskSettingsVisible, setAdvancedTaskSettingsVisible] = useState(false)
-  const [selectedTaskName, setSelectedTaskName] = useState('replyer')
   // 模型库里每个模型负责哪些工作，和「分工」页互相对应
   const getModelTasks = useCallback(
     (modelName: string) => (taskUsageMap.get(modelName) ?? []).map((task) => taskShortName(task)),
@@ -333,25 +318,6 @@ function ModelConfigPageContent() {
   const [modelNameTouched, setModelNameTouched] = useState(false)
   const [createVersionDialogOpen, setCreateVersionDialogOpen] = useState(false)
   const [manageVersionsDialogOpen, setManageVersionsDialogOpen] = useState(false)
-  const visibleTaskFields = useMemo(
-    () =>
-      taskConfigSchema?.fields
-        .filter(
-          (field) =>
-            field.type === 'object' &&
-            (advancedTaskSettingsVisible ||
-              !field.advanced ||
-              (taskConfig?.[field.name]?.model_list.length ?? 0) > 0)
-        )
-        .sort((a, b) => Number(a.name === 'web_search') - Number(b.name === 'web_search')) ?? [],
-    [advancedTaskSettingsVisible, taskConfig, taskConfigSchema]
-  )
-  const selectedTaskField =
-    visibleTaskFields.find((field) => field.name === selectedTaskName) ?? visibleTaskFields[0]
-
-  if (selectedTaskField && selectedTaskField.name !== selectedTaskName) {
-    setSelectedTaskName(selectedTaskField.name)
-  }
 
   useEffect(() => {
     const searchParams = new URLSearchParams(
@@ -372,28 +338,14 @@ function ModelConfigPageContent() {
       setActiveTab(nextTab)
       if (searchFieldPath) {
         setAdvancedModelSettingsVisible(true)
-        setAdvancedTaskSettingsVisible(true)
       }
       if (searchedTaskName) {
-        setSelectedTaskName(searchedTaskName)
         setTaskDrawerTask(searchedTaskName)
       }
     })
 
     return () => window.cancelAnimationFrame(frameId)
   }, [routeSearch, searchFieldPath])
-
-  const [seenSearchFieldPath, setSeenSearchFieldPath] = useState(searchFieldPath)
-  if (seenSearchFieldPath !== searchFieldPath) {
-    setSeenSearchFieldPath(searchFieldPath)
-    const searchedSchemaTaskName = searchFieldPath.match(/^model_task_config\.([^.]+)/)?.[1]
-    if (
-      searchedSchemaTaskName &&
-      taskConfigSchema?.fields.some((field) => field.name === searchedSchemaTaskName)
-    ) {
-      setSelectedTaskName(searchedSchemaTaskName)
-    }
-  }
 
   useEffect(() => {
     if (loading || !searchFieldPath || scrolledSearchFieldRef.current === searchFieldPath) {
@@ -415,14 +367,7 @@ function ModelConfigPageContent() {
         window.cancelAnimationFrame(nestedFrameId)
       }
     }
-  }, [
-    activeTab,
-    advancedModelSettingsVisible,
-    advancedTaskSettingsVisible,
-    loading,
-    searchFieldPath,
-    selectedTaskName,
-  ])
+  }, [activeTab, advancedModelSettingsVisible, loading, searchFieldPath, taskDrawerTask])
   const [newVersionLabel, setNewVersionLabel] = useState('')
   const [deletingVersionId, setDeletingVersionId] = useState<string | null>(null)
 
@@ -477,13 +422,13 @@ function ModelConfigPageContent() {
     return counts
   }, [models])
   const selectedProviderEntry = modelProviderFilter
-    ? providerSnapshot.apis.get(modelProviderFilter)
+    ? providerSnapshot.get(modelProviderFilter)
     : undefined
   const selectedProviderInfo = selectedProviderEntry?.provider
   const selectedProviderIndex = selectedProviderEntry?.index ?? -1
 
   useEffect(() => {
-    if (modelProviderFilter && !providerSnapshot.apis.has(modelProviderFilter)) {
+    if (modelProviderFilter && !providerSnapshot.has(modelProviderFilter)) {
       setModelProviderFilter('')
     }
   }, [modelProviderFilter, providerSnapshot, setModelProviderFilter])
@@ -615,6 +560,7 @@ function ModelConfigPageContent() {
   ) => {
     setSpeechProviderDraft(null)
     setModelNameTouched(false)
+    setExcludedDatesDraft((model?.price_excluded_dates ?? []).join(', '))
     mc.openEditDialog(
       model,
       index,
@@ -700,11 +646,11 @@ function ModelConfigPageContent() {
     isRunning: tourIsRunning,
   } = useModelTour({
     onOpenEditDialog: () => openEditDialog(null, null),
-    onCloseEditDialog: () => setEditDialogOpen(false),
+    onCloseEditDialog: () => handleEditDialogClose(false),
     onOpenProviderDialog: () => {
       if (!providerDialogOpen) openProviderDialog(null, null)
     },
-    onCloseProviderDialog: () => setProviderDialogOpen(false),
+    onCloseProviderDialog: () => handleProviderDialogOpenChange(false),
     onOpenProvidersTab: () => handleActiveTabChange('configuration'),
     onOpenModelsTab: () => handleActiveTabChange('configuration'),
     onOpenTasksTab: () => handleActiveTabChange('tasks'),
@@ -721,6 +667,20 @@ function ModelConfigPageContent() {
           </div>
         </div>
       </ScrollArea>
+    )
+  }
+
+  if (loadError !== null) {
+    return (
+      <div className="space-y-3 p-4 sm:p-6">
+        <Alert variant="destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertDescription>模型配置加载失败。{loadError}</AlertDescription>
+        </Alert>
+        <Button variant="outline" onClick={() => void loadConfig(true)}>
+          重新加载
+        </Button>
+      </div>
     )
   }
 
@@ -906,14 +866,14 @@ function ModelConfigPageContent() {
                         scrollable
                         ariaLabel="筛选模型"
                         value={modelKindFilter}
-                        onChange={setModelKindFilter}
+                        onChange={changeModelKindFilter}
                         options={MODEL_KIND_FILTERS}
                       />
                     </div>
                     <div data-model-library-filter-select="true">
                       <Select
                         value={modelKindFilter}
-                        onValueChange={(value) => setModelKindFilter(value as ModelKindFilter)}
+                        onValueChange={(value) => changeModelKindFilter(value as ModelKindFilter)}
                       >
                         <SelectTrigger aria-label="筛选模型" className="h-8 w-24">
                           <SelectValue />
@@ -1050,7 +1010,7 @@ function ModelConfigPageContent() {
                         onDelete={openDeleteDialog}
                         onTest={handleTestModelCapability}
                         onToggleSelection={toggleModelSelection}
-                        onToggleSelectAll={toggleShownSelectAll}
+                        onToggleSelectAll={() => mc.toggleSelectAll(shownModels)}
                         isModelUsed={isModelUsed}
                         getModelTasks={getModelTasks}
                         testingModels={testingModels}
@@ -1432,7 +1392,7 @@ function ModelConfigPageContent() {
 
         <ProviderForm
           open={providerDialogOpen}
-          onOpenChange={setProviderDialogOpen}
+          onOpenChange={handleProviderDialogOpenChange}
           editingProvider={editingProvider}
           editingIndex={editingProviderIndex}
           providers={apiProviders}
@@ -1440,69 +1400,56 @@ function ModelConfigPageContent() {
           tourState={{ isRunning: tourIsRunning }}
         />
 
-        {/* 删除提供商确认对话框 */}
-        <AlertDialog open={providerDeleteDialogOpen} onOpenChange={setProviderDeleteDialogOpen}>
+        {/* 先确认删除提供商，有关联模型时再列出影响范围。 */}
+        <AlertDialog
+          open={providerDeletion !== null}
+          onOpenChange={(open) => {
+            if (!open) cancelProviderDelete()
+          }}
+        >
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>确认删除提供商</AlertDialogTitle>
-              <AlertDialogDescription>
-                确定要删除提供商"
-                {deletingProviderIndex !== null ? apiProviders[deletingProviderIndex]?.name : ''}
-                "吗？ 如果该提供商下存在模型，确认时会提示一并处理关联模型。
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>取消</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={handleConfirmProviderDelete}
-                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              >
-                删除
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-
-        {/* 删除提供商影响确认对话框 */}
-        <AlertDialog open={deleteConfirmState.isOpen}>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle className="flex items-center gap-2">
-                <AlertTriangle className="h-5 w-5 text-amber-500" />
-                删除提供商会同时移除关联模型
-              </AlertDialogTitle>
-              <AlertDialogDescription asChild>
-                <div className="space-y-3 text-sm">
-                  <p>
-                    将删除 {deleteConfirmState.providersToDelete.length} 个提供商，并移除{' '}
-                    {deleteConfirmState.affectedModels.length} 个使用这些提供商的模型。
-                  </p>
-                  {deleteConfirmState.affectedModels.length > 0 && (
-                    <div className="bg-muted text-muted-foreground rounded-md p-3">
-                      {deleteConfirmState.affectedModels.slice(0, 8).map((model) => (
-                        <div key={model.name}>
-                          {model.name} ({model.api_provider})
-                        </div>
-                      ))}
-                      {deleteConfirmState.affectedModels.length > 8 && (
-                        <div>还有 {deleteConfirmState.affectedModels.length - 8} 个模型...</div>
-                      )}
+              {providerDeletion?.confirmImpact ? (
+                <>
+                  <AlertDialogTitle className="flex items-center gap-2">
+                    <AlertTriangle className="h-5 w-5 text-amber-500" />
+                    删除提供商会同时移除关联模型
+                  </AlertDialogTitle>
+                  <AlertDialogDescription asChild>
+                    <div className="space-y-3 text-sm">
+                      <p>
+                        将删除提供商「{providerDeletion.name}」及其 {affectedModels.length}{' '}
+                        个关联模型。
+                      </p>
+                      <div className="bg-muted text-muted-foreground rounded-md p-3">
+                        {affectedModels.slice(0, 8).map((model) => (
+                          <div key={model.name}>{model.name}</div>
+                        ))}
+                        {affectedModels.length > 8 && (
+                          <div>还有 {affectedModels.length - 8} 个模型...</div>
+                        )}
+                      </div>
+                      <p className="text-foreground font-medium">
+                        关联模型会从共享模型列表和所有实例的任务分配中移除，此操作无法撤销。
+                      </p>
                     </div>
-                  )}
-                  <p className="text-foreground font-medium">
-                    关联模型会从共享模型列表和所有实例的任务分配中移除，此操作无法撤销。
-                  </p>
-                </div>
-              </AlertDialogDescription>
+                  </AlertDialogDescription>
+                </>
+              ) : (
+                <>
+                  <AlertDialogTitle>确认删除提供商</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    确定要删除提供商「{providerDeletion?.name}
+                    」吗？如果该提供商下存在模型，确认时会提示一并处理关联模型。
+                  </AlertDialogDescription>
+                </>
+              )}
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel onClick={handleCancelDeleteProviderImpact}>取消</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={handleConfirmDeleteProviderImpact}
-                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              >
-                确认删除
-              </AlertDialogAction>
+              <AlertDialogCancel disabled={saving}>取消</AlertDialogCancel>
+              <Button variant="destructive" onClick={handleConfirmProviderDelete} disabled={saving}>
+                {providerDeletion?.confirmImpact ? '确认删除' : '删除'}
+              </Button>
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
@@ -1510,7 +1457,9 @@ function ModelConfigPageContent() {
         {selectedProviderInfo && (
           <BatchAddModelsDialog
             open={batchAddOpen}
-            onOpenChange={setBatchAddOpen}
+            onOpenChange={(open) => {
+              if (!saving) setBatchAddOpen(open)
+            }}
             providerName={selectedProviderInfo.name}
             existingModels={models}
             availableModels={availableModels}
@@ -1528,6 +1477,7 @@ function ModelConfigPageContent() {
           <DialogContent
             className="max-w-[95vw] gap-3 p-4 sm:gap-4 sm:p-6 sm:[--dialog-width:64rem]"
             data-tour="model-dialog"
+            hideCloseButton={saving}
             // 模型编辑是数据录入弹窗，只通过关闭按钮和底部操作显式退出。
             // 始终拦截 outside-interaction，避免内层弹窗关闭后的延迟触摸事件击穿外层。
             preventOutsideClose
@@ -2066,7 +2016,7 @@ function ModelConfigPageContent() {
                         alignTop
                         labelExtra={
                           <HelpTooltip
-                            content="每日按服务器本地时间计价，按成功请求尝试的开始时间计；包含开始、不包含结束，支持跨午夜。无时段或时段外使用默认价格。"
+                            content="按服务器本地日期与时间计价，按成功请求尝试的开始时间计；包含开始、不包含结束，支持跨午夜。开启「仅工作日」则仅周一至周五生效；命中排除日期时全天回落默认价格。"
                             side="right"
                             maxWidth="320px"
                           />
@@ -2182,6 +2132,28 @@ function ModelConfigPageContent() {
                                       </div>
                                     ))}
                                 </div>
+                                <div className="flex items-center gap-2 pt-0.5">
+                                  <Switch
+                                    id={`price-period-${index}-weekdays-only`}
+                                    aria-label={`时段 ${index + 1} 仅工作日`}
+                                    checked={Boolean(period.weekdays_only)}
+                                    onCheckedChange={(checked) =>
+                                      updatePricePeriods((periods) =>
+                                        periods.map((item, itemIndex) =>
+                                          itemIndex === index
+                                            ? { ...item, weekdays_only: checked }
+                                            : item
+                                        )
+                                      )
+                                    }
+                                  />
+                                  <Label
+                                    htmlFor={`price-period-${index}-weekdays-only`}
+                                    className="text-muted-foreground cursor-pointer text-xs font-normal"
+                                  >
+                                    仅工作日（周一至周五）
+                                  </Label>
+                                </div>
                               </div>
                               <Button
                                 type="button"
@@ -2233,6 +2205,51 @@ function ModelConfigPageContent() {
                             添加时段
                           </Button>
                         </div>
+                      </FormRow>
+
+                      <FormRow
+                        label="排除日期"
+                        htmlFor="price_excluded_dates"
+                        alignTop
+                        labelExtra={
+                          <HelpTooltip
+                            content="命中这些服务器本地日期时，当天不应用任何分时价格，全天回落默认价格（常用于法定节假日）。"
+                            side="right"
+                            maxWidth="320px"
+                          />
+                        }
+                      >
+                        <Input
+                          id="price_excluded_dates"
+                          aria-label="排除日期"
+                          aria-describedby={
+                            formErrors.price_excluded_dates ? 'price-excluded-dates-error' : undefined
+                          }
+                          placeholder="如 2026-10-01, 2026-10-02（逗号或换行分隔）"
+                          value={excludedDatesDraft}
+                          onChange={(event) => {
+                            const value = event.target.value
+                            setExcludedDatesDraft(value)
+                            setEditingModel((previous) =>
+                              previous
+                                ? { ...previous, price_excluded_dates: parseExcludedDatesInput(value) }
+                                : null
+                            )
+                            setFormErrors((previous) => ({
+                              ...previous,
+                              price_excluded_dates: undefined,
+                            }))
+                          }}
+                        />
+                        {formErrors.price_excluded_dates && (
+                          <p
+                            id="price-excluded-dates-error"
+                            role="alert"
+                            className="text-destructive text-xs"
+                          >
+                            {formErrors.price_excluded_dates}
+                          </p>
+                        )}
                       </FormRow>
                     </FormSection>
 
@@ -2575,7 +2592,8 @@ function ModelConfigPageContent() {
               <Button
                 variant="outline"
                 className="flex-1 sm:flex-none"
-                onClick={() => setEditDialogOpen(false)}
+                onClick={() => handleEditDialogClose(false)}
+                disabled={saving}
                 data-tour="model-cancel-button"
               >
                 取消
@@ -2773,7 +2791,6 @@ function ModelConfigPageContent() {
             <span>批量删除</span>
           </Button>
         </ActionBar>
-        <RestartOverlay />
       </div>
     </div>
   )

@@ -85,18 +85,8 @@ export interface DashboardData {
   recent_activity: RecentActivity[]
 }
 
-export interface FeatureStatus {
-  memoryEnabled: boolean
-  visualEnabled: boolean
-}
-
 export type QuickShortcutCategory =
-  | 'system'
-  | 'config'
-  | 'resource'
-  | 'plugin'
-  | 'monitor'
-  | 'external'
+  'system' | 'config' | 'resource' | 'plugin' | 'monitor' | 'external'
 
 export interface QuickShortcutDefinition {
   id: string

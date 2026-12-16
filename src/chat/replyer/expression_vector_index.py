@@ -88,15 +88,6 @@ class IndexedExpression:
 
 
 @dataclass(frozen=True)
-class _VectorIndexSnapshot:
-    """热读路径使用的不可变归一化矩阵、表达 ID 和聚类标签。"""
-
-    unit_matrix: VectorMatrix
-    expression_ids: Tuple[int, ...]
-    cluster_ids: Tuple[int, ...]
-
-
-@dataclass(frozen=True)
 class ExpressionVectorIndexSnapshot:
     """一次加载完成的表达方式向量索引。"""
 
@@ -106,7 +97,6 @@ class ExpressionVectorIndexSnapshot:
     expressions: List[IndexedExpression]
     profile_vectors: Dict[str, VectorMatrix]
     profile_cluster_centers: Dict[str, VectorMatrix]
-    hot_views: Dict[str, _VectorIndexSnapshot] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1187,23 +1177,6 @@ class ExpressionVectorIndex:
                 )
             )
 
-        hot_views: Dict[str, _VectorIndexSnapshot] = {}
-        for marker, matrix in profile_vectors.items():
-            expression_ids = [0] * int(matrix.shape[0])
-            cluster_ids = [0] * int(matrix.shape[0])
-            for indexed_expression in expressions:
-                if indexed_expression.embedding_profile_marker != marker:
-                    continue
-                vector_index = indexed_expression.index
-                if vector_index < 0 or vector_index >= matrix.shape[0]:
-                    continue
-                expression_ids[vector_index] = indexed_expression.id
-                cluster_ids[vector_index] = indexed_expression.cluster_id
-            hot_views[marker] = _VectorIndexSnapshot(
-                unit_matrix=matrix,
-                expression_ids=tuple(expression_ids),
-                cluster_ids=tuple(cluster_ids),
-            )
         self._snapshot = ExpressionVectorIndexSnapshot(
             path=index_path,
             mtime=mtime,
@@ -1211,7 +1184,6 @@ class ExpressionVectorIndex:
             expressions=expressions,
             profile_vectors=profile_vectors,
             profile_cluster_centers=profile_cluster_centers,
-            hot_views=hot_views,
         )
         profile_summary = ", ".join(
             f"{marker[:12] or 'legacy'}:{vectors.shape[0]}x{vectors.shape[1]}"

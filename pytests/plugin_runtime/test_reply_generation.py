@@ -1,5 +1,6 @@
 """插件可复用真正的 Replyer 写作，生成结果不会作为聊天消息发送。"""
 
+from threading import get_ident
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock
@@ -16,6 +17,7 @@ from src.common.prompt_i18n import load_prompt
 from src.config.config import global_config
 from src.llm_models.payload_content.context_item import get_item_text
 from src.plugin_runtime.capabilities.core import RuntimeCoreCapabilityMixin
+from src.plugin_runtime.capabilities.data import RuntimeDataCapabilityMixin
 
 
 @pytest.fixture
@@ -39,6 +41,31 @@ def generation(monkeypatch):
     factory = Mock(return_value=generator)
     monkeypatch.setattr(document_generator, "DocumentReplyGenerator", factory)
     return SimpleNamespace(session=session, runtime=runtime, generator=generator, factory=factory)
+
+
+@pytest.mark.asyncio
+async def test_plugin_session_lookups_run_off_event_loop(generation, monkeypatch):
+    main_thread = get_ident()
+    lookups = []
+
+    def resolve(stream_id):
+        lookups.append((stream_id, get_ident()))
+        return generation.session
+
+    generation.session.is_group_session = True
+    generation.session.group_id = "123"
+    generation.runtime.enqueue_proactive_task.return_value = {"queued": True}
+    monkeypatch.setattr(chat_manager, "get_existing_session_by_session_id", resolve)
+    proactive = await RuntimeCoreCapabilityMixin()._cap_maisaka_proactive_trigger(
+        "test.plugin", "maisaka.proactive.trigger", {"stream_id": "real-stream", "intent": "发起聊天"},
+    )
+    frequency = await RuntimeDataCapabilityMixin()._cap_frequency_get_current_talk_value(
+        "test.plugin", "frequency.get_current_talk_value", {"chat_id": "real-stream"},
+    )
+    assert proactive == {"success": True, "queued": True}
+    assert frequency["success"] is True
+    assert [sid for sid, _ in lookups] == ["real-stream", "real-stream"]
+    assert all(thread != main_thread for _, thread in lookups)
 
 
 @pytest.mark.asyncio

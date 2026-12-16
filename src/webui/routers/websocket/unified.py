@@ -1,5 +1,6 @@
 """统一 WebSocket 路由。"""
 
+from dataclasses import replace
 from typing import Any, Dict, Optional, Set, cast
 
 import asyncio
@@ -14,10 +15,12 @@ from src.webui.logs_ws import load_recent_logs
 from src.webui.routers.chat.service import (
     INTERNAL_CHAT_USER_ID,
     chat_manager,
-    dispatch_chat_event,
-    is_virtual_mode_enabled,
+    deliver_chat_message,
+    handle_nickname_update,
     normalize_chat_client_info,
+    prepare_chat_message,
     resolve_initial_virtual_identity,
+    send_chat_error,
     send_initial_chat_state,
 )
 from src.webui.routers.plugin.progress import get_current_progress
@@ -382,20 +385,37 @@ async def _open_chat_session(connection_id: str, message: Dict[str, Any]) -> Non
         return
 
     data = _get_request_data(message)
-    # 所有网页聊天室都以主人身份进入同一条内部统一聊天，不再按浏览器区分用户。
+    # 普通网页聊天室共用主人私聊，指定虚拟身份的请求必须先解析成功。
     normalized_user_id = INTERNAL_CHAT_USER_ID
     current_user_name = str(data.get("user_name") or "人类")
     client_info = normalize_chat_client_info(cast(Optional[Dict[str, Any]], data.get("client")))
-    current_virtual_config = resolve_initial_virtual_identity(
-        platform=cast(Optional[str], data.get("platform")),
-        person_id=cast(Optional[str], data.get("person_id")),
-        group_name=cast(Optional[str], data.get("group_name")),
-        group_id=cast(Optional[str], data.get("group_id")),
-    )
-    if not is_virtual_mode_enabled(current_virtual_config):
+    session_id = f"{connection_id}:{client_session_id}"
+    current_virtual_config = None
+    if data.keys() & {"platform", "person_id", "group_name", "group_id"}:
+        try:
+            current_virtual_config = await asyncio.to_thread(
+                resolve_initial_virtual_identity,
+                platform=data.get("platform"),
+                person_id=data.get("person_id"),
+                group_name=data.get("group_name"),
+                group_id=data.get("group_id"),
+            )
+        except Exception as exc:
+            # 同一标签重新打开失败时也要解除旧绑定，防止后续消息发往原身份。
+            chat_manager.disconnect(session_id)
+            websocket_manager.unregister_chat_session(connection_id, client_session_id)
+            logger.exception(f"打开虚拟聊天失败: session={session_id}")
+            detail = str(exc) if isinstance(exc, ValueError) else "查询虚拟身份失败"
+            await websocket_manager.send_response(
+                connection_id,
+                request_id=request_id,
+                ok=False,
+                error=_build_error("virtual_identity_unavailable", detail),
+            )
+            return
+    else:
         current_user_name = await asyncio.to_thread(get_internal_chat_user_name, current_user_name)
     restore = bool(data.get("restore"))
-    session_id = f"{connection_id}:{client_session_id}"
 
     async def send_chat_event(chat_message: Dict[str, Any]) -> None:
         """将聊天消息封装为统一事件并发送。
@@ -473,37 +493,6 @@ async def _close_chat_session(connection_id: str, message: Dict[str, Any]) -> No
     )
 
 
-async def _process_chat_message(connection_id: str, client_session_id: str, data: Dict[str, Any]) -> None:
-    """在后台处理聊天消息事件。
-
-    Args:
-        connection_id: 连接 ID。
-        client_session_id: 前端会话 ID。
-        data: 客户端提交的消息数据。
-    """
-    session_id = websocket_manager.get_chat_session_id(connection_id, client_session_id)
-    if session_id is None:
-        return
-
-    session_state = chat_manager.get_session(session_id)
-    if session_state is None:
-        return
-
-    next_user_name, next_virtual_config = await dispatch_chat_event(
-        session_id=session_id,
-        session_id_prefix=session_id[:8],
-        data=data,
-        current_user_name=session_state.user_name,
-        normalized_user_id=session_state.user_id,
-        current_virtual_config=session_state.virtual_config,
-    )
-    chat_manager.update_session_context(
-        session_id=session_id,
-        user_name=next_user_name,
-        virtual_config=next_virtual_config,
-    )
-
-
 async def _handle_chat_message_send(connection_id: str, message: Dict[str, Any]) -> None:
     """处理聊天消息发送请求。
 
@@ -514,7 +503,8 @@ async def _handle_chat_message_send(connection_id: str, message: Dict[str, Any])
     request_id = cast(Optional[str], message.get("id"))
     client_session_id = str(message.get("session") or "").strip()
     session_id = websocket_manager.get_chat_session_id(connection_id, client_session_id)
-    if session_id is None:
+    session_state = chat_manager.get_session(session_id) if session_id is not None else None
+    if session_state is None:
         await websocket_manager.send_response(
             connection_id,
             request_id=request_id,
@@ -523,23 +513,31 @@ async def _handle_chat_message_send(connection_id: str, message: Dict[str, Any])
         )
         return
 
-    data = _get_request_data(message)
-    payload = {
-        "type": "message",
-        "content": data.get("content", ""),
-        "images": data.get("images", []),
-        "emojis": data.get("emojis", []),
-        "files": data.get("files", []),
-        "voices": data.get("voices", []),
-        "user_name": data.get("user_name", ""),
-    }
+    # session.open 可复用同一连接并替换身份。按接收请求时的身份校验附件和投递消息。
+    sender = replace(session_state)
+    try:
+        payload = await prepare_chat_message(
+            _get_request_data(message), sender.user_name, sender.user_id, sender.virtual_config,
+        )
+    except Exception as exc:
+        logger.exception(f"接收聊天消息失败: session_id={sender.session_id} request_id={request_id}")
+        if request_id is None:
+            await send_chat_error(sender.session_id, f"接收消息失败: {exc}")
+        else:
+            await websocket_manager.send_response(
+                connection_id, request_id=request_id, ok=False, error=_build_error("message_rejected", str(exc)),
+            )
+        return
+
+    _track_background_task(asyncio.create_task(
+        deliver_chat_message(sender.session_id, payload, sender.user_id, sender.virtual_config)
+    ))
     await websocket_manager.send_response(
         connection_id,
         request_id=request_id,
         ok=True,
         data={"accepted": True, "session": client_session_id},
     )
-    _track_background_task(asyncio.create_task(_process_chat_message(connection_id, client_session_id, payload)))
 
 
 async def _handle_chat_nickname_update(connection_id: str, message: Dict[str, Any]) -> None:
@@ -572,21 +570,15 @@ async def _handle_chat_nickname_update(connection_id: str, message: Dict[str, An
         )
         return
 
-    next_user_name, next_virtual_config = await dispatch_chat_event(
+    next_user_name = await handle_nickname_update(
         session_id=session_id,
-        session_id_prefix=session_id[:8],
-        data={
-            "type": "update_nickname",
-            "user_name": data.get("user_name", ""),
-        },
+        data={"user_name": data.get("user_name", "")},
         current_user_name=session_state.user_name,
-        normalized_user_id=session_state.user_id,
-        current_virtual_config=session_state.virtual_config,
     )
     chat_manager.update_session_context(
         session_id=session_id,
         user_name=next_user_name,
-        virtual_config=next_virtual_config,
+        virtual_config=session_state.virtual_config,
     )
     await websocket_manager.send_response(
         connection_id,

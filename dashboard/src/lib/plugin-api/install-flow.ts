@@ -2,7 +2,7 @@
  * 插件安装 / 卸载 / 更新流程 API
  *
  * 请求样板（认证、解析、错误格式化）由 @/lib/http 的请求客户端承担；
- * 本文件声明 endpoint 与业务错误文案，并展示安装或更新后的依赖提醒。
+ * 本文件声明 endpoint 与业务错误文案，并展示安装或更新后的提醒。
  */
 import { backendApi } from '@/lib/http'
 import { toast } from '@/hooks/use-toast'
@@ -20,10 +20,10 @@ type UpdatePluginResult = {
   warnings?: string[]
 }
 
-function showDependencyWarnings(result: { warnings?: string[] }) {
+function showPluginWarnings(result: { warnings?: string[] }) {
   if (result.warnings?.length) {
     toast({
-      title: '插件依赖提醒',
+      title: '插件操作提醒',
       description: result.warnings.join('；'),
     })
   }
@@ -47,7 +47,7 @@ export async function installPlugin(
     },
     errorMessage: '安装插件失败',
   })
-  showDependencyWarnings(result)
+  showPluginWarnings(result)
   return result
 }
 
@@ -98,6 +98,6 @@ export async function updatePlugin(
   if (result.backup_path) {
     toast({ title: '插件备份已保存', description: result.backup_path })
   }
-  showDependencyWarnings(result)
+  showPluginWarnings(result)
   return result
 }

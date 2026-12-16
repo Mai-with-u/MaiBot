@@ -200,7 +200,7 @@ async def test_backfill_persists_vectors_and_matching_only_embeds_the_query(monk
     monkeypatch.setattr(semantic_match, "_model_key", lambda _: "test")
     monkeypatch.setattr(semantic_match, "_backfill_cursor", 0)
     monkeypatch.setattr(semantic_match, "_BACKFILL_BATCH_SIZE", 1)
-    monkeypatch.setattr(semantic_match, "_is_vlm_task_configured", lambda: True)
+    monkeypatch.setattr(semantic_match.config_manager, "is_vlm_task_configured", lambda: True)
     emojis = [
         SimpleNamespace(file_hash="a", description="安慰", last_used_time=None),
         SimpleNamespace(file_hash="b", description="自嘲", last_used_time=None),

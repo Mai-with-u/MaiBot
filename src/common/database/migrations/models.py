@@ -10,7 +10,7 @@ from typing import Callable, Dict, List, Optional, TYPE_CHECKING
 from sqlalchemy.engine import Connection
 
 if TYPE_CHECKING:
-    from .progress import BaseMigrationProgressReporter
+    from .progress import RichMigrationProgressReporter
 
 
 def _utc_now() -> datetime:
@@ -160,7 +160,7 @@ class MigrationExecutionContext:
     step_name: str
     total_steps: int
     started_at: datetime = field(default_factory=_utc_now)
-    progress_reporter: Optional["BaseMigrationProgressReporter"] = None
+    progress_reporter: Optional["RichMigrationProgressReporter"] = None
 
     def is_last_step(self) -> bool:
         """判断当前步骤是否为最后一步。

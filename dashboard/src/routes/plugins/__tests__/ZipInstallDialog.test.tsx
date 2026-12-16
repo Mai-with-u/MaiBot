@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { backendApi } from '@/lib/http'
-import { getInstalledPlugins } from '@/lib/plugin-api'
 
 import { ZipInstallDialog } from '../ZipInstallDialog'
 
@@ -11,14 +10,10 @@ vi.mock('@/lib/http', () => ({
   backendApi: { post: vi.fn() },
 }))
 
-vi.mock('@/lib/plugin-api', () => ({
-  getInstalledPlugins: vi.fn(),
-}))
-
 function renderDialog() {
-  render(
-    <ZipInstallDialog open onOpenChange={vi.fn()} onInstalled={vi.fn(async () => undefined)} />
-  )
+  const onInstalled = vi.fn(async () => undefined)
+  render(<ZipInstallDialog open onOpenChange={vi.fn()} onInstalled={onInstalled} />)
+  return onInstalled
 }
 
 async function selectZip(user: ReturnType<typeof userEvent.setup>) {
@@ -42,20 +37,18 @@ describe('ZipInstallDialog 覆盖更新', () => {
   it('默认发送 overwrite=false', async () => {
     const user = userEvent.setup()
     vi.mocked(backendApi.post).mockResolvedValue({ message: '安装成功' })
-    vi.mocked(getInstalledPlugins).mockResolvedValue([])
-    renderDialog()
+    const onInstalled = renderDialog()
 
     await selectZip(user)
     await user.click(screen.getByRole('button', { name: '安装插件' }))
 
-    await waitFor(() => expect(backendApi.post).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(onInstalled).toHaveBeenCalledTimes(1))
     expect(postedOverwrite()).toBe('false')
   })
 
   it('勾选覆盖更新后发送 overwrite=true', async () => {
     const user = userEvent.setup()
     vi.mocked(backendApi.post).mockResolvedValue({ message: '更新成功' })
-    vi.mocked(getInstalledPlugins).mockResolvedValue([])
     renderDialog()
 
     const checkbox = screen.getByRole('checkbox', { name: '若插件已安装，直接覆盖更新' })

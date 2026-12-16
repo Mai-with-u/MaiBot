@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * AppearanceTab 特征化测试
  *
@@ -14,7 +15,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AppearanceTab } from '../AppearanceTab'
-import type { AnimationSettings } from '@/lib/animation-context'
+import type { AnimationSettings } from '@/hooks/use-animation'
 import type { ThemeProviderState } from '@/lib/theme-context'
 import { DEFAULT_ACCENT_COLOR_HEX, DEFAULT_ACCENT_COLOR_HSL, hexToHSL } from '@/lib/theme/palette'
 import { applyThemePipeline } from '@/lib/theme/pipeline'
@@ -26,17 +27,6 @@ import {
   defaultLightTokens,
 } from '@/lib/theme/tokens'
 import type { BackgroundEffects, ThemeTokens, UserThemeConfig } from '@/lib/theme/tokens'
-
-// Radix Select / Slider 在 jsdom 里会读 pointer capture；setup 未补，用普通函数避免 restoreMocks 清空
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
 
 const toastMock = vi.fn()
 
@@ -397,6 +387,22 @@ describe('AppearanceTab 自定义 CSS', () => {
 })
 
 describe('AppearanceTab 主题导入/导出与重置', () => {
+  it('主题配置损坏时显示导出错误并停止下载', async () => {
+    const user = userEvent.setup()
+    const createUrlSpy = vi.spyOn(URL, 'createObjectURL')
+    vi.mocked(exportThemeJSON).mockImplementationOnce(() => {
+      throw new Error('无法解析本地主题配置 maibot-theme-style-custom-css')
+    })
+    render(<AppearanceTab />)
+    await user.click(screen.getByRole('button', { name: 'settings.appearance.exportTheme' }))
+    expect(createUrlSpy).not.toHaveBeenCalled()
+    expect(toastMock).toHaveBeenCalledWith({
+      title: 'settings.other.exportFailed',
+      description: '无法解析本地主题配置 maibot-theme-style-custom-css',
+      variant: 'destructive',
+    })
+  })
+
   it('导出主题：生成 JSON Blob 触发下载并释放对象 URL', async () => {
     const user = userEvent.setup()
     const createUrlSpy = vi.spyOn(URL, 'createObjectURL')

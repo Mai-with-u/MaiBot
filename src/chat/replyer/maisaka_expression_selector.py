@@ -1,6 +1,6 @@
 ﻿from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from sqlalchemy import update
 from sqlmodel import select
@@ -8,7 +8,6 @@ from sqlmodel import select
 import asyncio
 
 from src.chat.message_receive.message import SessionMessage
-from src.chat.replyer.expression_vector_index import expression_vector_index
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Expression, ModifiedBy
 from src.common.llm_json import parse_llm_json
@@ -16,13 +15,14 @@ from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.common.utils.utils_config import ExpressionConfigUtils
 from src.config.config import global_config, model_config
-from src.learners.expression_style_utils import (
-    is_prompt_example_expression_style,
-    normalize_expression_style_for_learning,
-)
+from src.learners.expression_style_utils import PROMPT_EXAMPLE_EXPRESSION_STYLES, normalize_expression_style_for_learning
 from src.learners.weighted_sampling import weighted_sample
 from src.maisaka.context.messages import ContentContextMessage, LLMContextMessage, ModelOutputContextMessage
 from src.plugin_runtime.host.hook_dispatcher import HookAbortedError
+from .expression_vector_index import expression_vector_index
+
+if TYPE_CHECKING:
+    from src.plugin_runtime.integration import PluginRuntimeManager
 
 logger = get_logger("maisaka_expression_selector")
 
@@ -46,24 +46,12 @@ class MaisakaExpressionSelector:
     _VECTOR_CLUSTER_POOL_SIZE = 16
 
     @staticmethod
-    def _get_runtime_manager() -> Any:
+    def _get_runtime_manager() -> "PluginRuntimeManager":
         """获取插件运行时管理器。"""
 
         from src.plugin_runtime.integration import get_plugin_runtime_manager
 
         return get_plugin_runtime_manager()
-
-    def _can_use_expressions(self, session_id: str) -> bool:
-        try:
-            use_expression, _ = ExpressionConfigUtils.get_expression_config_for_chat(session_id)
-            return use_expression
-        except Exception as exc:
-            logger.error(f"检查表达方式使用开关失败: {exc}")
-            return False
-
-    @staticmethod
-    def _is_global_expression_group_marker(platform: str, item_id: str) -> bool:
-        return platform == "*" and item_id == "*"
 
     def _resolve_expression_group_scope(self, session_id: str) -> tuple[set[str], bool]:
         from src.services.sharing_group_service import resolve_scope
@@ -95,46 +83,24 @@ class MaisakaExpressionSelector:
 
         all_candidates: List[dict[str, Any]] = []
         for expression_id, situation, style, count in rows:
-            normalized_style = normalize_expression_style_for_learning(str(style or ""))
-            if (
-                expression_id is None
-                or not situation
-                or not normalized_style
-                or is_prompt_example_expression_style(normalized_style)
-            ):
+            style = style.strip()
+            if expression_id is None or not situation or not style or style in PROMPT_EXAMPLE_EXPRESSION_STYLES:
                 continue
             all_candidates.append(
                 {
                     "id": expression_id,
                     "situation": situation,
-                    "style": normalized_style,
-                    "count": count if count is not None else 1,
+                    "style": style,
+                    "count": count,
                 }
             )
         return all_candidates
 
     def _sample_legacy_expression_candidates(self, all_candidates: List[dict[str, Any]]) -> List[dict[str, Any]]:
-        if len(all_candidates) < 10:
-            return []
-
-        high_count_candidates = [item for item in all_candidates if (item.get("count", 1) or 1) > 1]
-        selected_high = (
-            weighted_sample(high_count_candidates, min(len(high_count_candidates), 5))
-            if len(high_count_candidates) >= 10
-            else []
-        )
-        selected_random = weighted_sample(all_candidates, min(len(all_candidates), 5))
-
-        candidate_pool: List[dict[str, Any]] = []
-        seen_ids: set[int] = set()
-        for candidate in [*selected_high, *selected_random]:
-            candidate_id = candidate.get("id")
-            if not isinstance(candidate_id, int) or candidate_id in seen_ids:
-                continue
-            seen_ids.add(candidate_id)
-            candidate_pool.append(candidate)
-
-        return candidate_pool
+        high_count_candidates = [item for item in all_candidates if item["count"] > 1]
+        selected_high = weighted_sample(high_count_candidates, 5) if len(high_count_candidates) >= 10 else []
+        selected_random = weighted_sample(all_candidates, 5)
+        return list({item["id"]: item for item in [*selected_high, *selected_random]}.values())
 
     @staticmethod
     def _format_candidate_preview(candidates: List[dict[str, Any]]) -> str:
@@ -229,14 +195,6 @@ class MaisakaExpressionSelector:
 
         return "\n\n".join(query_parts)
 
-    @staticmethod
-    def _use_vector_candidate_pool() -> bool:
-        return global_config.expression.use_vector_expression
-
-    @staticmethod
-    def _has_embedding_model_configured() -> bool:
-        return any(model_name.strip() for model_name in model_config.model_task_config.embedding.model_list)
-
     def _build_selector_prompt(
         self,
         *,
@@ -256,57 +214,12 @@ class MaisakaExpressionSelector:
     def _parse_selected_ids(self, raw_response: str, candidates: List[dict[str, Any]]) -> List[int]:
         if not raw_response.strip():
             return []
-        try:
-            parsed_result = parse_llm_json(raw_response, repair=True)
-        except Exception:
-            logger.warning(f"表达方式选择结果解析失败: {raw_response!r}")
+        parsed_result = parse_llm_json(raw_response, repair=True)
+        if parsed_result == []:
             return []
-
-        raw_selected_ids = parsed_result.get("selected_ids", []) if isinstance(parsed_result, dict) else []
-        if not isinstance(raw_selected_ids, list):
-            return []
-
-        candidate_map = {
-            candidate["id"]: candidate
-            for candidate in candidates
-            if isinstance(candidate.get("id"), int)
-        }
-        selected_ids: List[int] = []
-        for candidate_id in raw_selected_ids:
-            if not isinstance(candidate_id, int):
-                continue
-            if candidate_id not in candidate_map or candidate_id in selected_ids:
-                continue
-            selected_ids.append(candidate_id)
-            if len(selected_ids) >= MAX_SELECTED_EXPRESSIONS:
-                break
-        return selected_ids
-
-    def _build_direct_selection_result(
-        self,
-        *,
-        session_id: str,
-        candidates: List[dict[str, Any]],
-    ) -> MaisakaExpressionSelectionResult:
-        selected_ids = [
-            candidate["id"]
-            for candidate in candidates
-            if isinstance(candidate.get("id"), int)
-        ]
-        selected_expressions = [
-            candidate
-            for candidate in candidates
-            if candidate.get("id") in selected_ids
-        ]
-        logger.debug(
-            f"表达方式直接注入：session_id={session_id} 已选数={len(selected_ids)} "
-            f"selected_ids={selected_ids!r} 已选预览={self._format_candidate_preview(selected_expressions)}"
-        )
-        return MaisakaExpressionSelectionResult(
-            expression_habits=self._build_expression_habits_block(selected_expressions),
-            selected_expression_ids=selected_ids,
-            selected_expressions=list(selected_expressions),
-        )
+        if not isinstance(parsed_result, dict) or not isinstance(parsed_result.get("selected_ids"), list):
+            raise ValueError("表达方式选择结果缺少 selected_ids 数组")
+        return self._normalize_selected_ids(parsed_result["selected_ids"], candidates)[:MAX_SELECTED_EXPRESSIONS]
 
     @staticmethod
     def _build_chat_info(chat_history: List[LLMContextMessage]) -> str:
@@ -342,36 +255,7 @@ class MaisakaExpressionSelector:
         }
 
     @staticmethod
-    def _normalize_candidate_list(raw_candidates: Any, fallback: List[dict[str, Any]]) -> List[dict[str, Any]]:
-        if not isinstance(raw_candidates, list):
-            return fallback
-
-        normalized_candidates: List[dict[str, Any]] = []
-        for raw_candidate in raw_candidates:
-            if not isinstance(raw_candidate, dict):
-                continue
-            candidate_id = raw_candidate.get("id")
-            if not isinstance(candidate_id, int):
-                continue
-            situation = str(raw_candidate.get("situation") or "").strip()
-            style = normalize_expression_style_for_learning(str(raw_candidate.get("style") or "").strip())
-            if not situation or not style or is_prompt_example_expression_style(style):
-                continue
-            normalized_candidates.append(
-                {
-                    "id": candidate_id,
-                    "situation": situation,
-                    "style": style,
-                    "count": raw_candidate.get("count", 1) or 1,
-                }
-            )
-        return normalized_candidates
-
-    @staticmethod
-    def _normalize_selected_ids(raw_selected_ids: Any, candidates: List[dict[str, Any]]) -> List[int]:
-        if not isinstance(raw_selected_ids, list):
-            return []
-
+    def _normalize_selected_ids(raw_selected_ids: List[Any], candidates: List[Dict[str, Any]]) -> List[int]:
         candidate_ids = {
             candidate["id"]
             for candidate in candidates
@@ -387,28 +271,32 @@ class MaisakaExpressionSelector:
         return selected_ids
 
     @staticmethod
-    def _normalize_selected_expressions(raw_selected_expressions: Any) -> List[dict[str, Any]]:
-        if not isinstance(raw_selected_expressions, list):
-            return []
+    def _normalize_hook_expressions(
+        raw_expressions: List[Any], candidates: List[Dict[str, Any]], *, require_id: bool
+    ) -> List[Dict[str, Any]]:
+        """候选条目需有 ID，选择结果允许插件直接提供表达文本。"""
 
-        selected_expressions: List[dict[str, Any]] = []
-        for raw_expression in raw_selected_expressions:
+        original_styles = {candidate["style"] for candidate in candidates}
+        expressions: List[Dict[str, Any]] = []
+        for raw_expression in raw_expressions:
             if not isinstance(raw_expression, dict):
                 continue
+            expression_id = raw_expression.get("id")
+            if require_id and not isinstance(expression_id, int):
+                continue
             situation = str(raw_expression.get("situation") or "").strip()
-            style = normalize_expression_style_for_learning(str(raw_expression.get("style") or "").strip())
-            if not situation or not style or is_prompt_example_expression_style(style):
+            style = normalize_expression_style_for_learning(str(raw_expression.get("style") or ""), original_styles)
+            if not situation or not style or style in PROMPT_EXAMPLE_EXPRESSION_STYLES:
                 continue
             normalized_expression = {
                 "situation": situation,
                 "style": style,
-                "count": raw_expression.get("count", 1) or 1,
+                "count": raw_expression.get("count", 1),
             }
-            expression_id = raw_expression.get("id")
             if isinstance(expression_id, int):
                 normalized_expression["id"] = expression_id
-            selected_expressions.append(normalized_expression)
-        return selected_expressions
+            expressions.append(normalized_expression)
+        return expressions
 
     def _build_selection_result_from_ids(
         self,
@@ -447,47 +335,6 @@ class MaisakaExpressionSelector:
             selected_expressions=list(selected_expressions),
         )
 
-    async def _build_expression_candidate_pool(
-        self,
-        *,
-        session_id: str,
-        reply_reason: str,
-        reply_tool_args: Optional[dict[str, Any]],
-        all_candidates: List[dict[str, Any]],
-    ) -> List[dict[str, Any]]:
-        """按配置构建本次回复的表达候选池。"""
-
-        if self._use_vector_candidate_pool() and self._has_embedding_model_configured():
-            expression_query_text = self._build_expression_query_text(
-                reply_reason,
-                reply_tool_args,
-            )
-            try:
-                vector_candidates = await expression_vector_index.select_candidates(
-                    index_path=global_config.expression.expression_vector_index_path,
-                    session_id=session_id,
-                    query_text=expression_query_text,
-                    scoped_candidates=all_candidates,
-                    candidate_pool_size=global_config.expression.expression_vector_candidate_pool_size,
-                    cluster_pool_size=self._VECTOR_CLUSTER_POOL_SIZE,
-                )
-            except Exception:
-                logger.exception(
-                    f"表达方式向量候选构建失败，回退随手候选: session_id={session_id}"
-                )
-                return self._sample_legacy_expression_candidates(all_candidates)
-            if vector_candidates:
-                logger.debug(
-                    f"表达方式向量候选池完成：session_id={session_id} "
-                    f"候选数={len(vector_candidates)} 候选预览={self._format_candidate_preview(vector_candidates)}"
-                )
-                return vector_candidates
-            logger.info(f"表达方式向量候选池为空，回退随手候选：session_id={session_id}")
-        elif self._use_vector_candidate_pool():
-            logger.info("表达方式向量候选池需要配置 embedding 模型，已回退随手候选")
-
-        return self._sample_legacy_expression_candidates(all_candidates)
-
     async def _build_default_selection_result(
         self,
         *,
@@ -496,31 +343,15 @@ class MaisakaExpressionSelector:
         sub_agent_runner: Optional[SubAgentRunner],
     ) -> MaisakaExpressionSelectionResult:
         # 快速档直接使用加权抽样候选，由回复模型自行参考，不再额外请求选择模型。
-        if not self._use_vector_candidate_pool():
-            return self._build_direct_selection_result(
-                session_id=session_id,
-                candidates=candidates,
-            )
-
         if sub_agent_runner is None:
-            logger.info("表达方式 LLM 选择已跳过：缺少子代理执行器，回退为直接注入")
-            return self._build_direct_selection_result(
-                session_id=session_id,
-                candidates=candidates,
+            selection = self._build_selection_result_from_expressions(candidates)
+            logger.debug(
+                f"表达方式直接注入：session_id={session_id} 已选数={len(candidates)} "
+                f"selected_ids={selection.selected_expression_ids!r} 已选预览={self._format_candidate_preview(candidates)}"
             )
+            return selection
 
-        selector_prompt = self._build_selector_prompt(
-            candidates=candidates,
-        )
-        try:
-            raw_response = await sub_agent_runner(selector_prompt)
-        except Exception as exc:
-            logger.warning(f"表达方式 LLM 选择子代理执行失败，回退为直接注入: {exc}")
-            return self._build_direct_selection_result(
-                session_id=session_id,
-                candidates=candidates,
-            )
-
+        raw_response = await sub_agent_runner(self._build_selector_prompt(candidates=candidates))
         selected_ids = self._parse_selected_ids(raw_response, candidates)
         logger.debug(
             f"表达方式 LLM 选择完成：session_id={session_id} selected_ids={selected_ids!r} "
@@ -542,13 +373,6 @@ class MaisakaExpressionSelector:
                 .values(last_active_time=now)
             )
 
-    @staticmethod
-    def _should_invoke_hook(runtime_manager: Any, hook_name: str) -> bool:
-        checker = getattr(runtime_manager, "has_hook_handlers", None)
-        if not callable(checker):
-            return True
-        return bool(checker(hook_name))
-
     async def _record_selected_activity(self, selected_ids: List[int]) -> None:
         if not selected_ids:
             return
@@ -567,7 +391,14 @@ class MaisakaExpressionSelector:
         if not session_id:
             logger.info("表达方式选择已跳过：缺少 session_id")
             return MaisakaExpressionSelectionResult()
-        if not self._can_use_expressions(session_id):
+        if not global_config.expression.use_vector_expression:
+            sub_agent_runner = None
+        elif sub_agent_runner is None:
+            logger.info("表达方式选择跳过：缺少子代理执行器")
+            return MaisakaExpressionSelectionResult()
+
+        use_expression, _ = ExpressionConfigUtils.get_expression_config_for_chat(session_id)
+        if not use_expression:
             logger.info(f"表达方式选择已跳过：当前会话未启用表达方式，session_id={session_id}")
             return MaisakaExpressionSelectionResult()
 
@@ -576,25 +407,35 @@ class MaisakaExpressionSelector:
             logger.info(f"表达方式选择已跳过：本地候选不足，session_id={session_id}")
             return MaisakaExpressionSelectionResult()
 
-        candidates = await self._build_expression_candidate_pool(
-            session_id=session_id,
-            reply_reason=reply_reason,
-            reply_tool_args=reply_tool_args,
-            all_candidates=all_candidates,
-        )
-        if not candidates:
-            logger.info(f"表达方式选择已跳过：本地候选不足，session_id={session_id}")
-            return MaisakaExpressionSelectionResult()
+        if sub_agent_runner is None:
+            candidates = self._sample_legacy_expression_candidates(all_candidates)
+        else:
+            if not any(name.strip() for name in model_config.model_task_config.embedding.model_list):
+                raise ValueError("精细表达选择需要配置 embedding 模型")
+            candidates = await expression_vector_index.select_candidates(
+                index_path=global_config.expression.expression_vector_index_path,
+                session_id=session_id,
+                query_text=self._build_expression_query_text(reply_reason, reply_tool_args),
+                scoped_candidates=all_candidates,
+                candidate_pool_size=global_config.expression.expression_vector_candidate_pool_size,
+                cluster_pool_size=self._VECTOR_CLUSTER_POOL_SIZE,
+            )
+            logger.debug(
+                f"表达方式向量候选池完成：session_id={session_id} "
+                f"候选数={len(candidates)} 候选预览={self._format_candidate_preview(candidates)}"
+            )
+            if not candidates:
+                return MaisakaExpressionSelectionResult()
 
         runtime_manager = self._get_runtime_manager()
         before_hook = "expression.select.before_select"
         after_hook = "expression.select.after_selection"
-        invoke_before = self._should_invoke_hook(runtime_manager, before_hook)
-        invoke_after = self._should_invoke_hook(runtime_manager, after_hook)
-        before_kwargs: Dict[str, Any] = {"candidates": candidates, "max_num": len(candidates)}
+        invoke_before = runtime_manager.has_hook_handlers(before_hook)
+        invoke_after = runtime_manager.has_hook_handlers(after_hook)
+        before_kwargs: Dict[str, Any] = {}
         if invoke_before or invoke_after:
             target_message = (reply_message.processed_plain_text or "").strip() if reply_message is not None else ""
-            hook_kwargs = {
+            before_kwargs = {
                 "chat_id": session_id,
                 "session_id": session_id,
                 "chat_info": self._build_chat_info(chat_history),
@@ -607,7 +448,6 @@ class MaisakaExpressionSelector:
                 "think_level": 0,
                 "candidates": candidates,
             }
-            before_kwargs = hook_kwargs
         if invoke_before:
             before_select_result = await runtime_manager.invoke_hook(before_hook, **before_kwargs)
             if before_select_result.aborted:
@@ -615,9 +455,11 @@ class MaisakaExpressionSelector:
                 logger.info(f"表达方式选择跳过：session_id={session_id} {interruption}")
                 return MaisakaExpressionSelectionResult(hook_abort=interruption.to_dict())
             before_kwargs = before_select_result.kwargs
-            if bool(getattr(before_select_result, "modified", False)):
-                candidates = self._normalize_candidate_list(before_kwargs.get("candidates"), candidates)
-                max_num = int(before_kwargs.get("max_num") or len(candidates))
+            if before_select_result.modified:
+                raw_candidates = before_kwargs.get("candidates")
+                if isinstance(raw_candidates, list) and raw_candidates != candidates:
+                    candidates = self._normalize_hook_expressions(raw_candidates, candidates, require_id=True)
+                max_num = int(before_kwargs.get("max_num", len(candidates)))
                 if max_num >= 0:
                     candidates = candidates[:max_num]
         if not candidates:
@@ -633,12 +475,6 @@ class MaisakaExpressionSelector:
         if invoke_after:
             selected_ids = list(selection_result.selected_expression_ids)
             selected_expressions = list(selection_result.selected_expressions)
-            if not selected_expressions and selected_ids:
-                selected_expressions = [
-                    candidate
-                    for candidate in candidates
-                    if candidate.get("id") in selected_ids
-                ]
             after_selection_result = await runtime_manager.invoke_hook(
                 after_hook,
                 **{
@@ -652,20 +488,20 @@ class MaisakaExpressionSelector:
                 interruption = HookAbortedError(after_selection_result)
                 logger.info(f"表达方式选择跳过：session_id={session_id} {interruption}")
                 return MaisakaExpressionSelectionResult(hook_abort=interruption.to_dict())
-            if bool(getattr(after_selection_result, "modified", False)):
+            if after_selection_result.modified:
                 after_kwargs = after_selection_result.kwargs
                 raw_selected_ids = after_kwargs.get("selected_expression_ids")
                 raw_selected_expressions = after_kwargs.get("selected_expressions")
-                hook_selected_expressions = self._normalize_selected_expressions(raw_selected_expressions)
-                if hook_selected_expressions and raw_selected_expressions != selected_expressions:
+                if isinstance(raw_selected_expressions, list) and raw_selected_expressions != selected_expressions:
+                    hook_selected_expressions = self._normalize_hook_expressions(
+                        raw_selected_expressions, candidates, require_id=False
+                    )
                     final_result = self._build_selection_result_from_expressions(hook_selected_expressions)
-                else:
-                    hook_selected_ids = self._normalize_selected_ids(raw_selected_ids, candidates)
-                    if hook_selected_ids or raw_selected_ids == []:
-                        final_result = self._build_selection_result_from_ids(
-                            candidates=candidates,
-                            selected_ids=hook_selected_ids,
-                        )
+                elif isinstance(raw_selected_ids, list) and raw_selected_ids != selected_ids:
+                    final_result = self._build_selection_result_from_ids(
+                        candidates=candidates,
+                        selected_ids=self._normalize_selected_ids(raw_selected_ids, candidates),
+                    )
 
         await self._record_selected_activity(final_result.selected_expression_ids)
         return final_result

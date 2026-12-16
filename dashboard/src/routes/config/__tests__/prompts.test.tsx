@@ -170,17 +170,6 @@ function setEditorValue(value: string) {
 }
 
 beforeEach(() => {
-  // Radix Select 在 jsdom 里会读 pointer capture，未实现时 pointerdown 直接抛错
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-
   vi.mocked(promptApi.getPromptCatalog).mockResolvedValue(catalog)
   vi.mocked(promptApi.getPromptFile).mockImplementation((_, filename) =>
     Promise.resolve(makePromptContent(filename, `${filename} current`))

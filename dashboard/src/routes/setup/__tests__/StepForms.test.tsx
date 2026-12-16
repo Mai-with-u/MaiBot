@@ -16,16 +16,6 @@ import type {
   PersonalityConfig,
 } from '../types'
 
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 // t 必须是稳定引用，返回 key（带参数时附加序列化参数）
 const i18nMocks = vi.hoisted(() => {
   const t = (key: string, variables?: Record<string, unknown>) =>
@@ -112,15 +102,9 @@ describe('CustomTokenForm', () => {
 })
 
 describe('BotBasicForm', () => {
-  const config: BotBasicConfig = {
-    platform: 'qq',
-    qq_account: '10001',
-    platforms: [],
-    nickname: '麦麦',
-    alias_names: [],
-  }
+  const config: BotBasicConfig = { nickname: '麦麦' }
 
-  it('回显昵称并在修改时携带完整配置回调', () => {
+  it('回显昵称并在修改时回调新昵称', () => {
     const onChange = vi.fn()
     render(<BotBasicForm config={config} onChange={onChange} />)
 
@@ -129,7 +113,7 @@ describe('BotBasicForm', () => {
 
     fireEvent.change(input, { target: { value: '小麦' } })
 
-    expect(onChange).toHaveBeenCalledWith({ ...config, nickname: '小麦' })
+    expect(onChange).toHaveBeenCalledWith({ nickname: '小麦' })
   })
 })
 
@@ -138,8 +122,6 @@ describe('PersonalityForm', () => {
     personality: '活泼开朗',
     behavior_style: '自然参与聊天',
     reply_style: '简短口语',
-    multiple_reply_style: [],
-    multiple_probability: 0.2,
   }
 
   it('修改人格描述时只更新 personality 字段', () => {

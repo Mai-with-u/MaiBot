@@ -39,6 +39,8 @@ class _FakeMCPServer:
 class _GovernanceFakeACPConnection:
     """支持权限回调、modes/configOptions 与挂载记录的假 ACP 连接。"""
 
+    process = None
+
     def __init__(
         self,
         update: Callable[[Dict[str, Any]], Awaitable[None]],
@@ -77,7 +79,7 @@ class _GovernanceFakeACPConnection:
         cwd: str,
         mount: Dict[str, Any],
         session_id: Optional[str],
-        timeout: float,
+        timeout: Optional[float],
         *,
         resume_method: str = "resume",
     ) -> Dict[str, Any]:
@@ -91,7 +93,7 @@ class _GovernanceFakeACPConnection:
     async def select_model(self, *args: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
         return None
 
-    async def notify(self, method: str, params: Dict[str, Any]) -> None:
+    async def notify(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
         if method == "session/cancel":
             ev = self._cancel_events.get(str(params["sessionId"]))
             if ev is not None:

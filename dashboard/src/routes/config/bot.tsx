@@ -58,38 +58,35 @@ import { useTheme } from '@/components/use-theme'
 import { CodeEditor } from '@/components/CodeEditor'
 import { DynamicConfigForm } from '@/components/dynamic-form'
 import { ConfigSectionDialog } from '@/components/dynamic-form/ConfigSectionDialog'
-import { RestartOverlay } from '@/components/restart-overlay'
 import { useToast } from '@/hooks/use-toast'
 import { usePinnedConfigTabs } from '@/hooks/use-pinned-config-tabs'
 import {
+  type BotConfigData,
   getBotConfig,
   getBotConfigCached,
   getBotConfigRaw,
   getBotConfigSchema,
   updateBotConfig,
   updateBotConfigRaw,
+  updateBotConfigSection,
 } from '@/lib/config-api'
 import { buildTabGroupsFromSchema, type TabGroup } from '@/lib/config-tab-groups'
-import { fieldHooks } from '@/lib/field-hooks'
+import { fieldHooks, type FieldHookComponent, type FieldHookType } from '@/lib/field-hooks'
 import { getConfigSearchField, scrollToConfigSearchField } from '@/lib/config-search-navigation'
-import { RestartProvider, useRestart } from '@/lib/restart-context'
 import { cn } from '@/lib/utils'
 import { SharedGroupsSettings } from '@/routes/chat-management'
 
 import type { ConfigSchema } from '@/types/config-schema'
 import {
   AliasNamesHook,
-  AMemorixSharedMemoryGroupsHook,
   AMemorixRetrievalChatsHook,
   AMemorixRetrievalFilterGroupHook,
   FocusGroupsHook,
   ChatPromptsHook,
   ChatTalkRuleGroupsHook,
-  ExpressionGroupsHook,
   ExpressionLearningListHook,
   LearningBlacklistHook,
   FocusWhitelistHook,
-  JargonGroupsHook,
   JargonLearningListHook,
   HiddenFieldHook,
   MCPRootItemsHook,
@@ -110,13 +107,62 @@ import { CommonSettings } from './bot/CommonSettings'
 
 type ConfigSectionData = Record<string, unknown>
 type BotSettingsMode = 'groups' | 'detail' | 'commands' | 'source' | 'common'
+type BotConfigView =
+  Exclude<BotSettingsMode, 'source'> | Awaited<ReturnType<typeof getBotConfigRaw>>
 // ==================== 常量定义 ====================
-/** Toast 显示前的延迟时间 (毫秒) */
-const TOAST_DISPLAY_DELAY = 500
 const FILE_MODE_NOTICE_DISMISSED_KEY = 'bot-config-file-mode-notice-dismissed'
 const EXPERIMENTAL_FEATURES_NOTICE_DISMISSED_KEY =
   'bot-config-experimental-features-notice-dismissed'
 const CONFIG_DIALOG_SECTIONS = new Set(['chat.reply_style'])
+
+const BOT_CONFIG_FIELD_HOOKS: ReadonlyArray<
+  readonly [string, FieldHookComponent, FieldHookType?]
+> = [
+  ['desktop_pet.skin_id', DesktopPetSkinField],
+  ['desktop_pet.show_current_task', DesktopPetCurrentTaskField],
+  ['desktop_pet.message_sound', DesktopPetSoundField, 'wrapper'],
+  ['agent.connection', AgentConnectionSettings, 'wrapper'],
+  ['agent.desktop_manifest', AgentDesktopField, 'wrapper'],
+  ['agent.acp_args', AgentCustomArgs, 'wrapper'],
+  ['agent.acp_command', AgentACPField, 'wrapper'],
+  ['agent.acp_cwd', AgentACPField, 'wrapper'],
+  ['agent.acp_env', AgentACPField, 'wrapper'],
+  ['agent.acp_model', AgentACPField, 'wrapper'],
+  ['agent.acp_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_turn_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_idle_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_approval_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_permission_policy', AgentACPField, 'wrapper'],
+  ['agent.session_scope', AgentACPField, 'wrapper'],
+  ['agent.max_chat_sessions', AgentACPField, 'wrapper'],
+  ['agent.max_concurrent_turns', AgentACPField, 'wrapper'],
+
+  ['bot.platform', HiddenFieldHook, 'hidden'],
+  ['bot.alias_names', AliasNamesHook],
+  ['bot.qq_account', HiddenFieldHook, 'hidden'],
+  ['bot.platforms', HiddenFieldHook, 'hidden'],
+  ['personality.multiple_reply_style', MultipleReplyStyleHook],
+  ['chat.reply_style.chat_prompts', ChatPromptsHook],
+  ['chat.reply_timing.talk_rule_groups', ChatTalkRuleGroupsHook],
+  ['chat.reply_timing.private_reply_pause_rules', PrivateReplyPauseRulesHook],
+  ['experimental.focus_chat_whitelist', FocusWhitelistHook],
+  ['experimental.focus_groups', FocusGroupsHook],
+  ['expression.learning_list', ExpressionLearningListHook],
+  ['expression.learning_blacklist', LearningBlacklistHook],
+  ['jargon.learning_blacklist', LearningBlacklistHook],
+  ['jargon.learning_list', JargonLearningListHook],
+  ['a_memorix.plugin.enabled', MemorySwitchGuard, 'wrapper'],
+  ['a_memorix.person_profile.enabled', MemorySwitchGuard, 'wrapper'],
+  ['a_memorix.integration.heuristic_memory_recall_enabled', MemorySwitchGuard, 'wrapper'],
+  ['a_memorix.image_memory.enabled', MemorySwitchGuard, 'wrapper'],
+  ['a_memorix.filter.chats', AMemorixRetrievalChatsHook],
+  ['a_memorix.filter.retrieval', AMemorixRetrievalFilterGroupHook, 'wrapper'],
+  ['a_memorix.filter.retrieval.chat_stream.chats', AMemorixRetrievalChatsHook],
+  ['a_memorix.filter.retrieval.chat_summary.chats', AMemorixRetrievalChatsHook],
+  ['a_memorix.filter.retrieval.episode.chats', AMemorixRetrievalChatsHook],
+  ['mcp.client.roots.items', MCPRootItemsHook],
+  ['mcp.servers', MCPServersHook],
+]
 
 // ==================== Tab 分组类型与构建 ====================
 
@@ -128,15 +174,10 @@ interface SubtabPane {
   presentation?: 'tab' | 'dialog'
 }
 
-// 主导出组件：包装 RestartProvider
 export function BotConfigPage() {
   const search = useRouterState({ select: (state) => state.location.searchStr })
   if (new URLSearchParams(search).get('mode') === 'common') return <CommonSettings />
-  return (
-    <RestartProvider>
-      <BotConfigPageContent />
-    </RestartProvider>
-  )
+  return <BotConfigPageContent />
 }
 
 // 内部实现组件
@@ -147,18 +188,18 @@ function BotConfigPageContent() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [autoSaving, setAutoSaving] = useState(false)
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false)
-  const [editMode, setEditMode] = useState<BotSettingsMode>('detail')
+  const [formDirty, setFormDirty] = useState(false)
+  const [view, setView] = useState<BotConfigView>('detail')
+  const editMode = typeof view === 'string' ? view : 'source'
   const [advancedVisible, setAdvancedVisible] = useState(false)
   const [activeConfigTab, setActiveConfigTab] = useState('bot')
   const [sourceCode, setSourceCode] = useState<string>('')
-  const [hasTomlError, setHasTomlError] = useState(false)
+  const hasUnsavedChanges = typeof view === 'string' ? formDirty : sourceCode !== view.content
   const [tomlErrorMessage, setTomlErrorMessage] = useState<string>('')
   const [showFileModeNotice, setShowFileModeNotice] = useState(
     () => localStorage.getItem(FILE_MODE_NOTICE_DISMISSED_KEY) !== 'true'
   )
   const { toast } = useToast()
-  const { triggerRestart, isRestarting } = useRestart()
   const routeSearch = useRouterState({ select: (state) => state.location.searchStr })
   const searchFieldPath = useMemo(() => getConfigSearchField(routeSearch), [routeSearch])
   const lastRouteSearchRef = useRef<string | null>(null)
@@ -172,12 +213,12 @@ function BotConfigPageContent() {
     const params = new URLSearchParams(routeSearch)
     const mode = params.get('mode')
     const tab = params.get('tab')
-    if (hasUnsavedChanges || (tab && !configSchema)) return
+    if (saving || hasUnsavedChanges || (tab && !configSchema)) return
     lastRouteSearchRef.current = routeSearch
     if (mode === 'groups' || mode === 'commands') {
-      setEditMode(mode)
+      setView(mode)
     } else {
-      setEditMode('detail')
+      setView('detail')
       if (
         tab &&
         configSchema &&
@@ -186,13 +227,14 @@ function BotConfigPageContent() {
         setActiveConfigTab(tab)
       }
     }
-  }, [configSchema, hasUnsavedChanges, routeSearch])
+  }, [configSchema, hasUnsavedChanges, routeSearch, saving])
 
   const [sectionValues, setSectionValues] = useState<Record<string, ConfigSectionData | null>>({})
 
   // 用于标记初始加载和配置缓存
   const initialLoadRef = useRef(true)
   const configRef = useRef<Record<string, unknown>>({})
+  const revisionsRef = useRef<Record<string, string> | undefined>(undefined)
 
   // ==================== 辅助函数 ====================
 
@@ -266,8 +308,13 @@ function BotConfigPageContent() {
    * 解析并设置所有配置状态
    * 抽取自 loadConfig 和 handleModeChange 中的重复逻辑
    */
-  const parseAndSetConfig = useCallback((config: Record<string, unknown>) => {
-    const { memory: _legacyMemory, ...configWithoutLegacyMemory } = config
+  const parseAndSetConfig = useCallback((config: BotConfigData) => {
+    const {
+      memory: _legacyMemory,
+      _section_revisions: revisions,
+      ...configWithoutLegacyMemory
+    } = config
+    revisionsRef.current = revisions && { ...revisions }
     configRef.current = configWithoutLegacyMemory
 
     setSectionValues(
@@ -294,201 +341,154 @@ function BotConfigPageContent() {
     }
   }, [sectionValues])
 
-  // 加载源代码
-  const loadSourceCode = useCallback(async () => {
+  // 原文与版本一起载入。加载期间保留原有草稿，成功后才替换编辑器内容。
+  const loadSourceCode = async () => {
+    const route = lastRouteSearchRef.current
+    setLoading(true)
     try {
-      const result = await getBotConfigRaw()
-      const raw = (result as unknown as Record<string, unknown>).content as string
-      // 将 TOML 基本字符串中的转义序列转换为实际字符以便在编辑器中正确显示
-      // 使用正则表达式只处理双引号字符串内的转义序列，不影响单引号字符串
-      const unescaped = raw.replace(/"([^"]*)"/g, (_match, content) => {
-        const decoded = content
-          .replace(/\\n/g, '\n') // 换行符
-          .replace(/\\t/g, '\t') // 制表符
-          .replace(/\\r/g, '\r') // 回车符
-          .replace(/\\"/g, '"') // 双引号
-          .replace(/\\\\/g, '\\') // 反斜杠（必须放在最后）
-        return `"${decoded}"`
-      })
-      setSourceCode(unescaped)
-      setHasTomlError(false)
+      const source = await getBotConfigRaw()
+      if (lastRouteSearchRef.current !== route) return false
+      setView(source)
+      setSourceCode(source.content)
+      setTomlErrorMessage('')
+      return true
     } catch (error) {
       toast({
         variant: 'destructive',
         title: '加载失败',
         description: error instanceof Error ? error.message : '加载源代码失败',
       })
-    }
-  }, [toast])
-
-  // 加载配置
-  const loadConfig = useCallback(async (): Promise<boolean> => {
-    try {
-      setLoading(true)
-      // 用 allSettled：主配置为必需，schema 为可选，二者失败互不影响
-      const [result, schemaResult] = await Promise.allSettled([
-        getBotConfigCached(),
-        getBotConfigSchema(),
-      ])
-      if (result.status !== 'fulfilled') {
-        toast({
-          title: '加载失败',
-          description: result.reason instanceof Error ? result.reason.message : '加载配置失败',
-          variant: 'destructive',
-        })
-        setLoading(false)
-        return false
-      }
-      parseAndSetConfig(result.value)
-      if (schemaResult.status === 'fulfilled' && schemaResult.value) {
-        setConfigSchema(
-          (schemaResult.value as unknown as Record<string, unknown>).schema as ConfigSchema
-        )
-      }
-      setHasUnsavedChanges(false)
-      initialLoadRef.current = false
-      return true
-    } catch (error) {
-      console.error('加载配置失败:', error)
-      toast({
-        title: '加载失败',
-        description: '无法加载配置文件',
-        variant: 'destructive',
-      })
       return false
     } finally {
       setLoading(false)
     }
-  }, [toast, parseAndSetConfig])
+  }
+
+  // 加载配置
+  const loadConfig = useCallback(
+    async (refresh = false): Promise<boolean> => {
+      try {
+        setLoading(true)
+        // 用 allSettled：主配置为必需，schema 为可选，二者失败互不影响
+        const [result, schemaResult] = await Promise.allSettled([
+          getBotConfigCached(refresh),
+          getBotConfigSchema(),
+        ])
+        if (result.status !== 'fulfilled') {
+          toast({
+            title: '加载失败',
+            description: result.reason instanceof Error ? result.reason.message : '加载配置失败',
+            variant: 'destructive',
+          })
+          return false
+        }
+        parseAndSetConfig(result.value)
+        if (schemaResult.status === 'fulfilled') {
+          setConfigSchema(schemaResult.value)
+        } else {
+          toast({
+            title: '加载配置架构失败',
+            description:
+              schemaResult.reason instanceof Error
+                ? schemaResult.reason.message
+                : '无法加载详细设置',
+            variant: 'destructive',
+          })
+        }
+        setFormDirty(false)
+        initialLoadRef.current = false
+        return true
+      } catch (error) {
+        console.error('加载配置失败:', error)
+        toast({
+          title: '加载失败',
+          description: '无法加载配置文件',
+          variant: 'destructive',
+        })
+        return false
+      } finally {
+        setLoading(false)
+      }
+    },
+    [toast, parseAndSetConfig]
+  )
 
   useEffect(() => {
     void loadConfig()
+    return () => {
+      // 离开设置页后，迟到的模式加载结果不能把用户带回这里。
+      lastRouteSearchRef.current = null
+    }
   }, [loadConfig])
 
   useEffect(() => {
-    const hookEntries = [
-      ['desktop_pet.skin_id', DesktopPetSkinField],
-      ['desktop_pet.show_current_task', DesktopPetCurrentTaskField],
-      ['desktop_pet.message_sound', DesktopPetSoundField, 'wrapper'],
-      ['agent.connection', AgentConnectionSettings, 'wrapper'],
-      ['agent.desktop_manifest', AgentDesktopField, 'wrapper'],
-      ['agent.acp_args', AgentCustomArgs, 'wrapper'],
-      ['agent.acp_command', AgentACPField, 'wrapper'],
-      ['agent.acp_cwd', AgentACPField, 'wrapper'],
-      ['agent.acp_env', AgentACPField, 'wrapper'],
-      ['agent.acp_model', AgentACPField, 'wrapper'],
-      ['agent.acp_timeout', AgentACPField, 'wrapper'],
-      ['agent.acp_turn_timeout', AgentACPField, 'wrapper'],
-      ['agent.acp_idle_timeout', AgentACPField, 'wrapper'],
-      ['agent.acp_approval_timeout', AgentACPField, 'wrapper'],
-      ['agent.acp_permission_policy', AgentACPField, 'wrapper'],
-      ['agent.session_scope', AgentACPField, 'wrapper'],
-      ['agent.max_chat_sessions', AgentACPField, 'wrapper'],
-      ['agent.max_concurrent_turns', AgentACPField, 'wrapper'],
-
-      ['bot.platform', HiddenFieldHook, 'hidden'],
-      ['bot.alias_names', AliasNamesHook],
-      ['bot.qq_account', HiddenFieldHook, 'hidden'],
-      ['bot.platforms', HiddenFieldHook, 'hidden'],
-      ['personality.multiple_reply_style', MultipleReplyStyleHook],
-      ['chat.reply_style.chat_prompts', ChatPromptsHook],
-      ['chat.reply_timing.talk_rule_groups', ChatTalkRuleGroupsHook],
-      ['chat.reply_timing.private_reply_pause_rules', PrivateReplyPauseRulesHook],
-      ['experimental.focus_chat_whitelist', FocusWhitelistHook],
-      ['experimental.focus_groups', FocusGroupsHook],
-      ['expression.expression_groups', ExpressionGroupsHook],
-      ['expression.learning_list', ExpressionLearningListHook],
-      ['expression.learning_blacklist', LearningBlacklistHook],
-      ['jargon.learning_blacklist', LearningBlacklistHook],
-      ['jargon.jargon_groups', JargonGroupsHook],
-      ['jargon.learning_list', JargonLearningListHook],
-      ['a_memorix.global_memory_sharing_enabled', HiddenFieldHook, 'hidden'],
-      ['a_memorix.plugin.enabled', MemorySwitchGuard, 'wrapper'],
-      ['a_memorix.person_profile.enabled', MemorySwitchGuard, 'wrapper'],
-      ['a_memorix.integration.heuristic_memory_recall_enabled', MemorySwitchGuard, 'wrapper'],
-      ['a_memorix.image_memory.enabled', MemorySwitchGuard, 'wrapper'],
-      ['a_memorix.shared_memory_groups', AMemorixSharedMemoryGroupsHook],
-      ['a_memorix.filter.chats', AMemorixRetrievalChatsHook],
-      ['a_memorix.filter.retrieval', AMemorixRetrievalFilterGroupHook, 'wrapper'],
-      ['a_memorix.filter.retrieval.chat_stream.chats', AMemorixRetrievalChatsHook],
-      ['a_memorix.filter.retrieval.chat_summary.chats', AMemorixRetrievalChatsHook],
-      ['a_memorix.filter.retrieval.episode.chats', AMemorixRetrievalChatsHook],
-      ['mcp.client.roots.items', MCPRootItemsHook],
-      ['mcp.servers', MCPServersHook],
-    ] as const
-
-    for (const [fieldPath, hookComponent, hookType = 'replace'] of hookEntries) {
+    for (const [fieldPath, hookComponent, hookType = 'replace'] of BOT_CONFIG_FIELD_HOOKS) {
       fieldHooks.register(fieldPath, hookComponent, hookType)
     }
 
     return () => {
-      for (const [fieldPath] of hookEntries) {
+      for (const [fieldPath] of BOT_CONFIG_FIELD_HOOKS) {
         fieldHooks.unregister(fieldPath)
       }
     }
-  })
+  }, [])
 
+  const saveSection = useCallback(async (section: string, data: unknown) => {
+    const revisions = revisionsRef.current
+    const saved = await updateBotConfigSection(section, data, undefined, revisions?.[section])
+    if (revisions && saved.revision) revisions[section] = saved.revision
+  }, [])
+  const onSaveError = useCallback(
+    (error: Error) => {
+      toast({ title: '自动保存失败', description: error.message, variant: 'destructive' })
+    },
+    [toast]
+  )
   const { triggerAutoSave, cancelPendingAutoSave, resetAutoSaveState, runWithAutoSaveBarrier } =
-    useAutoSave(initialLoadRef.current, setAutoSaving, setHasUnsavedChanges)
+    useAutoSave(initialLoadRef.current, setAutoSaving, setFormDirty, {
+      saveSection,
+      onSaveError,
+    })
+
+  // 等待先前的分节写入返回最新版本，再校验并提交完整表单。
+  const saveFullConfig = (config: Record<string, unknown>, sections?: readonly string[]) =>
+    runWithAutoSaveBarrier(
+      async () => {
+        const result = await updateBotConfig({ ...config, _section_revisions: revisionsRef.current })
+        revisionsRef.current = result.revisions
+      },
+      sections ? { sections } : undefined
+    )
 
   const dismissFileModeNotice = useCallback(() => {
     localStorage.setItem(FILE_MODE_NOTICE_DISMISSED_KEY, 'true')
     setShowFileModeNotice(false)
   }, [])
 
-  // 保存源代码
-  const saveSourceCode = async () => {
+  // 源文件直接按 TOML 原文校验和提交。
+  const saveSourceCode = async (revision: string) => {
+    try {
+      parseToml(sourceCode)
+    } catch (error) {
+      const message = translateTomlError(error instanceof Error ? error.message : 'TOML 格式错误')
+      setTomlErrorMessage(message)
+      toast({ variant: 'destructive', title: 'TOML 格式错误', description: message })
+      return
+    }
+
     try {
       setSaving(true)
-      // 编辑器展示时会把 basic string 内的 \n 展开成真实换行；保存前先转回 TOML 转义序列。
-      const escapedSourceCode = sourceCode.replace(/"([^"]*)"/g, (_match, content) => {
-        const encoded = content
-          .replace(/\\/g, '\\\\') // 反斜杠必须先转义，避免 \s 等序列被 TOML 当作非法转义
-          .replace(/"/g, '\\"')
-          .replace(/\n/g, '\\n')
-          .replace(/\t/g, '\\t')
-          .replace(/\r/g, '\\r')
-        return `"${encoded}"`
-      })
-
-      // 前端验证 TOML 格式
-      try {
-        parseToml(escapedSourceCode)
-      } catch (error) {
-        const errorMsg = error instanceof Error ? error.message : 'TOML 格式错误'
-        const translatedMsg = translateTomlError(errorMsg)
-        setHasTomlError(true)
-        setTomlErrorMessage(translatedMsg)
-        toast({
-          variant: 'destructive',
-          title: 'TOML 格式错误',
-          description: translatedMsg,
-        })
-        setSaving(false)
-        return
-      }
-
-      await updateBotConfigRaw(escapedSourceCode)
-      setHasUnsavedChanges(false)
-      setHasTomlError(false)
+      const saved = await updateBotConfigRaw(sourceCode, revision)
+      // 保存期间可以继续编辑，只推进已提交快照的版本。
+      setView({ content: sourceCode, revision: saved.revision })
       setTomlErrorMessage('')
-      toast({
-        title: '保存成功',
-        description: '配置已保存',
-      })
+      toast({ title: '保存成功', description: '配置已保存' })
       // 重新加载可视化配置
-      if (await loadConfig()) {
-        resetAutoSaveState()
-      }
+      if (await loadConfig()) resetAutoSaveState()
     } catch (error) {
-      setHasTomlError(true)
-      const errorMsg = error instanceof Error ? error.message : '保存配置失败'
-      setTomlErrorMessage(errorMsg)
-      toast({
-        variant: 'destructive',
-        title: '保存失败',
-        description: errorMsg,
-      })
+      const message = error instanceof Error ? error.message : '保存配置失败'
+      setTomlErrorMessage(message)
+      toast({ variant: 'destructive', title: '保存失败', description: message })
     } finally {
       setSaving(false)
     }
@@ -496,7 +496,8 @@ function BotConfigPageContent() {
 
   // 处理模式切换
   const handleModeChange = async (mode: BotSettingsMode) => {
-    if (hasUnsavedChanges) {
+    if (mode === editMode) return
+    if (saving || hasUnsavedChanges) {
       toast({
         variant: 'destructive',
         title: '切换失败',
@@ -505,7 +506,30 @@ function BotConfigPageContent() {
       return
     }
 
-    setEditMode(mode)
+    if (mode === 'source') {
+      if (!(await loadSourceCode())) return
+    } else if (mode !== 'common') {
+      const route = lastRouteSearchRef.current
+      setLoading(true)
+      try {
+        const result = await getBotConfig()
+        if (lastRouteSearchRef.current !== route) return
+        parseAndSetConfig(result)
+        resetAutoSaveState()
+        setView(mode)
+      } catch (error) {
+        console.error('加载配置失败:', error)
+        toast({
+          title: '加载失败',
+          description: '无法加载配置文件',
+          variant: 'destructive',
+        })
+        return
+      } finally {
+        setLoading(false)
+      }
+    }
+
     const params = new URLSearchParams(routeSearch)
     params.delete('field')
     params.delete('tab')
@@ -517,25 +541,6 @@ function BotConfigPageContent() {
     const nextSearch = params.size ? `?${params.toString()}` : ''
     lastRouteSearchRef.current = nextSearch
     await navigate({ href: `/config/bot${nextSearch}`, replace: true })
-    if (mode === 'common') return
-    if (mode === 'source') {
-      await loadSourceCode()
-    } else {
-      // 切换回可视化时,直接重新加载配置但不显示全局 loading
-      try {
-        const result = await getBotConfig()
-        parseAndSetConfig(result)
-        resetAutoSaveState()
-        setHasUnsavedChanges(false)
-      } catch (error) {
-        console.error('加载配置失败:', error)
-        toast({
-          title: '加载失败',
-          description: '无法加载配置文件',
-          variant: 'destructive',
-        })
-      }
-    }
   }
 
   // 手动保存
@@ -543,7 +548,7 @@ function BotConfigPageContent() {
     try {
       setSaving(true)
       const configToSave = buildFullConfig()
-      await runWithAutoSaveBarrier(() => updateBotConfig(configToSave))
+      await saveFullConfig(configToSave)
       toast({
         title: '保存成功',
         description: '麦麦设置已保存',
@@ -561,52 +566,18 @@ function BotConfigPageContent() {
   }
 
   const handleReloadFromFile = async () => {
-    await cancelPendingAutoSave()
-    const loaded = await loadConfig()
-    if (!loaded) {
-      return
-    }
-    resetAutoSaveState()
     if (editMode === 'source') {
-      await loadSourceCode()
+      if (!(await loadSourceCode())) return
+    } else {
+      await cancelPendingAutoSave()
+      if (!(await loadConfig(true))) return
+      resetAutoSaveState()
     }
     toast({
       title: '已刷新',
       description: '已从 bot_config.toml 重新读取配置',
     })
   }
-
-  // 重启麦麦
-  const handleRestart = async () => {
-    await triggerRestart()
-  }
-
-  // 保存并重启
-  const handleSaveAndRestart = async () => {
-    try {
-      setSaving(true)
-      const configToSave = buildFullConfig()
-      await runWithAutoSaveBarrier(() => updateBotConfig(configToSave))
-      toast({
-        title: '保存成功',
-        description: '配置已保存，即将重启麦麦...',
-      })
-      // 等待一下让用户看到保存成功的提示
-      await new Promise((resolve) => setTimeout(resolve, TOAST_DISPLAY_DELAY))
-      await handleRestart()
-    } catch (error) {
-      console.error('保存失败:', error)
-      toast({
-        title: '保存失败',
-        description: (error as Error).message,
-        variant: 'destructive',
-      })
-    } finally {
-      setSaving(false)
-    }
-  }
-  // 保留给后续恢复重启入口或快捷操作复用；当前页面不渲染重启按钮。
-  void handleSaveAndRestart
 
   const savePersonality = async (value: ConfigSectionData) => {
     const { group_chat_prompt, private_chat_prompts, ...personality } = value
@@ -620,11 +591,8 @@ function BotConfigPageContent() {
     }
     const configToSave = { ...buildFullConfig(), personality, chat }
     setSectionValues((current) => ({ ...current, personality, chat }))
-    // 标记两部分的待保存修订，再通过现有写入屏障一次保存，避免分区自动保存竞争。
-    triggerAutoSave('personality', personality)
-    triggerAutoSave('chat', chat)
     try {
-      await runWithAutoSaveBarrier(() => updateBotConfig(configToSave))
+      await saveFullConfig(configToSave, ['personality', 'chat'])
     } catch (error) {
       toast({
         title: '保存人设失败',
@@ -645,15 +613,6 @@ function BotConfigPageContent() {
           .map((pinned) => tabGroups.find((tab) => tab.id === pinned.id))
           .filter((tab): tab is TabGroup => tab !== undefined)
       : []
-
-  useEffect(() => {
-    if (!searchFieldPath) {
-      return
-    }
-
-    const frameId = window.requestAnimationFrame(() => setEditMode('detail'))
-    return () => window.cancelAnimationFrame(frameId)
-  }, [searchFieldPath])
 
   const setSectionValue = useCallback(
     (sectionName: string, value: ConfigSectionData) => {
@@ -857,7 +816,7 @@ function BotConfigPageContent() {
             </Tabs>
             <Button
               onClick={handleReloadFromFile}
-              disabled={saving || autoSaving || isRestarting}
+              disabled={saving || autoSaving}
               size="sm"
               variant="outline"
               className="h-9 w-9 flex-none px-0"
@@ -881,8 +840,10 @@ function BotConfigPageContent() {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-44">
                 <DropdownMenuItem
-                  disabled={saving || autoSaving || !hasUnsavedChanges || isRestarting}
-                  onSelect={() => void (editMode === 'source' ? saveSourceCode() : saveConfig())}
+                  disabled={saving || autoSaving || !hasUnsavedChanges}
+                  onSelect={() =>
+                    void (typeof view === 'string' ? saveConfig() : saveSourceCode(view.revision))
+                  }
                 >
                   <Save className="mr-2 h-4 w-4" />
                   手动保存
@@ -915,7 +876,7 @@ function BotConfigPageContent() {
           {editMode === 'detail' && tabGroups.length > 0 && (
             <div
               data-mobile-pill-nav="true"
-              className="-mx-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none] lg:hidden [&::-webkit-scrollbar]:hidden"
+              className="-mx-4 flex [scrollbar-width:none] items-center gap-2 overflow-x-auto px-4 pb-1 lg:hidden [&::-webkit-scrollbar]:hidden"
             >
               <PillNav
                 as="nav"
@@ -945,7 +906,7 @@ function BotConfigPageContent() {
         {/* 源代码模式 */}
         {editMode === 'source' && (
           <div className="space-y-4">
-            {(showFileModeNotice || (hasTomlError && tomlErrorMessage)) && (
+            {(showFileModeNotice || tomlErrorMessage) && (
               <Alert className={showFileModeNotice ? 'pr-10' : undefined}>
                 <Info className="h-4 w-4" />
                 {showFileModeNotice && (
@@ -968,7 +929,7 @@ function BotConfigPageContent() {
                       语法的用户。只有格式完全正确才能保存。
                     </>
                   )}
-                  {hasTomlError && tomlErrorMessage && (
+                  {tomlErrorMessage && (
                     <div className="text-destructive bg-destructive/10 mt-3 rounded-md p-3 font-semibold">
                       <div className="mb-2 flex items-center gap-1.5 font-bold">
                         <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
@@ -987,12 +948,8 @@ function BotConfigPageContent() {
               value={sourceCode}
               onChange={(value) => {
                 setSourceCode(value)
-                setHasUnsavedChanges(true)
                 // 清除之前的错误状态
-                if (hasTomlError) {
-                  setHasTomlError(false)
-                  setTomlErrorMessage('')
-                }
+                setTomlErrorMessage('')
               }}
               language="toml"
               height="calc(100vh - 280px)"
@@ -1002,14 +959,7 @@ function BotConfigPageContent() {
           </div>
         )}
 
-        {editMode === 'groups' && (
-          <SharedGroupsSettings
-            onSectionSaved={(sectionName, value) => {
-              configRef.current = { ...configRef.current, [sectionName]: value }
-              setSectionValues((current) => ({ ...current, [sectionName]: value }))
-            }}
-          />
-        )}
+        {editMode === 'groups' && <SharedGroupsSettings />}
 
         {/* 详细设置模式（原可视化模式） */}
         {editMode === 'detail' && (
@@ -1023,7 +973,6 @@ function BotConfigPageContent() {
             sectionValues={sectionValues}
             setSectionValue={setSectionValue}
             onPersonalityChange={savePersonality}
-            setHasUnsavedChanges={setHasUnsavedChanges}
             searchFieldPath={searchFieldPath}
           />
         )}
@@ -1034,21 +983,16 @@ function BotConfigPageContent() {
               pluginSection={sectionValues.plugin ?? null}
               onChange={(value) => {
                 setSectionValue('plugin', value)
-                setHasUnsavedChanges(true)
               }}
             />
             <CommandPermissions
               pluginSection={sectionValues.plugin ?? null}
               onChange={(value) => {
                 setSectionValue('plugin', value)
-                setHasUnsavedChanges(true)
               }}
             />
           </>
         )}
-
-        {/* 重启遮罩层 */}
-        <RestartOverlay />
       </div>
     </ScrollArea>
   )
@@ -1095,7 +1039,6 @@ interface DynamicConfigTabsProps {
   tabGroups: TabGroup[]
   sectionValues: Record<string, ConfigSectionData | null>
   setSectionValue: (sectionName: string, value: ConfigSectionData) => void
-  setHasUnsavedChanges: (v: boolean) => void
   searchFieldPath: string
 }
 
@@ -1130,7 +1073,6 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     configSchema,
     searchFieldPath,
     sectionValues,
-    setHasUnsavedChanges,
     setSectionValue,
     onPersonalityChange,
     tabGroups,
@@ -1253,7 +1195,6 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         : updateNestedValue(currentSectionValue, restPath, value)
 
     setSectionValue(sectionName, nextSectionValue)
-    setHasUnsavedChanges(true)
   }
 
   const renderChatSettings = (quick = false) =>

@@ -1,12 +1,10 @@
-"""共享引用抽签流程，兼容原有公式导入接口。"""
+"""共享引用抽签流程。"""
 
 from typing import TYPE_CHECKING, Tuple
 import random
 
 from src.maisaka.scenes.base import QuoteFrequency
 from src.maisaka.scenes.factory import get_scene
-from src.maisaka.scenes.group.quoting import quote_probability as quote_probability
-from src.maisaka.scenes.private.quoting import private_quote_probability as private_quote_probability
 
 if TYPE_CHECKING:
     from .counter import ReplyQuoteContext

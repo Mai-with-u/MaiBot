@@ -389,7 +389,6 @@ async def test_shutdown_waits_for_initialization_before_unloading(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("handler, method, payload", [
-    ("_handle_reload_plugin", "plugin.reload", {"plugin_id": "test.demo"}),
     ("_handle_reload_plugins", "plugin.reload_batch", {"plugin_ids": ["test.demo"]}),
     ("_handle_unload_plugins", "plugin.unload_batch", {"plugin_ids": ["test.demo"]}),
 ])

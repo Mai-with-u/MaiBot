@@ -102,7 +102,7 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
         obj.is_command = db_record.is_command
         obj.is_notify = db_record.is_notify
         obj.reply_to = db_record.reply_to
-        obj.reply_frequency = getattr(db_record, "reply_frequency", None)
+        obj.reply_frequency = db_record.reply_frequency
         obj.session_id = db_record.session_id
         obj.processed_plain_text = db_record.processed_plain_text
         obj.raw_message = MessageUtils.from_db_record_msg_to_MaiSeq(db_record.raw_content)

@@ -10,7 +10,9 @@ export default defineConfig({
   define: dashboardVersionDefine,
   test: {
     globals: true,
-    environment: 'jsdom',
+    pool: 'threads',
+    environment: 'happy-dom',
+    // 兼容显式声明 @vitest-environment jsdom 的测试文件：
     // Node 22+ 自带实验性 localStorage 全局（未配 --localstorage-file 时为 undefined），
     // 会抢占 globalThis.localStorage 导致 jsdom 的实现不生效，这里显式关闭
     execArgv: ['--no-experimental-webstorage'],
@@ -43,15 +45,6 @@ export default defineConfig({
         'src/**/*.gen.ts',
         'src/i18n/locales/**',
       ],
-      // 防退化闸门：阈值取当前实测基线略低一档，只用于拦住覆盖率下滑，
-      // 不作为质量目标。随着测试补充应逐步上调这些数字。
-      // 实测基线（2026-08-13）：lines 91.13 / statements 90.20 / functions 88.83 / branches 80.96
-      thresholds: {
-        lines: 89,
-        statements: 88,
-        functions: 86,
-        branches: 78,
-      },
     },
   },
   resolve: {

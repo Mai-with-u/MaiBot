@@ -80,6 +80,8 @@ export type ReasoningPromptContentResponse = {
   completion_tokens: number | null
   total_tokens: number | null
   message_avatars: Record<string, ReasoningPromptMessageAvatar>
+  related_records: ReasoningToolCallRecord[]
+  related_error: string | null
 }
 
 export type ReasoningPromptMessageAvatar = {
@@ -259,10 +261,11 @@ export async function clearReasoningPromptStage(
 }
 
 export async function getReasoningPromptFile(
-  path: string
+  path: string,
+  includeRelated = false
 ): Promise<ReasoningPromptContentResponse> {
   return backendApi.get<ReasoningPromptContentResponse>(`${API_BASE}/file`, {
-    query: { path },
+    query: includeRelated ? { path, include_related: true } : { path },
     cache: 'no-store',
     errorMessage: '读取推理过程文件失败',
   })
@@ -290,62 +293,4 @@ export interface ReasoningToolCallRecord {
   stage: string
   session: string
   stem: string
-}
-
-export interface ReasoningToolCallRecordsResponse {
-  records: ReasoningToolCallRecord[]
-}
-
-export async function listRelatedReasoningRecords(params: {
-  session: string
-  stage: string
-  stem: string
-}): Promise<ReasoningToolCallRecordsResponse> {
-  return backendApi.get<ReasoningToolCallRecordsResponse>(`${API_BASE}/related-records`, {
-    query: params,
-    cache: 'no-store',
-    errorMessage: '加载关联步骤失败',
-  })
-}
-
-/** 查找一次请求输出的工具调用里，哪些工具（如 reply）留有自己的推理过程记录。 */
-export async function findReasoningToolCallRecords(params: {
-  session: string
-  sourceStage: string
-  sourceStem: string
-  callIds: string[]
-}): Promise<ReasoningToolCallRecordsResponse> {
-  return backendApi.get<ReasoningToolCallRecordsResponse>(`${API_BASE}/tool-call-records`, {
-    query: {
-      session: params.session,
-      source_stage: params.sourceStage,
-      source_stem: params.sourceStem,
-      call_id: params.callIds,
-    },
-    cache: 'no-store',
-    errorMessage: '查找工具推理记录失败',
-  })
-}
-
-export interface ReasoningToolCallSourceResponse {
-  record: ReasoningToolCallRecord | null
-}
-
-/** 从工具自己的推理记录（如回复器）反查发起这次调用的推理记录（通常是规划器）。 */
-export async function findReasoningToolCallSource(params: {
-  session: string
-  stage: string
-  stem: string
-  callId: string
-}): Promise<ReasoningToolCallSourceResponse> {
-  return backendApi.get<ReasoningToolCallSourceResponse>(`${API_BASE}/tool-call-source`, {
-    query: {
-      session: params.session,
-      stage: params.stage,
-      stem: params.stem,
-      call_id: params.callId,
-    },
-    cache: 'no-store',
-    errorMessage: '查找发起调用的推理记录失败',
-  })
 }

@@ -1,6 +1,6 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, get_origin
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
@@ -13,15 +13,9 @@ import stat
 from src.common.logger import get_logger
 from src.common.paths import resolve_plugin_config_path
 from src.common.paths import PACKAGE_ROOT
-from src.core.config_types import ConfigField
 from src.plugin_runtime.runner.manifest_validator import is_reserved_plugin_directory
 
 logger = get_logger("webui.plugin_routes")
-
-PLUGIN_CHANGELOG_FILENAMES = ("CHANGELOG.md", "Changelog.md", "changelog.md", "CHANGELOG.MD")
-PLUGIN_README_FILENAMES = ("README.md", "Readme.md", "readme.md", "README.MD")
-MAX_PLUGIN_CHANGELOG_CHARS = 500000
-MAX_PLUGIN_README_CHARS = 500000
 
 
 def validate_safe_path(user_path: str, base_path: Path) -> Path:
@@ -99,10 +93,6 @@ def validate_plugin_id(plugin_id: str) -> str:
         logger.warning(f"非法插件 ID: {plugin_id}")
         raise HTTPException(status_code=400, detail="插件 ID 不能以点开头或结尾")
 
-    if plugin_id in {".", ".."}:
-        logger.warning(f"非法插件 ID: {plugin_id}")
-        raise HTTPException(status_code=400, detail="插件 ID 不能为特殊目录名")
-
     return plugin_id
 
 
@@ -164,33 +154,6 @@ def normalize_dotted_keys(obj: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def coerce_types(schema_part: Dict[str, Any], config_part: Dict[str, Any]) -> None:
-    def is_list_type(tp: Any) -> bool:
-        origin = get_origin(tp)
-        return tp is list or origin is list
-
-    for key, schema_val in schema_part.items():
-        if key not in config_part:
-            continue
-        value = config_part[key]
-        if isinstance(schema_val, ConfigField):
-            if is_list_type(schema_val.type) and isinstance(value, str):
-                config_part[key] = [item.strip() for item in value.split(",") if item.strip()]
-        elif isinstance(schema_val, dict) and isinstance(value, dict):
-            coerce_types(schema_val, value)
-
-
-def find_plugin_instance(plugin_id: str) -> Optional[Any]:
-    from src.plugin_runtime.integration import get_plugin_runtime_manager
-
-    manager = get_plugin_runtime_manager()
-    for supervisor in manager.supervisors:
-        registered = supervisor._registered_plugins.get(plugin_id)
-        if registered is not None:
-            return registered
-    return None
-
-
 def get_plugins_dir() -> Path:
     plugins_dir = Path("plugins").resolve()
     plugins_dir.mkdir(exist_ok=True)
@@ -226,8 +189,8 @@ def is_plugin_install_residue(plugin_path: Path) -> bool:
 
 
 def resolve_mutable_plugin_path(plugin_id: str) -> Optional[Path]:
-    """解析文件变更操作的目标；内置插件明确拒绝，未安装返回 None。"""
-    path = find_plugin_path_by_id(plugin_id)
+    """文件变更只允许操作唯一匹配的外部插件，未安装返回 None。"""
+    path = find_plugin_path_by_id(plugin_id, require_unique=True)
     if path is not None and path.is_relative_to((PACKAGE_ROOT / "plugins" / "built_in").resolve()):
         raise HTTPException(status_code=403, detail="内置插件随本体维护，不允许单独更新或卸载；可在管理页启用或停用")
     return path
@@ -283,8 +246,9 @@ def iter_plugin_directories() -> List[Path]:
     return plugin_directories
 
 
-def find_plugin_path_by_id(plugin_id: str) -> Optional[Path]:
-    casefold_matched_path: Optional[Path] = None
+def find_plugin_path_by_id(plugin_id: str, *, require_unique: bool = False) -> Optional[Path]:
+    exact_matches: List[Path] = []
+    casefold_matches: List[Path] = []
     normalized_plugin_id = plugin_id.casefold()
 
     for plugin_path in iter_plugin_directories():
@@ -295,16 +259,21 @@ def find_plugin_path_by_id(plugin_id: str) -> Optional[Path]:
 
         manifest_id = str(manifest.get("id") or "").strip()
         if manifest_id == plugin_id:
-            return plugin_path
+            if not require_unique:
+                return plugin_path
+            exact_matches.append(plugin_path)
+        elif manifest_id.casefold() == normalized_plugin_id:
+            casefold_matches.append(plugin_path)
 
-        if casefold_matched_path is None and manifest_id.casefold() == normalized_plugin_id:
-            casefold_matched_path = plugin_path
-
-    if casefold_matched_path is not None:
-        logger.warning(f"插件 ID 大小写不一致，已按大小写不敏感匹配: {plugin_id} -> {casefold_matched_path}")
-        return casefold_matched_path
-
-    return None
+    matches = exact_matches or casefold_matches
+    if not matches:
+        return None
+    if require_unique and len(matches) > 1:
+        directories = "、".join(sorted(path.name for path in matches))
+        raise HTTPException(status_code=409, detail=f"插件 ID 重复，无法确定 {plugin_id} 的操作目录，冲突目录为 {directories}")
+    if not exact_matches:
+        logger.warning(f"插件 ID 大小写不一致，已按大小写不敏感匹配: {plugin_id} -> {matches[0]}")
+    return matches[0]
 
 
 def backup_file(file_path: Path, action: str, move_file: bool = False) -> Optional[Path]:

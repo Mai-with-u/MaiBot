@@ -57,6 +57,8 @@ def _model_table(model: type) -> Table:
 
 
 class _FakeHeartflowChat:
+    stop_pending = False
+
     def __init__(self, session_id: str, rng: random.Random) -> None:
         self.session_id = session_id
         self._rng = rng

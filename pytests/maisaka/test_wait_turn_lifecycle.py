@@ -11,7 +11,7 @@ from src.chat.message_receive.message import SessionMessage
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine
 from src.maisaka.runtime import MaisakaHeartFlowChatting
-from src.maisaka.scenes.private.scheduling import PrivateTurnScheduler
+from src.maisaka.scenes.private_scene import PrivateTurnScheduler
 
 
 class _CooldownStub(Protocol):
@@ -30,7 +30,6 @@ def _build_runtime_stub() -> MaisakaHeartFlowChatting:
     runtime._pending_wait_seconds = None
     runtime._wait_timeout_task = None
     runtime._proactive_trigger_message = None
-    runtime._proactive_logical_turn_id = None
     runtime._internal_turn_queue = asyncio.Queue()
     runtime._mark_message_turn_unscheduled = lambda: None
     runtime._cancel_deferred_message_turn_task = lambda: None
@@ -91,16 +90,15 @@ async def test_timed_wait_wakes_thinking_without_new_messages() -> None:
     assert completed.logical_turn_id == "turn-wait"
 
 
-def test_proactive_switch_trigger_carries_source_logical_turn() -> None:
+def test_proactive_switch_trigger_wakes_waiting_runtime() -> None:
     runtime = _build_runtime_stub()
     runtime._agent_state = runtime._STATE_WAIT
     trigger = object()
 
-    runtime._queue_proactive_turn(trigger, logical_turn_id="turn-switch-1")  # type: ignore[arg-type]
+    runtime._queue_proactive_turn(trigger)  # type: ignore[arg-type]
 
     assert runtime._agent_state == runtime._STATE_RUNNING
     assert runtime._consume_proactive_trigger_message() is trigger
-    assert runtime._consume_proactive_logical_turn_id() == "turn-switch-1"
     assert runtime._internal_turn_queue.get_nowait() == "proactive"
 
 
@@ -109,7 +107,7 @@ async def test_queued_proactive_turn_resumes_wait_entered_after_enqueue() -> Non
     runtime = _build_runtime_stub()
     trigger = object()
     # 主动任务先排队，当前 Planner 随后调用 wait，再消费已排队的主动任务。
-    runtime._queue_proactive_turn(trigger, logical_turn_id="turn-proactive")  # type: ignore[arg-type]
+    runtime._queue_proactive_turn(trigger)  # type: ignore[arg-type]
     runtime._enter_wait_state(tool_call_id="wait-call", logical_turn_id="turn-wait")
     runtime._is_reply_frequency_silent = lambda: False
     runtime._has_pending_messages = lambda: False

@@ -3,21 +3,13 @@
 插件只能拿到由运行时授予的目录，不允许自行声明或拼接宿主根目录。
 """
 
-from dataclasses import dataclass
 from pathlib import Path
 
+from maibot_sdk.context import PluginPaths
 import re
 
 
 _PLUGIN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)+$")
-
-
-@dataclass(frozen=True)
-class PluginPaths:
-    """插件可使用的运行时路径。"""
-
-    data_dir: Path
-    runtime_dir: Path
 
 
 def ensure_child_path(path: Path, root: Path) -> Path:
@@ -36,8 +28,6 @@ def validate_plugin_id_for_path(plugin_id: str) -> str:
     normalized_plugin_id = str(plugin_id or "").strip()
     if not _PLUGIN_ID_PATTERN.fullmatch(normalized_plugin_id):
         raise ValueError(f"非法插件 ID: {plugin_id}")
-    if "/" in normalized_plugin_id or "\\" in normalized_plugin_id:
-        raise ValueError(f"插件 ID 不能包含路径分隔符: {plugin_id}")
     if any(part in {"", ".", ".."} for part in Path(normalized_plugin_id).parts):
         raise ValueError(f"插件 ID 不能包含路径跳转片段: {plugin_id}")
     return normalized_plugin_id

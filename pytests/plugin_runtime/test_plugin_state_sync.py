@@ -85,8 +85,12 @@ async def test_cold_enable_requests_host_before_importing_plugin(tmp_path, monke
 async def test_snapshot_only_marks_plugins_in_their_loading_supervisor(tmp_path, monkeypatch):
     manager = PluginRuntimeManager()
     manager._started = True
-    extension = SimpleNamespace(group_name="third_party", is_loading=False, startup_load_status="not_loaded", startup_load_reason="")
-    core = SimpleNamespace(group_name="builtin", is_loading=True, startup_load_status="loading", startup_load_reason="")
+    extension = SimpleNamespace(
+        group_name="third_party", is_ready=True, is_loading=False, startup_load_status="not_loaded", startup_load_reason="",
+    )
+    core = SimpleNamespace(
+        group_name="builtin", is_ready=False, is_loading=True, startup_load_status="loading", startup_load_reason="",
+    )
     extension.runtime_status_badges = RuntimeStatusBadges(lambda: None)
     core.runtime_status_badges = RuntimeStatusBadges(lambda: None)
     manager._builtin_supervisor = cast(Optional[PluginSupervisor], core)
@@ -101,6 +105,7 @@ async def test_snapshot_only_marks_plugins_in_their_loading_supervisor(tmp_path,
     monkeypatch.setattr(manager, "get_plugin_load_failure_reasons", lambda: {})
     monkeypatch.setattr(manager, "get_plugin_circuit_statuses", lambda: {})
     snapshot = await manager.get_plugin_state_snapshot()
+    assert snapshot["running"]
     assert snapshot["statuses"] == {"demo.extension": "not_loaded", "demo.adapter": "loading"}
 
 
@@ -126,8 +131,10 @@ async def test_explicit_toggle_does_not_depend_on_a_file_event(monkeypatch):
         assert manager._plugin_file_update_lock.locked()
         calls.append("save")
 
-    supervisor = SimpleNamespace(inspect_plugin_config=inspect, get_loaded_plugin_ids=lambda: loaded,
-                                 get_plugin_config_error=lambda plugin_id: "")
+    supervisor = SimpleNamespace(
+        _plugin_dirs=[], inspect_plugin_config=inspect, get_loaded_plugin_ids=lambda: loaded,
+        get_plugin_config_error=lambda plugin_id: "",
+    )
     monkeypatch.setattr(manager, "_get_supervisor_for_plugin", lambda plugin_id: supervisor)
     monkeypatch.setattr(manager, "load_plugin_globally", load)
     async def refresh():

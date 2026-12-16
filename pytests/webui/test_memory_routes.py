@@ -130,7 +130,7 @@ class _FakeMemoryMetadataStore:
             assert params is not None
             wanted_hash = params[0]
             return [row for row in self.paragraph_rows if row["hash"] == wanted_hash]
-        if "FROM paragraphs" in sql and "ORDER BY COALESCE(updated_at" in sql:
+        if "FROM paragraphs" in sql and "SELECT hash, content" in sql:
             return list(self.paragraph_rows)
         if "FROM episodes" in sql:
             return list(self.episode_rows)
@@ -274,12 +274,13 @@ def _patch_timeline(
             return None
         return chat if chat_id == chat.session_id else None
 
-    monkeypatch.setattr(memory_router_module, "_find_real_chat_session", find)
+    monkeypatch.setattr(memory_router_module._chat_manager, "get_existing_session_by_session_id", find)
     monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+    monkeypatch.setattr(memory_router_module, "_TIMELINE_INDEXES_READY", isinstance(store, _FakeMemoryMetadataStore))
     monkeypatch.setattr(
         memory_router_module,
-        "_prefetch_latest_messages_by_session",
-        lambda db_session, session_ids: {} if messages is None else messages,
+        "batch_latest_message_identities",
+        lambda session_ids, db_session: {} if messages is None else messages,
     )
     if session_name is not None:
         monkeypatch.setattr(memory_router_module._chat_manager, "get_session_name", lambda chat_id: session_name)
@@ -531,6 +532,73 @@ def test_webui_memory_records_exposes_invalid_type_and_unavailable_database(
     assert unavailable_response.status_code == 503
 
 
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("unavailable", 503), ("paragraphs", 500), ("paragraph_entities", 500),
+        ("paragraph_relations", 500), ("missing", 404), ("deleted", 404), ("present", 200),
+    ],
+)
+def test_graph_paragraph_detail_distinguishes_read_errors(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, case: str, status: int,
+) -> None:
+    def query(sql: str, params: Sequence[Any]):
+        assert params == ("p1",)
+        if f"FROM {case}" in sql:
+            raise OSError("metadata read failed")
+        if "FROM paragraphs" in sql and case != "missing":
+            return [_paragraph_row("p1", "测试段落", 1.0, is_deleted=int(case == "deleted"))]
+        return []
+
+    store = None if case == "unavailable" else SimpleNamespace(query=query)
+    monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+    response = client.get("/api/webui/memory/graph/paragraph-detail", params={"paragraph_hash": "p1"})
+    assert response.status_code == status
+    if status == 500:
+        assert "metadata read failed" in response.json()["detail"]
+    elif status == 200:
+        assert response.json()["paragraph"]["content"] == "测试段落"
+
+
+@pytest.mark.parametrize("route", ["profiles/search?person_id=p", "profiles/search?person_keyword=A", "profiles/query?person_keyword=A"])
+def test_profile_lookup_reports_unavailable_metadata(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, route: str,
+) -> None:
+    monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: None)
+    assert client.get(f"/api/webui/memory/{route}").status_code == 503
+
+
+@pytest.mark.parametrize("case", ["aliases", "identity", "card", "profiles", "sources"])
+def test_memory_identity_read_errors_are_visible(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    def query(sql: str, params: Sequence[Any]):
+        if case == "aliases" and "person_identity_aliases" in sql:
+            raise OSError("alias read failed")
+        return []
+
+    def read_people(_statement):
+        if case == "card":
+            return [("p", "Alice", "A", "not-json")]
+        raise OSError("person read failed")
+
+    monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: SimpleNamespace(query=query))
+    monkeypatch.setattr(
+        memory_router_module, "get_db_session", lambda auto_commit: _FakeDbContext(SimpleNamespace(exec=read_people)),
+    )
+    route = "profiles/search?person_keyword=Alice"
+    if case == "profiles":
+        _patch_admin(monkeypatch, "profile_admin", [{"success": True, "items": [{"person_id": "p"}]}])
+        route = "profiles"
+    elif case == "sources":
+        _patch_admin(monkeypatch, "source_admin", [{"success": True, "items": [{"source": "person_fact:p"}]}])
+        route = "sources"
+    response = client.get(f"/api/webui/memory/{route}")
+    assert response.status_code == 500
+    if case == "aliases":
+        assert "alias read failed" in response.json()["detail"]
+
+
 def _fwd(case_id, method, path, service, calls, result, params=None, body=None):
     return pytest.param(method, path, params, body, service, calls, result, id=case_id)
 
@@ -560,10 +628,6 @@ _FACT_CREATE_KWARGS = {
 _CORRECTION_PREVIEW_KWARGS = {
     "request_text": "把小明喜欢蓝色修正为喜欢绿色", "scope": "person_profile", "person_id": "person-1",
     "person_keyword": "", "chat_id": "", "limit": 5, "requested_by": "tester", "reason": "manual correction",
-}
-_FUZZY_PREVIEW_KWARGS = {
-    "request_text": "旧接口兼容测试", "scope": "person_profile", "person_id": "person-1",
-    "person_keyword": "", "chat_id": "", "limit": None, "requested_by": "webui", "reason": "",
 }
 _DEFAULT_LIMIT_KWARGS = {
     "request_text": "按配置默认候选上限", "scope": "person_profile", "person_id": "person-1",
@@ -654,19 +718,6 @@ def test_memory_admin_forwards_action_arguments(client, monkeypatch, method, pat
             ("list", {"limit": 7, "status": "pending", "scope": "person_profile"}),
             ("get", {"plan_id": "corr-1"}),
             ("rollback", {"plan_id": "corr-1", "requested_by": "tester", "reason": "undo"}),
-        ]),
-        _seq("fuzzy-modify-compat", "memory_correction_admin", [
-            _step("post", "/api/webui/memory/fuzzy-modify/preview", body={"request_text": "旧接口兼容测试", "scope": "person_profile", "person_id": "person-1"}, result={"success": True, "action": "preview"}, check=True),
-            _step("post", "/api/webui/memory/fuzzy-modify/execute", body={"plan_id": "corr-1", "confirmed": True}, result={"success": True, "action": "execute"}),
-            _step("get", "/api/webui/memory/fuzzy-modify/plans", params={"limit": 3, "status": "pending"}),
-            _step("get", "/api/webui/memory/fuzzy-modify/plans/corr-1"),
-            _step("post", "/api/webui/memory/fuzzy-modify/plans/corr-1/rollback", body={}),
-        ], [
-            ("preview", _FUZZY_PREVIEW_KWARGS),
-            ("execute", {"plan_id": "corr-1", "confirmed": True, "requested_by": "webui", "reason": ""}),
-            ("list", {"limit": 3, "status": "pending", "scope": ""}),
-            ("get", {"plan_id": "corr-1"}),
-            ("rollback", {"plan_id": "corr-1", "requested_by": "webui", "reason": ""}),
         ]),
         _seq("correction-default-limit", "memory_correction_admin", [
             _step("post", "/api/webui/memory/corrections/preview", body={"request_text": "按配置默认候选上限", "scope": "person_profile", "person_id": "person-1"}),
@@ -881,6 +932,8 @@ def test_webui_memory_profile_search_matches_identity_fields(
             assert limit == expect_limit
         return {"success": True, "items": items}
 
+    monkeypatch.setattr(memory_router_module, "_get_person_profile_manual_aliases", lambda _ids: {})
+    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw, _aliases: [])
     monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
     response = client.get("/api/webui/memory/profiles/search", params=params)
 
@@ -896,18 +949,15 @@ def test_webui_memory_profile_search_resolves_platform_user_id(client: TestClien
         assert kwargs == _QQ_RESOLVE_KWARGS
         return "resolved-person-id"
 
-    async def fake_profile_list(limit: int):
-        assert limit == 200
-        return {
-            "success": True,
-            "items": [
-                {"person_id": "resolved-person-id", "person_name": "Alice", "profile_text": "喜欢咖啡"},
-                {"person_id": "other-person-id", "person_name": "Bob", "profile_text": "喜欢茶"},
-            ],
-        }
+    def load_profiles(person_ids: list[str]):
+        assert person_ids == ["resolved-person-id"]
+        return [
+            {"person_id": "resolved-person-id", "person_name": "Alice", "profile_text": "喜欢咖啡"},
+            {"person_id": "other-person-id", "person_name": "Bob", "profile_text": "喜欢茶"},
+        ]
 
     monkeypatch.setattr(memory_router_module, "resolve_person_id_for_memory", fake_resolve_person_id_for_memory)
-    monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
+    monkeypatch.setattr(memory_router_module, "_load_profile_search_items", load_profiles)
 
     response = client.get(
         "/api/webui/memory/profiles/search",
@@ -994,7 +1044,8 @@ def test_webui_memory_profile_list_covering_expands_without_exponential_loops(
         requested_limits.append(limit)
         return {"success": True, "items": all_items[:limit]}
 
-    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw: [])
+    monkeypatch.setattr(memory_router_module, "_get_person_profile_manual_aliases", lambda _ids: {})
+    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw, _aliases: [])
     monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
 
     response = client.get("/api/webui/memory/profiles/search", params={"person_keyword": "拿铁"})
@@ -1002,6 +1053,26 @@ def test_webui_memory_profile_list_covering_expands_without_exponential_loops(
     assert response.status_code == 200
     assert [item["person_id"] for item in response.json()["items"]] == ["person-850"]
     assert requested_limits == [200, memory_router_module._PROFILE_SEARCH_LIST_CAP]
+
+
+def test_episode_list_does_not_query_missing_people_again(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+
+    def read_people(_statement):
+        calls.append(1)
+        return [("known", "Alice", "A", None)]
+
+    monkeypatch.setattr(
+        memory_router_module, "get_db_session", lambda auto_commit: _FakeDbContext(SimpleNamespace(exec=read_people)),
+    )
+    items = [{"person_id": pid} for pid in ("known", "missing", "missing")]
+    _patch_admin(monkeypatch, "episode_admin", [{"success": True, "items": items}])
+    response = client.get("/api/webui/memory/episodes")
+    assert response.status_code == 200
+    assert [row["person_name"] for row in response.json()["items"]] == ["Alice", "", ""]
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -1031,7 +1102,7 @@ def test_webui_memory_episode_list_resolves_person(
     result_items = [] if expect_name is None else [{"episode_id": "ep-1", "person_id": resolve_id, "summary": "喝咖啡"}]
     monkeypatch.setattr(memory_router_module, "resolve_person_id_for_memory", fake_resolve)
     spy = _patch_admin(monkeypatch, "episode_admin", [{"success": True, "items": result_items, "count": len(result_items)}])
-    monkeypatch.setattr(memory_router_module, "_get_person_name_for_person_id", lambda person_id: "测试人物")
+    monkeypatch.setattr(memory_router_module, "_get_person_identities", lambda ids: {pid: {"person_name": "测试人物"} for pid in ids})
 
     response = client.get("/api/webui/memory/episodes", params=params)
 
@@ -1208,6 +1279,119 @@ def test_webui_memory_timeline_handles_json_bytes_zero_timestamp_and_batches_ite
     assert "p-pickle" not in paragraph_ids
     # 来源选择器已能直接确定归属时，无需读取删除明细。
     assert store.delete_item_query_count == 0
+
+
+def test_timeline_time_window_precedes_limit_and_skips_unrequested_tables(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, memory_records,
+) -> None:
+    store, _ = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.executemany(
+            """INSERT INTO episodes (episode_id, source, title, summary, created_at, updated_at)
+               VALUES (?, 'memory:chat-1', '摘要', '内容', ?, ?)""",
+            [(str(index), index, index + 2) for index in range(1, 702)],
+        )
+    queries = []
+    query = store.query
+
+    def track(sql: str, params: Sequence[Any]):
+        queries.append(sql)
+        return query(sql, params)
+
+    monkeypatch.setattr(store, "query", track)
+    response = client.get(
+        "/api/webui/memory/timeline",
+        params={"chat_id": "chat-1", "types": "episode_created", "time_start": 1, "time_end": 1, "limit": 200},
+    )
+    assert response.status_code == 200, response.text
+    assert [event["key_id"] for event in response.json()["items"]] == ["1"]
+    assert len(queries) == 1 and "FROM episodes" in queries[0]
+
+
+def test_timeline_delete_paginates_past_other_chats_and_batches_selectors(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, memory_records,
+) -> None:
+    store, _ = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.executemany(
+            """INSERT INTO delete_operations (operation_id, mode, selector, status, created_at, summary_json)
+               VALUES (?, 'source', ?, 'done', 100, '{}')""",
+            [(f"op-{index:04d}", "memory:chat-2") for index in range(800)] + [("first", "memory:chat-1")],
+        )
+    batches = []
+    query = store.query
+
+    def track(sql: str, params: Sequence[Any]):
+        if "SELECT operation_id, selector" in sql:
+            batches.append(len(params))
+        return query(sql, params)
+
+    monkeypatch.setattr(store, "query", track)
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "delete", "limit": 200})
+    assert response.status_code == 200, response.text
+    assert [event["key_id"] for event in response.json()["items"]] == ["first"]
+    assert batches == [300, 300, 201]
+
+
+def test_timeline_unscoped_delete_counts_each_item_once(client: TestClient, monkeypatch, memory_records) -> None:
+    store, _ = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.execute(
+            """INSERT INTO delete_operations (operation_id, mode, status, created_at)
+               VALUES ('op', 'source', 'done', 100)"""
+        )
+        conn.execute(
+            """INSERT INTO delete_operation_items (operation_id, item_type, item_key, created_at)
+               VALUES ('op', 'paragraph', 'memory:chat-1', 100)"""
+        )
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "delete"})
+    assert response.status_code == 200, response.text
+    assert [item["object_count"] for item in response.json()["items"]] == [1]
+
+
+def test_timeline_real_store_preserves_profile_feedback_and_relation_times(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, memory_records,
+) -> None:
+    store, ids = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.execute(
+            """INSERT INTO memory_feedback_tasks
+               (query_tool_id, session_id, query_timestamp, due_at, created_at, updated_at, decision_json)
+               VALUES ('tool', 'chat-1', 1, 2, 1, 2, ?)""",
+            (json.dumps({"profile_person_ids": ["feedback-person"]}),),
+        )
+        conn.execute(
+            "UPDATE relations SET created_at=10, last_reinforced=20, reinforcement_count=1 WHERE hash=?",
+            (ids["relation"],),
+        )
+        conn.executemany(
+            """INSERT INTO person_profile_overrides (person_id, override_text, updated_at, source)
+               VALUES (?, '覆写', 1, ?)""",
+            [("override-person", "memory:chat-1"), ("other", "memory:chat-10")],
+        )
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "profile"})
+    assert response.status_code == 200, response.text
+    assert {event["key_id"] for event in response.json()["items"]} == {"person-1", "feedback-person", "override-person"}
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "time_start": 10, "time_end": 10})
+    assert response.status_code == 200, response.text
+    assert [event["key_id"] for event in response.json()["items"]] == [ids["relation"]]
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_timeline_fails_when_metadata_query_is_unavailable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, unavailable: bool,
+) -> None:
+    def failed_query(sql: str, params: Sequence[Any]) -> None:
+        raise RuntimeError("读取失败")
+
+    _patch_timeline(monkeypatch, None if unavailable else SimpleNamespace(query=failed_query))
+    response = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "episode"})
+    assert response.status_code == (503 if unavailable else 500)
+    assert "detail" in response.json()
 
 
 def test_compat_aggregate_route(client: TestClient, monkeypatch):
@@ -1404,7 +1588,8 @@ def test_import_guide_route(client: TestClient, monkeypatch):
     assert "长期记忆导入说明" in response.json()["content"]
 
 
-def test_import_upload_route(client: TestClient, monkeypatch, tmp_path):
+@pytest.mark.parametrize("nested", [True, False])
+def test_import_upload_route(client: TestClient, monkeypatch, tmp_path, nested: bool):
     monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
     monkeypatch.setattr(
         memory_router_module._chat_manager,
@@ -1423,9 +1608,10 @@ def test_import_upload_route(client: TestClient, monkeypatch, tmp_path):
 
     monkeypatch.setattr(memory_router_module.memory_service, "import_admin", fake_import_admin)
 
+    payload = {"source": "upload", "chat_id": "session-1"}
     response = client.post(
         "/api/import/upload",
-        data={"payload_json": "{\"source\": \"upload\", \"chat_id\": \"session-1\"}"},
+        data={"payload_json": json.dumps({"payload": payload} if nested else payload)},
         files=[("files", ("demo.txt", b"hello world", "text/plain"))],
     )
 
@@ -1468,13 +1654,62 @@ def test_import_upload_route_uses_runtime_import_staging(client: TestClient, mon
     assert list((data_dir / "imports" / "staging").iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("payload_json", "field"),
+    [
+        ('{"chat_id":"session-1",}', "payload_json"),
+        ('["session-1"]', "payload_json"),
+        ("null", "payload_json"),
+        ('{"payload":[]}', "payload 必须为对象"),
+        ('{"chat_id":false}', "chat_id"),
+    ],
+)
+def test_import_upload_rejects_invalid_payload_before_staging(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, payload_json: str, field: str,
+) -> None:
+    monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path / "staging")
+    spy = _patch_admin(monkeypatch, "import_admin", [{"success": True}])
+
+    response = client.post(
+        "/api/webui/memory/import/upload",
+        data={"payload_json": payload_json},
+        files={"files": ("demo.txt", b"hello world", "text/plain")},
+    )
+
+    assert response.status_code == 400
+    assert field in response.json()["detail"]
+    assert spy.calls == []
+    assert not (tmp_path / "staging").exists()
+
+
+def test_import_cleanup_error_preserves_submitted_task(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    def fail_cleanup(path: Path) -> None:
+        raise PermissionError(path)
+
+    errors: list[str] = []
+    monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
+    monkeypatch.setattr(memory_router_module, "shutil", SimpleNamespace(rmtree=fail_cleanup))
+    monkeypatch.setattr(memory_router_module, "logger", SimpleNamespace(exception=errors.append))
+    result = {"success": True, "task_id": "task-already-submitted"}
+    spy = _patch_admin(monkeypatch, "import_admin", [result])
+
+    response = client.post("/api/import/upload", files={"files": ("demo.txt", b"hello", "text/plain")})
+
+    assert response.json() == result
+    assert len(spy.calls) == 1
+    assert "chat_id" not in spy.calls[0][1]
+    assert len(errors) == 1 and str(tmp_path) in errors[0]
+
+
 def test_import_upload_route_rejects_unknown_chat_id(client: TestClient, monkeypatch, tmp_path):
     monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
     monkeypatch.setattr(memory_router_module._chat_manager, "get_existing_session_by_session_id", lambda chat_id: None)
     monkeypatch.setattr(
         memory_router_module,
         "get_db_session",
-        lambda: _FakeDbContext(SimpleNamespace(exec=lambda statement: SimpleNamespace(first=lambda: None))),
+        lambda: pytest.fail("聊天流归属由 ChatManager 判定"),
     )
 
     response = client.post(
@@ -1486,6 +1721,18 @@ def test_import_upload_route_rejects_unknown_chat_id(client: TestClient, monkeyp
     assert response.status_code == 400
     assert "聊天流不存在" in response.json()["detail"]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_import_propagates_chat_lookup_error(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_lookup(chat_id: str) -> None:
+        raise RuntimeError("会话存储不可用")
+
+    monkeypatch.setattr(memory_router_module._chat_manager, "get_existing_session_by_session_id", fail_lookup)
+    monkeypatch.setattr(memory_router_module, "get_db_session", lambda: pytest.fail("不能绕过 ChatManager 重查"))
+    spy = _patch_admin(monkeypatch, "import_admin", [{"success": True}])
+    with pytest.raises(RuntimeError, match="会话存储不可用"):
+        client.post("/api/webui/memory/import/paste", json={"chat_id": "session-1"})
+    assert spy.calls == []
 
 
 def test_memory_bundle_import_route_uses_real_chat_and_cleans_staging(
@@ -1545,7 +1792,7 @@ def test_import_chat_targets_route(client: TestClient, monkeypatch):
         account_id="bot-1", scope="default", last_active_timestamp=None,
     )
     monkeypatch.setattr(memory_router_module._chat_manager, "get_session_name", lambda chat_id: "")
-    monkeypatch.setattr(memory_router_module, "_prefetch_latest_messages_by_session", lambda db_session, session_ids: {})
+    monkeypatch.setattr(memory_router_module, "batch_latest_message_identities", lambda session_ids, db_session: {})
     monkeypatch.setattr(
         memory_router_module,
         "get_db_session",
@@ -1812,8 +2059,8 @@ def test_memory_correction_preview_resolves_fuzzy_chat_id(client: TestClient, mo
             return _FakeExecResult([chat_session] if self.exec_count == 1 else [message])
 
     spy = _patch_admin(monkeypatch, "memory_correction_admin", [{"success": True, "plan": {"plan_id": "corr-1"}}])
-    monkeypatch.setattr(memory_router_module, "_find_real_chat_session", lambda chat_id: None)
-    monkeypatch.setattr(memory_router_module, "_prefetch_latest_messages_by_session", lambda db_session, session_ids: {})
+    monkeypatch.setattr(memory_router_module._chat_manager, "get_existing_session_by_session_id", lambda chat_id: None)
+    monkeypatch.setattr(memory_router_module, "batch_latest_message_identities", lambda session_ids, db_session: {})
     monkeypatch.setattr(memory_router_module._chat_manager, "get_session_name", lambda chat_id: "测试群")
     monkeypatch.setattr(memory_router_module, "get_db_session", lambda: _FakeDbContext(_FakeSession()))
 
@@ -1825,6 +2072,53 @@ def test_memory_correction_preview_resolves_fuzzy_chat_id(client: TestClient, mo
     assert response.json()["plan"]["plan_id"] == "corr-1"
     assert spy.calls[0][0] == "preview"
     assert spy.calls[0][1]["chat_id"] == "session-1"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["overrides", "identity", "person", "card", "card_shape", "aliases", "same_alias", "same_card"],
+)
+def test_profile_query_requires_unique_alias_across_sources(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    def query(sql: str, params: Sequence[Any]):
+        if "person_profile_alias_overrides" in sql:
+            if case == "overrides":
+                raise RuntimeError("人工别名读取失败")
+            rows = [{"person_id": "person-1", "aliases_json": '["可儿"]'}]
+            if case == "aliases":
+                rows.append({"person_id": "person-2", "aliases_json": '["可儿",]'})
+            return rows
+        assert "person_identity_aliases" in sql
+        if case == "identity":
+            raise RuntimeError("身份别名读取失败")
+        if case == "same_alias":
+            return [{"person_id": "person-2", "alias": "可儿"}]
+        return []
+
+    def read_people(statement: Any):
+        if case == "person":
+            raise RuntimeError("人物档案读取失败")
+        if case == "card":
+            return [("person-2", "乙", "乙", '[{"group_cardname":"可儿",]')]
+        if case == "card_shape":
+            return [("person-2", "乙", "乙", '[{"group_cardname":"可儿"}]')]
+        if case == "same_card":
+            return [("person-2", "乙", "乙", '[{"group_id":"1","group_cardname":"可儿"}]')]
+        return []
+
+    monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: SimpleNamespace(query=query))
+    monkeypatch.setattr(
+        memory_router_module, "get_db_session", lambda auto_commit: _FakeDbContext(SimpleNamespace(exec=read_people)),
+    )
+    spy = _patch_admin(monkeypatch, "profile_admin", [{"success": True}])
+    response = client.get("/api/webui/memory/profiles/query", params={"person_keyword": "可儿"})
+    if case in ("same_alias", "same_card"):
+        assert response.status_code == 200
+        assert spy.calls[0][1]["person_id"] == ""
+    else:
+        assert response.status_code == 500
+        assert spy.calls == []
 
 
 def test_webui_memory_profile_search_and_query_support_alias_overrides_and_ranking(

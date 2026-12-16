@@ -24,7 +24,7 @@ from src.common.runtime_loop import get_main_loop
 from src.config.config import config_manager
 from src.services.embedding_service import EmbeddingServiceClient, resolve_embedding_model_fingerprint
 
-from .emoji_manager import RECENT_EMOJI_WINDOW, _is_vlm_task_configured, emoji_manager
+from .emoji_manager import RECENT_EMOJI_WINDOW, emoji_manager
 
 logger = get_logger("emoji_semantic_index")
 _index_path = get_instance_root() / "data" / "emoji_semantic_index.sqlite3"
@@ -138,6 +138,7 @@ _db_connection_path: Optional[Path] = None
 _TAGS_CACHE: Optional[Dict[str, EmojiTags]] = None
 _TAGS_CACHE_PATH: Optional[Path] = None
 _VECTOR_MATRIX_CACHE: Dict[Tuple[str, str], Tuple[List[str], Dict[str, int], np.ndarray]] = {}
+_VECTOR_PENDING_BUFFER: Dict[Tuple[str, str], List[Tuple[str, np.ndarray]]] = {}
 _VECTOR_LABELS_CACHE: Dict[str, Set[str]] = {}
 _active_raw_config_key: Optional[str] = None
 
@@ -152,6 +153,7 @@ def _note_config_key(raw_key: Optional[str]) -> None:
             _active_raw_config_key = raw_key
             return
         _VECTOR_MATRIX_CACHE.clear()
+        _VECTOR_PENDING_BUFFER.clear()
         _VECTOR_LABELS_CACHE.clear()
         _active_raw_config_key = raw_key
 
@@ -165,6 +167,7 @@ def _reset_connection_locked() -> None:
     _TAGS_CACHE = None
     _TAGS_CACHE_PATH = None
     _VECTOR_MATRIX_CACHE.clear()
+    _VECTOR_PENDING_BUFFER.clear()
     _VECTOR_LABELS_CACHE.clear()
     _active_raw_config_key = None
 
@@ -235,34 +238,67 @@ def _remember_vector_locked(config_key: str, space: str, label: str, unit: np.nd
         updated_labels = set(labels)
         updated_labels.add(label)
         _VECTOR_LABELS_CACHE[config_key] = updated_labels
-    cached = _VECTOR_MATRIX_CACHE.get((config_key, space))
+    cache_key = (config_key, space)
+    cached = _VECTOR_MATRIX_CACHE.get(cache_key)
     if cached is None:
         return
+    _descriptions, _desc_to_row, matrix = cached
+    pending = _VECTOR_PENDING_BUFFER.get(cache_key)
+    if matrix.size > 0 and matrix.shape[1] != unit.shape[0]:
+        raise ValueError("表情包语义向量维度不一致。")
+    if pending and pending[0][1].shape[0] != unit.shape[0]:
+        raise ValueError("表情包语义向量维度不一致。")
+    _VECTOR_PENDING_BUFFER.setdefault(cache_key, []).append((label, unit))
+
+
+def _flush_pending_vectors_locked(
+    cache_key: Tuple[str, str],
+    cached: Tuple[List[str], Dict[str, int], np.ndarray],
+) -> Tuple[List[str], Dict[str, int], np.ndarray]:
+    pending = _VECTOR_PENDING_BUFFER.pop(cache_key, None)
+    if not pending:
+        return cached
     descriptions, desc_to_row, matrix = cached
-    if label in desc_to_row:
-        row = desc_to_row[label]
-        if matrix.shape[1] != unit.shape[0]:
-            raise ValueError("表情包语义向量维度不一致。")
-        updated_matrix = np.array(matrix, dtype=np.float32, copy=True)
-        updated_matrix[row] = unit
-        _VECTOR_MATRIX_CACHE[(config_key, space)] = (descriptions, desc_to_row, updated_matrix)
-        return
-    descriptions = [*descriptions, label]
-    desc_to_row = dict(desc_to_row)
-    desc_to_row[label] = len(descriptions) - 1
-    if matrix.size == 0:
-        updated_matrix = unit.reshape(1, -1)
-    else:
-        if matrix.shape[1] != unit.shape[0]:
-            raise ValueError("表情包语义向量维度不一致。")
-        updated_matrix = np.vstack((matrix, unit)).astype(np.float32, copy=False)
-    _VECTOR_MATRIX_CACHE[(config_key, space)] = (descriptions, desc_to_row, updated_matrix)
+    updated_descriptions = list(descriptions)
+    updated_desc_to_row = dict(desc_to_row)
+    updated_matrix = matrix
+    matrix_copied = False
+    new_vectors: List[np.ndarray] = []
+    new_vector_positions: Dict[str, int] = {}
+
+    for label, unit in pending:
+        if label in updated_desc_to_row:
+            row = updated_desc_to_row[label]
+            if row < updated_matrix.shape[0]:
+                if not matrix_copied:
+                    updated_matrix = np.array(updated_matrix, dtype=np.float32, copy=True)
+                    matrix_copied = True
+                updated_matrix[row] = unit
+            else:
+                new_vectors[new_vector_positions[label]] = unit
+        else:
+            new_vector_positions[label] = len(new_vectors)
+            updated_desc_to_row[label] = len(updated_descriptions)
+            updated_descriptions.append(label)
+            new_vectors.append(unit)
+
+    if new_vectors:
+        appended = np.vstack(new_vectors).astype(np.float32, copy=False)
+        if updated_matrix.size == 0:
+            updated_matrix = appended
+        else:
+            updated_matrix = np.vstack((updated_matrix, appended)).astype(np.float32, copy=False)
+
+    merged = (updated_descriptions, updated_desc_to_row, updated_matrix)
+    _VECTOR_MATRIX_CACHE[cache_key] = merged
+    return merged
 
 
 def _matrix_locked(config_key: str, space: str) -> Tuple[List[str], Dict[str, int], np.ndarray]:
-    cached = _VECTOR_MATRIX_CACHE.get((config_key, space))
+    cache_key = (config_key, space)
+    cached = _VECTOR_MATRIX_CACHE.get(cache_key)
     if cached is not None:
-        return cached
+        return _flush_pending_vectors_locked(cache_key, cached)
     connection = _connect_for_read_locked()
     rows = [] if connection is None else connection.execute(
         "SELECT description, vector FROM vectors WHERE config = ? AND space = ?",
@@ -307,6 +343,9 @@ def _vector_label_exists(config_key: str, description: str) -> bool:
         labels = _VECTOR_LABELS_CACHE.get(config_key)
         if labels is not None:
             return description in labels
+        for (cached_config, _space), pending in _VECTOR_PENDING_BUFFER.items():
+            if cached_config == config_key and any(label == description for label, _ in pending):
+                return True
         for (cached_config, _space), (_descriptions, desc_to_row, _matrix) in _VECTOR_MATRIX_CACHE.items():
             if cached_config == config_key and description in desc_to_row:
                 return True
@@ -346,16 +385,6 @@ def _score_matches(
         selected = matrix[row_indices]
     scores = selected @ unit_query
     return {key: float(score) for key, score in zip(keys, scores, strict=True)}
-
-
-def _read_index(config_key: str, space: Optional[str] = None) -> Dict[str, List[float]]:
-    if space is None:
-        return {label: [] for label in _indexed_descriptions(config_key)}
-    with _db_lock:
-        descriptions, _desc_to_row, matrix = _matrix_locked(config_key, space)
-    if matrix.size == 0:
-        return {}
-    return {label: row.tolist() for label, row in zip(descriptions, matrix, strict=True)}
 
 
 def _save_vector(config_key: str, label: str, space: str, vector: List[float]) -> None:
@@ -401,19 +430,14 @@ def get_emoji_tags(emoji_hash: str) -> Optional[EmojiTags]:
 
 def find_emoji_hashes_by_tag(keyword: str) -> List[str]:
     """按已入库的情绪或内容标签子串查找表情。"""
+    needle = keyword.lower()
     with _db_lock:
-        connection = _connect_for_read_locked()
-        if connection is None:
-            return []
-        rows = connection.execute(
-            """SELECT image_hash FROM emoji_tags
-               WHERE EXISTS (
-                   SELECT 1 FROM json_tree(emoji_tags.tags) AS tag
-                   WHERE tag.type = 'text' AND instr(lower(tag.value), lower(?)) > 0
-               )""",
-            (keyword,),
-        )
-        return [image_hash for (image_hash,) in rows]
+        cache = _load_tags_locked()
+        return [
+            image_hash
+            for image_hash, tags in cache.items()
+            if any(needle in tag.lower() for tag in (*tags.emotion_tags, *tags.content_tags))
+        ]
 
 
 def save_emoji_tags(emoji_hash: str, tags: EmojiTags, *, overwrite: bool = True) -> None:
@@ -433,7 +457,7 @@ def save_emoji_tags(emoji_hash: str, tags: EmojiTags, *, overwrite: bool = True)
 
 async def _index_emoji(emoji: MaiEmoji, config_key: Optional[str]) -> None:
     tags = await asyncio.to_thread(get_emoji_tags, emoji.file_hash)
-    if tags is None and _is_vlm_task_configured():
+    if tags is None and config_manager.is_vlm_task_configured():
         async with _tag_lock:
             tags = await asyncio.to_thread(get_emoji_tags, emoji.file_hash)
             if tags is None:
@@ -498,7 +522,7 @@ def schedule_emoji_index(emoji_hash: str) -> None:
             logger.warning(f"表情包索引计算失败，下次维护时重试: hash={emoji_hash}", exc_info=True)
 
     def start() -> None:
-        if emoji_hash in _pending or not (_is_vlm_task_configured() or _config_key()):
+        if emoji_hash in _pending or not (config_manager.is_vlm_task_configured() or _config_key()):
             return
         task = asyncio.create_task(index_registered())
         _pending[emoji_hash] = task
@@ -515,7 +539,7 @@ async def backfill_emoji_index() -> None:
     global _backfill_cursor
     config_key = _config_key()
     _note_config_key(config_key)
-    can_tag = _is_vlm_task_configured()
+    can_tag = config_manager.is_vlm_task_configured()
     if not can_tag and not config_key:
         return
     tags_by_hash = await asyncio.to_thread(_read_tags)

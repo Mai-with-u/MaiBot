@@ -444,7 +444,17 @@ export function AppearanceTab() {
   }
 
   const handleExport = () => {
-    const json = exportThemeJSON()
+    let json: string
+    try {
+      json = exportThemeJSON()
+    } catch (error) {
+      toast({
+        title: t('settings.other.exportFailed'),
+        description: error instanceof Error ? error.message : String(error),
+        variant: 'destructive',
+      })
+      return
+    }
     const blob = new Blob([json], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')

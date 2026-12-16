@@ -60,9 +60,10 @@ function splitCSSByLines(css: string): string[] {
 function findMatchingLineNumbers(css: string, pattern: RegExp): number[] {
   const lines = splitCSSByLines(css)
   const matchingLines: number[] = []
+  const linePattern = new RegExp(pattern.source, pattern.flags.replace('g', ''))
 
   lines.forEach((line, index) => {
-    if (pattern.test(line)) {
+    if (linePattern.test(line)) {
       matchingLines.push(index + 1) // 行号从 1 开始
     }
   })
@@ -99,13 +100,4 @@ export function sanitizeCSS(rawCSS: string): SanitizeResult {
     css: sanitizedCSS,
     warnings,
   }
-}
-
-/**
- * 快速检查 CSS 是否包含危险模式
- * @param css CSS 字符串
- * @returns 如果包含危险模式返回 true，否则返回 false
- */
-export function isCSSSafe(css: string): boolean {
-  return !filterRules.some((rule) => rule.pattern.test(css))
 }

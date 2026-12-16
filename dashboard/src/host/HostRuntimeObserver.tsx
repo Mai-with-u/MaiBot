@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import { unifiedWsClient } from '@/lib/unified-ws'
 import { VersionCompatibilityDialog } from '@/components/version-compatibility-dialog'
 
-import { listHostBots } from './api'
+import { refreshHostBots } from './api'
 import { useBotAvailable, useHostRuntime } from './state'
 
 export function HostVersionCompatibility() {
@@ -20,9 +20,7 @@ export function HostRuntimeObserver() {
     let timer: number | null = null
     const refresh = () => {
       if (document.visibilityState === 'hidden') return
-      void listHostBots().catch(() => {
-        /* 管理页显示读取错误；401 由客户端返回登录页。 */
-      })
+      void refreshHostBots()
     }
     const stop = () => {
       if (timer === null) return

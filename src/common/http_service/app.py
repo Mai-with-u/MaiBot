@@ -3,7 +3,7 @@
 from fastapi import FastAPI
 
 # 同步路由端点由 Starlette 交给 anyio 线程池执行，anyio 默认上限是 40；
-# 底层 SQLite 连接池只有 5 条常驻 + 10 条溢出连接，并发过高会让线程排队等连接，
+# 底层 SQLite 连接池只有 4 条常驻 + 4 条溢出连接，并发过高会让线程排队等连接，
 # 因此把同步端点的并发数限制在连接池容量以内。
 MAX_CONCURRENT_SYNC_ENDPOINTS = 8
 

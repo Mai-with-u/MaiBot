@@ -1,6 +1,6 @@
 /* eslint-disable react-refresh/only-export-components -- Replay 编辑组件需与其 Item 编辑工厂共同导出。 */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Braces, FileText, Loader2, Play, Plus, Trash2, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -26,7 +26,6 @@ import {
   type ReasoningPromptFile,
   type ReasoningReplayResponse,
 } from '@/lib/reasoning-process-api'
-import { cn } from '@/lib/utils'
 import {
   ContextItemImagePreview,
   ContextItemTimeline,
@@ -65,40 +64,11 @@ export type ReplayModelOption = {
   name: string
 }
 
-export function unwrapModelConfigPayload(payload: unknown): Record<string, unknown> {
-  if (!payload || typeof payload !== 'object') {
-    return {}
-  }
-
-  const record = payload as Record<string, unknown>
-  const config = record.config
-  return config && typeof config === 'object' ? (config as Record<string, unknown>) : record
-}
-
-export function normalizeReplayModelOptions(payload: unknown): ReplayModelOption[] {
-  const config = unwrapModelConfigPayload(payload)
-  const rawModels = config.models
-  if (!Array.isArray(rawModels)) {
-    return []
-  }
-
-  return rawModels
-    .map((item) => {
-      if (!item || typeof item !== 'object') {
-        return null
-      }
-
-      const record = item as Record<string, unknown>
-      const name = String(record.name ?? '').trim()
-      if (!name) {
-        return null
-      }
-
-      return {
-        name,
-      }
-    })
-    .filter((item): item is ReplayModelOption => item !== null)
+export function normalizeReplayModelOptions(models: unknown[]): ReplayModelOption[] {
+  return models.flatMap((item) => {
+    const name = isRecord(item) && typeof item.name === 'string' ? item.name.trim() : ''
+    return name ? [{ name }] : []
+  })
 }
 
 export function createEditableReplayItems(
@@ -150,16 +120,11 @@ export function parseEditableReplayItems(items: EditableReplayItem[]): ContextIt
   })
 }
 
-type ReplayTextPart = {
-  index: number
-  text: string
-}
-
 type ReplayBodyPart =
   | { type: 'text'; index: number; text: string; textIndex: number }
   | { type: 'image'; index: number; image: ContextItemImage; imageIndex: number }
 
-function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
+export function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
   let parsed: unknown
   try {
     parsed = JSON.parse(jsonText) as unknown
@@ -186,20 +151,6 @@ function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
   })
 }
 
-export function getReplayTextParts(jsonText: string): ReplayTextPart[] {
-  try {
-    const parsed = JSON.parse(jsonText) as unknown
-    if (!isRecord(parsed) || !Array.isArray(parsed.parts)) return []
-    return parsed.parts.flatMap((part, index) =>
-      isRecord(part) && part.type === 'text' && typeof part.text === 'string'
-        ? [{ index, text: part.text }]
-        : []
-    )
-  } catch {
-    return []
-  }
-}
-
 export function updateReplayTextPart(jsonText: string, partIndex: number, text: string): string {
   const parsed = JSON.parse(jsonText) as unknown
   if (!isRecord(parsed) || !Array.isArray(parsed.parts) || !isRecord(parsed.parts[partIndex])) {
@@ -219,8 +170,11 @@ function ReplayItemBodyEditor({
   updateItem: (id: string, patch: Partial<EditableReplayItem>) => void
 }) {
   const [showJson, setShowJson] = useState(false)
-  const bodyParts = getReplayBodyParts(item.jsonText)
-  const textParts = getReplayTextParts(item.jsonText)
+  const bodyParts = useMemo(() => getReplayBodyParts(item.jsonText), [item.jsonText])
+  const textPartCount = useMemo(
+    () => bodyParts.reduce((count, part) => count + (part.type === 'text' ? 1 : 0), 0),
+    [bodyParts]
+  )
   const hasReadableContent = bodyParts.length > 0
 
   const updateJsonText = (jsonText: string) => {
@@ -245,7 +199,7 @@ function ReplayItemBodyEditor({
             ) : (
               <div key={part.index} className="space-y-1.5">
                 <Label className="text-muted-foreground text-xs">
-                  {textParts.length > 1 ? `正文 ${part.textIndex + 1}` : '正文'}
+                  {textPartCount > 1 ? `正文 ${part.textIndex + 1}` : '正文'}
                 </Label>
                 <Textarea
                   value={part.text}
@@ -450,24 +404,22 @@ export function ReplayResultItem({ item }: { item: ReplayRunResult }) {
 }
 
 export function ReasoningReplayPanel({
-  open,
   onClose,
   selected,
   selectedTitle,
   structuredPrompt,
   items,
 }: {
-  open: boolean
   onClose: () => void
   selected: ReasoningPromptFile | null
   selectedTitle: string
-  structuredPrompt: StructuredPromptPayload | null
+  structuredPrompt: StructuredPromptPayload
   items: EditableReplayItem[]
 }) {
   const { toast } = useToast()
   const [modelName, setModelName] = useState('')
   const [modelOptions, setModelOptions] = useState<ReplayModelOption[]>([])
-  const [loadingModels, setLoadingModels] = useState(false)
+  const [loadingModels, setLoadingModels] = useState(true)
   const [modelLoadError, setModelLoadError] = useState<string | null>(null)
   const [temperature, setTemperature] = useState('')
   const [maxTokens, setMaxTokens] = useState('')
@@ -477,50 +429,27 @@ export function ReasoningReplayPanel({
   const [runningReplayIndex, setRunningReplayIndex] = useState(0)
 
   useEffect(() => {
-    if (!open) {
-      return
-    }
-
-    const snapshotModelName = structuredPrompt?.metadata?.model_name || selected?.model_name || ''
-    setModelName(snapshotModelName)
-    setTemperature('')
-    setMaxTokens('')
-    setReplayCount('1')
-    setReplayResults([])
-    setRunningReplayIndex(0)
-  }, [open, selected, structuredPrompt])
-
-  useEffect(() => {
-    if (!open) {
-      return
-    }
-
     let cancelled = false
     const snapshotModelName = (
-      structuredPrompt?.metadata?.model_name ||
+      structuredPrompt.metadata?.model_name ||
       selected?.model_name ||
       ''
     ).trim()
-    setLoadingModels(true)
-    setModelLoadError(null)
-
     getModelConfig()
       .then((payload) => {
         if (cancelled) {
           return
         }
 
-        const nextModelOptions = normalizeReplayModelOptions(payload)
+        const nextModelOptions = normalizeReplayModelOptions(payload.models)
         setModelOptions(nextModelOptions)
         if (nextModelOptions.length === 0) {
           setModelName('')
           return
         }
 
-        const modelNames = new Set(nextModelOptions.map((model) => model.name))
-        setModelName(
-          modelNames.has(snapshotModelName) ? snapshotModelName : nextModelOptions[0].name
-        )
+        const matched = nextModelOptions.find((model) => model.name === snapshotModelName)
+        setModelName((matched ?? nextModelOptions[0]).name)
       })
       .catch((error: unknown) => {
         if (cancelled) {
@@ -546,7 +475,7 @@ export function ReasoningReplayPanel({
     return () => {
       cancelled = true
     }
-  }, [open, selected?.model_name, structuredPrompt?.metadata?.model_name, toast])
+  }, [selected?.model_name, structuredPrompt.metadata?.model_name, toast])
 
   const handleReplay = async () => {
     const normalizedModelName = modelName.trim()
@@ -591,7 +520,7 @@ export function ReasoningReplayPanel({
       })
       return
     }
-    const toolDefinitions = (structuredPrompt?.tool_definitions ?? []).filter(isRecord)
+    const toolDefinitions = (structuredPrompt.tool_definitions ?? []).filter(isRecord)
 
     setSubmitting(true)
     setReplayResults([])
@@ -603,7 +532,7 @@ export function ReasoningReplayPanel({
         try {
           const replayResult = await replayReasoningPrompt({
             source_path: selected?.json_path ?? null,
-            stage: selected?.stage ?? structuredPrompt?.request?.kind ?? '',
+            stage: selected?.stage ?? structuredPrompt.request?.kind ?? '',
             model_name: normalizedModelName,
             item_schema_version: 1,
             request_items: requestItems,
@@ -649,11 +578,7 @@ export function ReasoningReplayPanel({
   return (
     <aside
       data-reasoning-panel="true"
-      className={cn(
-        'bg-background min-h-0 flex-col overflow-hidden rounded-md border shadow-sm',
-        open ? 'flex' : 'hidden'
-      )}
-      aria-hidden={!open}
+      className="bg-background flex min-h-0 flex-col overflow-hidden rounded-md border shadow-sm"
     >
       <div
         data-reasoning-panel-header="true"

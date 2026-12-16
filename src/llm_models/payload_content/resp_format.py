@@ -126,29 +126,6 @@ def _link_definitions(schema: Dict[str, Any]) -> Dict[str, Any]:
     return cast(Dict[str, Any], link_definitions_recursive("#", schema, {}))
 
 
-def _remove_defs(schema: Dict[str, Any] | List[Any]) -> Dict[str, Any] | List[Any]:
-    """递归移除 JSON Schema 中的 `$defs` 字段。
-
-    Args:
-        schema: 待处理的 Schema 树。
-
-    Returns:
-        Dict[str, Any] | List[Any]: 处理后的 Schema 树。
-    """
-    if isinstance(schema, list):
-        for index, item in enumerate(schema):
-            if isinstance(item, (dict, list)):
-                schema[index] = _remove_defs(item)
-        return schema
-
-    if "$defs" in schema:
-        del schema["$defs"]
-    for key, value in schema.items():
-        if isinstance(value, (dict, list)):
-            schema[key] = _remove_defs(value)
-    return schema
-
-
 class RespFormat:
     """统一响应格式定义。"""
 
@@ -165,10 +142,7 @@ class RespFormat:
         schema_tree = deepcopy(schema_model.model_json_schema())
         json_schema: JsonSchema = {
             "name": schema_model.__name__,
-            "schema": cast(
-                Dict[str, Any],
-                _remove_defs(_link_definitions(cast(Dict[str, Any], _remove_title(schema_tree)))),
-            ),
+            "schema": _link_definitions(cast(Dict[str, Any], _remove_title(schema_tree))),
             "strict": False,
         }
         if schema_model.__doc__:

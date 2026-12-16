@@ -10,11 +10,10 @@ import hashlib
 import json
 
 from src.common.async_work import run_sync_work
+from src.common.json_storage import read_json, write_json
 from src.common.paths import get_instance_root
 from src.llm_models.payload_content.context_item import ContextItem, SystemMessageItem
-from src.plugin_runtime.hook_payloads import serialize_prompt_items
-
-from src.common.json_storage import read_json, write_json
+from src.llm_models.payload_content.context_snapshot import serialize_context_item_snapshot
 
 _MAX_SEEN_KEYS = 4096
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -75,16 +74,18 @@ class PlannerState:
         _active.pop(str(self.path), None)
 
 
+def _content_key(item: ContextItem, include_history_id: bool) -> str:
+    payload = serialize_context_item_snapshot(item)
+    del payload["meta"]
+    if include_history_id:
+        payload["history_id"] = item.meta.item_id
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def content_keys(items: Sequence[ContextItem], history_item_ids: Sequence[str] = ()) -> List[str]:
-    keys = []
     stable_ids = set(history_item_ids)
-    for item, payload in zip(items, serialize_prompt_items(items), strict=True):
-        payload.pop("meta", None)
-        if item.meta.item_id in stable_ids:
-            payload["history_id"] = item.meta.item_id
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        keys.append(hashlib.sha256(raw.encode()).hexdigest())
-    return keys
+    return [_content_key(item, item.meta.item_id in stable_ids) for item in items]
 
 
 def select_delta(
@@ -98,30 +99,22 @@ def select_delta(
     counts: Counter[str] = Counter()
     updated = _bound_seen(seen)
     delta = []
-    snapshots = serialize_prompt_items(items)
-    keys: List[str] = []
-    plain_keys: List[str] = []
     stable_ids = set(history_item_ids)
-    for item, payload in zip(items, snapshots, strict=True):
-        body = dict(payload)
-        body.pop("meta", None)
-        plain = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        plain_key = hashlib.sha256(plain.encode()).hexdigest()
-        plain_keys.append(plain_key)
-        if item.meta.item_id in stable_ids:
-            body["history_id"] = item.meta.item_id
-            stable = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            keys.append(hashlib.sha256(stable.encode()).hexdigest())
-        else:
-            keys.append(plain_key)
-    system_keys = [key for item, key in zip(items, plain_keys, strict=True) if isinstance(item, SystemMessageItem)]
+    keys: List[str] = []
+    system_keys: List[str] = []
+    current_system: List[str] = []
     transient_counts: Dict[str, int] = {}
-    for item, key in zip(items, plain_keys, strict=True):
-        if item.meta.item_id not in stable_ids:
+    for item in items:
+        is_history = item.meta.item_id in stable_ids
+        key = _content_key(item, is_history)
+        keys.append(key)
+        if isinstance(item, SystemMessageItem):
+            current_system.append(key)
+            # 系统提示持久化时只按内容记录，历史去重仍使用稳定 ID。
+            system_keys.append(_content_key(item, False) if is_history else key)
+        if not is_history:
             transient_counts[key] = transient_counts.get(key, 0) + 1
-    system_changed = [
-        key for item, key in zip(items, keys, strict=True) if isinstance(item, SystemMessageItem)
-    ] != list(previous_system)
+    system_changed = current_system != list(previous_system)
     for item, key in zip(items, keys, strict=True):
         counts[key] += 1
         known = seen if item.meta.item_id in stable_ids or previous_transient is None else previous_transient

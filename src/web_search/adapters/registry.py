@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Optional, Tuple
+from functools import lru_cache
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 import re
 
@@ -50,18 +52,6 @@ class WebAdapterSpec:
     oversized_fetch_hint: str | None = None
 
 
-_WEB_ADAPTER_REGISTRY: Dict[str, WebAdapterSpec] = {}
-_BUILTINS_REGISTERED = False
-
-
-def register_web_adapter(spec: WebAdapterSpec) -> None:
-    """注册一个联网服务适配器规格。"""
-    normalized_name = spec.name.strip().lower()
-    if not normalized_name:
-        raise ValueError("联网适配器名称不能为空")
-    _WEB_ADAPTER_REGISTRY[normalized_name] = spec
-
-
 def _require_api_key(service_name: str, config: Any) -> None:
     if not str(config.api_key).strip():
         from src.web_search.config import WebSearchConfigError
@@ -95,12 +85,9 @@ _PLUGIN_ADAPTER_SPEC = WebAdapterSpec(
 )
 
 
-def ensure_builtin_web_adapters_registered() -> None:
-    """幂等注册主程序内置联网适配器；在 `config.py` 完成定义后才导入各适配器。"""
-    global _BUILTINS_REGISTERED
-    if _BUILTINS_REGISTERED:
-        return
-
+@lru_cache(maxsize=1)
+def _builtin_web_adapters() -> Mapping[str, WebAdapterSpec]:
+    """返回主程序内置联网适配器的静态只读映射；在 `config.py` 完成定义后才导入各适配器。"""
     from .anysearch import AnySearchAdapter
     from .deepseek import DeepSeekAdapter
     from .exa import ExaAdapter
@@ -108,62 +95,60 @@ def ensure_builtin_web_adapters_registered() -> None:
     from .stepsearch import StepSearchAdapter
     from .tavily import FETCH_OPTIONS, SEARCH_OPTIONS, TavilyAdapter
 
-    builtin_specs = (
-        WebAdapterSpec(
-            name="deepseek",
-            factory=lambda ctx: DeepSeekAdapter(ctx.config, ctx.transport),
-            max_query_chars=128,
-            validate_runtime_credentials=_require_api_key,
-        ),
-        WebAdapterSpec(
-            name="tavily",
-            factory=lambda ctx: TavilyAdapter(ctx.config, ctx.transport),
-            search_options_schema=SEARCH_OPTIONS,
-            fetch_options_schema=FETCH_OPTIONS,
-            supports_extra_search_options=True,
-            supports_extra_fetch_options=True,
-            validate_runtime_credentials=_require_api_key,
-            oversized_fetch_hint="网页正文超过 500000 字符，请在 web_fetch 中使用 query 提取相关段落",
-        ),
-        WebAdapterSpec(
-            name="anysearch",
-            factory=lambda ctx: AnySearchAdapter(ctx.config, ctx.transport),
-            max_results=10,
-            validate_runtime_credentials=_require_api_key,
-        ),
-        WebAdapterSpec(
-            name="exa",
-            factory=lambda ctx: ExaAdapter(ctx.config, ctx.transport),
-            validate_runtime_credentials=_require_api_key,
-        ),
-        WebAdapterSpec(
-            name="firecrawl",
-            factory=lambda ctx: FirecrawlAdapter(ctx.config, ctx.transport),
-            max_query_chars=500,
-            validate_runtime_credentials=_require_api_key,
-        ),
-        WebAdapterSpec(
-            name="stepsearch_mcp",
-            factory=lambda ctx: StepSearchAdapter(ctx.config, ctx.mcp, ctx.invocation, ctx.tool_context),
-            validate_service_config=_validate_stepsearch_config,
-            validate_runtime_credentials=_require_server_ref,
-        ),
+    return MappingProxyType(
+        {
+            "deepseek": WebAdapterSpec(
+                name="deepseek",
+                factory=lambda ctx: DeepSeekAdapter(ctx.config, ctx.transport),
+                max_query_chars=128,
+                validate_runtime_credentials=_require_api_key,
+            ),
+            "tavily": WebAdapterSpec(
+                name="tavily",
+                factory=lambda ctx: TavilyAdapter(ctx.config, ctx.transport),
+                search_options_schema=SEARCH_OPTIONS,
+                fetch_options_schema=FETCH_OPTIONS,
+                supports_extra_search_options=True,
+                supports_extra_fetch_options=True,
+                validate_runtime_credentials=_require_api_key,
+                oversized_fetch_hint="网页正文超过 500000 字符，请在 web_fetch 中使用 query 提取相关段落",
+            ),
+            "anysearch": WebAdapterSpec(
+                name="anysearch",
+                factory=lambda ctx: AnySearchAdapter(ctx.config, ctx.transport),
+                max_results=10,
+                validate_runtime_credentials=_require_api_key,
+            ),
+            "exa": WebAdapterSpec(
+                name="exa",
+                factory=lambda ctx: ExaAdapter(ctx.config, ctx.transport),
+                validate_runtime_credentials=_require_api_key,
+            ),
+            "firecrawl": WebAdapterSpec(
+                name="firecrawl",
+                factory=lambda ctx: FirecrawlAdapter(ctx.config, ctx.transport),
+                max_query_chars=500,
+                validate_runtime_credentials=_require_api_key,
+            ),
+            "stepsearch_mcp": WebAdapterSpec(
+                name="stepsearch_mcp",
+                factory=lambda ctx: StepSearchAdapter(ctx.config, ctx.mcp, ctx.invocation, ctx.tool_context),
+                validate_service_config=_validate_stepsearch_config,
+                validate_runtime_credentials=_require_server_ref,
+            ),
+        }
     )
-    for spec in builtin_specs:
-        _WEB_ADAPTER_REGISTRY.setdefault(spec.name, spec)
-    _BUILTINS_REGISTERED = True
 
 
 def get_web_adapter_spec(adapter: str) -> WebAdapterSpec | None:
-    """按适配器名查找已注册的内置或自定义适配器规格；未找到返回 None。"""
-    ensure_builtin_web_adapters_registered()
+    """按适配器名查找内置适配器规格；未找到返回 None。"""
     if not isinstance(adapter, str) or adapter != adapter.strip() or not adapter:
         return None
-    return _WEB_ADAPTER_REGISTRY.get(adapter)
+    return _builtin_web_adapters().get(adapter)
 
 
 def resolve_web_adapter_spec(adapter: str) -> WebAdapterSpec:
-    """解析联网适配器规格（支持内置、自定义注册及 `plugin:` 适配器）；未知时抛出配置异常。"""
+    """解析联网适配器规格（支持内置及 `plugin:` 适配器）；未知时抛出配置异常。"""
     if is_plugin_adapter(adapter):
         return _PLUGIN_ADAPTER_SPEC
     spec = get_web_adapter_spec(adapter)
@@ -172,14 +157,3 @@ def resolve_web_adapter_spec(adapter: str) -> WebAdapterSpec:
 
         raise WebSearchConfigError(f"未知的联网适配器：{adapter}")
     return spec
-
-
-def is_registered_web_adapter(adapter: str) -> bool:
-    """判断适配器标识是否已被注册或符合插件格式。"""
-    return is_plugin_adapter(adapter) or get_web_adapter_spec(adapter) is not None
-
-
-def list_builtin_web_adapters() -> Tuple[str, ...]:
-    """返回当前所有已注册联网适配器名称（按字母排序）。"""
-    ensure_builtin_web_adapters_registered()
-    return tuple(sorted(_WEB_ADAPTER_REGISTRY))

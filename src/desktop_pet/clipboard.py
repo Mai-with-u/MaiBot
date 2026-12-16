@@ -2,10 +2,10 @@
 
 from ctypes import wintypes
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Optional
 from PIL import Image
 import ctypes
-import sys
+
+from .win32_utils import last_error as _last_error, load_win_dll as _windll, win_error as _win_error
 
 
 def copy_image(image: Image.Image, hwnd: int) -> None:
@@ -17,24 +17,6 @@ def copy_image(image: Image.Image, hwnd: int) -> None:
 
 def copy_text(text: str, hwnd: int) -> None:
     _copy_data((text + "\0").encode("utf-16-le"), 13, hwnd)
-
-
-def _windll(name: str) -> Any:
-    if not TYPE_CHECKING or sys.platform == "win32":
-        return ctypes.WinDLL(name, use_last_error=True)
-    raise AttributeError(name)
-
-
-def _win_error(code: Optional[int] = None) -> OSError:
-    if not TYPE_CHECKING or sys.platform == "win32":
-        return ctypes.WinError() if code is None else ctypes.WinError(code)
-    raise OSError(code or 0)
-
-
-def _last_error() -> int:
-    if not TYPE_CHECKING or sys.platform == "win32":
-        return ctypes.get_last_error()
-    return 0
 
 
 def _copy_data(dib: bytes, format_id: int, hwnd: int) -> None:

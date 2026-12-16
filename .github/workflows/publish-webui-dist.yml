@@ -111,53 +111,14 @@ jobs:
         id: package_version
         run: |
           set -euo pipefail
-
-          rm -rf .webui_dist_pkg
-          mkdir -p .webui_dist_pkg/maibot_dashboard/dist
           BASE_VERSION=$(python3 -c "import json; print(json.load(open('dashboard/package.json', encoding='utf-8'))['version'])")
           TODAY=$(date -u +%Y%m%d)
           WEBUI_VERSION="${BASE_VERSION}.dev${TODAY}${GITHUB_RUN_NUMBER}"
           echo "webui_version=${WEBUI_VERSION}" >> "$GITHUB_OUTPUT"
-          cat > .webui_dist_pkg/pyproject.toml <<EOF
-          [project]
-          name = "maibot-dashboard"
-          version = "${WEBUI_VERSION}"
-          description = "MaiBot WebUI static assets"
-          readme = "README.md"
-          requires-python = ">=3.10"
-
-          [build-system]
-          requires = ["setuptools>=80.9.0", "wheel"]
-          build-backend = "setuptools.build_meta"
-
-          [tool.setuptools]
-          include-package-data = true
-
-          [tool.setuptools.packages.find]
-          where = ["."]
-          include = ["maibot_dashboard"]
-          exclude = ["maibot_dashboard.dist*"]
-
-          [tool.setuptools.package-data]
-          maibot_dashboard = ["dist/**"]
-          EOF
-          cat > .webui_dist_pkg/README.md <<'EOF'
-          # MaiBot WebUI Dist
-
-          该包仅包含 MaiBot WebUI 的前端构建产物（dist）。
-          EOF
-          cat > .webui_dist_pkg/maibot_dashboard/__init__.py <<'EOF'
-          from .resources import get_dist_path
-
-          __all__ = ["get_dist_path"]
-          EOF
-          cat > .webui_dist_pkg/maibot_dashboard/resources.py <<'EOF'
-          from pathlib import Path
-
-          def get_dist_path() -> Path:
-              return Path(__file__).parent / "dist"
-          EOF
-          cp -a dashboard/dist/. .webui_dist_pkg/maibot_dashboard/dist/
+          uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py prepare-webui-pkg \
+            --version "$WEBUI_VERSION" \
+            --dist dashboard/dist \
+            --out .webui_dist_pkg
 
       - name: Build and validate distributions
         working-directory: .webui_dist_pkg

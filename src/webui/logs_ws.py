@@ -1,23 +1,16 @@
 """WebSocket 日志推送模块"""
 
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Dict, List
 
-import asyncio
 import json
 import os
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-
 from src.common.logger import get_logger
-from src.common.logger_color_and_mapping import MODULE_COLORS
+from src.common.logger_color_and_mapping import MODULE_ALIASES, MODULE_COLORS
 from src.webui.routers.websocket.manager import websocket_manager
 
 logger = get_logger("webui.logs_ws")
-router = APIRouter()
-
-# 全局 WebSocket 连接池
-active_connections: Set[WebSocket] = set()
 
 
 def _resolve_module_style(module_name: str) -> Dict:
@@ -53,6 +46,7 @@ def _format_log_entry(raw_entry: Dict, log_id: str) -> Dict:
         "timestamp": raw_entry.get("timestamp", ""),
         "level": str(raw_entry.get("level", "INFO")).upper(),
         "module": module_name,
+        "moduleDisplayName": MODULE_ALIASES.get(module_name, module_name),
         "message": raw_entry.get("event", ""),
     }
     formatted_log.update(_resolve_module_style(module_name))
@@ -147,48 +141,6 @@ def load_recent_logs(limit: int = 100) -> List[Dict]:
 
     # 反转列表，使其按时间顺序排列（旧到新）
     return list(reversed(logs))
-
-
-@router.websocket("/ws/logs")
-async def websocket_logs(websocket: WebSocket):
-    """WebSocket 日志推送端点
-
-    客户端连接后会持续接收服务器端的日志消息
-    经宿主登录后转发到此 IPC 端点。
-    """
-    # 登录与会话失效由宿主代理统一处理。
-    await websocket.accept()
-    active_connections.add(websocket)
-    logger.info(f"📡 WebSocket 客户端已连接（已认证），当前连接数: {len(active_connections)}")
-
-    # 连接建立后，立即发送历史日志
-    try:
-        recent_logs = await asyncio.to_thread(load_recent_logs, 100)
-        logger.info(f"发送 {len(recent_logs)} 条历史日志到客户端")
-
-        for log_entry in recent_logs:
-            await websocket.send_text(json.dumps(log_entry, ensure_ascii=False))
-    except Exception as e:
-        logger.error(f"发送历史日志失败: {e}")
-
-    try:
-        # 保持连接，等待客户端消息或断开
-        while True:
-            # 接收客户端消息（用于心跳或控制指令）
-            data = await websocket.receive_text()
-
-            # 可以处理客户端的控制消息，例如：
-            # - "ping" -> 心跳检测
-            # - {"filter": "ERROR"} -> 设置日志级别过滤
-            if data == "ping":
-                await websocket.send_text("pong")
-
-    except WebSocketDisconnect:
-        active_connections.discard(websocket)
-        logger.info(f"📡 WebSocket 客户端已断开，当前连接数: {len(active_connections)}")
-    except Exception as e:
-        logger.error(f"❌ WebSocket 错误: {e}")
-        active_connections.discard(websocket)
 
 
 async def broadcast_log(log_data: Dict):

@@ -1,4 +1,4 @@
-import { beforeAll, describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { fireEvent, screen } from '@testing-library/dom'
 import { render } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -636,21 +636,6 @@ describe('DynamicField', () => {
   })
 
   describe('select features', () => {
-    beforeAll(() => {
-      Object.defineProperty(HTMLElement.prototype, 'hasPointerCapture', {
-        configurable: true,
-        value: () => false,
-      })
-      Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', {
-        configurable: true,
-        value: () => {},
-      })
-      Object.defineProperty(HTMLElement.prototype, 'releasePointerCapture', {
-        configurable: true,
-        value: () => {},
-      })
-    })
-
     it('renders placeholder when no options', () => {
       const schema: FieldSchema = {
         name: 'test_select_no_options',

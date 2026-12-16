@@ -45,10 +45,10 @@ def release_endpoint(endpoint: str) -> None:
         Path(endpoint).unlink(missing_ok=True)
 
 
-def http_connector(endpoint: str) -> aiohttp.BaseConnector:
+def http_connector(endpoint: str, *, limit: int = 100) -> aiohttp.BaseConnector:
     if os.name == "nt":
-        return aiohttp.NamedPipeConnector(endpoint)
-    return aiohttp.UnixConnector(endpoint)
+        return aiohttp.NamedPipeConnector(endpoint, limit=limit)
+    return aiohttp.UnixConnector(endpoint, limit=limit)
 
 
 class _PipeListener:

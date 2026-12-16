@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { ThinkingProbeMode } from '@/lib/config-api'
 
 import { describe, expect, it } from 'vitest'

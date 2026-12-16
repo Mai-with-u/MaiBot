@@ -47,8 +47,7 @@ interface SubscriptionDefinition {
 
 type EventListener = (message: WsEventEnvelope) => void
 type ConnectionListener = (connected: boolean) => void
-type StatusListener = (status: ConnectionStatus) => void
-type ReconnectListener = () => void
+type ReconnectListener = (failedSubscriptions: readonly SubscriptionDefinition[]) => void
 
 function isResponseEnvelope(message: WsServerEnvelope): message is WsResponseEnvelope {
   return message.op === 'response'
@@ -75,7 +74,6 @@ class UnifiedWebSocketClient {
   private recoveryWatchEnabled = false
   private requestCounter = 0
   private status: ConnectionStatus = 'idle'
-  private statusListeners: Set<StatusListener> = new Set()
   private subscriptions: Map<string, SubscriptionDefinition> = new Map()
   private ws: WebSocket | null = null
 
@@ -103,14 +101,6 @@ class UnifiedWebSocketClient {
     }
 
     this.status = status
-    this.statusListeners.forEach((listener) => {
-      try {
-        listener(status)
-      } catch (error) {
-        console.error('WebSocket 状态监听器执行失败:', error)
-      }
-    })
-
     const connected = status === 'connected'
     this.connectionListeners.forEach((listener) => {
       try {
@@ -249,8 +239,12 @@ class UnifiedWebSocketClient {
   }
 
   private async restoreState(shouldNotifyReconnect: boolean): Promise<void> {
-    const subscriptions = Array.from(this.subscriptions.values())
-    for (const subscription of subscriptions) {
+    const socket = this.ws
+    const subscriptions = Array.from(this.subscriptions)
+    const failed: SubscriptionDefinition[] = []
+    for (const [key, subscription] of subscriptions) {
+      // 前一个主题等待 ACK 期间，页面可能已退订或重新订阅后面的主题。
+      if (this.subscriptions.get(key) !== subscription) continue
       try {
         await this.sendRequest({
           op: 'subscribe',
@@ -260,14 +254,19 @@ class UnifiedWebSocketClient {
           data: subscription.data ?? {},
         })
       } catch (error) {
+        failed.push(subscription)
         console.error('恢复统一 WebSocket 订阅失败:', error)
       }
+      if (this.ws !== socket) return
     }
 
     if (shouldNotifyReconnect) {
+      const pending = failed.filter(
+        (item) => this.subscriptions.get(this.getSubscriptionKey(item.domain, item.topic)) === item
+      )
       this.reconnectListeners.forEach((listener) => {
         try {
-          listener()
+          listener(pending)
         } catch (error) {
           console.error('统一 WebSocket 重连监听器执行失败:', error)
         }
@@ -486,19 +485,28 @@ class UnifiedWebSocketClient {
     data?: Record<string, unknown>
   ): Promise<Record<string, unknown>> {
     await this.connect()
-    this.subscriptions.set(this.getSubscriptionKey(domain, topic), {
+    const key = this.getSubscriptionKey(domain, topic)
+    const subscription: SubscriptionDefinition = {
       domain,
       topic,
       data,
-    })
+    }
+    this.subscriptions.set(key, subscription)
 
-    return await this.sendRequest({
-      op: 'subscribe',
-      id: this.nextRequestId(),
-      domain,
-      topic,
-      data: data ?? {},
-    })
+    try {
+      return await this.sendRequest({
+        op: 'subscribe',
+        id: this.nextRequestId(),
+        domain,
+        topic,
+        data: data ?? {},
+      })
+    } catch (error) {
+      if (this.subscriptions.get(key) === subscription) {
+        this.subscriptions.delete(key)
+      }
+      throw error
+    }
   }
 
   async unsubscribe(domain: string, topic: string): Promise<Record<string, unknown> | null> {
@@ -516,18 +524,6 @@ class UnifiedWebSocketClient {
     })
   }
 
-  updateSubscriptionData(domain: string, topic: string, data: Record<string, unknown>): void {
-    const subscriptionKey = this.getSubscriptionKey(domain, topic)
-    const subscription = this.subscriptions.get(subscriptionKey)
-    if (!subscription) {
-      return
-    }
-    this.subscriptions.set(subscriptionKey, {
-      ...subscription,
-      data,
-    })
-  }
-
   addEventListener(listener: EventListener): () => void {
     this.eventListeners.add(listener)
     return () => {
@@ -540,14 +536,6 @@ class UnifiedWebSocketClient {
     listener(this.status === 'connected')
     return () => {
       this.connectionListeners.delete(listener)
-    }
-  }
-
-  onStatusChange(listener: StatusListener): () => void {
-    this.statusListeners.add(listener)
-    listener(this.status)
-    return () => {
-      this.statusListeners.delete(listener)
     }
   }
 

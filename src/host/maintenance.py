@@ -17,7 +17,7 @@ from src.plugin_runtime.dependency_pipeline import CombinedPackageRequirement, P
 from .layout import run_in_bot
 from .layout import create_bot as create_workspace_bot
 from .registry import BotRecord
-from .supervisor import BotSupervisor
+from .supervisor import BotShutdownError, BotSupervisor
 from .update_locks import update_environment
 
 
@@ -77,17 +77,22 @@ class HostMaintenance:
         async with self._lock:
             return await asyncio.to_thread(create_workspace_bot, self.supervisor.workspace, name)
 
-    async def transfer_data(self, bot_id: str, operation: Any, *args: Any) -> None:
+    async def transfer_data(self, bot_id: str, operation: Any, *args: Any, importing: bool = False) -> None:
         if self.busy:
             raise RuntimeError("宿主正在执行其他维护操作")
+        shutdown_failed = False
         try:
             async with self._lock:
-                await self.supervisor.run_file_operation(bot_id, operation, *args)
+                await self.supervisor.run_file_operation(bot_id, operation, *args, importing=importing)
+        except BotShutdownError:
+            shutdown_failed = True
+            raise
         finally:
-            bot = await asyncio.to_thread(self.supervisor.workspace.registry.get_bot, bot_id)
-            journal = bot.directory / "temp" / "data-import" / "transaction.json"
-            if self.supervisor.should_resume(bot) and not await asyncio.to_thread(journal.exists) and not self.supervisor._start_blocker():
-                await self.supervisor.start(bot_id)
+            # 导出失败或导入已完整回滚时仍按期望恢复，异常停机和未完成的事务保留现场。
+            if not shutdown_failed:
+                bot = await asyncio.to_thread(self.supervisor.workspace.registry.get_bot, bot_id)
+                if self.supervisor.should_resume(bot) and not await self.supervisor._bot_operation_blocker(bot):
+                    await self.supervisor.start(bot_id)
 
     async def prepare_update(self, target: str) -> Dict[str, Any]:
         from src.common import self_update
@@ -117,7 +122,7 @@ class HostMaintenance:
         def available_bots() -> List[BotRecord]:
             return [
                 bot for bot in self.supervisor.workspace.registry.list_bots()
-                if bot.initialization == "initialized" and not self.supervisor.workspace.archive_pending(bot.bot_id)
+                if bot.initialization == "initialized" and not self.supervisor.workspace.operation_blocker(bot)
             ]
 
         bots = await asyncio.to_thread(available_bots)

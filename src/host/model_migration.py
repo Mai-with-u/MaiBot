@@ -30,11 +30,11 @@ def _unwrap(document: dict) -> Dict[str, Any]:
 
 
 def _config_values(value: Any) -> Any:
-    """只写配置中显式提供的值，递归排除配置对象自动生成的字段文档。"""
+    """只写配置中显式提供的值。"""
     if isinstance(value, ConfigBase):
         return {
             key: _config_values(item) for key, item in value
-            if key in value.model_fields_set and key not in {"field_docs", "suppress_any_warning"}
+            if key in value.model_fields_set
         }
     if isinstance(value, dict):
         return {key: _config_values(item) for key, item in value.items()}
@@ -110,7 +110,7 @@ def _plan_model_document(catalog: dict, local: dict, bot: BotRecord, namespace: 
     for section, schema in (("api_providers", APIProvider), ("models", ModelInfo)):
         known = {entry.get("name", ""): entry for entry in catalog[section]}
         for original in local.get(section, []):
-            cleaned = schema.from_dict(AttributeData(), copy.deepcopy(dict(original)))
+            cleaned = schema.from_dict(AttributeData(), dict(original))
             entry = _config_values(cleaned)
             entry["name"] = cleaned.name
             if isinstance(cleaned, ModelInfo):
@@ -142,7 +142,7 @@ def _plan_model_document(catalog: dict, local: dict, bot: BotRecord, namespace: 
     services = catalog["web"]["services"]
     web_renames: Dict[str, str] = {}
     for original_name, original in local_services.items():
-        cleaned = WebServiceConfig.from_dict(AttributeData(), copy.deepcopy(dict(original)))
+        cleaned = WebServiceConfig.from_dict(AttributeData(), dict(original))
         entry = _config_values(cleaned)
         name = original_name
         if name in services and WebServiceConfig.model_validate(services[name]) != cleaned:

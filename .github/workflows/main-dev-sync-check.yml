@@ -125,6 +125,15 @@ jobs:
                     core.warning(`Failed to fetch refs/pull/${releasePr.number}/head: ${err.message}`);
                   }
                 }
+                const sourceMatch = (prCommit.commit?.message || '').match(/^Source-Commit:\s*([0-9a-f]{40})$/m);
+                if (
+                  sourceMatch &&
+                  devCommits.has(sourceMatch[1]) &&
+                  hasCommitObject(prCommit.sha) &&
+                  git('rev-parse', `${sourceMatch[1]}^{tree}`) === git('rev-parse', `${prCommit.sha}^{tree}`)
+                ) {
+                  continue;
+                }
                 if (hasCommitObject(prCommit.sha) && isPatchAlreadyInDev(prCommit.sha)) {
                   continue;
                 }

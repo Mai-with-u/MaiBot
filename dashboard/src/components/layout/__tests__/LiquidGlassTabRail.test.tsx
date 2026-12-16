@@ -5,7 +5,6 @@ import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { MotionProvider } from '@/components/motion'
-import { AnimationContext } from '@/lib/animation-context'
 import { ThemeProviderContext, type ThemeProviderState } from '@/lib/theme-context'
 import { DEFAULT_DASHBOARD_STYLE_CONFIG } from '@/lib/theme/tokens'
 import { LiquidGlassTabRail } from '../LiquidGlassTabRail'
@@ -55,17 +54,15 @@ function renderRail(props?: Partial<Parameters<typeof LiquidGlassTabRail>[0]>) {
 
   const result = render(
     <ThemeProviderContext.Provider value={MODERN_THEME_STATE}>
-      <AnimationContext.Provider value={{ enableAnimations: true, setEnableAnimations: () => {} }}>
-        <MotionProvider>
-          <LiquidGlassTabRail
-            items={ITEMS}
-            activeId={props?.activeId ?? 'home'}
-            collapsed={props?.collapsed ?? false}
-            onExpand={onExpand}
-            onNavigate={onNavigate}
-          />
-        </MotionProvider>
-      </AnimationContext.Provider>
+      <MotionProvider>
+        <LiquidGlassTabRail
+          items={ITEMS}
+          activeId={props?.activeId ?? 'home'}
+          collapsed={props?.collapsed ?? false}
+          onExpand={onExpand}
+          onNavigate={onNavigate}
+        />
+      </MotionProvider>
     </ThemeProviderContext.Provider>
   )
 

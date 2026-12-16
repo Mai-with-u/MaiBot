@@ -38,6 +38,7 @@ import { Label } from '@/components/ui/label'
 import { CopyButton } from '@/components/ui/stateful-button'
 import { useToast } from '@/hooks/use-toast'
 import { logout } from '@/lib/auth'
+import { ApiError, authApi } from '@/lib/http'
 import { validateToken } from '@/lib/token-validator'
 import { cn } from '@/lib/utils'
 
@@ -54,6 +55,18 @@ export function SecurityTab() {
 
   // 实时验证新 Token
   const tokenValidation = useMemo(() => validateToken(newToken), [newToken])
+
+  const handleLogout = async () => {
+    try {
+      await logout()
+    } catch (error) {
+      toast({
+        title: t('settings.security.logoutFailed'),
+        description: error instanceof Error ? error.message : String(error),
+        variant: 'destructive',
+      })
+    }
+  }
 
   // 更新 token
   const handleUpdateToken = async () => {
@@ -84,18 +97,15 @@ export function SecurityTab() {
     setIsUpdating(true)
 
     try {
-      const response = await fetch('/api/webui/auth/update', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        credentials: 'include', // 使用 Cookie 认证
-        body: JSON.stringify({ new_token: newToken.trim() }),
-      })
+      const data = await authApi.post<{ success?: boolean; message?: string }>(
+        '/api/webui/auth/update',
+        {
+          body: { new_token: newToken.trim() },
+          errorMessage: t('settings.security.updateFailedDesc'),
+        }
+      )
 
-      const data = await response.json()
-
-      if (response.ok && data.success) {
+      if (data.success) {
         // 清空输入框
         setNewToken('')
 
@@ -119,7 +129,10 @@ export function SecurityTab() {
       console.error('更新 Token 错误:', err)
       toast({
         title: t('settings.security.updateFailed'),
-        description: t('settings.security.updateFailedConn'),
+        description:
+          err instanceof ApiError && err.status !== undefined
+            ? err.message
+            : t('settings.security.updateFailedConn'),
         variant: 'destructive',
       })
     } finally {
@@ -132,17 +145,14 @@ export function SecurityTab() {
     setIsRegenerating(true)
 
     try {
-      const response = await fetch('/api/webui/auth/regenerate', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        credentials: 'include', // 使用 Cookie 认证
-      })
+      const data = await authApi.post<{ success?: boolean; token?: string; message?: string }>(
+        '/api/webui/auth/regenerate',
+        {
+          errorMessage: t('settings.security.generateFailedDesc'),
+        }
+      )
 
-      const data = await response.json()
-
-      if (response.ok && data.success) {
+      if (data.success && data.token) {
         // 显示弹窗展示新 Token
         setGeneratedToken(data.token)
         setShowTokenDialog(true)
@@ -162,7 +172,10 @@ export function SecurityTab() {
       console.error('生成 Token 错误:', err)
       toast({
         title: t('settings.security.generateFailed'),
-        description: t('settings.security.generateFailedConn'),
+        description:
+          err instanceof ApiError && err.status !== undefined
+            ? err.message
+            : t('settings.security.generateFailedConn'),
         variant: 'destructive',
       })
     } finally {
@@ -214,7 +227,7 @@ export function SecurityTab() {
     <div className="space-y-4 sm:space-y-6">
       {/* 登出按钮 */}
       <div className="flex justify-end">
-        <Button variant="destructive" onClick={() => void logout()} className="gap-2">
+        <Button variant="destructive" onClick={handleLogout} className="gap-2">
           <LogOut className="h-4 w-4" />
           {t('header.logoutLabel')}
         </Button>

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 
 import type { ReasoningReplayResponse } from '@/lib/reasoning-process-api'
@@ -6,11 +7,10 @@ import {
   createBlankReplayItem,
   createEditableReplayItems,
   formatReplayTokenSummary,
-  getReplayTextParts,
+  getReplayBodyParts,
   normalizeReplayModelOptions,
   normalizeReplayResult,
   parseEditableReplayItems,
-  unwrapModelConfigPayload,
   updateReplayTextPart,
 } from './replay-editor'
 import type { StructuredPromptPayload } from './schema'
@@ -35,7 +35,11 @@ describe('重放 Item 正文编辑', () => {
   )
 
   it('从 Item JSON 中提取可读正文并保留真实换行', () => {
-    expect(getReplayTextParts(itemJson)).toEqual([
+    expect(
+      getReplayBodyParts(itemJson)
+        .filter((part) => part.type === 'text')
+        .map(({ index, text }) => ({ index, text }))
+    ).toEqual([
       { index: 0, text: '第一行\n第二行' },
       { index: 2, text: '补充内容' },
     ])
@@ -52,17 +56,19 @@ describe('重放 Item 正文编辑', () => {
   })
 
   it('无效 JSON 不提供正文编辑视图', () => {
-    expect(getReplayTextParts('{')).toEqual([])
+    expect(getReplayBodyParts('{')).toEqual([])
   })
 
   it('非对象 JSON 或缺少 parts 时不提供正文编辑视图', () => {
-    expect(getReplayTextParts('[]')).toEqual([])
-    expect(getReplayTextParts('1')).toEqual([])
-    expect(getReplayTextParts('{"item_type":"UserMessageItem"}')).toEqual([])
-    expect(getReplayTextParts('{"parts":"nope"}')).toEqual([])
+    expect(getReplayBodyParts('[]')).toEqual([])
+    expect(getReplayBodyParts('1')).toEqual([])
+    expect(getReplayBodyParts('{"item_type":"UserMessageItem"}')).toEqual([])
+    expect(getReplayBodyParts('{"parts":"nope"}')).toEqual([])
     expect(
-      getReplayTextParts(
+      getReplayBodyParts(
         JSON.stringify({
+          item_type: 'UserMessageItem',
+          meta: { item_id: 'item-2', logical_turn_id: null, timestamp: '2026-08-06T00:00:00.000Z' },
           parts: [
             null,
             { type: 'text', text: 1 },
@@ -71,7 +77,7 @@ describe('重放 Item 正文编辑', () => {
           ],
         })
       )
-    ).toEqual([{ index: 3, text: '可读' }])
+    ).toEqual([{ type: 'text', index: 3, text: '可读', textIndex: 0 }])
   })
 
   it('parts 结构无效时拒绝更新正文', () => {
@@ -83,42 +89,17 @@ describe('重放 Item 正文编辑', () => {
   })
 })
 
-describe('unwrapModelConfigPayload', () => {
-  it('非对象返回空对象，有 config 对象则解包，否则原样返回', () => {
-    expect(unwrapModelConfigPayload(null)).toEqual({})
-    expect(unwrapModelConfigPayload(undefined)).toEqual({})
-    expect(unwrapModelConfigPayload('toml')).toEqual({})
-    expect(unwrapModelConfigPayload(0)).toEqual({})
-    expect(unwrapModelConfigPayload({ config: { models: [{ name: 'a' }] } })).toEqual({
-      models: [{ name: 'a' }],
-    })
-    expect(unwrapModelConfigPayload({ models: [{ name: 'b' }] })).toEqual({
-      models: [{ name: 'b' }],
-    })
-    expect(unwrapModelConfigPayload({ config: 'not-object', models: [] })).toEqual({
-      config: 'not-object',
-      models: [],
-    })
-  })
-})
-
 describe('normalizeReplayModelOptions', () => {
-  it('从解包后的 models 提取非空名称，忽略无效项', () => {
-    expect(normalizeReplayModelOptions(null)).toEqual([])
-    expect(normalizeReplayModelOptions({ models: 'nope' })).toEqual([])
+  it('从 models 提取非空名称，忽略无效项', () => {
     expect(
-      normalizeReplayModelOptions({
-        config: {
-          models: [
-            null,
-            'skip',
-            {},
-            { name: '   ' },
-            { name: 'gpt-test' },
-            { name: ' other-model ' },
-          ],
-        },
-      })
+      normalizeReplayModelOptions([
+        null,
+        'skip',
+        {},
+        { name: '   ' },
+        { name: 'gpt-test' },
+        { name: ' other-model ' },
+      ])
     ).toEqual([{ name: 'gpt-test' }, { name: 'other-model' }])
   })
 })

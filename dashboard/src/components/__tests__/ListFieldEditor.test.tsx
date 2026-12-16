@@ -48,17 +48,6 @@ vi.mock('@dnd-kit/sortable', async (importOriginal) => {
   }
 })
 
-// jsdom 未实现 Pointer Capture，Radix Select 打开选项时会调用这些方法
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 describe('ListFieldEditor', () => {
   beforeEach(() => {
     Element.prototype.scrollIntoView = vi.fn()
@@ -543,6 +532,55 @@ describe('ListFieldEditor', () => {
     )
 
     expect(screen.getByDisplayValue('fallback-title')).toBeInTheDocument()
+  })
+
+  it('对象子字段标题与顶层一致且支持各类字段的独立多行与长路径 hint', () => {
+    const multilineHint =
+      '文件目录\n/Users/example/Applications/MaiBot/data/plugins/custom_rules/extremely_long_segment_without_spaces/rules.json\n支持保存后热重载'
+
+    render(
+      <ListFieldEditor
+        value={[{}]}
+        onChange={vi.fn()}
+        itemType="object"
+        itemFields={{
+          enabled: { type: 'boolean', label: '启用规则', hint: '控制该条规则是否参与匹配' },
+          weight: { type: 'slider', label: '优先级权重', min: 1, max: 10, hint: '数值越大越优先' },
+          mode: { type: 'select', label: '匹配模式', choices: ['exact', 'regex'], hint: '选择匹配算法' },
+          retries: { type: 'integer', label: '重试次数', hint: '失败后最多重试次数' },
+          tags: { type: 'array', label: '命中标签', item_type: 'string', hint: '输入标签后按回车确认' },
+          rule_path: { type: 'string', label: '规则路径', hint: multilineHint },
+        }}
+      />
+    )
+
+    for (const labelText of ['启用规则', '优先级权重', '匹配模式', '重试次数', '命中标签', '规则路径']) {
+      const labelEl = screen.getByText(labelText)
+      expect(labelEl).toHaveClass('text-sm', 'font-medium', 'leading-snug', '[overflow-wrap:anywhere]')
+      expect(labelEl).not.toHaveClass('text-muted-foreground')
+      expect(labelEl).not.toHaveClass('text-xs')
+    }
+
+    for (const hintText of [
+      '控制该条规则是否参与匹配',
+      '数值越大越优先',
+      '选择匹配算法',
+      '失败后最多重试次数',
+      '输入标签后按回车确认',
+    ]) {
+      const hintEl = screen.getByText(hintText)
+      expect(hintEl).toHaveClass(
+        'text-muted-foreground',
+        'text-xs',
+        'leading-relaxed',
+        'whitespace-pre-line',
+        '[overflow-wrap:anywhere]'
+      )
+    }
+
+    const multilineHintEl = screen.getByText((_, element) => element?.tagName === 'P' && element.textContent === multilineHint)
+    expect(multilineHintEl).toHaveClass('whitespace-pre-line', '[overflow-wrap:anywhere]')
+    expect(screen.getByRole('switch')).toHaveClass('shrink-0')
   })
 })
 

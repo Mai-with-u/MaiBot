@@ -26,6 +26,7 @@ from src.platform_io import (
     get_platform_io_manager,
 )
 from src.platform_io.drivers import PluginPlatformDriver
+from src.platform_io.manager import InboundBusyError
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.plugin_runtime import (
     ENV_BLOCKED_PLUGIN_REASONS,
@@ -50,6 +51,7 @@ from src.plugin_runtime.desktop_pet_buttons import DesktopPetButtonSnapshot
 from src.plugin_runtime.local_sdk import build_pythonpath_with_local_sdk
 from src.plugin_runtime.protocol.envelope import (
     BootstrapPluginPayload,
+    ComponentDeclaration,
     ConfigReloadScope,
     ConfigUpdatedPayload,
     Envelope,
@@ -61,7 +63,6 @@ from src.plugin_runtime.protocol.envelope import (
     MessageGatewayStateUpdateResultPayload,
     ReceiveExternalMessageResultPayload,
     RegisterPluginPayload,
-    ReloadPluginResultPayload,
     ReloadPluginsPayload,
     ReloadPluginsResultPayload,
     RouteMessagePayload,
@@ -95,24 +96,38 @@ from .builtin_tool_blocks import (
 from .capability_service import CapabilityService
 from .component_registry import ComponentRegistry
 from .event_dispatcher import EventDispatcher
-from .hook_dispatcher import HookDispatchResult, HookDispatcher
 from .hook_spec_registry import HookSpecRegistry
 from .logger_bridge import RunnerLogBridge
-from .message_gateway import MessageGateway
+from .message_utils import PluginMessageUtils
 from .rpc_server import RPCServer
 from .status_badges import RuntimeStatusBadges
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
     from src.core.tooling import ToolAvailabilityContext
+    from .message_utils import MessageDict
 
 _PROJECT_ROOT = get_instance_root()
 _RUNNER_DEBUG_FILE_PATH = _PROJECT_ROOT / "logs" / "plugin_runtime_debug" / "runner_rpc_debug.jsonl"
-_ADAPTER_PLUGIN_TYPE = "adapter"
+_RUNNER_RPC_DEBUG_ENV = "MAIBOT_RUNNER_RPC_DEBUG"
+_RUNNER_RPC_DEBUG_MAX_BYTES = 10 * 1024 * 1024
 _RUNTIME_GROUP_LOGGER_NAMES: Dict[str, str] = {
     "builtin": "plugin_runtime.group.core",
     "third_party": "plugin_runtime.group.extension",
 }
+
+
+def _runner_rpc_debug_enabled() -> bool:
+    return os.getenv(_RUNNER_RPC_DEBUG_ENV, "").strip() == "1"
+
+
+def _rotate_debug_file(path: Path) -> None:
+    if not path.exists() or path.stat().st_size < _RUNNER_RPC_DEBUG_MAX_BYTES:
+        return
+    rotated = path.with_name(path.name + ".1")
+    if rotated.exists():
+        rotated.unlink()
+    path.replace(rotated)
 
 
 @dataclass(slots=True)
@@ -188,11 +203,6 @@ class PluginRunnerSupervisor:
         self._api_registry = APIRegistry()
         self._component_registry = ComponentRegistry(hook_spec_registry=hook_spec_registry)
         self._event_dispatcher = EventDispatcher(self._component_registry)
-        self._hook_dispatcher = HookDispatcher(
-            lambda: [self],
-            hook_spec_registry=hook_spec_registry,
-        )
-        self._message_gateway = MessageGateway(self._component_registry)
         self._log_bridge = RunnerLogBridge(runtime_logger_name=self._logger_name)
 
         codec = MsgPackCodec()
@@ -225,6 +235,7 @@ class PluginRunnerSupervisor:
         self._stderr_drain_task: Optional[asyncio.Task[None]] = None
         self._restart_count: int = 0
         self._running: bool = False
+        self._stop_pending = False
 
         self._register_internal_methods()
 
@@ -238,6 +249,12 @@ class PluginRunnerSupervisor:
         """返回当前 Supervisor 的运行时分组名称。"""
 
         return self._group_name
+
+    @property
+    def is_runner_spawned(self) -> bool:
+        """返回当前 Supervisor 的 Runner 子进程是否已经拉起。"""
+
+        return self._runner_process is not None
 
     @property
     def capability_service(self) -> CapabilityService:
@@ -260,16 +277,6 @@ class PluginRunnerSupervisor:
         return self._event_dispatcher
 
     @property
-    def hook_dispatcher(self) -> HookDispatcher:
-        """返回 Hook 分发器。"""
-        return self._hook_dispatcher
-
-    @property
-    def message_gateway(self) -> MessageGateway:
-        """返回消息网关。"""
-        return self._message_gateway
-
-    @property
     def rpc_server(self) -> RPCServer:
         """返回底层 RPC 服务端。"""
         return self._rpc_server
@@ -287,8 +294,9 @@ class PluginRunnerSupervisor:
         return _RUNNER_DEBUG_FILE_PATH.resolve()
 
     def _write_debug_event_sync(self, event: str, payload: Dict[str, Any]) -> None:
-        """将 Host 侧插件运行时诊断事件写入独立 JSONL 文件。"""
-
+        """将 Host 侧插件运行时诊断事件写入独立 JSONL 文件（仅在 MAIBOT_RUNNER_RPC_DEBUG=1 时开启并按 10MB 轮转）。"""
+        if not _runner_rpc_debug_enabled():
+            return
         record = {
             "event": event,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
@@ -300,6 +308,7 @@ class PluginRunnerSupervisor:
         try:
             debug_file = self._debug_file_path()
             debug_file.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_debug_file(debug_file)
             with open(debug_file, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
         except Exception as exc:
@@ -307,7 +316,8 @@ class PluginRunnerSupervisor:
 
     async def _write_debug_event(self, event: str, payload: Dict[str, Any]) -> None:
         """异步写入 Host 侧插件运行时诊断事件。"""
-
+        if not _runner_rpc_debug_enabled():
+            return
         await asyncio.to_thread(self._write_debug_event_sync, event, payload)
 
     def set_external_available_plugins(self, plugin_versions: Dict[str, str]) -> None:
@@ -327,10 +337,18 @@ class PluginRunnerSupervisor:
 
         return sorted(self._registered_plugins.keys())
 
+    def _has_live_runner(self) -> bool:
+        process = self._runner_process
+        return self._running and process is not None and process.returncode is None and self._rpc_server.is_connected
+
+    @property
+    def is_ready(self) -> bool:
+        """本轮插件加载已完成，且 Runner 进程和 RPC 连接仍可用。"""
+        return self._has_live_runner() and self._runner_ready_events.is_set()
+
     def get_usage_active_plugin_ids(self) -> Set[str]:
         """返回当前真正完成加载且 Runner 仍存活、连接正常的插件。"""
-        process = self._runner_process
-        if not self._running or process is None or process.returncode is not None or not self._rpc_server.is_connected:
+        if not self._has_live_runner():
             return set()
         return {
             plugin_id for plugin_id in self._usage_loaded_plugin_ids
@@ -557,7 +575,7 @@ class PluginRunnerSupervisor:
     def is_loading(self) -> bool:
         """返回当前 Runner 是否仍处于插件加载阶段。"""
 
-        return self._running and not self._runner_ready_events.is_set()
+        return self._running and not self._startup_failure_reason and not self._runner_ready_events.is_set()
 
     def set_blocked_plugin_reasons(self, blocked_plugin_reasons: Dict[str, str]) -> None:
         """设置当前 Runner 启动时应拒绝加载的插件列表。
@@ -604,57 +622,20 @@ class PluginRunnerSupervisor:
     async def dispatch_event(
         self,
         event_type: str,
-        message: Optional["SessionMessage"] = None,
+        message: Optional["MessageDict"] = None,
         extra_args: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[bool, Optional["SessionMessage"]]:
+    ) -> Tuple[bool, Optional["MessageDict"]]:
         """分发事件到已注册的事件处理器。
 
         Args:
             event_type: 事件类型。
-            message: 可选的消息对象。
+            message: 可选的标准消息字典。
             extra_args: 附加参数。
 
         Returns:
-            Tuple[bool, Optional[SessionMessage]]: 是否继续处理，以及插件可能修改后的消息。
+            Tuple[bool, Optional[MessageDict]]: 是否继续处理，以及插件可能修改后的消息字典。
         """
         return await self._event_dispatcher.dispatch_event(event_type, self, message, extra_args)
-
-    async def invoke_hook(self, hook_name: str, **kwargs: Any) -> HookDispatchResult:
-        """在当前 Supervisor 内触发一次命名 Hook 调用。
-
-        Args:
-            hook_name: 本次触发的 Hook 名称。
-            **kwargs: 传递给 Hook 处理器的关键字参数。
-
-        Returns:
-            HookDispatchResult: 聚合后的 Hook 调用结果。
-        """
-
-        return await self._hook_dispatcher.invoke_hook(hook_name, **kwargs)
-
-    async def send_message_to_external(
-        self,
-        internal_message: "SessionMessage",
-        *,
-        enabled_only: bool = True,
-        save_to_db: bool = True,
-    ) -> bool:
-        """通过插件消息网关发送外部消息。
-
-        Args:
-            internal_message: 系统内部消息对象。
-            enabled_only: 是否仅使用启用的网关组件。
-            save_to_db: 发送成功后是否写入数据库。
-
-        Returns:
-            bool: 是否发送成功。
-        """
-        return await self._message_gateway.send_message_to_external(
-            internal_message,
-            self,
-            enabled_only=enabled_only,
-            save_to_db=save_to_db,
-        )
 
     @staticmethod
     def _summarize_plugin_ids(plugin_ids: List[str]) -> str:
@@ -691,6 +672,8 @@ class PluginRunnerSupervisor:
         if self._running:
             self._logger.warning("运行环境已在运行，跳过重复启动")
             return
+        if self._stop_pending:
+            await self.stop()
 
         self._running = True
         self._restart_count = 0
@@ -706,10 +689,7 @@ class PluginRunnerSupervisor:
             await self._wait_for_runner_connection(timeout_sec=self._runner_spawn_timeout)
             await self._wait_for_runner_ready()
         except (Exception, asyncio.CancelledError) as exc:
-            self._running = False
-            await self._shutdown_runner(reason="startup_failed")
-            await self._rpc_server.stop()
-            self._clear_runner_state()
+            await self.stop(reason="startup_failed")
             if not isinstance(exc, asyncio.CancelledError):
                 self._startup_failure_reason = f"{type(exc).__name__}: {exc}"
                 self._notify_status_changed()
@@ -718,30 +698,31 @@ class PluginRunnerSupervisor:
         self._health_task = asyncio.create_task(self._health_check_loop(), name="PluginRunnerSupervisor.health")
         self._log_startup_summary()
 
-    async def stop(self) -> None:
+    async def stop(self, *, reason: str = "host_stop") -> None:
         """停止 Supervisor。"""
-        if not self._running:
+        if not self._running and not self._stop_pending:
             return
 
         self._running = False
-        self._usage_loaded_plugin_ids.clear()
-        self._notify_status_changed()
-        self._plugin_recovery_targets.clear()
-        self._plugin_recovery_attempts.clear()
-        self._rpc_server.abort_pending_requests("PluginRunnerSupervisor 正在停止")
+        self._stop_pending = True
+        # 依次停止分发、Runner、RPC。前一步失败时仍清理其余资源，并保留重试状态。
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self._rpc_server.stop)
+            cleanup.push_async_callback(self._shutdown_runner, reason=reason)
+            cleanup.push_async_callback(self._event_dispatcher.stop)
+            self._usage_loaded_plugin_ids.clear()
+            self._notify_status_changed()
+            self._plugin_recovery_targets.clear()
+            self._plugin_recovery_attempts.clear()
+            self._rpc_server.abort_pending_requests("PluginRunnerSupervisor 正在停止")
 
-        if self._health_task is not None:
-            self._health_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._health_task
-            self._health_task = None
-
-        await self._event_dispatcher.stop()
-        await self._hook_dispatcher.stop()
-        await self._shutdown_runner(reason="host_stop")
-        await self._rpc_server.stop()
+            if self._health_task is not None:
+                health_task, self._health_task = self._health_task, None
+                health_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await health_task
         self._clear_runner_state()
-
+        self._stop_pending = False
         self._logger.info("已停止")
 
     async def invoke_plugin(
@@ -865,7 +846,7 @@ class PluginRunnerSupervisor:
         reason: str = "manual",
         external_available_plugins: Optional[Dict[str, str]] = None,
     ) -> bool:
-        """按插件 ID 触发精确重载。
+        """按插件 ID 触发精确重载（统一走 ``plugin.reload_batch`` 协议）。
 
         Args:
             plugin_id: 目标插件 ID。
@@ -875,35 +856,11 @@ class PluginRunnerSupervisor:
         Returns:
             bool: 是否重载成功。
         """
-        if is_shutdown_requested():
-            self._logger.info(f"插件 {plugin_id} 重载请求已跳过：主程序正在关停")
-            return False
-
-        try:
-            response = await self._rpc_server.send_request(
-                "plugin.reload",
-                plugin_id=plugin_id,
-                payload={
-                    "plugin_id": plugin_id,
-                    "reason": reason,
-                    "external_available_plugins": external_available_plugins or self._external_available_plugins,
-                },
-                timeout_ms=max(int(self._runner_spawn_timeout * 1000), 10000),
-            )
-        except Exception as exc:
-            self._logger.error(f"插件 {plugin_id} 重载请求失败: {exc}")
-            return False
-
-        result = ReloadPluginResultPayload.model_validate(response.payload)
-        self._apply_plugin_reload_result(
-            reloaded_plugins=result.reloaded_plugins,
-            inactive_plugins=result.inactive_plugins,
-            explicitly_disabled_plugins=result.explicitly_disabled_plugins,
-            failed_plugins=result.failed_plugins,
+        return await self.reload_plugins(
+            [plugin_id],
+            reason=reason,
+            external_available_plugins=external_available_plugins,
         )
-        if not result.success:
-            self._logger.warning(f"插件 {plugin_id} 重载失败: {result.failed_plugins}")
-        return result.success
 
     async def reload_plugins(
         self,
@@ -930,13 +887,6 @@ class PluginRunnerSupervisor:
             ordered_plugin_ids = list(self._registered_plugins.keys())
         if not ordered_plugin_ids:
             return True
-
-        if len(ordered_plugin_ids) == 1:
-            return await self.reload_plugin(
-                plugin_id=ordered_plugin_ids[0],
-                reason=reason,
-                external_available_plugins=external_available_plugins,
-            )
 
         try:
             response = await self._rpc_server.send_request(
@@ -1061,9 +1011,6 @@ class PluginRunnerSupervisor:
         except Exception as exc:
             raise ValueError(f"插件配置校验请求失败: {exc}") from exc
 
-        if response.error:
-            raise ValueError(str(response.error.get("message", "插件配置校验失败")))
-
         result = ValidatePluginConfigResultPayload.model_validate(response.payload)
         if not result.success:
             raise ValueError("插件配置校验失败")
@@ -1072,12 +1019,13 @@ class PluginRunnerSupervisor:
     async def config_widgets(self, plugin_id: str, action_id: Optional[str] = None) -> Dict[str, Any]:
         """读取配置页控件或执行声明的按钮，不写入配置。"""
         self._ensure_accepting_runner_rpc()
-        response = await self._rpc_server.send_request(
-            "plugin.config_widgets", plugin_id=plugin_id,
-            payload={"action_id": action_id}, timeout_ms=10000,
-        )
-        if response.error:
-            raise ValueError(str(response.error.get("message", "配置页运行时请求失败")))
+        try:
+            response = await self._rpc_server.send_request(
+                "plugin.config_widgets", plugin_id=plugin_id,
+                payload={"action_id": action_id}, timeout_ms=10000,
+            )
+        except RPCError as exc:
+            raise ValueError(exc.message or "配置页运行时请求失败") from exc
         return response.payload
 
     def get_desktop_pet_button_plugins(self) -> Dict[str, Any]:
@@ -1097,12 +1045,13 @@ class PluginRunnerSupervisor:
             raise ValueError("插件未注册桌宠按钮")
         if button_id is not None and button_id not in {button.id for button in registration.desktop_pet_buttons}:
             raise ValueError("未声明的桌宠按钮")
-        response = await self._rpc_server.send_request(
-            "plugin.desktop_pet_buttons", plugin_id=plugin_id,
-            payload={"button_id": button_id, "action_id": action_id}, timeout_ms=10000 if button_id else 4000,
-        )
-        if response.error:
-            raise ValueError(str(response.error.get("message", "桌宠按钮请求失败")))
+        try:
+            response = await self._rpc_server.send_request(
+                "plugin.desktop_pet_buttons", plugin_id=plugin_id,
+                payload={"button_id": button_id, "action_id": action_id}, timeout_ms=10000 if button_id else 4000,
+            )
+        except RPCError as exc:
+            raise ValueError(exc.message or "桌宠按钮请求失败") from exc
         if self._registered_plugins.get(plugin_id) is not registration:
             raise ValueError("插件已发生卸载或重载，请重试")
         snapshot = DesktopPetButtonSnapshot.model_validate(response.payload)
@@ -1145,9 +1094,6 @@ class PluginRunnerSupervisor:
             )
         except Exception as exc:
             raise ValueError(f"插件配置解析请求失败: {exc}") from exc
-
-        if response.error:
-            raise ValueError(str(response.error.get("message", "插件配置解析失败")))
 
         result = InspectPluginConfigResultPayload.model_validate(response.payload)
         if not result.success:
@@ -1231,7 +1177,6 @@ class PluginRunnerSupervisor:
         self._rpc_server.register_method("host.update_message_gateway_state", self._handle_update_message_gateway_state)
         self._rpc_server.register_method("plugin.bootstrap", self._handle_bootstrap_plugin)
         self._rpc_server.register_method("plugin.register_components", self._handle_register_plugin)
-        self._rpc_server.register_method("plugin.register_plugin", self._handle_register_plugin)
         self._rpc_server.register_method("plugin.unregister", self._handle_unregister_plugin)
         self._rpc_server.register_method("runner.log_batch", self._log_bridge.handle_log_batch)
         self._rpc_server.register_method("runner.ready", self._handle_runner_ready)
@@ -1287,14 +1232,13 @@ class PluginRunnerSupervisor:
         if granted_capabilities:
             self._authorization.register_plugin(payload.plugin_id, granted_capabilities)
 
-        component_declarations = [component.model_dump() for component in payload.components]
-        runtime_components, api_components = self._split_component_declarations(component_declarations)
+        runtime_components, api_components = self._split_component_declarations(payload.components)
         if payload.webui is not None:
             # WebUI 只能绑定本次注册中明确存在的静态 API，不能借短名解析到其它插件。
             declared_apis = {
-                (component["name"], str(component["metadata"].get("version", "1")))
+                (component.name, str(component.metadata.get("version", "1")))
                 for component in api_components
-                if component["metadata"].get("enabled", True) and not component["metadata"].get("dynamic", False)
+                if component.metadata.get("enabled", True) and not component.metadata.get("dynamic", False)
             }
             for page in payload.webui.pages:
                 for binding in [*page.queries.values(), *page.actions.values()]:
@@ -1431,11 +1375,12 @@ class PluginRunnerSupervisor:
         registration = self._registered_plugins.get(plugin_id)
         if registration is None or registration.webui is None:
             raise ValueError("插件 WebUI 已下线")
-        response = await self._rpc_server.send_request(
-            "plugin.webui.reload_documents", plugin_id=plugin_id, timeout_ms=10000,
-        )
-        if response.error:
-            raise ValueError(response.error.get("message", "页面文件读取失败"))
+        try:
+            response = await self._rpc_server.send_request(
+                "plugin.webui.reload_documents", plugin_id=plugin_id, timeout_ms=10000,
+            )
+        except RPCError as exc:
+            raise ValueError(exc.message or "页面文件读取失败") from exc
         if self._registered_plugins.get(plugin_id) is not registration:
             raise ValueError("插件已发生重载，请重试")
         original = registration.webui
@@ -1454,35 +1399,35 @@ class PluginRunnerSupervisor:
         }
 
     @staticmethod
-    def _is_api_component(component: Dict[str, Any]) -> bool:
+    def _is_api_component(component: ComponentDeclaration) -> bool:
         """判断组件声明是否属于 API。
 
         Args:
-            component: 原始组件声明字典。
+            component: 强类型组件声明对象。
 
         Returns:
             bool: 是否为 API 组件。
         """
 
-        return str(component.get("component_type", "") or "").strip().upper() == "API"
+        return component.component_type.strip().upper() == "API"
 
     def _split_component_declarations(
         self,
-        components: List[Dict[str, Any]],
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        components: List[ComponentDeclaration],
+    ) -> Tuple[List[ComponentDeclaration], List[ComponentDeclaration]]:
         """拆分通用组件声明和 API 声明。
 
         Args:
-            components: Runner 上报的原始组件声明列表。
+            components: Runner 上报的强类型组件声明列表。
 
         Returns:
-            Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            Tuple[List[ComponentDeclaration], List[ComponentDeclaration]]:
                 第一个列表为需要进入通用组件表的声明，
                 第二个列表为需要进入 API 专用表的声明。
         """
 
-        runtime_components: List[Dict[str, Any]] = []
-        api_components: List[Dict[str, Any]] = []
+        runtime_components: List[ComponentDeclaration] = []
+        api_components: List[ComponentDeclaration] = []
         for component in components:
             if self._is_api_component(component):
                 api_components.append(component)
@@ -1561,6 +1506,8 @@ class PluginRunnerSupervisor:
 
         await self._unregister_message_gateway_driver(plugin_id, gateway_entry.name)
 
+        registration = self._registered_plugins.get(plugin_id)
+        plugin_type = registration.plugin_type.strip() if registration is not None else ""
         platform_io_manager = get_platform_io_manager()
         driver = PluginPlatformDriver(
             driver_id=self._build_message_gateway_driver_id(plugin_id, gateway_entry.name),
@@ -1573,7 +1520,7 @@ class PluginRunnerSupervisor:
             supervisor=self,
             metadata={
                 "route_type": gateway_entry.route_type,
-                "plugin_type": str(getattr(self._registered_plugins.get(plugin_id), "plugin_type", "") or "").strip(),
+                "plugin_type": plugin_type,
                 **gateway_entry.metadata,
                 "protocol": gateway_entry.protocol if protocol is None else protocol,
             },
@@ -1596,7 +1543,7 @@ class PluginRunnerSupervisor:
             "plugin_id": plugin_id,
             "gateway_name": gateway_entry.name,
             "route_type": gateway_entry.route_type,
-            "plugin_type": str(getattr(self._registered_plugins.get(plugin_id), "plugin_type", "") or "").strip(),
+            "plugin_type": plugin_type,
             **gateway_entry.metadata,
             "protocol": gateway_entry.protocol if protocol is None else protocol,
         }
@@ -1918,7 +1865,7 @@ class PluginRunnerSupervisor:
         )
         if not runtime_state.ready:
             return envelope.make_error_response(
-                ErrorCode.E_METHOD_NOT_ALLOWED.value,
+                ErrorCode.E_BACK_PRESSURE.value,
                 f"消息网关 {gateway_entry.full_name} 尚未就绪，不能注入外部消息",
             )
 
@@ -1949,31 +1896,33 @@ class PluginRunnerSupervisor:
             # 身份发现仅由网关就绪声明完成，入站消息不会新增机器人账号。
             payload.message["account_id"] = route_key.account_id
             payload.message["scope"] = route_key.scope
-            session_message = self._message_gateway.build_session_message(payload.message)
+            session_message = PluginMessageUtils._build_session_message_from_dict(payload.message)
             session_message.received_at = received_at
             self._attach_inbound_route_metadata(session_message, route_key, payload.route_metadata)
         except Exception as exc:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
 
         platform_io_manager = get_platform_io_manager()
-        accepted = await platform_io_manager.accept_inbound(
-            InboundMessageEnvelope(
-                route_key=route_key,
-                driver_id=self._build_message_gateway_driver_id(envelope.plugin_id, gateway_entry.name),
-                driver_kind=DriverKind.PLUGIN,
-                external_message_id=payload.external_message_id or str(payload.message.get("message_id") or "") or None,
-                dedupe_key=payload.dedupe_key or None,
-                session_message=session_message,
-                received_at=received_at,
-                payload=payload.message,
-                metadata={
-                    "plugin_id": envelope.plugin_id,
-                    "gateway_name": gateway_entry.name,
-                    **payload.route_metadata,
-                    "protocol": runtime_state.metadata.get("protocol", gateway_entry.protocol),
-                },
-            )
+        inbound = InboundMessageEnvelope(
+            route_key=route_key,
+            driver_id=self._build_message_gateway_driver_id(envelope.plugin_id, gateway_entry.name),
+            driver_kind=DriverKind.PLUGIN,
+            external_message_id=payload.external_message_id or str(payload.message.get("message_id") or "") or None,
+            dedupe_key=payload.dedupe_key or None,
+            session_message=session_message,
+            received_at=received_at,
+            payload=payload.message,
+            metadata={
+                "plugin_id": envelope.plugin_id,
+                "gateway_name": gateway_entry.name,
+                **payload.route_metadata,
+                "protocol": runtime_state.metadata.get("protocol", gateway_entry.protocol),
+            },
         )
+        try:
+            accepted = await platform_io_manager.accept_inbound(inbound)
+        except InboundBusyError as exc:
+            return envelope.make_error_response(ErrorCode.E_BACK_PRESSURE.value, str(exc))
         response = ReceiveExternalMessageResultPayload(
             accepted=accepted,
             route_key={
@@ -2170,28 +2119,26 @@ class PluginRunnerSupervisor:
                 except asyncio.TimeoutError:
                     self._logger.warning("Runner terminate 超时，尝试 kill")
                     process.kill()
-                    with contextlib.suppress(Exception):
+                    try:
                         await asyncio.wait_for(process.wait(), timeout=kill_timeout_sec)
+                    except asyncio.TimeoutError as exc:
+                        raise RuntimeError(f"Runner 退出未确认: pid={process.pid} reason={reason}") from exc
 
         self._logger.info(f"Runner 退出: pid={process.pid} returncode={process.returncode} reason={reason}")
-        self._runner_process = None
 
         if self._stderr_drain_task is not None:
-            if process.returncode is not None:
-                # 已退出进程的 stderr 可能仍有缓冲；立即 cancel 会丢失最关键的异常堆栈。
-                try:
-                    await asyncio.wait_for(self._stderr_drain_task, timeout=1.0)
-                except asyncio.TimeoutError:
-                    self._logger.warning("Runner 已退出，但等待 stderr 排空超时")
-            else:
-                self._stderr_drain_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._stderr_drain_task
-            self._stderr_drain_task = None
+            # 已退出进程的 stderr 可能仍有缓冲；立即 cancel 会丢失最关键的异常堆栈。
+            try:
+                await asyncio.wait_for(self._stderr_drain_task, timeout=1.0)
+            except asyncio.TimeoutError:
+                self._logger.warning("Runner 已退出，但等待 stderr 排空超时")
+            finally:
+                self._stderr_drain_task = None
 
         for plugin_id in list(self._message_gateway_states.keys()):
             await self._unregister_all_message_gateway_drivers_for_plugin(plugin_id)
         self._clear_runner_state()
+        self._runner_process = None
 
     async def _health_check_loop(self) -> None:
         """周期性检查 Runner 健康状态，并在必要时重启。"""

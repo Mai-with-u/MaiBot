@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
     from src.chat.message_receive.chat_manager import BotChatSession
     from src.common.data_models.image_data_model import MaiEmoji
+    from src.plugin_runtime.host.message_utils import MessageDict
 
 logger = get_logger("plugin_runtime.integration")
 
@@ -402,22 +403,13 @@ class RuntimeDataCapabilityMixin:
             return {"success": False, "error": str(e)}
 
     @staticmethod
-    def _serialize_messages(messages: list, include_binary_data: bool = True) -> List[Any]:
+    def _serialize_messages(messages: List["SessionMessage"], include_binary_data: bool = True) -> List["MessageDict"]:
         from src.plugin_runtime.host.message_utils import PluginMessageUtils
 
-        result: List[Any] = []
-        for msg in messages:
-            if all(hasattr(msg, attr) for attr in ("message_id", "timestamp", "platform", "message_info", "raw_message")):
-                result.append(
-                    dict(PluginMessageUtils._session_message_to_dict(msg, include_binary_data=include_binary_data))
-                )
-            elif hasattr(msg, "model_dump"):
-                result.append(msg.model_dump())
-            elif hasattr(msg, "__dict__"):
-                result.append(dict(msg.__dict__))
-            else:
-                result.append(str(msg))
-        return result
+        return [
+            PluginMessageUtils._session_message_to_dict(message, include_binary_data=include_binary_data)
+            for message in messages
+        ]
 
     @staticmethod
     def _deserialize_messages(messages: Any) -> List["SessionMessage"]:
@@ -435,115 +427,96 @@ class RuntimeDataCapabilityMixin:
         return result
 
     async def _cap_message_get_by_id(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
+        from src.plugin_runtime.host.message_utils import PluginMessageUtils
         from src.services import message_service
 
         message_id = str(args.get("message_id") or args.get("msg_id") or "").strip()
         if not message_id:
             return {"success": False, "error": "缺少必要参数 message_id"}
 
-        try:
+        def load() -> Optional["MessageDict"]:
             chat_id = str(args.get("chat_id") or args.get("stream_id") or "").strip()
-            include_binary_data = bool(args.get("include_binary_data", False))
-            message = await asyncio.to_thread(
-                message_service.get_message_by_id,
-                message_id=message_id,
-                chat_id=chat_id or None,
+            message = message_service.get_message_by_id(message_id=message_id, chat_id=chat_id or None)
+            if message is None:
+                return None
+            return PluginMessageUtils._session_message_to_dict(
+                message, include_binary_data=bool(args.get("include_binary_data", False))
             )
-            serialized_message = (
-                (await asyncio.to_thread(self._serialize_messages, [message], include_binary_data=include_binary_data))[0]
-                if message is not None
-                else None
-            )
-            return {"success": True, "message": serialized_message}
+
+        try:
+            return {"success": True, "message": await asyncio.to_thread(load)}
         except Exception as e:
             logger.error(f"[cap.message.get_by_id] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
 
     async def _cap_message_get_by_time(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        from src.services import message_service 
+        from src.services import message_service
+
+        def load() -> List["MessageDict"]:
+            messages = message_service.get_messages_by_time(
+                start_time=float(args.get("start_time", 0.0)),
+                end_time=float(args.get("end_time", 0.0)),
+                limit=args.get("limit", 0),
+                limit_mode=args.get("limit_mode", "latest"),
+                filter_mai=args.get("filter_mai", False),
+            )
+            return self._serialize_messages(messages, bool(args.get("include_binary_data", False)))
 
         try:
-            messages = await asyncio.to_thread(
-                message_service.get_messages_by_time,
-                float(args.get("start_time", 0.0)),
-                float(args.get("end_time", 0.0)),
-                args.get("limit", 0),
-                args.get("limit_mode", "latest"),
-                args.get("filter_mai", False),
-            )
-            return {
-                "success": True,
-                "messages": await asyncio.to_thread(
-                    self._serialize_messages,
-                    messages,
-                    bool(args.get("include_binary_data", False)),
-                ),
-            }
+            return {"success": True, "messages": await asyncio.to_thread(load)}
         except Exception as e:
             logger.error(f"[cap.message.get_by_time] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
 
     async def _cap_message_get_by_time_in_chat(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        from src.services import message_service 
+        from src.services import message_service
 
         chat_id: str = args.get("chat_id", "")
         if not chat_id:
             return {"success": False, "error": "缺少必要参数 chat_id"}
 
-        try:
-            messages = await asyncio.to_thread(
-                lambda: message_service.get_messages_by_time_in_chat(
-                    chat_id=chat_id,
-                    start_time=float(args.get("start_time", 0.0)),
-                    end_time=float(args.get("end_time", 0.0)),
-                    limit=args.get("limit", 0),
-                    limit_mode=args.get("limit_mode", "latest"),
-                    filter_mai=args.get("filter_mai", False),
-                    filter_command=args.get("filter_command", False),
-                )
+        def load() -> List["MessageDict"]:
+            messages = message_service.get_messages_by_time_in_chat(
+                chat_id=chat_id,
+                start_time=float(args.get("start_time", 0.0)),
+                end_time=float(args.get("end_time", 0.0)),
+                limit=args.get("limit", 0),
+                limit_mode=args.get("limit_mode", "latest"),
+                filter_mai=args.get("filter_mai", False),
+                filter_command=args.get("filter_command", False),
             )
-            return {
-                "success": True,
-                "messages": await asyncio.to_thread(
-                    self._serialize_messages,
-                    messages,
-                    bool(args.get("include_binary_data", False)),
-                ),
-            }
+            return self._serialize_messages(messages, bool(args.get("include_binary_data", False)))
+
+        try:
+            return {"success": True, "messages": await asyncio.to_thread(load)}
         except Exception as e:
             logger.error(f"[cap.message.get_by_time_in_chat] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
 
     async def _cap_message_get_recent(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        from src.services import message_service 
+        from src.services import message_service
 
         chat_id: str = args.get("chat_id", "")
         if not chat_id:
             return {"success": False, "error": "缺少必要参数 chat_id"}
 
-        try:
+        def load() -> List["MessageDict"]:
             hours = float(args.get("hours", 24.0))
             if hours < 0:
-                return {"success": False, "error": "hours 不能是负数"}
+                raise ValueError("hours 不能是负数")
             current_time = time.time()
-            messages = await asyncio.to_thread(
-                lambda: message_service.get_messages_by_time_in_chat(
-                    chat_id=chat_id,
-                    start_time=current_time - hours * 3600,
-                    end_time=current_time,
-                    limit=args.get("limit", 100),
-                    limit_mode=args.get("limit_mode", "latest"),
-                    filter_mai=args.get("filter_mai", False),
-                )
+            messages = message_service.get_messages_by_time_in_chat(
+                chat_id=chat_id,
+                start_time=current_time - hours * 3600,
+                end_time=current_time,
+                limit=args.get("limit", 100),
+                limit_mode=args.get("limit_mode", "latest"),
+                filter_mai=args.get("filter_mai", False),
             )
-            return {
-                "success": True,
-                "messages": await asyncio.to_thread(
-                    self._serialize_messages,
-                    messages,
-                    bool(args.get("include_binary_data", False)),
-                ),
-            }
+            return self._serialize_messages(messages, bool(args.get("include_binary_data", False)))
+
+        try:
+            return {"success": True, "messages": await asyncio.to_thread(load)}
         except Exception as e:
             logger.error(f"[cap.message.get_recent] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
@@ -879,8 +852,7 @@ class RuntimeDataCapabilityMixin:
             if not success:
                 return {"success": False, "message": f"删除表情包失败: {emoji_hash}", "hash": emoji_hash}
 
-            emoji_manager.emojis = [item for item in emoji_manager.emojis if item.file_hash != emoji_hash]
-            emoji_manager._emoji_num = len(emoji_manager.emojis)
+            emoji_manager.remove_emojis_by_hash([emoji_hash])
             return {"success": True, "message": f"成功删除表情包: {emoji_hash}", "hash": emoji_hash, "keep_desc": keep_desc}
         except Exception as e:
             logger.error(f"[cap.emoji.delete] 执行失败: {e}", exc_info=True)
@@ -903,7 +875,8 @@ class RuntimeDataCapabilityMixin:
             return {"success": False, "error": "缺少必要参数 chat_id"}
 
         try:
-            value = self._get_frequency_adjust_value(chat_id) * ChatConfigUtils.get_talk_value(chat_id)
+            configured = await asyncio.to_thread(ChatConfigUtils.get_talk_value, chat_id)
+            value = self._get_frequency_adjust_value(chat_id) * configured
             return {"success": True, "value": value}
         except Exception as e:
             logger.error(f"[cap.frequency.get_current_talk_value] 执行失败: {e}", exc_info=True)

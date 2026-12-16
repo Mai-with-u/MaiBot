@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { ReactNode } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
+import { useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { useFeatureFlags } from '@/hooks/use-feature-flags'
-import { Link } from '@tanstack/react-router'
+import { useHostRuntime } from '@/host/state'
 
 import { Button } from '@/components/ui/button'
 import {
@@ -23,7 +24,7 @@ import {
   sendFile,
   uploadFile,
 } from '@/lib/files-api'
-import type { FileChat, FileList, FileText, StoredFile } from '@/lib/files-api'
+import type { FileText, StoredFile } from '@/lib/files-api'
 
 const ALL_CHATS_VALUE = '__all__'
 const bytes = (size: number) => `${(size / 1024 ** 2).toFixed(2)} MiB`
@@ -32,42 +33,48 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
   const { t } = useTranslation()
   const { flags, error: configError } = useFeatureFlags()
   const filesEnabled = flags?.files === true
-  const [data, setData] = useState<FileList>()
-  const [chats, setChats] = useState<FileChat[]>([])
+  const { selected_bot_id } = useHostRuntime()
+  const queryClient = useQueryClient()
+  const filesKey = ['files', selected_bot_id]
   const [chat, setChat] = useState('')
   const [offset, setOffset] = useState(0)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const [actionError, setActionError] = useState('')
   const [notice, setNotice] = useState('')
   const [preview, setPreview] = useState<{ file: StoredFile; content: FileText }>()
   const [encoding, setEncoding] = useState('utf-8-sig')
-  const refresh = useCallback(async () => {
-    if (!filesEnabled) return
-    const [listing, sessions] = await Promise.all([
-      listFiles(chat || undefined, offset),
-      listFileChats(),
-    ])
-    setData(listing)
-    setChats(sessions)
-  }, [chat, offset, filesEnabled])
-  useEffect(() => {
-    refresh().catch((e) => setError(String(e)))
-  }, [refresh])
-  async function run(action: () => Promise<unknown>) {
+  const { data, error: listError } = useQuery({
+    queryKey: [...filesKey, 'list', chat, offset],
+    queryFn: ({ signal }) => listFiles(chat || undefined, offset, signal),
+    enabled: filesEnabled,
+  })
+  const { data: chats = [], error: chatsError } = useQuery({
+    queryKey: [...filesKey, 'chats'],
+    queryFn: ({ signal }) => listFileChats(signal),
+    enabled: filesEnabled,
+  })
+  const error = actionError || listError?.message || chatsError?.message
+  const refresh = () => queryClient.invalidateQueries({ queryKey: filesKey })
+
+  async function run(action: () => Promise<unknown>, changesFiles = false) {
     setBusy(true)
-    setError('')
+    setActionError('')
     setNotice('')
     try {
       await action()
-      await refresh()
+      if (changesFiles) await queryClient.invalidateQueries({ queryKey: [...filesKey, 'list'] })
     } catch (e) {
-      setError(String(e))
+      setActionError(String(e))
     } finally {
       setBusy(false)
     }
   }
   async function showText(file: StoredFile, start = 0) {
     setPreview({ file, content: await readFileText(file.file_ref, start, encoding) })
+  }
+  function changePage(nextOffset: number) {
+    setPreview(undefined)
+    setOffset(nextOffset)
   }
   const pageHeader = (
     <div className="flex items-center justify-between gap-4">
@@ -102,10 +109,11 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
       )}
       <div className="flex flex-wrap items-center gap-2">
         <Select
+          disabled={busy}
           value={chat || ALL_CHATS_VALUE}
           onValueChange={(value) => {
             setChat(value === ALL_CHATS_VALUE ? '' : value)
-            setOffset(0)
+            changePage(0)
           }}
         >
           <SelectTrigger aria-label={t('files.chat')} className="w-auto max-w-full min-w-[10rem]">
@@ -147,7 +155,7 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
             onChange={(e) => {
               const file = e.target.files?.[0]
               e.target.value = ''
-              if (file) void run(() => uploadFile(file, chat))
+              if (file) void run(() => uploadFile(file, chat), true)
             }}
           />
         </label>
@@ -177,7 +185,7 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
                 size="sm"
                 variant="outline"
                 disabled={busy}
-                onClick={() => run(() => downloadFile(file))}
+                onClick={() => run(() => downloadFile(file), file.state !== 'ready')}
               >
                 {t('files.download')}
               </Button>
@@ -186,7 +194,7 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
                   size="sm"
                   variant="outline"
                   disabled={busy}
-                  onClick={() => run(() => showText(file))}
+                  onClick={() => run(() => showText(file), file.state !== 'ready')}
                 >
                   {t('files.read')}
                 </Button>
@@ -206,7 +214,7 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
                     void run(async () => {
                       const result = await sendFile(file.file_ref, target)
                       setNotice(t(`files.delivery.${result.status}`))
-                    })
+                    }, true)
                   }
                 }}
               >
@@ -230,7 +238,7 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
                   size="sm"
                   variant="outline"
                   disabled={busy}
-                  onClick={() => run(() => removeFile(file.file_ref, true))}
+                  onClick={() => run(() => removeFile(file.file_ref, true), true)}
                 >
                   {t('files.clearCache')}
                 </Button>
@@ -241,7 +249,7 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
                 disabled={busy}
                 onClick={() => {
                   if (window.confirm(t('files.confirmDelete', { name: file.name })))
-                    void run(() => removeFile(file.file_ref, false))
+                    void run(() => removeFile(file.file_ref, false), true)
                 }}
               >
                 {t('files.delete')}
@@ -255,14 +263,14 @@ export function FilesPage({ headerActions }: { headerActions?: ReactNode }) {
         <Button
           disabled={busy || offset === 0}
           variant="outline"
-          onClick={() => setOffset(Math.max(0, offset - 50))}
+          onClick={() => changePage(offset - 50)}
         >
           {t('files.previous')}
         </Button>
         <Button
           disabled={busy || (data?.items.length ?? 0) < 50}
           variant="outline"
-          onClick={() => setOffset(offset + 50)}
+          onClick={() => changePage(offset + 50)}
         >
           {t('files.next')}
         </Button>

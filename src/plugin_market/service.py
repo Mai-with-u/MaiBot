@@ -1,18 +1,21 @@
 """插件市场只读查询；不依赖 WebUI 服务启动或登录状态。"""
 
 from collections import OrderedDict
-from packaging.version import Version
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from threading import RLock
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Literal, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 import asyncio
 import hashlib
 import json
 
+from packaging.version import Version
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from src.common.git_source import GitSource
 from src.common.logger import get_logger
+from src.plugin_runtime.runner.manifest_validator import ManifestValidator
 
+from . import statistics
 from .catalog import _filter_plugins, _normalize_plugin_catalog_item, _sort_stat_plugins
 from .documents import get_document
 from .errors import MarketError
@@ -20,18 +23,18 @@ from .releases import (
     PluginRelease,
     PluginReleaseEntry,
     PluginReleaseIndex,
+    build_manifest_validator,
     describe_entry,
     manifest_compatibility,
     parse_release_index,
     release_compatibility,
 )
 from .sources import download_source, fetch_information_file, load_source_settings
-from . import statistics
 
 logger = get_logger("plugin_market")
 _PARSED_CATALOG_LIMIT = 8
 _parsed_catalog_lock = RLock()
-_parsed_catalogs: "OrderedDict[Tuple[str, str, str], List[Dict[str, Any]]]" = OrderedDict()
+_parsed_catalogs: "OrderedDict[Tuple[str, str, str], Tuple[List[Dict[str, Any]], FrozenSet[str]]]" = OrderedDict()
 
 
 def _payload_token(cache_meta: Dict[str, Any], payload: str) -> str:
@@ -48,18 +51,20 @@ def _download_source_token() -> str:
     return f"{source.id}:{source.clone_prefix}"
 
 
-def _load_parsed_catalog(key: Tuple[str, str, str]) -> Optional[List[Dict[str, Any]]]:
+def _load_parsed_catalog(key: Tuple[str, str, str]) -> Optional[Tuple[List[Dict[str, Any]], FrozenSet[str]]]:
     with _parsed_catalog_lock:
-        plugins = _parsed_catalogs.get(key)
-        if plugins is None:
+        entry = _parsed_catalogs.get(key)
+        if entry is None:
             return None
         _parsed_catalogs.move_to_end(key)
-        return plugins
+        return entry
 
 
-def _store_parsed_catalog(key: Tuple[str, str, str], plugins: List[Dict[str, Any]]) -> None:
+def _store_parsed_catalog(
+    key: Tuple[str, str, str], plugins: List[Dict[str, Any]], indexed_ids: FrozenSet[str]
+) -> None:
     with _parsed_catalog_lock:
-        _parsed_catalogs[key] = plugins
+        _parsed_catalogs[key] = (plugins, indexed_ids)
         _parsed_catalogs.move_to_end(key)
         while len(_parsed_catalogs) > _PARSED_CATALOG_LIMIT:
             _parsed_catalogs.popitem(last=False)
@@ -84,14 +89,20 @@ class MarketSearch(BaseModel):
     force_refresh: bool = False
 
 
-def _release_description(entry: PluginReleaseEntry, manifest: Dict[str, Any]) -> Dict[str, Any]:
-    description = describe_entry(entry)
+def _release_description(
+    entry: PluginReleaseEntry,
+    manifest: Dict[str, Any],
+    *,
+    description: Optional[Dict[str, Any]] = None,
+    validator: Optional[ManifestValidator] = None,
+) -> Dict[str, Any]:
+    resolved = dict(description) if description is not None else describe_entry(entry, validator=validator)
     if entry.mode == "branch":
-        reasons = manifest_compatibility(manifest)
+        reasons = manifest_compatibility(manifest, validator=validator)
         if entry.sync_error:
             reasons.append(f"版本同步失败：{entry.sync_error}")
-        description.update(branch_compatible=not reasons, branch_reasons=reasons)
-    return description
+        resolved.update(branch_compatible=not reasons, branch_reasons=reasons)
+    return resolved
 
 
 def _icon_url(icon: str, target: GitSource) -> str:
@@ -123,14 +134,24 @@ def _icon_url(icon: str, target: GitSource) -> str:
 def _catalog(items: List[Dict[str, Any]], index: Optional[PluginReleaseIndex] = None) -> List[Dict[str, Any]]:
     """所有消费者共用清单合并、ID、图标和版本兼容性处理。"""
     icon_source = download_source()
+    validator = build_manifest_validator()
     records = {item["id"]: item for item in items}
     entries = {entry.id: entry for entry in index.plugins} if index is not None else {}
+    described_entries: Dict[str, Dict[str, Any]] = {}
+
+    def get_description(release_entry: PluginReleaseEntry) -> Dict[str, Any]:
+        cached = described_entries.get(release_entry.id)
+        if cached is None:
+            cached = describe_entry(release_entry, validator=validator)
+            described_entries[release_entry.id] = cached
+        return cached
+
     # Tag 中的有效清单也必须保留，不能因分支清单失效而丢失发布版本入口。
     if index is not None:
         for entry in index.plugins:
             record = records.get(entry.id)
             if record is None or not record.get("manifest") or record["manifest"].get("manifest_version", 1) < 2:
-                description = describe_entry(entry)
+                description = get_description(entry)
                 release = next((r for r in entry.versions if r.version == description["recommended_version"]), None)
                 if release is None and entry.versions:
                     release = max(entry.versions, key=lambda r: Version(r.version))
@@ -142,9 +163,12 @@ def _catalog(items: List[Dict[str, Any]], index: Optional[PluginReleaseIndex] = 
     for item in items:
         entry = entries.get(item["id"])
         raw = item
+        entry_description: Optional[Dict[str, Any]] = None
         if entry is not None:
-            description = describe_entry(entry)
-            recommended = next((r for r in entry.versions if r.version == description["recommended_version"]), None)
+            entry_description = get_description(entry)
+            recommended = next(
+                (r for r in entry.versions if r.version == entry_description["recommended_version"]), None
+            )
             if recommended is not None:
                 raw = {**raw, "manifest": recommended.manifest}
         plugin = _normalize_plugin_catalog_item(raw, include_manifest=True)
@@ -160,7 +184,9 @@ def _catalog(items: List[Dict[str, Any]], index: Optional[PluginReleaseIndex] = 
             except ValidationError as exc:
                 logger.warning(f"跳过无法构造发布信息的插件市场条目 {plugin['id']}：{exc}")
                 continue
-        plugin["releases"] = _release_description(entry, plugin["manifest"])
+        plugin["releases"] = _release_description(
+            entry, plugin["manifest"], description=entry_description, validator=validator
+        )
         icon = (item.get("assets") or {}).get("icon_64")
         plugin["assets"] = {"icon_64": _icon_url(icon, icon_source)} if icon else None
         for field in ("changelog", "published_at", "updated_at"):
@@ -169,7 +195,9 @@ def _catalog(items: List[Dict[str, Any]], index: Optional[PluginReleaseIndex] = 
     return plugins
 
 
-async def _snapshot(force_refresh: bool) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+async def _snapshot_with_index(
+    force_refresh: bool,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], FrozenSet[str]]:
     source = (await asyncio.to_thread(load_source_settings)).information_source
     details, versions = await asyncio.gather(
         fetch_information_file("plugin_details.json", source, force_refresh),
@@ -178,21 +206,28 @@ async def _snapshot(force_refresh: bool) -> Tuple[List[Dict[str, Any]], Dict[str
     details_token = _payload_token(details["cache"], details["data"])
     versions_token = _payload_token(versions["cache"], versions["data"])
     cache_key = (details_token, versions_token, await asyncio.to_thread(_download_source_token))
-    plugins = _load_parsed_catalog(cache_key)
-    if plugins is None:
-        def parse() -> List[Dict[str, Any]]:
+    cached = _load_parsed_catalog(cache_key)
+    if cached is None:
+        def parse() -> Tuple[List[Dict[str, Any]], FrozenSet[str]]:
             index = parse_release_index(versions["data"])
             items = json.loads(details["data"])
             if not isinstance(items, list):
                 raise ValueError("插件市场列表响应格式不是列表")
-            return _catalog(items, index)
+            return _catalog(items, index), frozenset(entry.id for entry in index.plugins)
 
-        plugins = await asyncio.to_thread(parse)
-        _store_parsed_catalog(cache_key, plugins)
+        plugins, indexed_ids = await asyncio.to_thread(parse)
+        _store_parsed_catalog(cache_key, plugins, indexed_ids)
+    else:
+        plugins, indexed_ids = cached
     return plugins, {
         "source": source, "source_url": details["url"], "cache": details["cache"],
         "features": {"stats": True, "releases": True},
-    }
+    }, indexed_ids
+
+
+async def _snapshot(force_refresh: bool) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    plugins, metadata, _indexed_ids = await _snapshot_with_index(force_refresh)
+    return plugins, metadata
 
 
 def _is_compatible(plugin: Dict[str, Any]) -> bool:
@@ -269,14 +304,11 @@ async def search(request: MarketSearch) -> Dict[str, Any]:
 
 
 async def get_detail(plugin_id: str, force_refresh: bool = False) -> Dict[str, Any]:
-    plugins, metadata = await _snapshot(force_refresh)
+    plugins, metadata, indexed_ids = await _snapshot_with_index(force_refresh)
     plugin = dict(await asyncio.to_thread(_resolve, plugin_id, plugins))
-    index = await _git_releases(metadata["source"], force_refresh)
-    entry = next((item for item in index.plugins if item.id == plugin["marketplace_id"]), None)
-    if entry is None:
+    if plugin["marketplace_id"] not in indexed_ids:
         raise ValueError(f"版本索引中没有插件 {plugin['marketplace_id']}")
-    releases = await asyncio.to_thread(_release_description, entry, plugin["manifest"])
-    plugin.pop("releases", None)
+    releases = plugin.pop("releases")
     return {"success": True, **metadata, "plugin": plugin, "releases": releases}
 
 
@@ -329,12 +361,25 @@ async def resolve_release(plugin_id: str, version: str) -> Tuple[PluginReleaseEn
         return entry, None
     if not entry.versions:
         raise MarketError(400, "暂无可安装版本")
-    description = await asyncio.to_thread(describe_entry, entry)
-    target = description["recommended_version"] if version == "latest" else version
-    release = next((item for item in entry.versions if item.version == target), None)
-    if release is None:
+
+    def _select_release() -> Optional[Tuple[PluginRelease, List[str]]]:
+        validator = build_manifest_validator()
+        if version != "latest":
+            target_release = next((item for item in entry.versions if item.version == version), None)
+            if target_release is None:
+                return None
+            return target_release, release_compatibility(target_release, validator=validator)
+        for candidate in sorted(entry.versions, key=lambda item: Version(item.version), reverse=True):
+            if candidate.prerelease:
+                continue
+            if not release_compatibility(candidate, validator=validator):
+                return candidate, []
+        return None
+
+    resolved = await asyncio.to_thread(_select_release)
+    if resolved is None:
         raise MarketError(400, "没有可安装的兼容稳定版本" if version == "latest" else "发布版本不存在")
-    reasons = await asyncio.to_thread(release_compatibility, release)
+    release, reasons = resolved
     if reasons:
         raise MarketError(400, "；".join(reasons))
     return entry, release

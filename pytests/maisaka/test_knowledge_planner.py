@@ -34,7 +34,8 @@ async def test_private_knowledge_query_does_not_resolve_current_person(monkeypat
     assert search.call_args.kwargs["installation_ids"] == ["p"]
     assert search.call_args.kwargs["limit"] == 5
     assert "待核验" in response["content"] and "来源" in response["content"]
-    reference = response["metadata"]["replyer_memory_reference"]
+    assert response["metadata"] == {}
+    reference = response["content"]
     assert "K1" in reference and "蓝舟" in reference and "2" in reference
 
 

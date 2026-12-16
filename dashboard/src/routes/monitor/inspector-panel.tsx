@@ -4,9 +4,10 @@
  * 「上下文统计」「子代理」「事项」共用一个右侧栏：卡片标题条 + 一块数据屏，
  * 屏里只有分节标题和虚线分隔的行，不再嵌套卡片。
  */
+import { useQuery } from '@tanstack/react-query'
 import { Activity, Bot, ChevronRight, ListTodo, X } from 'lucide-react'
 import { motion } from 'motion/react'
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { PixelIcon } from '@/components/ui/pixel-icon'
@@ -182,65 +183,20 @@ interface ChatActiveContext {
 const TOOL_PREVIEW_COUNT = 8
 
 function ContextView({ sessionId }: { sessionId: string | null }) {
-  const [context, setContext] = useState<ChatActiveContext | null>(null)
-  const [error, setError] = useState(false)
   const [openJargon, setOpenJargon] = useState<string | null>(null)
   const [showAllTools, setShowAllTools] = useState(false)
-  const [seenSessionId, setSeenSessionId] = useState(sessionId)
-  if (sessionId !== seenSessionId) {
-    setSeenSessionId(sessionId)
-    setContext(null)
-    setError(false)
-  }
-
-  useEffect(() => {
-    if (!sessionId) return
-    const controller = new AbortController()
-    let inFlight = false
-    let timer = 0
-    const load = () => {
-      if (document.visibilityState !== 'visible' || inFlight) return
-      inFlight = true
-      backendApi
-        .get<ChatActiveContext>('/api/webui/reasoning-process/active-context', {
-          query: { session_id: sessionId },
-          signal: controller.signal,
-        })
-        .then((result) => {
-          if (!controller.signal.aborted) {
-            setContext(result)
-            setError(false)
-          }
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setError(true)
-        })
-        .finally(() => {
-          inFlight = false
-        })
-    }
-    const stop = () => {
-      if (!timer) return
-      window.clearInterval(timer)
-      timer = 0
-    }
-    const start = () => {
-      if (document.visibilityState !== 'visible' || timer) return
-      load()
-      timer = window.setInterval(load, 10000)
-    }
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') start()
-      else stop()
-    }
-    start()
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      controller.abort()
-      stop()
-      document.removeEventListener('visibilitychange', onVisibility)
-    }
-  }, [sessionId])
+  const { data: context, error } = useQuery({
+    queryKey: ['monitor', 'active-context', sessionId],
+    queryFn: ({ signal }) =>
+      backendApi.get<ChatActiveContext>('/api/webui/reasoning-process/active-context', {
+        query: { session_id: sessionId },
+        signal,
+      }),
+    enabled: () => Boolean(sessionId) && document.visibilityState === 'visible',
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: 'always',
+    gcTime: 0,
+  })
 
   if (!sessionId)
     return <InspectorRow className="text-muted-foreground">请先选择一个聊天流</InspectorRow>

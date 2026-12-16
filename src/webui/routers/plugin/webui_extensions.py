@@ -47,7 +47,9 @@ class WebUILimitedRoute(APIRoute):
                 params = request.path_params
                 is_upload = self.path.endswith("/uploads/{name}")
                 if is_upload:
-                    await run_on_main_loop(_authorize_upload(params["plugin_id"], params["page_id"], params["name"]))
+                    request.state.upload_auth = await run_on_main_loop(
+                        _authorize_upload(params["plugin_id"], params["page_id"], params["name"])
+                    )
                 limit = MAX_BYTES + MAX_ARGUMENT_BYTES if is_upload else MAX_ARGUMENT_BYTES + 1024
                 try:
                     if int(request.headers.get("content-length", "0")) > limit:
@@ -299,11 +301,12 @@ async def upload_webui_file(
     plugin_id: str,
     page_id: str,
     name: str,
+    http_request: Request,
     file: UploadFile = File(...),
     args: str = Form("{}"),
     confirmed: bool = Form(False),
 ) -> Dict[str, Any]:
-    action, binding = await run_on_main_loop(_authorize_upload(plugin_id, page_id, name))
+    action, binding = http_request.state.upload_auth
     try:
         arguments = json.loads(args)
         request = Invocation(args=arguments, confirmed=confirmed)

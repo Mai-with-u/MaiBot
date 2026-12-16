@@ -18,7 +18,9 @@ import {
   fetchPluginList,
   getInstalledPlugins,
   getMaimaiVersion,
-  isPluginCompatible,
+  isMarketPluginCompatible,
+  isPluginManifestCompatible,
+  isVersionNewer,
   togglePlugin,
 } from '@/lib/plugin-api'
 import type { InstalledPlugin, MaimaiVersion } from '@/lib/plugin-api'
@@ -61,30 +63,7 @@ export interface PluginListGroup {
   plugins: InstalledPlugin[]
 }
 
-interface CompatibilityManifest {
-  manifest_version: number
-  host_application?: {
-    min_version: string
-    max_version?: string
-  }
-}
-
 const VERSION_INCOMPATIBILITY_MARKERS = ['Host 版本不兼容', 'SDK 版本不兼容', 'Manifest 版本不兼容']
-
-function isManifestCompatibleWithMaimai(
-  manifest: CompatibilityManifest,
-  maimaiVersion: MaimaiVersion
-): boolean {
-  if (manifest.manifest_version !== 2 || !manifest.host_application) {
-    return false
-  }
-
-  return isPluginCompatible(
-    manifest.host_application.min_version,
-    manifest.host_application.max_version,
-    maimaiVersion
-  )
-}
 
 function getInitialPluginConfigTarget(): { pluginId: string | null; tabId: string | null } {
   if (typeof window === 'undefined') {
@@ -96,27 +75,6 @@ function getInitialPluginConfigTarget(): { pluginId: string | null; tabId: strin
     pluginId: params.get('plugin'),
     tabId: params.get('tab'),
   }
-}
-
-function comparePluginVersions(currentVersion: string, latestVersion: string): number {
-  const currentParts = currentVersion
-    .trim()
-    .split('.')
-    .map((part) => Number.parseInt(part, 10) || 0)
-  const latestParts = latestVersion
-    .trim()
-    .split('.')
-    .map((part) => Number.parseInt(part, 10) || 0)
-  const maxLength = Math.max(currentParts.length, latestParts.length)
-
-  for (let index = 0; index < maxLength; index++) {
-    const currentPart = currentParts[index] || 0
-    const latestPart = latestParts[index] || 0
-    if (latestPart > currentPart) return 1
-    if (latestPart < currentPart) return -1
-  }
-
-  return 0
 }
 
 export function usePluginList() {
@@ -137,6 +95,7 @@ export function usePluginList() {
   const [marketPluginsById, setMarketPluginsById] = useState<Record<string, PluginInfo>>({})
   const [maimaiVersion, setMaimaiVersion] = useState<MaimaiVersion | null>(null)
   const [checkingUpdates, setCheckingUpdates] = useState(!initialTarget.pluginId)
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null)
   const updateCheckStartedRef = useRef(false)
   const initialTargetHandledRef = useRef(false)
   const refreshGenerationRef = useRef(0)
@@ -173,13 +132,11 @@ export function usePluginList() {
     }
     updateCheckStartedRef.current = true
     setCheckingUpdates(true)
+    setUpdateCheckError(null)
     try {
       const [marketPlugins, currentMaimaiVersion] = await Promise.all([
         fetchPluginList(),
-        getMaimaiVersion().catch((error) => {
-          console.warn('获取麦麦版本信息失败，跳过插件更新兼容性检查:', error)
-          return null
-        }),
+        getMaimaiVersion(),
       ])
       const nextMarketPluginsById: Record<string, PluginInfo> = {}
       for (const marketPlugin of marketPlugins) {
@@ -189,12 +146,10 @@ export function usePluginList() {
         }
       }
       setMarketPluginsById(nextMarketPluginsById)
-      setMaimaiVersion(currentMaimaiVersion?.version === '0.0.0' ? null : currentMaimaiVersion)
+      setMaimaiVersion(currentMaimaiVersion)
     } catch (error) {
       updateCheckStartedRef.current = false
-      console.warn('加载插件市场版本信息失败:', error)
-      setMarketPluginsById({})
-      setMaimaiVersion(null)
+      setUpdateCheckError(error instanceof Error ? error.message : String(error))
     } finally {
       setCheckingUpdates(false)
     }
@@ -225,6 +180,9 @@ export function usePluginList() {
               const targetPlugin = installed.find((plugin) => plugin.id === initialTarget.pluginId)
               if (targetPlugin) {
                 openPluginConfig(targetPlugin, initialTarget.tabId)
+              } else {
+                initialTargetHandledRef.current = true
+                void checkPluginUpdates()
               }
             }
           } catch (error) {
@@ -287,9 +245,7 @@ export function usePluginList() {
 
   const handleShowUpdateOnlyChange = (enabled: boolean) => {
     setShowUpdateOnly(enabled)
-    if (enabled && !checkingUpdates && Object.keys(marketPluginsById).length === 0) {
-      void checkPluginUpdates()
-    }
+    if (enabled) void checkPluginUpdates()
   }
 
   // 过滤插件
@@ -335,7 +291,10 @@ export function usePluginList() {
       return true
     }
 
-    return maimaiVersion !== null && !isManifestCompatibleWithMaimai(plugin.manifest, maimaiVersion)
+    return (
+      maimaiVersion !== null &&
+      !isPluginManifestCompatible(plugin.manifest, maimaiVersion, { requireManifestV2: true })
+    )
   }
   const installedCount = plugins.length
   const disabledCount = plugins.filter(isPluginDisabled).length
@@ -461,6 +420,9 @@ export function usePluginList() {
     if (checkingUpdates) {
       return { canUpdate: false, hasUpdate: false, title: '正在检查更新' }
     }
+    if (updateCheckError) {
+      return { canUpdate: false, hasUpdate: false, title: `检查更新失败：${updateCheckError}` }
+    }
 
     const marketPlugin =
       marketPluginsById[plugin.id] ||
@@ -478,12 +440,22 @@ export function usePluginList() {
     }
 
     const currentVersion = plugin.manifest.version
-    const latestVersion = marketPlugin.manifest.version
-    if (comparePluginVersions(currentVersion, latestVersion) <= 0) {
+    const hasBackendCompatibility =
+      Boolean(marketPlugin.releases?.sync_error) ||
+      marketPlugin.releases?.mode === 'releases' ||
+      marketPlugin.releases?.branch_compatible !== undefined
+    const latestVersion =
+      marketPlugin.releases?.mode === 'releases' && marketPlugin.releases.recommended_version
+        ? marketPlugin.releases.recommended_version
+        : marketPlugin.manifest.version
+    if (!isVersionNewer(latestVersion, currentVersion)) {
       return { canUpdate: false, hasUpdate: false, latestVersion, title: '当前已是最新版本' }
     }
 
-    if (maimaiVersion && !isManifestCompatibleWithMaimai(marketPlugin.manifest, maimaiVersion)) {
+    if (
+      (hasBackendCompatibility || maimaiVersion) &&
+      !isMarketPluginCompatible(marketPlugin, maimaiVersion, { requireManifestV2: true })
+    ) {
       return {
         canUpdate: false,
         hasUpdate: false,
@@ -548,13 +520,8 @@ export function usePluginList() {
     try {
       const toggleResult = await togglePlugin(plugin.id)
       toast({
-        title:
-          toggleResult.runtime_status === 'stopped'
-            ? '启停配置已保存'
-            : toggleResult.enabled
-              ? '插件已启动'
-              : '插件已关闭',
-        description: toggleResult.message || `${plugin.manifest.name} 状态已更新`,
+        title: toggleResult.message,
+        description: toggleResult.note,
       })
       await loadPlugins()
     } catch (error) {
@@ -595,6 +562,8 @@ export function usePluginList() {
     performTogglePlugin,
     // 市场版本 / 更新派生
     checkingUpdates,
+    updateCheckError,
+    checkPluginUpdates,
     marketPluginsById,
     getPluginUpdateState,
     getPluginRepositoryUrl,

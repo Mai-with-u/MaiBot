@@ -68,6 +68,11 @@ async def test_asr_multipart(
         if endpoint.endswith("/transcriptions"):
             expected["model"] = identifier.encode()
         assert fields == expected
+        if identifier == "gpt-transcribe":
+            usage = {"type": "tokens", "input_tokens": 80, "output_tokens": 12, "total_tokens": 92}
+            return httpx.Response(200, json={"text": "你好", "usage": usage})
+        if identifier == "whisper-1":
+            return httpx.Response(200, json={"text": "你好", "usage": {"type": "duration", "seconds": 1}})
         return httpx.Response(200, json={"text": "你好"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as http_client:
@@ -78,6 +83,11 @@ async def test_asr_multipart(
         model = ModelInfo(name="test-asr", api_provider="test", model_type=kind, model_identifier=identifier)
         result = await client.get_audio_transcriptions(AudioTranscriptionRequest(model, base64.b64encode(wav).decode()))
         assert result.content == "你好"
+        if identifier == "gpt-transcribe":
+            assert result.usage is not None
+            assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (80, 12, 92)
+        else:
+            assert result.usage is None
 
 
 def test_deepseek_converts_pcm_and_rejects_long_recordings() -> None:

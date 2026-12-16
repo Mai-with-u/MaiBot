@@ -1,7 +1,7 @@
 import { createApiClient } from '@/lib/http/client'
 import { getControlApiBaseUrl } from '@/lib/api-base'
 
-import { getHostRuntime, setHostRuntime, updateHostBots } from './state'
+import { getHostRuntime, reportHostListError, setHostRuntime, updateHostBots } from './state'
 import type { HostMode } from './state'
 
 export interface HostBot {
@@ -129,7 +129,7 @@ export const applyHostUpdate = (target: string) =>
   })
 
 let selectionStorageKey = 'maibot-selected-bot'
-let listRequest: Promise<HostBotList> | null = null
+let listRequest: Promise<void> | null = null
 
 export async function bootstrapHostRuntime(): Promise<void> {
   const origin = await getControlApiBaseUrl()
@@ -165,20 +165,22 @@ export async function bootstrapHostRuntime(): Promise<void> {
   if (getHostRuntime().authenticated) await listHostBots()
 }
 
-export function listHostBots(): Promise<HostBotList> {
+export function listHostBots(): Promise<void> {
   listRequest ??= hostApi
     .get<HostBotList>('/api/host/bots', {
       cache: 'no-store',
       signal: AbortSignal.timeout(15_000),
     })
-    .then((result) => {
-      updateHostBots(result.bots)
-      return result
-    })
+    .then(updateHostBots)
     .finally(() => {
       listRequest = null
     })
   return listRequest
+}
+
+/** 轮询与操作后的刷新共用管理页的读取错误，不改变操作本身的结果。 */
+export function refreshHostBots(): Promise<void> {
+  return listHostBots().catch(reportHostListError)
 }
 
 export async function selectHostBot(botId: string | null): Promise<void> {

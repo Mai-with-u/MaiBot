@@ -11,6 +11,7 @@ from urllib.parse import quote
 import hashlib
 import json
 import os
+import re
 
 from rich.console import Group, RenderableType
 from rich.panel import Panel
@@ -37,7 +38,6 @@ from src.llm_models.payload_content.context_item import (
 )
 
 from .display_utils import (
-    format_token_count,
     format_tool_call_for_display as normalize_tool_call_for_display,
     get_request_panel_style as get_shared_request_panel_style,
 )
@@ -52,6 +52,7 @@ DATA_EMOJI_DIR = REPO_ROOT / "data" / "emoji"
 DATA_PROMPT_IMAGE_DIR = REPO_ROOT / "data" / "prompt_imgs"
 SUPPORTED_STRUCTURED_IMAGE_FORMATS = {"jpg", "jpeg", "png", "webp", "gif"}
 PROVIDER_RESPONSE_BASE64_OMIT_THRESHOLD_BYTES = 64 * 1024
+_STRICT_BASE64_PATTERN = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 GenerationAttemptInput: TypeAlias = GenerationAttempt | Mapping[str, Any]
 
 
@@ -238,51 +239,12 @@ class PromptCLIVisualizer:
         return get_shared_request_panel_style(request_kind)
 
     @staticmethod
-    def _format_token_count(token_count: int) -> str:
-        return format_token_count(token_count)
-
-    @classmethod
-    def build_prompt_stats_text(
-        cls,
-        *,
-        selected_history_count: int,
-        built_message_count: int,
-        prompt_tokens: int,
-        completion_tokens: int,
-        total_tokens: int,
-    ) -> str:
-        """构造 prompt 统计文本。"""
-        return (
-            f"上下文消息数量={selected_history_count} "
-            f"已构建消息数={built_message_count} "
-            f"实际输入Token={cls._format_token_count(prompt_tokens)} "
-            f"输出Token={cls._format_token_count(completion_tokens)} "
-            f"总Token={cls._format_token_count(total_tokens)}"
-        )
-
-    @staticmethod
     def _normalize_image_format(image_format: str) -> str:
         """归一化图片扩展名。"""
         normalized = image_format.strip().lower()
         if normalized == "jpg":
             return "jpeg"
         return normalized
-
-    @staticmethod
-    def _build_image_cache_path(image_format: str, image_bytes: bytes) -> Path:
-        image_format = PromptCLIVisualizer._normalize_image_format(image_format) or "bin"
-        digest = hashlib.sha256(image_bytes).hexdigest()
-        return DATA_PROMPT_IMAGE_DIR / f"{digest}.{image_format}"
-
-    @staticmethod
-    def _build_official_image_path(image_format: str, image_bytes: bytes) -> Path | None:
-        normalized_format = PromptCLIVisualizer._normalize_image_format(image_format) or "bin"
-        digest = hashlib.sha256(image_bytes).hexdigest()
-        for image_dir in (DATA_IMAGE_DIR, DATA_EMOJI_DIR):
-            official_path = image_dir / f"{digest}.{normalized_format}"
-            if official_path.exists():
-                return official_path
-        return None
 
     @staticmethod
     def _build_image_file_link(image_format: str, image_base64: str) -> tuple[str, Path] | None:
@@ -293,11 +255,13 @@ class PromptCLIVisualizer:
         except Exception:
             return None
 
-        official_path = PromptCLIVisualizer._build_official_image_path(normalized_format, image_bytes)
-        if official_path is not None:
-            return build_file_uri(official_path), official_path
+        filename = f"{hashlib.sha256(image_bytes).hexdigest()}.{normalized_format}"
+        for image_dir in (DATA_IMAGE_DIR, DATA_EMOJI_DIR):
+            official_path = image_dir / filename
+            if official_path.exists():
+                return build_file_uri(official_path), official_path
 
-        path = PromptCLIVisualizer._build_image_cache_path(normalized_format, image_bytes)
+        path = DATA_PROMPT_IMAGE_DIR / filename
         PromptPreviewLogger.add_image_asset(path, image_bytes)
         return build_file_uri(path), path
 
@@ -312,10 +276,9 @@ class PromptCLIVisualizer:
             normalized_format = PromptCLIVisualizer._normalize_image_format(image_format)
             if normalized_format not in SUPPORTED_STRUCTURED_IMAGE_FORMATS:
                 return None
-            try:
-                if not b64decode(image_base64, validate=True):
-                    return None
-            except Exception:
+            if len(image_base64) < 4 or len(image_base64) % 4 != 0:
+                return None
+            if not _STRICT_BASE64_PATTERN.fullmatch(image_base64):
                 return None
             return normalized_format, image_base64
         return None
@@ -524,12 +487,9 @@ class PromptCLIVisualizer:
 
     @staticmethod
     def _should_keep_prompt_preview_json_base64() -> bool:
-        try:
-            from src.config.config import global_config
+        from src.config.config import global_config
 
-            return bool(global_config.debug.keep_prompt_preview_json_base64)
-        except Exception:
-            return False
+        return bool(global_config.debug.keep_prompt_preview_json_base64)
 
     @classmethod
     def _build_structured_image_reference(cls, image_format: str, image_base64: str) -> dict[str, Any]:
@@ -990,36 +950,6 @@ class PromptCLIVisualizer:
             )
 
     @classmethod
-    def build_prompt_access_panel(
-        cls,
-        request_items: list[Any],
-        *,
-        category: str,
-        chat_id: str,
-        request_kind: str,
-        selection_reason: str,
-        tool_definitions: list[dict[str, Any]] | None = None,
-        output_title: str = "输出结果",
-        output_items: Sequence[Any] = (),
-        metadata: Mapping[str, Any] | None = None,
-        generation_attempts: Sequence[GenerationAttemptInput] = (),
-    ) -> RenderableType:
-        """构建用于查看完整 prompt 的折叠入口内容。"""
-
-        return cls.build_prompt_preview_access(
-            request_items,
-            category=category,
-            chat_id=chat_id,
-            request_kind=request_kind,
-            selection_reason=selection_reason,
-            tool_definitions=tool_definitions,
-            output_title=output_title,
-            output_items=output_items,
-            metadata=metadata,
-            generation_attempts=generation_attempts,
-        ).body
-
-    @classmethod
     def build_prompt_section_result(
         cls,
         request_items: list[Any],
@@ -1060,34 +990,6 @@ class PromptCLIVisualizer:
             ),
             preview_access=preview_access,
         )
-
-    @classmethod
-    def build_text_access_panel(
-        cls,
-        content: str,
-        *,
-        category: str,
-        chat_id: str,
-        request_kind: str,
-        subtitle: str,
-        output_title: str = "输出结果",
-        output_items: Sequence[Any] = (),
-        metadata: Mapping[str, Any] | None = None,
-        generation_attempts: Sequence[GenerationAttemptInput] = (),
-    ) -> RenderableType:
-        """构建文本型 Prompt 的折叠入口内容。"""
-
-        return cls.build_text_preview_access(
-            content,
-            category=category,
-            chat_id=chat_id,
-            request_kind=request_kind,
-            subtitle=subtitle,
-            output_title=output_title,
-            output_items=output_items,
-            metadata=metadata,
-            generation_attempts=generation_attempts,
-        ).body
 
     @classmethod
     @timed_operation(logger, "preview.build_text_preview_access")

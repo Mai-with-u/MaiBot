@@ -65,7 +65,6 @@ class FileStore:
     def transaction(self) -> Iterator[Session]:
         # SQLite 的写锁把配额检查和预留放在同一事务中，跨线程/事件循环也不能超卖。
         with Session(self.engine, expire_on_commit=False) as session:
-            session.connection().exec_driver_sql("PRAGMA busy_timeout=10000")
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             try:
                 yield session
@@ -326,9 +325,6 @@ class FileStore:
             finished = asset
         self._close_transfer(transfer_id)
         return finished
-
-    def abort(self, file_ref: str, transfer_id: str, error: str = "文件传输已取消") -> None:
-        self.fail(file_ref, transfer_id, error)
 
     def fail(self, file_ref: str, transfer_id: str, error: str) -> None:
         self._close_transfer(transfer_id)

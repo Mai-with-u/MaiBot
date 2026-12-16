@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactElement } from 'react'
+import { useState, type ReactElement } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from '@tanstack/react-router'
 import { ChevronsUpDown, Play, RotateCw, Square, Wrench } from 'lucide-react'
@@ -18,8 +18,8 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { useToast } from '@/hooks/use-toast'
 
-import { controlHostBot, listHostBots, selectHostBot, type BotAction } from './api'
-import { useHostRuntime } from './state'
+import { selectHostBot, type BotAction } from './api'
+import { botStatusKey, runBotAction, useHostRuntime, usePendingBotActions } from './state'
 
 const actionIcons = { start: Play, stop: Square, restart: RotateCw }
 
@@ -34,8 +34,7 @@ export function BotSwitcher({
   const { toast } = useToast()
   const runtime = useHostRuntime()
   const [switching, setSwitching] = useState(false)
-  const inFlight = useRef(new Set<string>())
-  const [pending, setPending] = useState<Record<string, BotAction>>({})
+  const pending = usePendingBotActions()
   if (!runtime.host) return null
 
   const current = runtime.bots.find((bot) => bot.bot_id === runtime.selected_bot_id)
@@ -55,31 +54,20 @@ export function BotSwitcher({
   }
 
   async function control(id: string, action: BotAction) {
-    if (inFlight.current.has(id)) return
-    inFlight.current.add(id)
-    setPending((current) => ({ ...current, [id]: action }))
     try {
-      const result = await controlHostBot(id, action)
-      if (result.status === 'failed')
+      const result = await runBotAction(id, action, {
+        onRefreshError: () => {
+          toast({ variant: 'destructive', description: t('hostManager.refreshFailed') })
+        },
+      })
+      if (result?.status === 'failed') {
         throw new Error(result.error || t('hostManager.operationFailed'))
+      }
     } catch (reason) {
       toast({
         variant: 'destructive',
         description: reason instanceof Error ? reason.message : String(reason),
       })
-    } finally {
-      try {
-        await listHostBots()
-      } catch {
-        toast({ variant: 'destructive', description: t('hostManager.refreshFailed') })
-      } finally {
-        inFlight.current.delete(id)
-        setPending((current) => {
-          const next = { ...current }
-          delete next[id]
-          return next
-        })
-      }
     }
   }
 
@@ -95,7 +83,7 @@ export function BotSwitcher({
             switching ||
             Boolean(pending[bot.bot_id]) ||
             ['starting', 'migrating', 'stopping'].includes(bot.status)
-          const statusKey = bot.status === 'crash_loop' ? 'crashLoop' : bot.status
+          const statusKey = botStatusKey(bot)
           return (
             <div key={bot.bot_id} className="flex items-center gap-1">
               <DropdownMenuRadioItem

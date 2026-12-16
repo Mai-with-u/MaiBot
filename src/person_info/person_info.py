@@ -3,14 +3,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
-from rapidfuzz.distance import Levenshtein
 from sqlalchemy import text
 from sqlalchemy.orm import joinedload
 from sqlmodel import col, select
 
 import asyncio
 import hashlib
-import json
 import threading
 import time
 
@@ -20,6 +18,7 @@ from src.common.database.database import get_db_session
 from src.common.database.database_model import Individual, PersonInfo
 from src.common.logger import get_logger
 from src.config.config import global_config
+from src.services.bot_account_service import is_bot_self
 from src.services.memory_service import memory_service
 
 from .identity import alias_cache_loaded, person_id_for, resolve_person_id, resolve_user_id
@@ -101,6 +100,19 @@ def _remember_known_person(person: "Person") -> None:
     )
 
 
+def _is_snapshot_unchanged(
+    cached: _KnownPersonSnapshot,
+    nickname: str,
+    group_id: Optional[str],
+    group_nick_name: Optional[str],
+) -> bool:
+    if cached.nickname != nickname:
+        return False
+    if group_id and group_nick_name:
+        return cached.cards.get(group_id) == group_nick_name
+    return True
+
+
 def _registration_unchanged(
     person_id: str,
     nickname: str,
@@ -112,23 +124,26 @@ def _registration_unchanged(
         if cached is None:
             return False
         _KNOWN_PERSON_CACHE.move_to_end(person_id)
-        cached_nickname = cached.nickname
-        cards = dict(cached.cards)
-    if cached_nickname != nickname:
-        return False
-    if group_id and group_nick_name:
-        return cards.get(group_id) == group_nick_name
-    return True
+    return _is_snapshot_unchanged(cached, nickname, group_id, group_nick_name)
 
 
 def _person_from_registration_cache(
-    cls: type["Person"], platform: str, user_id: str, person_id: str
+    cls: type["Person"],
+    platform: str,
+    user_id: str,
+    person_id: str,
+    *,
+    nickname: Optional[str] = None,
+    group_id: Optional[str] = None,
+    group_nick_name: Optional[str] = None,
 ) -> Optional["Person"]:
     with _known_person_cache_lock:
         cached = _KNOWN_PERSON_CACHE.get(person_id)
         if cached is None:
             return None
-        cards = dict(cached.cards)
+        if nickname is not None and not _is_snapshot_unchanged(cached, nickname, group_id, group_nick_name):
+            return None
+        _KNOWN_PERSON_CACHE.move_to_end(person_id)
     person = cls.__new__(cls)
     person.person_id = person_id
     person.platform = platform
@@ -146,7 +161,8 @@ def _person_from_registration_cache(
     person.know_since = cached.know_since
     person.last_know = cached.last_know
     person.group_cardname_list = [
-        {"group_id": group_id, "group_cardname": cardname} for group_id, cardname in cards.items()
+        {"group_id": cached_group_id, "group_cardname": cardname}
+        for cached_group_id, cardname in cached.cards.items()
     ]
     return person
 
@@ -161,10 +177,10 @@ def _to_group_cardname_records(group_cardname_json: Optional[str]) -> list[dict[
         list[dict[str, str]]: 统一使用 `group_cardname` 键名的群名片列表。
 
     Raises:
-        json.JSONDecodeError: 当 JSON 文本格式非法时抛出。
+        ValueError: 当 JSON 文本或名片结构非法时抛出。
         TypeError: 当输入值类型不符合 `json.loads()` 要求时抛出。
     """
-    group_cardname_list = parse_group_cardname_json(group_cardname_json)
+    group_cardname_list = parse_group_cardname_json(group_cardname_json, strict=True)
     if not group_cardname_list:
         return []
 
@@ -184,19 +200,15 @@ def get_person_id(platform: str, user_id: Union[int, str]) -> str:
 
 def get_person_id_by_person_name(person_name: str) -> str:
     """根据用户名获取用户ID"""
-    try:
-        with get_db_session(auto_commit=False) as session:
-            statement = (
-                select(PersonInfo.person_id)
-                .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
-                .where(col(Individual.display_name) == person_name)
-                .limit(2)
-            )
-            person_ids = session.exec(statement).all()
-            return str(person_ids[0]) if len(person_ids) == 1 else ""
-    except Exception as e:
-        logger.error(f"根据用户名 {person_name} 获取用户ID时出错: {e}")
-        return ""
+    with get_db_session(auto_commit=False) as session:
+        statement = (
+            select(PersonInfo.person_id)
+            .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+            .where(col(Individual.display_name) == person_name)
+            .limit(2)
+        )
+        person_ids = session.exec(statement).all()
+        return person_ids[0] if len(person_ids) == 1 else ""
 
 
 def resolve_person_id_for_memory(
@@ -213,15 +225,15 @@ def resolve_person_id_for_memory(
     2. 没有 ID 时才按唯一的 `person_name` 映射数据库中的 `person_id`
     3. 若 `strict_known=True`，则要求该 `person_id` 已被认识
     """
-    clean_platform = str(platform or "").strip()
-    clean_user_id = str(user_id or "").strip()
+    clean_platform = platform.strip()
+    clean_user_id = "" if user_id is None else str(user_id).strip()
     if clean_platform and clean_user_id:
         candidate = get_person_id(clean_platform, clean_user_id)
         if strict_known and not is_person_known(person_id=candidate):
             return ""
         return candidate
 
-    clean_name = str(person_name or "").strip()
+    clean_name = person_name.strip()
     if clean_name:
         candidate = get_person_id_by_person_name(clean_name)
         if candidate and (not strict_known or is_person_known(person_id=candidate)):
@@ -235,67 +247,27 @@ def is_person_known(
     user_id: Optional[str] = None,
     platform: Optional[str] = None,
     person_name: Optional[str] = None,
-) -> bool:  # sourcery skip: extract-duplicate-method
+) -> bool:
+    resolved_person_id = ""
     if person_id:
-        with get_db_session(auto_commit=False) as session:
-            statement = select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
-            person = session.exec(statement).first()
-            return person.individual.is_known if person else False
+        clean_person_id = person_id.strip()
+        resolved_person_id = resolve_person_id(clean_person_id) if clean_person_id else ""
     elif user_id and platform:
-        person_id = get_person_id(platform, user_id)
-        with get_db_session(auto_commit=False) as session:
-            statement = select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
-            person = session.exec(statement).first()
-            return person.individual.is_known if person else False
+        resolved_person_id = get_person_id(platform, user_id)
     elif person_name:
-        person_id = get_person_id_by_person_name(person_name)
-        with get_db_session(auto_commit=False) as session:
-            statement = select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
-            person = session.exec(statement).first()
-            return person.individual.is_known if person else False
-    else:
+        resolved_person_id = get_person_id_by_person_name(person_name)
+
+    if not resolved_person_id:
         return False
 
-
-def calculate_string_similarity(s1: str, s2: str) -> float:
-    """
-    计算两个字符串的相似度
-
-    Args:
-        s1: 第一个字符串
-        s2: 第二个字符串
-
-    Returns:
-        float: 相似度，范围0-1，1表示完全相同
-    """
-    if s1 == s2:
-        return 1.0
-
-    if not s1 or not s2:
-        return 0.0
-
-    # 计算Levenshtein距离
-
-    distance = levenshtein_distance(s1, s2)
-    max_len = max(len(s1), len(s2))
-
-    # 计算相似度：1 - (编辑距离 / 最大长度)
-    similarity = 1 - (distance / max_len if max_len > 0 else 0)
-    return similarity
-
-
-def levenshtein_distance(s1: str, s2: str) -> int:
-    """
-    计算两个字符串的编辑距离
-
-    Args:
-        s1: 第一个字符串
-        s2: 第二个字符串
-
-    Returns:
-        int: 编辑距离
-    """
-    return Levenshtein.distance(s1, s2)
+    with get_db_session(auto_commit=False) as session:
+        statement = (
+            select(Individual.is_known)
+            .join(PersonInfo, col(PersonInfo.individual_id) == col(Individual.individual_id))
+            .where(col(PersonInfo.person_id) == resolved_person_id)
+            .limit(1)
+        )
+        return bool(session.exec(statement).first())
 
 
 class Person:
@@ -328,17 +300,23 @@ class Person:
 
         # 生成唯一的person_id
         user_id = resolve_user_id(platform, user_id)
-        person_id = get_person_id(platform, user_id)
-        if _registration_unchanged(person_id, nickname, group_id, group_nick_name):
-            cached_person = _person_from_registration_cache(cls, platform, user_id, person_id)
-            if cached_person is not None:
-                return cached_person
+        person_id = person_id_for(platform, user_id)
+        cached_person = _person_from_registration_cache(
+            cls,
+            platform,
+            user_id,
+            person_id,
+            nickname=nickname,
+            group_id=group_id,
+            group_nick_name=group_nick_name,
+        )
+        if cached_person is not None:
+            return cached_person
 
-        with get_db_session(auto_commit=False) as session:
-            exists = session.exec(select(PersonInfo.id).where(PersonInfo.person_id == person_id)).first() is not None
-        if exists:
+        person = cls.__new__(cls)
+        person.person_id = person_id
+        if person._load_record():
             logger.debug(f"用户 {nickname} 已存在")
-            person = Person(person_id=person_id)
             # 如果是群聊，更新群昵称
             if group_id and group_nick_name:
                 person.add_group_nick_name(group_id, group_nick_name)
@@ -346,23 +324,20 @@ class Person:
                 _remember_known_person(person)
             return person
 
-        # 创建Person实例
-        person = cls.__new__(cls)
-
         # 设置基本属性
         person._loaded_individual_profile = None
         person.individual_id = ""
-        person.person_id = person_id
         person.platform = platform
         person.user_id = user_id
         person.nickname = nickname
 
         # 初始化默认值
+        now = time.time()
         person.is_known = True  # 注册后立即标记为已认识
         person.person_name = nickname  # 使用nickname作为初始person_name
         person.know_times = 1
-        person.know_since = time.time()
-        person.last_know = time.time()
+        person.know_since = now
+        person.last_know = now
         person.group_cardname_list = []  # 初始化群名片列表
 
         # 如果是群聊，添加群昵称
@@ -375,22 +350,6 @@ class Person:
         logger.info(f"成功注册新用户：{person_id}，平台：{platform}，昵称：{nickname}")
 
         return person
-
-    def _is_bot_self(self, platform: str, user_id: str) -> bool:
-        """判断给定的平台和用户ID是否是机器人自己
-
-        这个函数统一处理所有平台（包括 QQ、Telegram、WebUI 等）的机器人识别逻辑。
-
-        Args:
-            platform: 消息平台（如 "qq", "telegram", "webui" 等）
-            user_id: 用户ID
-
-        Returns:
-            bool: 如果是机器人自己则返回 True，否则返回 False
-        """
-        from src.chat.utils.utils import is_bot_self
-
-        return is_bot_self(platform, user_id)
 
     @classmethod
     def has_unchanged_registration(
@@ -405,17 +364,17 @@ class Person:
         if not platform or not user_id or not nickname or not alias_cache_loaded():
             return False
         user_id = resolve_user_id(platform, user_id)
-        person_id = get_person_id(platform, user_id)
+        person_id = person_id_for(platform, user_id)
         return _registration_unchanged(person_id, nickname, group_id, group_nick_name)
 
     def __init__(self, platform: str = "", user_id: str = "", person_id: str = "", person_name: str = ""):
         if platform and user_id:
             user_id = resolve_user_id(platform, user_id)
         # 使用统一的机器人识别函数（支持多平台，包括 WebUI）
-        if self._is_bot_self(platform, user_id):
+        if is_bot_self(platform, user_id):
             self.is_known = True
             self.individual_id = ""
-            self.person_id = get_person_id(platform, user_id)
+            self.person_id = person_id_for(platform, user_id)
             self.user_id = user_id
             self.platform = platform
             self.nickname = global_config.bot.nickname
@@ -436,7 +395,7 @@ class Person:
                 logger.warning(f"根据用户名 {person_name} 获取用户ID时，不存在用户{person_name}")
                 return
         elif platform and user_id:
-            self.person_id = get_person_id(platform, user_id)
+            self.person_id = person_id_for(platform, user_id)
             self.user_id = user_id
             self.platform = platform
         else:
@@ -451,17 +410,10 @@ class Person:
         self.know_since = None
         self.last_know = None
         self.group_cardname_list = []
-        try:
-            found = self._load_record()
-        except Exception as e:
-            logger.error(f"从数据库加载用户 {self.person_id} 信息时出错: {e}")
-            self.person_name = f"未知用户{self.person_id[:4]}"
-            return
-        if not found:
+        if not self._load_record():
             logger.debug(f"用户 {platform}:{user_id}:{person_name}:{person_id} 尚未认识")
             self.person_name = f"未知用户{self.person_id[:4]}"
             return
-            # raise ValueError(f"用户 {platform}:{user_id}:{person_name}:{person_id} 尚未认识")
         logger.debug(f"已从数据库加载用户 {self.person_id} 的信息")
 
     def add_group_nick_name(self, group_id: str, group_nick_name: str):
@@ -506,10 +458,16 @@ class Person:
             return True
 
     def _apply_person_record(self, record: PersonInfo) -> None:
-        self.user_id = record.user_id or ""
-        self.platform = record.platform or ""
+        # 先完整解析群名片，避免损坏的 JSON 被下次资料同步覆盖。
+        try:
+            self.group_cardname_list = _to_group_cardname_records(record.group_cardname)
+        except (ValueError, TypeError) as exc:
+            exc.add_note(f"读取用户 {record.person_id} 的群名片失败")
+            raise
+        self.user_id = record.user_id
+        self.platform = record.platform
         self.is_known = record.individual.is_known
-        self.nickname = record.user_nickname or ""
+        self.nickname = record.user_nickname
         self.person_name = record.individual.display_name
         self.individual_id = record.individual_id
         self._loaded_individual_profile = (
@@ -517,30 +475,15 @@ class Person:
         )
         self.know_since = record.first_known_time.timestamp() if record.first_known_time else None
         self.last_know = record.last_known_time.timestamp() if record.last_known_time else None
-        self.know_times = record.know_counts or 0
+        self.know_times = record.know_counts
 
-        # 处理 group_cardname 字段（JSON 格式的列表）
-        if record.group_cardname:
-            try:
-                self.group_cardname_list = _to_group_cardname_records(record.group_cardname)
-            except (json.JSONDecodeError, TypeError):
-                logger.warning(f"解析用户 {self.person_id} 的group_cardname字段失败，使用默认值")
-                self.group_cardname_list = []
-        else:
-            self.group_cardname_list = []
-
-    def load_from_database(self):
+    def load_from_database(self) -> None:
         """从数据库加载个人信息数据"""
-        try:
-            if self._load_record():
-                logger.debug(f"已从数据库加载用户 {self.person_id} 的信息")
-            else:
-                self.sync_to_database()
-                logger.info(f"用户 {self.person_id} 在数据库中不存在，使用默认值并创建")
-
-        except Exception as e:
-            logger.error(f"从数据库加载用户 {self.person_id} 信息时出错: {e}")
-            # 出错时保持默认值
+        if self._load_record():
+            logger.debug(f"已从数据库加载用户 {self.person_id} 的信息")
+        else:
+            logger.debug(f"用户 {self.person_id} 在数据库中不存在")
+            self.sync_to_database()
 
     def sync_to_database(self) -> None:
         """将所有属性同步回数据库"""
@@ -625,9 +568,9 @@ def _load_person_memory_target(
         logger.warning(f"无法获取session for chat_id: {clean_chat_id}")
         return None
 
-    session_platform = str(session.platform or "").strip()
-    session_user_id = str(session.user_id or "").strip()
-    session_group_id = str(session.group_id or "").strip()
+    session_platform = session.platform.strip()
+    session_user_id = (session.user_id or "").strip()
+    session_group_id = (session.group_id or "").strip()
 
     resolved_person_id = clean_person_id or resolve_person_id_for_memory(
         person_name=clean_person_name,
@@ -643,7 +586,7 @@ def _load_person_memory_target(
         logger.warning(f"用户 {clean_person_name or resolved_person_id} (person_id: {resolved_person_id}) 尚未认识，跳过写回")
         return None
 
-    participant_name = str(person.person_name or person.nickname or clean_person_name or "").strip()
+    participant_name = (person.person_name or person.nickname or clean_person_name).strip()
     return resolved_person_id, participant_name, session_platform, session_user_id, session_group_id
 
 
@@ -664,17 +607,17 @@ async def store_person_memory_from_answer(
         memory_content: 记忆内容
         chat_id: 聊天ID
     """
-    clean_content = str(memory_content or "").strip()
+    clean_content = memory_content.strip()
     if not clean_content:
         logger.debug("人物事实写回跳过：memory_content 为空")
         return
 
-    clean_chat_id = str(chat_id or "").strip()
+    clean_chat_id = chat_id.strip()
     if not clean_chat_id:
         logger.warning("人物事实写回失败：chat_id 为空")
         return
 
-    clean_person_name = str(person_name or "").strip()
+    clean_person_name = person_name.strip()
     clean_person_id = person_id.strip()
     try:
         prepared = await asyncio.to_thread(
@@ -703,7 +646,7 @@ async def store_person_memory_from_answer(
                 "person_id": person_id,
                 "person_name": participant_name,
                 "writeback_source": "memory_flow_service",
-                "evidence_source": str(evidence_source or "user_supported"),
+                "evidence_source": evidence_source or "user_supported",
                 "evidence_message_ids": evidence_message_ids or [],
                 **({"fact_claim": fact_claim} if fact_claim is not None else {}),
             },

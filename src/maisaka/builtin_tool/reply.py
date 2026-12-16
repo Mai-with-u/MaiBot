@@ -4,8 +4,6 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import asyncio
-import json
-import traceback
 
 from src.chat.message_receive.message import SessionMessage
 from src.chat.replyer.replyer_manager import replyer_manager
@@ -13,7 +11,6 @@ from src.chat.utils.utils import get_bot_account, is_bot_self
 from src.cli.maisaka_cli_sender import CLI_PLATFORM_NAME, render_cli_message
 from src.common.data_models.message_component_data_model import TextComponent, VoiceComponent
 from src.common.data_models.reply_generation_data_models import ReplyGenerationResult, build_reply_monitor_detail
-from src.common.llm_json import parse_llm_json
 from src.common.logger import get_logger
 from src.config import config as config_module
 from src.core.tooling import (
@@ -51,33 +48,6 @@ _DUPLICATE_TARGET_REPLY_REMINDER_TEMPLATE = (
     "你刚刚已经回复过这条消息，你刚刚的发言是：“{previous_reply}”\n"
     "你现在想再次回复这条消息，进行补充，注意请不要和之前你的发言重复。"
 )
-
-
-def _normalize_reply_arguments(raw_arguments: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """兼容模型把 reply 参数重复包裹在 arguments 字段中的情况。"""
-
-    if set(raw_arguments) != {"arguments"}:
-        return raw_arguments, ""
-
-    wrapped_arguments = raw_arguments["arguments"]
-    if not isinstance(wrapped_arguments, str):
-        return raw_arguments, (
-            "reply 工具参数结构错误：顶层 `arguments` 应为包含 reply 参数的 JSON 字符串，"
-            f"实际类型为 {type(wrapped_arguments).__name__}。"
-        )
-
-    try:
-        parsed_arguments = parse_llm_json(wrapped_arguments)
-    except json.JSONDecodeError as exc:
-        return raw_arguments, f"reply 工具参数结构错误：顶层 `arguments` 不是有效的 JSON 对象：{exc.msg}。"
-
-    if not isinstance(parsed_arguments, dict):
-        return raw_arguments, (
-            "reply 工具参数结构错误：顶层 `arguments` 必须解析为 JSON 对象，"
-            f"实际解析结果为 {type(parsed_arguments).__name__}。"
-        )
-
-    return parsed_arguments, ""
 
 
 def _use_expression_intent() -> bool:
@@ -342,23 +312,27 @@ def _build_send_result(
     set_quote: bool,
     success: bool,
     message_id: str = "",
+    post_delivery_errors: Tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """构建分段回复的轻量发送结果。"""
 
-    return {
+    result: Dict[str, Any] = {
         "index": index,
         "segment": segment,
         "set_quote": set_quote,
         "success": success,
         "message_id": message_id,
     }
+    if post_delivery_errors:
+        result["post_delivery_errors"] = list(post_delivery_errors)
+    return result
 
 
 def _resolve_segment_reply_context(
     *,
     index: int,
     quote_previous: bool,
-    effective_set_quote: bool,
+    set_quote: bool,
     target_message: Any,
     previous_sent_message: Any,
     first_reply_index: int = 0,
@@ -366,7 +340,7 @@ def _resolve_segment_reply_context(
     """确定当前分段是否引用，以及引用所使用的真实消息对象。"""
 
     if index == first_reply_index:
-        return effective_set_quote, target_message
+        return set_quote, target_message
     if quote_previous and previous_sent_message is not None:
         return True, previous_sent_message
     return False, target_message
@@ -450,20 +424,11 @@ async def handle_tool(
 ) -> ToolExecutionResult:
     """执行 reply 内置工具。"""
 
-    raw_invocation_arguments = dict(invocation.arguments or {})
-    invocation_arguments, argument_structure_error = _normalize_reply_arguments(raw_invocation_arguments)
-    if argument_structure_error:
-        return tool_ctx.build_failure_result(invocation.tool_name, argument_structure_error)
-    if invocation_arguments != raw_invocation_arguments:
-        logger.warning(
-            f"{tool_ctx.runtime.log_prefix} 检测到 reply 工具参数被重复包裹，已自动解包: "
-            f"调用编号={invocation.call_id}"
-        )
+    del context
+    invocation_arguments = dict(invocation.arguments)
     after_reply = invocation_arguments.get("after_reply", "wait")
     if after_reply not in ("continue", "wait"):
         return tool_ctx.build_failure_result("reply", "after_reply 必须为 continue 或 wait。")
-    if "wait_until" in invocation_arguments:
-        return tool_ctx.build_failure_result("reply", "不支持 wait_until，请使用 wait_seconds 指定等待秒数。")
     try:
         wait_seconds = resolve_wait_seconds(invocation_arguments, seconds_key="wait_seconds")
     except ValueError as exc:
@@ -672,7 +637,6 @@ async def _execute_reply(
         )
     except Exception:
         logger.exception(f"{tool_ctx.runtime.log_prefix} 获取回复生成器时发生异常: 目标消息编号={target_message_id}")
-        logger.info(traceback.format_exc())
         return tool_ctx.build_failure_result(
             "reply",
             "获取 Maisaka 回复生成器时发生异常。",
@@ -724,7 +688,6 @@ async def _execute_reply(
                 tool_ctx,
                 system_prompt,
             ),
-            log_reply=False,
         )
         success, reply_result = await generation
         if supplement_runner is not None:
@@ -776,13 +739,6 @@ async def _execute_reply(
             "reply", exc.to_dict(), structured_content={"msg_id": target_message_id},
             metadata=_build_monitor_metadata(reply_result, extension_execution.reply_id),
         )
-    except Exception as exc:
-        logger.warning(f"{tool_ctx.runtime.log_prefix} 回复文本后处理前 Hook 调用失败，将使用默认策略: {exc}")
-        post_process_options = {
-            "skip_post_process": False,
-            "enable_splitter": True,
-            "enable_chinese_typo": True,
-        }
 
     if not reply_text:
         reply_result.completion.response_text = ""
@@ -878,8 +834,6 @@ async def _execute_reply(
             first_reply_index, first_text = index, body
             break
     set_quote, quote_probability = await _resolve_reply_quote(tool_ctx, first_text, target_message, bot_user_id)
-    # 补充器选中的引用同样遵守群聊/私聊的三档频率与 CLI 平台限制。
-    effective_set_quote = set_quote
     if quote_probability is not None:
         reply_metadata["quote_probability"] = quote_probability
     sent_message_ids: list[str] = []
@@ -895,7 +849,7 @@ async def _execute_reply(
         if tool_ctx.runtime.chat_stream.platform == CLI_PLATFORM_NAME:
             for index, segment in enumerate(reply_segments):
                 render_cli_message(segment)
-                segment_set_quote = effective_set_quote if index == first_reply_index else False
+                segment_set_quote = set_quote if index == first_reply_index else False
                 send_results.append(
                     _build_send_result(
                         index=index,
@@ -915,7 +869,7 @@ async def _execute_reply(
                     quote_previous=reply_item.quote_previous and (
                         get_scene(tool_ctx.runtime.chat_stream.is_group_session).quote_frequency != "never"
                     ),
-                    effective_set_quote=effective_set_quote,
+                    set_quote=set_quote,
                     target_message=target_message,
                     previous_sent_message=previous_sent_message,
                     first_reply_index=first_reply_index,
@@ -969,6 +923,7 @@ async def _execute_reply(
                         set_quote=segment_set_quote,
                         success=True,
                         message_id=sent_message_id,
+                        post_delivery_errors=sent_message.post_delivery_errors,
                     )
                 )
                 previous_sent_message = sent_message
@@ -994,7 +949,6 @@ async def _execute_reply(
             structured_content={
                 "msg_id": target_message_id,
                 "set_quote": set_quote,
-                "effective_set_quote": effective_set_quote,
                 "reply_segments": reply_segments,
                 "send_results": send_results,
             },
@@ -1028,14 +982,12 @@ async def _execute_reply(
 
     if tool_ctx.runtime.chat_stream.platform == CLI_PLATFORM_NAME:
         tool_ctx.append_guided_reply_to_chat_history(combined_reply_text)
-    tool_ctx.runtime.record_planner_reply()
     return tool_ctx.build_success_result(
         "reply",
         reply_receipt,
         structured_content={
             "msg_id": target_message_id,
             "set_quote": set_quote,
-            "effective_set_quote": effective_set_quote,
             "reply_text": combined_reply_text,
             "reply_segments": reply_segments,
             "send_results": send_results,

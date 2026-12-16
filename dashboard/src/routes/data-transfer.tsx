@@ -1,4 +1,5 @@
 import { USER_DATA_MIGRATION_ENABLED } from '@/lib/release-features'
+import { BotUnavailable } from '@/components/bot-unavailable'
 import { UserDataInjection } from '@/components/user-data-injection'
 import { useHostRuntime } from '@/host/state'
 import { useNavigate, useSearch } from '@tanstack/react-router'
@@ -16,10 +17,15 @@ import { LocalCacheTab } from '@/routes/settings/LocalCacheTab'
 
 export function DataTransferPage() {
   const runtime = useHostRuntime()
-  return <BotDataTransferPage key={runtime.selected_bot_id} />
+  return (
+    <BotDataTransferPage
+      key={runtime.selected_bot_id}
+      botAvailable={!runtime.host || runtime.selected_bot_running}
+    />
+  )
 }
 
-function BotDataTransferPage() {
+function BotDataTransferPage({ botAvailable }: { botAvailable: boolean }) {
   const { t } = useTranslation()
   const {
     tab = 'transfer',
@@ -30,15 +36,23 @@ function BotDataTransferPage() {
   const navigate = useNavigate()
   const { flags } = useFeatureFlags()
   const viewModel = useDataTransfer()
+  if (!botAvailable && tab !== 'transfer') return <BotUnavailable />
+
   const pageTabs = (
     <TabsList aria-label={t('sidebar.menu.dataTransfer')} className="shrink-0">
       <TabsTrigger value="transfer">{t('dataManagement.transfer')}</TabsTrigger>
-      <TabsTrigger value="chat-migration">聊天迁移</TabsTrigger>
+      <TabsTrigger value="chat-migration" disabled={!botAvailable}>
+        聊天迁移
+      </TabsTrigger>
       {USER_DATA_MIGRATION_ENABLED && (
-        <TabsTrigger value="user-migration">用户数据灌注</TabsTrigger>
+        <TabsTrigger value="user-migration" disabled={!botAvailable}>
+          用户数据灌注
+        </TabsTrigger>
       )}
       {(flags?.files || tab === 'files') && (
-        <TabsTrigger value="files">{t('files.title')}</TabsTrigger>
+        <TabsTrigger value="files" disabled={!botAvailable}>
+          {t('files.title')}
+        </TabsTrigger>
       )}
     </TabsList>
   )
@@ -76,13 +90,19 @@ function BotDataTransferPage() {
               viewModel={viewModel}
               headerActions={tab === 'transfer' ? pageTabs : undefined}
             />
-            <Separator variant="groove" />
-            <details id="local-cache" className="group">
-              <summary className="cursor-pointer py-2 text-sm font-medium">本地缓存管理</summary>
-              <div className="pt-4">
-                <LocalCacheTab />
-              </div>
-            </details>
+            {botAvailable && (
+              <>
+                <Separator variant="groove" />
+                <details id="local-cache" className="group">
+                  <summary className="cursor-pointer py-2 text-sm font-medium">
+                    本地缓存管理
+                  </summary>
+                  <div className="pt-4">
+                    <LocalCacheTab />
+                  </div>
+                </details>
+              </>
+            )}
           </TabsContent>
           <TabsContent value="chat-migration" className="mt-0">
             <ChatMigrationWorkspace headerActions={pageTabs} />

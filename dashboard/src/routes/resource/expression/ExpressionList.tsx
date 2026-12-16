@@ -50,6 +50,7 @@ type ReviewFilter = 'all' | 'user_checked' | 'unchecked'
 export function ExpressionList({
   expressions,
   loading,
+  loadError,
   total,
   page,
   pageSize,
@@ -70,6 +71,7 @@ export function ExpressionList({
 }: {
   expressions: Expression[]
   loading: boolean
+  loadError?: ReactNode
   total: number
   page: number
   pageSize: number
@@ -90,6 +92,15 @@ export function ExpressionList({
 }) {
   const [updatingReviewIds, setUpdatingReviewIds] = useState<Set<number>>(new Set())
   const fixedViewport = useLgFixedViewport()
+
+  if (loadError) {
+    return (
+      <PageFrame desktopOnly className={cn('flex min-h-0 min-w-0 flex-col', className)}>
+        {toolbar}
+        {loadError}
+      </PageFrame>
+    )
+  }
 
   const getChatName = (expression: Expression): string => {
     return expression.chat_name || chatNameMap.get(expression.chat_id) || expression.chat_id

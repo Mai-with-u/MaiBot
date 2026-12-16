@@ -444,6 +444,7 @@ def normalize_text_tool_response(response: APIResponse, request: ResponseRequest
 
     from src.common.logger import get_logger
 
+    from .exceptions import RespParseException
     from .payload_content.context_item import FunctionCallItem, FunctionCallOutputItem
 
     occupied_ids = [
@@ -460,6 +461,8 @@ def normalize_text_tool_response(response: APIResponse, request: ResponseRequest
         response.output_items, effective_tools, request.logical_turn_id,
         tool_choice=request.tool_choice, occupied_call_ids=occupied_ids,
     )
+    if response.truncation_reason and any(isinstance(item, FunctionCallItem) for item in output):
+        raise RespParseException(response.output_items, response.truncation_reason)
     if output is response.output_items:
         return
     response.output_items = output

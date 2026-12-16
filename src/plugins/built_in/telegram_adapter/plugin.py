@@ -9,6 +9,8 @@ import hashlib
 import msgpack
 import traceback
 
+from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
+
 from .api import TelegramAPIError, TelegramClient, TelegramTransportError
 from .avatar import AVATAR_TTL, AvatarRelay, avatar_mime
 from .codec import (
@@ -92,6 +94,7 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         self._typing_tasks: Dict[Tuple[int, Optional[int]], asyncio.Task[None]] = {}
         self._telegram_session_ids: Set[str] = set()
         self._telegram_streams: Dict[str, Dict[str, Any]] = {}
+        self._known_telegram_targets: Set[str] = set()
 
     async def on_load(self) -> None:
         self._store = AdapterStore(self.ctx.paths.data_dir / "telegram.sqlite3")
@@ -134,6 +137,7 @@ class TelegramAdapterPlugin(MaiBotPlugin):
             await self._avatar_relay.close()
         self._account_id = ""
         self._username = ""
+        self._known_telegram_targets.clear()
 
     def _require_store(self) -> AdapterStore:
         if self._store is None:
@@ -193,6 +197,11 @@ class TelegramAdapterPlugin(MaiBotPlugin):
                                 continue
                             await self._process_update(update, client)
                             offset = update["update_id"] + 1
+                except RPCError as exc:
+                    if not exc.retryable_inbound:
+                        raise
+                    self.ctx.logger.warning("Telegram 入站消息尚未确认，保留接收进度并重试: %s", exc)
+                    await asyncio.sleep(settings.reconnect_delay_sec)
                 except TelegramAPIError as exc:
                     if exc.code < 500 and exc.code != 429:
                         raise
@@ -224,6 +233,9 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         try:
             await self._receive_update(update, client)
         except Exception as exc:
+            # 只有明确拒绝的坏载荷可以进入失败表。未确认的 RPC 不得推进游标。
+            if isinstance(exc, RPCError) and exc.code != ErrorCode.E_BAD_PAYLOAD:
+                raise
             # 暂时性连接错误继续重连重试；鉴权/轮询冲突属于整个连接，不能确认为坏消息。
             if isinstance(exc, TelegramTransportError) or (
                 isinstance(exc, TelegramAPIError) and (exc.code >= 500 or exc.code in {401, 409, 429})
@@ -333,11 +345,27 @@ class TelegramAdapterPlugin(MaiBotPlugin):
         if not accepted:
             self.ctx.logger.info("MaiBot 未接收 Telegram 消息: %s", message["message_id"])
             return
+        target_id = self._inbound_target_id(message)
+        if target_id and target_id in self._known_telegram_targets:
+            return
         # 索引失败不能卡住已经接收的更新；错误留在日志里，回复 Hook 继续走内存集合。
         try:
             await self._refresh_telegram_sessions()
         except Exception:
             self.ctx.logger.exception("刷新 Telegram 会话索引失败")
+
+    @staticmethod
+    def _inbound_target_id(message: Dict[str, Any]) -> str:
+        message_info = message.get("message_info")
+        if not isinstance(message_info, dict):
+            return ""
+        group_info = message_info.get("group_info")
+        if isinstance(group_info, dict):
+            return str(group_info.get("group_id") or "")
+        user_info = message_info.get("user_info")
+        if isinstance(user_info, dict):
+            return str(user_info.get("user_id") or "")
+        return ""
 
     def _remember_message_session(self, message: Dict[str, Any]) -> None:
         session_id = str(message.get("session_id") or "")
@@ -355,16 +383,23 @@ class TelegramAdapterPlugin(MaiBotPlugin):
             user_info = info.get("user_info")
             user = user_info if isinstance(user_info, dict) else {}
             user_id = str(user.get("user_id") or "")
+        account_id = str(message.get("account_id") or "")
+        scope = message.get("scope") or ""
+        group_id = str(group.get("group_id") or "") if group is not None else ""
         self._telegram_session_ids.add(session_id)
         self._telegram_streams[session_id] = {
             "session_id": session_id,
             "platform": PLATFORM,
-            "account_id": str(message.get("account_id") or ""),
-            "scope": message.get("scope") or "",
+            "account_id": account_id,
+            "scope": scope,
             "is_group_session": is_group,
-            "group_id": str(group.get("group_id") or "") if group is not None else "",
+            "group_id": group_id,
             "user_id": user_id,
         }
+        if account_id == self._account_id and not scope:
+            target_id = group_id if is_group else user_id
+            if target_id:
+                self._known_telegram_targets.add(target_id)
 
     def _send_lock_for(self, chat_id: int) -> asyncio.Lock:
         lock = self._send_locks.get(chat_id)
@@ -414,6 +449,11 @@ class TelegramAdapterPlugin(MaiBotPlugin):
             if known_id and stream.get("platform") == PLATFORM:
                 self._telegram_session_ids.add(known_id)
                 self._telegram_streams[known_id] = stream
+                if stream.get("account_id") == self._account_id and not stream.get("scope"):
+                    raw_target = stream.get("group_id") if stream.get("is_group_session") else stream.get("user_id")
+                    target_id = str(raw_target or "")
+                    if target_id:
+                        self._known_telegram_targets.add(target_id)
         return streams
 
     def _start_typing(self, chat_id: int, thread_id: Optional[int], client: TelegramClient) -> None:
@@ -615,7 +655,6 @@ class TelegramAdapterPlugin(MaiBotPlugin):
             try:
                 if message.get("platform") != PLATFORM or message.get("account_id") != account:
                     raise ValueError("出站消息的路由身份与 Telegram 网关不一致")
-                chat_id = outbound_target(message)
                 thread_id = outbound_thread(message)
                 reply = reply_parameters(message, chat_id)
                 parts = await asyncio.to_thread(encode_segments, message["raw_message"])

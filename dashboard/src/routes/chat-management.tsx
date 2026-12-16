@@ -17,6 +17,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { MultiSelectChips } from '@/components/ui/multi-select-chips'
 import { Switch } from '@/components/ui/switch'
+import { VirtualList } from '@/components/ui/virtual-list'
 import {
   RelationshipGraph,
   type RelationshipNode,
@@ -24,7 +25,7 @@ import {
 } from '@/components/ui/relationship-graph'
 import { useToast } from '@/hooks/use-toast'
 import { formatChatDisplayName } from '@/lib/chat-display'
-import { getChatStreams } from '@/lib/chat-management-api'
+import { getAllChatStreams, type ChatStream } from '@/lib/chat-management-api'
 import {
   deleteSharingGroup,
   getSharingGroups,
@@ -50,11 +51,15 @@ function coversAllChats(rule: SharingRule) {
 function GroupEditor({
   group,
   color,
+  chatsById,
+  chatError,
   onClose,
   onSaved,
 }: {
   group?: SharingGroup
   color: string
+  chatsById: ReadonlyMap<string, ChatStream>
+  chatError: Error | null
   onClose: () => void
   onSaved: () => void
 }) {
@@ -73,7 +78,7 @@ function GroupEditor({
   )
   const [search, setSearch] = useState('')
   const isGlobal = draft.rules.some(coversAllChats)
-  const chats = useQuery({ queryKey: ['chat-streams'], queryFn: () => getChatStreams() })
+  const memberIds = new Set(draft.member_ids)
   const { toast } = useToast()
   const mutation = useMutation({
     mutationFn: () => saveSharingGroup(draft, group?.id),
@@ -94,6 +99,29 @@ function GroupEditor({
       toast({ title: '删除相通组失败', description: error.message, variant: 'destructive' }),
   })
   const busy = mutation.isPending || remove.isPending
+  const searchTerm = search.toLowerCase()
+  const visibleChats = isGlobal
+    ? []
+    : Array.from(chatsById.values()).filter((chat) =>
+        chat.display_name.toLowerCase().includes(searchTerm)
+      )
+  const renderChat = (chat: ChatStream) => (
+    <Label key={chat.session_id} className="flex items-center gap-2 p-2">
+      <Checkbox
+        aria-label={`选择 ${chat.display_name}`}
+        checked={memberIds.has(chat.session_id)}
+        onCheckedChange={(checked) =>
+          setDraft({
+            ...draft,
+            member_ids: checked
+              ? [...draft.member_ids, chat.session_id]
+              : draft.member_ids.filter((id) => id !== chat.session_id),
+          })
+        }
+      />
+      {formatChatDisplayName(chat.display_name, chat.account_id)}
+    </Label>
+  )
   return (
     <Dialog
       open
@@ -194,36 +222,26 @@ function GroupEditor({
                     value={search}
                     onChange={(event) => setSearch(event.target.value)}
                   />
-                  {chats.isError ? (
-                    <p className="text-destructive">聊天列表加载失败</p>
+                  {chatError ? (
+                    <p role="alert" className="text-destructive">
+                      聊天列表加载失败，{chatError.message}
+                    </p>
+                  ) : visibleChats.length > 50 ? (
+                    <VirtualList
+                      className="h-56 border-2 p-2"
+                      items={visibleChats}
+                      getKey={(chat) => chat.session_id}
+                      estimateSize={() => 36}
+                      renderItem={renderChat}
+                    />
                   ) : (
                     <div className="max-h-56 overflow-auto border-2 p-2">
-                      {chats.data
-                        ?.filter((chat) =>
-                          chat.display_name.toLowerCase().includes(search.toLowerCase())
-                        )
-                        .map((chat) => (
-                          <Label key={chat.session_id} className="flex items-center gap-2 p-2">
-                            <Checkbox
-                              aria-label={`选择 ${chat.display_name}`}
-                              checked={draft.member_ids.includes(chat.session_id)}
-                              onCheckedChange={(checked) =>
-                                setDraft({
-                                  ...draft,
-                                  member_ids: checked
-                                    ? [...draft.member_ids, chat.session_id]
-                                    : draft.member_ids.filter((id) => id !== chat.session_id),
-                                })
-                              }
-                            />
-                            {formatChatDisplayName(chat.display_name, chat.account_id)}
-                          </Label>
-                        ))}
+                      {visibleChats.map(renderChat)}
                     </div>
                   )}
-                  {chats.isSuccess &&
+                  {!chatError &&
                     draft.member_ids
-                      .filter((id) => !chats.data.some((chat) => chat.session_id === id))
+                      .filter((id) => !chatsById.has(id))
                       .map((id) => (
                         <div key={id} className="flex items-center gap-2 text-sm">
                           未找到聊天流
@@ -301,11 +319,10 @@ export function SharedGroupsSettings({
   fullHeight = false,
 }: {
   fullHeight?: boolean
-  onSectionSaved?: (sectionName: string, value: Record<string, unknown>) => void
 } = {}) {
   const queryClient = useQueryClient()
   const query = useQuery({ queryKey: ['sharing-groups'], queryFn: getSharingGroups })
-  const chats = useQuery({ queryKey: ['chat-streams'], queryFn: () => getChatStreams() })
+  const chats = useQuery({ queryKey: ['chat-streams', 'all'], queryFn: getAllChatStreams })
   const [editing, setEditing] = useState<string | null>(() => {
     const id = new URLSearchParams(window.location.search).get('group')
     return id && id !== 'all' ? id : null
@@ -317,6 +334,7 @@ export function SharedGroupsSettings({
     memory: true,
   })
   const groups = query.data?.data ?? []
+  const chatsById = new Map(chats.data?.map((chat) => [chat.session_id, chat]))
   const nodes: RelationshipNode[] = []
   const edges: RelationshipEdge[] = []
   const memberNodes = new Map<string, RelationshipNode>()
@@ -345,7 +363,7 @@ export function SharedGroupsSettings({
     })
     if (isGlobal) continue
     for (const id of group.resolved_ids) {
-      const chat = chats.data?.find((item) => item.session_id === id)
+      const chat = chatsById.get(id)
       const nodeId = `member:${id}`
       const existing = memberNodes.get(nodeId)
       const owners = [...(memberGroupNames.get(nodeId) ?? []), group.name]
@@ -361,13 +379,15 @@ export function SharedGroupsSettings({
       edges.push({ from: group.id, to: nodeId, color: group.color, opacity })
     }
     group.rules.forEach((rule, index) => {
-      const resolved = chats.data?.some(
-        (chat) =>
-          group.resolved_ids.includes(chat.session_id) &&
+      const resolved = group.resolved_ids.some((id) => {
+        const chat = chatsById.get(id)
+        return (
+          chat &&
           (rule.platform === '*' || rule.platform === chat.platform) &&
           (rule.item_id === '*' || rule.item_id === chat.target_id) &&
           (rule.rule_type === 'all' || rule.rule_type === chat.chat_type)
-      )
+        )
+      })
       if (resolved) return
       const id = `rule:${group.id}:${index}`
       nodes.push({
@@ -397,10 +417,17 @@ export function SharedGroupsSettings({
             」的黑话范围重叠。线索会先记在来源聊天下。调整成员或规则后，系统会将线索用于后续推断。
           </p>
         ))}
-        {query.isPending ? (
-          <p>正在加载相通组…</p>
-        ) : query.isError ? (
+        {query.isError ? (
           <p className="text-destructive">加载相通组失败</p>
+        ) : chats.isError ? (
+          <p role="alert" className="text-destructive">
+            聊天列表加载失败，{chats.error.message}
+            <Button variant="outline" size="xs" onClick={() => void chats.refetch()}>
+              重试
+            </Button>
+          </p>
+        ) : query.isPending || chats.isPending ? (
+          <p>正在加载相通组…</p>
         ) : (
           <RelationshipGraph
             layout="overview"
@@ -437,15 +464,19 @@ export function SharedGroupsSettings({
             }}
           />
         )}
-        {editing && (editing === 'new' || groups.some((group) => group.id === editing)) && (
-          <GroupEditor
-            key={editing}
-            group={groups.find((group) => group.id === editing)}
-            color={palette[groups.length % palette.length]}
-            onClose={() => setEditing(null)}
-            onSaved={refresh}
-          />
-        )}
+        {editing &&
+          chats.data &&
+          (editing === 'new' || groups.some((group) => group.id === editing)) && (
+            <GroupEditor
+              key={editing}
+              group={groups.find((group) => group.id === editing)}
+              color={palette[groups.length % palette.length]}
+              chatsById={chatsById}
+              chatError={chats.error}
+              onClose={() => setEditing(null)}
+              onSaved={refresh}
+            />
+          )}
         {editing &&
           editing !== 'new' &&
           query.isSuccess &&

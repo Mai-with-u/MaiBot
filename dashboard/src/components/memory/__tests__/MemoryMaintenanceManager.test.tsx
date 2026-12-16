@@ -36,17 +36,6 @@ function makeItem(
 }
 
 beforeEach(() => {
-  // Radix Select 在 jsdom 下依赖的 pointer-capture API
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-
   vi.mocked(memoryApi.getMemoryRecycleBin).mockResolvedValue({
     success: true,
     items: [

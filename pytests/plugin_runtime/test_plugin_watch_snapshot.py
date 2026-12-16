@@ -1,3 +1,5 @@
+from collections import Counter
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
@@ -8,6 +10,34 @@ import pytest
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
 from src.plugin_runtime.integration import PluginRuntimeManager
 from src.plugin_runtime.protocol.envelope import RegisterPluginPayload
+
+
+@pytest.mark.asyncio
+async def test_watch_scans_shared_root_once_without_per_plugin_lookups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    manager = PluginRuntimeManager()
+    manager._builtin_supervisor = PluginRunnerSupervisor(plugin_dirs=[tmp_path], group_name="builtin")
+    supervisor = PluginRunnerSupervisor(plugin_dirs=[tmp_path])
+    manager._third_party_supervisor = supervisor
+    manager._plugin_file_watcher = Mock()
+    expected = {f"test.plugin{i}": tmp_path / f"plugin{i}" for i in range(16)}
+    for plugin_id, path in expected.items():
+        path.mkdir()
+        supervisor._registered_plugins[plugin_id] = RegisterPluginPayload(plugin_id=plugin_id)
+    # 新发现的插件还未激活，另一个已注册插件的目录已被删除。
+    expected["test.disabled"] = tmp_path / "disabled"
+    expected["test.disabled"].mkdir()
+    supervisor._registered_plugins["test.removed"] = RegisterPluginPayload(plugin_id="test.removed")
+    reads = Counter()
+
+    def read_id(path: Path) -> str:
+        reads[path] += 1
+        return f"test.{path.name}"
+
+    monkeypatch.setattr(manager, "_read_plugin_id_from_plugin_path", read_id)
+    await manager._refresh_plugin_config_watch_subscriptions()
+    assert reads == Counter(expected.values())
+    assert manager._plugin_path_cache == expected
+    assert set(manager._plugin_config_watcher_subscriptions) == set(expected)
 
 
 @pytest.mark.asyncio

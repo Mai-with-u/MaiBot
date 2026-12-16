@@ -195,7 +195,7 @@ class FocusModeManager:
             focus_group = await self.attach(runtime)
             pending.extend(runtime.message_cache[runtime._last_processed_index :])
             for message in {message.message_id: message for message in pending}.values():
-                history = await runtime._reasoning_engine._build_history_message(message)
+                history = runtime._reasoning_engine._build_history_message(message)
                 await focus_group.register_message(runtime, message, history)
             runtime._collect_pending_messages()
             runtime._clear_forced_turn_state()

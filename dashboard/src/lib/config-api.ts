@@ -6,9 +6,9 @@
  * 公开函数遵循 throw 契约：成功返回数据，失败抛 ApiError。
  */
 
-import { backendApi } from '@/lib/http'
+import { backendApi, requireSuccess, type SuccessEnvelope } from '@/lib/http'
 import { queryClient } from '@/lib/query'
-import type { ConfigSchema } from '@/types/config-schema'
+import type { ConfigDataResponse, ConfigSchema, ConfigSchemaResponse } from '@/types/config-schema'
 
 const API_BASE = '/api/webui/config'
 export const BOT_CONFIG_UPDATED_EVENT = 'maibot:bot-config-updated'
@@ -19,22 +19,33 @@ const configDataCache = new Map<
 >()
 const CONFIG_DATA_CACHE_TTL = 30_000
 
-function unwrapConfigResponse(data: unknown): Record<string, unknown> {
-  if (
-    data &&
-    typeof data === 'object' &&
-    'config' in data &&
-    (data as Record<string, unknown>).config &&
-    typeof (data as Record<string, unknown>).config === 'object'
-  ) {
-    return (data as { config: Record<string, unknown> }).config
+export type BotConfigData = Record<string, unknown> & {
+  _section_revisions?: Record<string, string>
+}
+export type ModelConfigData = Record<string, unknown> & {
+  api_providers: unknown[]
+  models: unknown[]
+  _shared_catalog: { revision: string }
+  _task_revision: string
+}
+export type ModelSaveResult = Record<string, unknown> &
+  SuccessEnvelope & {
+    catalog_revision: string
+    task_revision: string
   }
 
-  if (data && typeof data === 'object') {
-    return data as Record<string, unknown>
-  }
+type BotSaveResult = Record<string, unknown> & {
+  revision?: string
+  revisions?: Record<string, string>
+}
 
-  return {}
+async function fetchConfig(url: string): Promise<BotConfigData> {
+  const data = await backendApi.get<ConfigDataResponse>(url, {
+    cache: 'no-store',
+    errorMessage: '获取配置失败',
+  })
+  const { config, revisions } = requireSuccess(data, '获取配置失败')
+  return revisions ? { ...config, _section_revisions: revisions } : config
 }
 
 function getCachedSchema(key: string, url: string): Promise<ConfigSchema> {
@@ -44,7 +55,8 @@ function getCachedSchema(key: string, url: string): Promise<ConfigSchema> {
   }
 
   const request = backendApi
-    .get<ConfigSchema>(url, { cache: 'no-store', errorMessage: '获取配置架构失败' })
+    .get<ConfigSchemaResponse>(url, { cache: 'no-store', errorMessage: '获取配置架构失败' })
+    .then((data) => requireSuccess(data, '获取配置架构失败').schema)
     .catch((error: unknown) => {
       // 只复用进行中或成功的请求；失败后释放缓存，让后续读取可以重新请求。
       if (schemaRequestCache.get(key) === request) {
@@ -57,22 +69,22 @@ function getCachedSchema(key: string, url: string): Promise<ConfigSchema> {
   return request
 }
 
-function getCachedConfigData(key: string, url: string): Promise<Record<string, unknown>> {
+function getCachedConfigData<T extends Record<string, unknown>>(
+  key: 'bot' | 'model',
+  load: () => Promise<T>
+): Promise<T> {
   const cachedRequest = configDataCache.get(key)
   if (cachedRequest && Date.now() - cachedRequest.timestamp < CONFIG_DATA_CACHE_TTL) {
-    return cachedRequest.request
+    return cachedRequest.request as Promise<T>
   }
 
-  const request = backendApi
-    .get<unknown>(url, { cache: 'no-store', errorMessage: '获取配置失败' })
-    .then((data) => unwrapConfigResponse(data))
-    .catch((error: unknown) => {
-      // 失败后释放缓存，但不能清除过期或失效后已经启动的新请求。
-      if (configDataCache.get(key)?.request === request) {
-        configDataCache.delete(key)
-      }
-      throw error
-    })
+  const request = load().catch((error: unknown) => {
+    // 失败后释放缓存，但不能清除过期或失效后已经启动的新请求。
+    if (configDataCache.get(key)?.request === request) {
+      configDataCache.delete(key)
+    }
+    throw error
+  })
 
   configDataCache.set(key, { timestamp: Date.now(), request })
   return request
@@ -117,42 +129,34 @@ export async function getConfigSectionSchema(sectionName: string): Promise<Confi
 /**
  * 获取麦麦主程序配置数据
  */
-export async function getBotConfig(): Promise<Record<string, unknown>> {
-  const data = await backendApi.get<unknown>(`${API_BASE}/bot`, {
-    cache: 'no-store',
-    errorMessage: '获取配置失败',
-  })
-  return unwrapConfigResponse(data)
+export async function getBotConfig(): Promise<BotConfigData> {
+  return fetchConfig(`${API_BASE}/bot`)
 }
 
 /** Cached config data for lightweight status summaries. */
-export async function getBotConfigCached(): Promise<Record<string, unknown>> {
-  return getCachedConfigData('bot', `${API_BASE}/bot`)
+export async function getBotConfigCached(refresh = false): Promise<BotConfigData> {
+  if (refresh) invalidateConfigDataCache('bot')
+  return getCachedConfigData('bot', getBotConfig)
 }
 
 /**
  * 获取模型配置数据
  */
-export async function getModelConfig(): Promise<Record<string, unknown>> {
-  const data = await backendApi.get<unknown>(`${API_BASE}/model`, {
-    cache: 'no-store',
-    errorMessage: '获取配置失败',
-  })
-  return unwrapConfigResponse(data)
+export async function getModelConfig(): Promise<ModelConfigData> {
+  return (await fetchConfig(`${API_BASE}/model`)) as ModelConfigData
 }
 
 /** Cached model config data for lightweight status summaries. */
-export async function getModelConfigCached(): Promise<Record<string, unknown>> {
-  return getCachedConfigData('model', `${API_BASE}/model`)
+export async function getModelConfigCached(refresh = false): Promise<ModelConfigData> {
+  if (refresh) invalidateConfigDataCache('model')
+  return getCachedConfigData('model', getModelConfig)
 }
 
 /**
  * 更新麦麦主程序配置
  */
-export async function updateBotConfig(
-  config: Record<string, unknown>
-): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(`${API_BASE}/bot`, {
+export async function updateBotConfig(config: Record<string, unknown>): Promise<BotSaveResult> {
+  const result = await backendApi.post<BotSaveResult>(`${API_BASE}/bot`, {
     body: config,
     errorMessage: '更新配置失败',
   })
@@ -164,40 +168,52 @@ export async function updateBotConfig(
 /**
  * 获取麦麦主程序配置的原始 TOML 内容
  */
-export async function getBotConfigRaw(): Promise<string> {
-  return backendApi.get<string>(`${API_BASE}/bot/raw`, {
-    cache: 'no-store',
-    errorMessage: '获取原始配置失败',
-  })
+export async function getBotConfigRaw(): Promise<{ content: string; revision: string }> {
+  const data = await backendApi.get<SuccessEnvelope & { content: string; revision: string }>(
+    `${API_BASE}/bot/raw`,
+    {
+      cache: 'no-store',
+      errorMessage: '获取原始配置失败',
+    }
+  )
+  const { content, revision } = requireSuccess(data, '获取原始配置失败')
+  return { content, revision }
 }
 
 /**
  * 更新麦麦主程序配置（原始 TOML 内容）
  */
-export async function updateBotConfigRaw(rawContent: string): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(`${API_BASE}/bot/raw`, {
-    body: { raw_content: rawContent },
-    errorMessage: '更新配置失败',
-  })
+export async function updateBotConfigRaw(
+  rawContent: string,
+  revision: string
+): Promise<{ revision: string }> {
+  const result = await backendApi.post<SuccessEnvelope & { revision: string }>(
+    `${API_BASE}/bot/raw`,
+    {
+      query: { revision },
+      body: { raw_content: rawContent },
+      errorMessage: '更新配置失败',
+    }
+  )
+  requireSuccess(result, '更新配置失败')
   invalidateConfigDataCache('bot')
   notifyBotConfigUpdated()
   return result
 }
 
 /**
- * 更新模型配置
+ * 在同一次提交中更新改动的模型配置小节
  */
 export async function updateModelConfig(
   config: Record<string, unknown>,
-  catalogRevision?: string
-): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(
-    `${API_BASE}/model${catalogRevision ? `?catalog_revision=${encodeURIComponent(catalogRevision)}` : ''}`,
-    {
-      body: config,
-      errorMessage: '更新配置失败',
-    }
-  )
+  catalogRevision: string
+): Promise<ModelSaveResult> {
+  const result = await backendApi.post<ModelSaveResult>(`${API_BASE}/model`, {
+    body: config,
+    query: { catalog_revision: catalogRevision },
+    errorMessage: '更新配置失败',
+  })
+  requireSuccess(result, '更新配置失败')
   invalidateConfigDataCache('model')
   return result
 }
@@ -297,36 +313,16 @@ export async function deleteModelConfigVersion(versionId: string): Promise<void>
 export async function updateBotConfigSection(
   sectionName: string,
   sectionData: unknown,
-  errorMessage = '更新配置失败'
-): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(
-    `${API_BASE}/bot/section/${sectionName}`,
-    {
-      body: sectionData,
-      errorMessage,
-    }
-  )
+  errorMessage = '更新配置失败',
+  revision?: string
+): Promise<BotSaveResult> {
+  const result = await backendApi.post<BotSaveResult>(`${API_BASE}/bot/section/${sectionName}`, {
+    body: sectionData,
+    query: revision ? { revision } : undefined,
+    errorMessage,
+  })
   invalidateConfigDataCache('bot')
   notifyBotConfigUpdated()
-  return result
-}
-
-/**
- * 更新模型配置的指定节
- */
-export async function updateModelConfigSection(
-  sectionName: string,
-  sectionData: unknown,
-  catalogRevision?: string
-): Promise<Record<string, unknown>> {
-  const result = await backendApi.post<Record<string, unknown>>(
-    `${API_BASE}/model/section/${sectionName}${catalogRevision ? `?catalog_revision=${encodeURIComponent(catalogRevision)}` : ''}`,
-    {
-      body: sectionData,
-      errorMessage: '更新配置失败',
-    }
-  )
-  invalidateConfigDataCache('model')
   return result
 }
 
@@ -495,10 +491,7 @@ export function previewSpeech(
 }
 
 export type ThinkingProbeMode =
-  | 'thinking_type'
-  | 'enable_thinking'
-  | 'reasoning_effort_nested'
-  | 'reasoning_effort'
+  'thinking_type' | 'enable_thinking' | 'reasoning_effort_nested' | 'reasoning_effort'
 
 export interface ThinkingProbeResult {
   status: 'matched' | 'inconclusive'

@@ -51,4 +51,21 @@
     }
     return mergeRuns(opaque, columns, rows, cell, width, height);
   };
+
+  // 各帧使用同一网格。先合并占用格再生成矩形，避免把重叠区域重复传给宿主。
+  window.petAlphaRegion.union = function(regions, width, height, cell) {
+    if (regions.length === 1) return regions[0];
+    const columns = Math.ceil(width / cell), rows = Math.ceil(height / cell);
+    const opaque = new Uint8Array(columns * rows);
+    for (const rects of regions) {
+      for (const [x, y, w, h] of rects) {
+        const left = Math.max(0, Math.floor(x / cell)), right = Math.min(columns, Math.ceil((x + w) / cell));
+        const top = Math.max(0, Math.floor(y / cell)), bottom = Math.min(rows, Math.ceil((y + h) / cell));
+        for (let row = top; row < bottom; row++) {
+          opaque.fill(1, row * columns + left, row * columns + right);
+        }
+      }
+    }
+    return mergeRuns(opaque, columns, rows, cell, width, height);
+  };
 })();

@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError
@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 
+from src.common.async_work import run_sync_work
 from src.common.runtime_context import runtime_context
 
 from .config import files_enabled
@@ -25,17 +26,8 @@ if TYPE_CHECKING:
     from src.chat.message_receive.chat_manager import BotChatSession
     from src.chat.message_receive.message import SessionMessage
 
-T = TypeVar("T")
-
-
-async def disk_call(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-    # 取消协程时先等待正在写盘的线程结束，再允许清理同一附件。
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
+# 保持既有模块导入兼容，统一复用 common.async_work.run_sync_work
+disk_call = run_sync_work
 
 
 class FileService:

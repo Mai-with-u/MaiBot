@@ -151,6 +151,7 @@
       "sendFailed": "Could not send",
       "todos": "To-dos",
       "todosLabel": "To-dos, {{count}} open",
+      "todosLoadFailed": "Could not load to-dos. Check the schedule file.",
       "todosEmpty": "No open to-dos",
       "todosMore": "{{count}} more in the pet"
     },
@@ -981,6 +982,7 @@
       "retroPanelDepthDesc": "Controls the visibility of recessed surfaces and shadows."
     },
     "security": {
+      "logoutFailed": "Sign-out failed",
       "tokenManagement": "Access Token Management",
       "currentToken": "Current Access Token",
       "yourToken": "Your Access Token",
@@ -1085,9 +1087,6 @@
       "storageItems": "{{count}} storage items",
       "logCacheSizeDesc": "Controls the maximum number of log entries cached. Larger values use more memory.",
       "logCacheSizeUnit": "entries",
-      "dataSyncIntervalLabel": "Home Data Refresh Interval",
-      "dataSyncIntervalUnit": "s",
-      "dataSyncIntervalDesc": "Controls the auto-refresh interval for home page statistics",
       "wsReconnectLabel": "WebSocket Reconnect Interval",
       "wsReconnectUnit": "s",
       "wsReconnectDesc": "Base reconnect interval after log WebSocket disconnects",
@@ -1141,8 +1140,6 @@
       "exportFailedDesc": "Unable to export settings",
       "importSuccessDesc": "Successfully imported {{imported}} settings",
       "importSkippedSuffix": ", skipped {{skipped}}",
-      "importRefreshHint": "Note",
-      "importRefreshHintDesc": "Some settings require a page refresh to take full effect",
       "importNoDataDesc": "No valid settings to import",
       "importInvalidDesc": "Invalid file format",
       "resetDone": "Reset done",

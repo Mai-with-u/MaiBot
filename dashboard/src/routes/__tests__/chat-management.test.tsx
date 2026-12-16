@@ -11,7 +11,7 @@ vi.mock('@/lib/sharing-groups-api', () => ({
   saveSharingGroup: vi.fn(),
   deleteSharingGroup: vi.fn(),
 }))
-vi.mock('@/lib/chat-management-api', () => ({ getChatStreams: vi.fn() }))
+vi.mock('@/lib/chat-management-api', () => ({ getAllChatStreams: vi.fn() }))
 const group: api.SharingGroup = {
   id: 'uuid-a',
   name: '日常伙伴',
@@ -27,12 +27,13 @@ const group: api.SharingGroup = {
   updated_at: 1,
 }
 beforeEach(() => {
+  vi.clearAllMocks()
   window.history.replaceState(null, '', '/')
   vi.mocked(api.getSharingGroups).mockResolvedValue({
     data: [group],
     capabilities: { expression: '表达', jargon: '黑话', memory: '记忆' },
   })
-  vi.mocked(chats.getChatStreams).mockResolvedValue([])
+  vi.mocked(chats.getAllChatStreams).mockResolvedValue([])
   vi.mocked(api.saveSharingGroup).mockResolvedValue(group)
 })
 afterEach(cleanup)
@@ -49,6 +50,35 @@ it('一个组只显示一个节点，能力作为开关和图层', async () => {
   const graph = await screen.findByRole('region', { name: '相通关系图' })
   expect(within(graph).getAllByRole('button', { name: /日常伙伴/ })).toHaveLength(1)
   expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
+})
+it('关系图和成员编辑共用完整列表，能定位第 1001 个聊天', async () => {
+  const user = userEvent.setup()
+  const member = { session_id: 'late', display_name: '很久没发言的群' } as chats.ChatStream
+  const recent = Array.from({ length: 1000 }, (_, index) => ({
+    ...member,
+    session_id: String(index),
+    display_name: `聊天 ${index}`,
+  }))
+  vi.mocked(chats.getAllChatStreams).mockResolvedValue([...recent, member])
+  vi.mocked(api.getSharingGroups).mockResolvedValueOnce({
+    data: [{ ...group, member_ids: ['late'], resolved_ids: ['late'] }],
+    capabilities: { expression: '表达', jargon: '黑话', memory: '记忆' },
+  })
+  show()
+  const graph = await screen.findByRole('region', { name: '相通关系图' })
+  expect(within(graph).getByText(member.display_name)).toBeInTheDocument()
+  await user.click(within(graph).getByRole('button', { name: /日常伙伴/ }))
+  await user.type(await screen.findByPlaceholderText('搜索聊天名称'), '很久')
+  expect(await screen.findByRole('checkbox', { name: '选择 很久没发言的群' })).toBeChecked()
+  expect(screen.queryByText('未找到聊天流')).not.toBeInTheDocument()
+  expect(chats.getAllChatStreams).toHaveBeenCalledTimes(1)
+})
+it('聊天列表读取失败时保留错误和重试入口', async () => {
+  vi.mocked(chats.getAllChatStreams).mockRejectedValueOnce(new Error('读取超时'))
+  show()
+  expect(await screen.findByRole('alert')).toHaveTextContent('读取超时')
+  await userEvent.click(screen.getByRole('button', { name: '重试' }))
+  await screen.findByRole('region', { name: '相通关系图' })
 })
 it('稳定 ID 直达编辑，名称颜色备注及能力一起保存', async () => {
   const user = userEvent.setup()

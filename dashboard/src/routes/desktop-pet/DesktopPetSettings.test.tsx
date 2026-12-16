@@ -7,7 +7,8 @@ import type { FieldHookComponentProps } from '@/lib/field-hooks'
 
 import { DesktopPetSettings } from './DesktopPetSettings'
 
-vi.mock('@/lib/http', () => ({
+vi.mock('@/lib/http', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/http')>()),
   backendApi: { get: vi.fn(), post: vi.fn() },
 }))
 

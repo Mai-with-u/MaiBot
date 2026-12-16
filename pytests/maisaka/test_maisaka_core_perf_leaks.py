@@ -24,7 +24,7 @@ from src.maisaka.context.messages import ContentContextMessage
 from src.maisaka.memory.heuristic_injector import HeuristicMemoryRecallState, heuristic_memory_injector
 from src.maisaka.monitor.event_store import record_monitor_event
 from src.maisaka.monitor.message_payload import build_monitor_message_media
-from src.maisaka.reasoning_engine import has_llm_context_content
+from src.maisaka.context.messages import has_llm_context_content
 from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.maisaka.visual.chat_history_refresher import (
     _MONITOR_PENDING_IMAGE_REFRESHERS,
@@ -33,7 +33,6 @@ from src.maisaka.visual.chat_history_refresher import (
 from src.maisaka.visual.deferred_images import VisualByteCache
 from src.maisaka import chat_loop_service as chat_loop_module
 from src.maisaka.context import messages as context_messages
-from src.maisaka.monitor import message_payload as message_payload_module
 
 
 class _StableToolProvider:
@@ -103,7 +102,7 @@ def test_monitor_refresher_is_weak_and_stop_evicts_heuristic_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "src.maisaka.visual.chat_history_refresher._is_vlm_task_configured",
+        "src.config.config.config_manager.is_vlm_task_configured",
         lambda: True,
     )
     session_id = "perf-w2-weakref-session"
@@ -165,14 +164,17 @@ def test_visual_byte_cache_evicts_oldest_past_budget() -> None:
 
 @pytest.mark.asyncio
 async def test_tool_registry_reuses_immutable_specs_without_deepcopy() -> None:
+    provider = _StableToolProvider()
     registry = ToolRegistry()
-    registry.register_provider(_StableToolProvider())
-    first = await registry.list_tools()
+    registry.register_provider(provider)
     with patch("src.core.tooling.deepcopy") as deepcopy_mock:
+        first = await registry.list_tools()
         second = await registry.list_tools()
-    assert first[0] is second[0]
     assert deepcopy_mock.call_count == 0
+    assert first[0].parameters_schema is provider.spec.parameters_schema
+    assert second[0].parameters_schema is provider.spec.parameters_schema
     assert second[0].metadata["registry_original_name"] == "echo"
+    assert "registry_original_name" not in provider.spec.metadata
 
 
 def _sql_table(model: type[object]) -> Table:
@@ -213,7 +215,6 @@ def test_record_monitor_event_inserts_once_and_drops_data_url() -> None:
         SessionMessage, SimpleNamespace(raw_message=SimpleNamespace(components=[image])),
     ))
     assert media and "data_url" not in media[0]
-    assert not hasattr(message_payload_module, "build_monitor_media_data_url")
 
     with patch("src.maisaka.monitor.event_store.get_db_session", _session):
         payload = record_monitor_event(

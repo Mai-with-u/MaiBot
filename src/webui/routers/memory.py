@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Protocol, Tuple, cast
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Protocol, Tuple
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func
 from sqlmodel import col, select
 
 import asyncio
@@ -28,6 +27,7 @@ from src.common.logger import get_logger
 from src.person_info.person_info import resolve_person_id_for_memory
 from src.services.memory_flow_service import memory_automation_service
 from src.services.memory_service import MemorySearchResult, memory_service
+from src.webui.services.chat_display_resolver import batch_latest_message_identities, session_display_name
 
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -385,112 +385,29 @@ def _unwrap_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
     return dict(raw)
 
 
-def _get_chat_name_from_latest_message(message: Optional[dict[str, Any]]) -> Optional[str]:
-    if not message:
-        return None
-    group_id = str(message.get("group_id") or "").strip()
-    if group_id:
-        return str(message.get("group_name") or "").strip() or f"群聊{group_id}"
-    user_id = str(message.get("user_id") or "").strip()
-    private_name = str(
-        message.get("user_cardname") or message.get("user_nickname") or (f"用户{user_id}" if user_id else "")
-    ).strip()
-    return f"{private_name}的私聊" if private_name else None
-
-
 def _get_chat_name(chat_session: _ChatNameSource, latest_messages: dict[str, dict[str, Any]]) -> str:
     chat_id = str(chat_session.session_id or "").strip()
-    try:
-        if name := _chat_manager.get_session_name(chat_id):
-            return name
-    except Exception:
-        pass
-
-    latest_message = latest_messages.get(chat_id)
-    if chat_session.group_id:
-        # 群聊会话只接受带群聊身份的消息名称，避免缺少群信息的发送侧消息被显示成私聊。
-        if latest_message and str(latest_message.get("group_id") or "").strip():
-            if name := _get_chat_name_from_latest_message(latest_message):
-                return name
-        if chat_session.group_name:
-            return chat_session.group_name
-        return f"群聊{chat_session.group_id}"
-
-    if latest_message and not str(latest_message.get("group_id") or "").strip():
-        if name := _get_chat_name_from_latest_message(latest_message):
-            return name
-    private_name = chat_session.user_cardname or chat_session.user_nickname or (
-        f"用户{chat_session.user_id}" if chat_session.user_id else ""
-    )
-    return f"{private_name}的私聊" if private_name else chat_id
+    if name := _chat_manager.get_session_name(chat_id):
+        return name
+    return session_display_name(chat_session, latest_identity=latest_messages.get(chat_id))
 
 
-def _prefetch_latest_messages_by_session(db_session: Any, session_ids: list[str]) -> dict[str, dict[str, Any]]:
-    if not session_ids:
-        return {}
-
-    # 只取每个聊天流时间戳最大的一条消息（SQLite 对唯一 max 聚合的裸列取值来自命中行），
-    # 原写法把会话内全部消息拉回 Python 再逐行丢弃，大聊天流会拖回几十万行
-    statement = (
-        cast(Any, select)(
-            col(Messages.session_id),
-            col(Messages.group_id),
-            col(Messages.group_name),
-            col(Messages.user_id),
-            col(Messages.user_cardname),
-            col(Messages.user_nickname),
-            func.max(col(Messages.timestamp)).label("max_timestamp"),
-        )
-        .where(col(Messages.session_id).in_(session_ids))
-        .group_by(col(Messages.session_id))
-    )
-    latest: dict[str, dict[str, Any]] = {}
-    for row in db_session.exec(statement).all():
-        chat_id = str(row[0] or "").strip()
-        if not chat_id:
-            continue
-        latest[chat_id] = {
-            "group_id": row[1],
-            "group_name": row[2],
-            "user_id": row[3],
-            "user_cardname": row[4],
-            "user_nickname": row[5],
-        }
-    return latest
-
-
-def _validate_import_chat_id(payload: dict[str, Any]) -> dict[str, Any]:
-    normalized = dict(payload)
-    chat_id = str(normalized.get("chat_id") or "").strip()
+async def _validate_import_chat_id(payload: Dict[str, Any]) -> Dict[str, Any]:
+    if "payload" in payload and not isinstance(payload["payload"], dict):
+        raise HTTPException(status_code=400, detail="payload 必须为对象")
+    normalized = _unwrap_payload(payload)
+    raw_chat_id = normalized.get("chat_id")
+    if raw_chat_id is not None and not isinstance(raw_chat_id, str):
+        raise HTTPException(status_code=400, detail="chat_id 必须为字符串")
+    chat_id = raw_chat_id.strip() if raw_chat_id is not None else ""
     if not chat_id:
         normalized.pop("chat_id", None)
         return normalized
-    try:
-        if _chat_manager.get_existing_session_by_session_id(chat_id) is not None:
-            normalized["chat_id"] = chat_id
-            return normalized
-    except Exception:
-        pass
-    with get_db_session() as session:
-        chat_session = session.exec(select(ChatSession).where(col(ChatSession.session_id) == chat_id)).first()
+    chat_session = await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, chat_id)
     if chat_session is None:
         raise HTTPException(status_code=400, detail=f"聊天流不存在: {chat_id}")
-    normalized["chat_id"] = chat_id
+    normalized["chat_id"] = chat_session.session_id
     return normalized
-
-
-def _find_real_chat_session(chat_id: str) -> Optional[_ChatNameSource]:
-    token = str(chat_id or "").strip()
-    if not token:
-        return None
-    try:
-        managed_session = _chat_manager.get_existing_session_by_session_id(token)
-        if managed_session is not None:
-            return managed_session
-    except Exception:
-        pass
-    with get_db_session() as session:
-        return session.exec(select(ChatSession).where(col(ChatSession.session_id) == token)).first()
 
 
 def _normalize_chat_lookup_token(value: Any) -> str:
@@ -576,7 +493,7 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
     raw_chat_id = str(chat_id or "").strip()
     if not raw_chat_id:
         return ""
-    real_chat_session = _find_real_chat_session(raw_chat_id)
+    real_chat_session = _chat_manager.get_existing_session_by_session_id(raw_chat_id)
     if real_chat_session is not None:
         return str(real_chat_session.session_id or raw_chat_id).strip()
 
@@ -594,7 +511,7 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
             ).all()
         )
         session_ids = [str(chat_session.session_id or "").strip() for chat_session in rows]
-        latest_messages = _prefetch_latest_messages_by_session(session, [item for item in session_ids if item])
+        latest_messages = batch_latest_message_identities([item for item in session_ids if item], session)
 
     scored_rows: list[tuple[int, ChatSession]] = []
     for chat_session in rows:
@@ -624,12 +541,8 @@ def _resolve_memory_correction_chat_id(chat_id: str) -> str:
 
 def _timeline_chat_from_session(chat_session: _ChatNameSource) -> MemoryTimelineChat:
     chat_id = str(chat_session.session_id or "").strip()
-    latest_messages: dict[str, dict[str, Any]] = {}
-    try:
-        with get_db_session() as session:
-            latest_messages = _prefetch_latest_messages_by_session(session, [chat_id])
-    except Exception:
-        latest_messages = {}
+    with get_db_session(auto_commit=False) as session:
+        latest_messages = batch_latest_message_identities([chat_id], session)
     return MemoryTimelineChat(
         chat_id=chat_id,
         chat_name=_get_chat_name(chat_session, latest_messages),
@@ -792,18 +705,13 @@ def _resolve_source_person_names(person_ids: list[str]) -> dict[str, str]:
     tokens = sorted({str(item or "").strip() for item in person_ids if str(item or "").strip()})
     if not tokens:
         return {}
-    names: dict[str, str] = {}
     try:
         with get_db_session(auto_commit=False) as session:
-            rows = session.exec(select(PersonInfo).where(col(PersonInfo.person_id).in_(tokens))).all()
-    except Exception:
-        return {}
-    for person in rows:
-        clean_id = str(person.person_id or "").strip()
-        clean_name = str(person.person_name or "").strip()
-        if clean_id and clean_name:
-            names[clean_id] = clean_name
-    return names
+            statement = select(PersonInfo.person_id, PersonInfo.person_name).where(col(PersonInfo.person_id).in_(tokens))
+            return {pid.strip(): name.strip() for pid, name in session.exec(statement) if name and name.strip()}
+    except Exception as exc:
+        logger.exception("查询记忆来源人物姓名失败")
+        raise HTTPException(status_code=500, detail="查询记忆来源人物姓名失败") from exc
 
 
 def _decorate_memory_sources(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1029,7 +937,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     # 第一轮：item_hash 批量精确命中（走 idx_delete_operation_items_hash）
     for chunk in _iter_token_chunks(tokens):
         placeholders = ",".join("?" for _ in chunk)
-        rows = _query_memory_rows(
+        rows = _query_memory_records(
             f"""
             SELECT item_hash, item_key, operation_id, created_at, id
             FROM delete_operation_items
@@ -1039,7 +947,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
         )
         for row in rows:
             token = str(row.get("item_hash") or "").strip().lower()
-            if token in unresolved:
+            if token in chunk:
                 unresolved.discard(token)
                 _record_match(
                     token,
@@ -1052,7 +960,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     if unresolved:
         for chunk in _iter_token_chunks(sorted(unresolved)):
             placeholders = ",".join("?" for _ in chunk)
-            rows = _query_memory_rows(
+            rows = _query_memory_records(
                 f"""
                 SELECT item_key, operation_id, created_at, id
                 FROM delete_operation_items
@@ -1062,7 +970,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
             )
             for row in rows:
                 token = str(row.get("item_key") or "").strip().lower()
-                if token in unresolved:
+                if token in chunk:
                     unresolved.discard(token)
                     _record_match(
                         token,
@@ -1074,9 +982,8 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     # 第三轮：仍未命中的哈希按 payload_json 包含关系兜底；OR-LIKE 一条语句扫完整块
     if unresolved:
         for chunk in _iter_token_chunks(sorted(unresolved)):
-            placeholders = ",".join("?" for _ in chunk)
             like_clauses = " OR ".join("payload_json LIKE ? ESCAPE '\\'" for _ in chunk)
-            rows = _query_memory_rows(
+            rows = _query_memory_records(
                 f"""
                 SELECT payload_json, operation_id, created_at, id
                 FROM delete_operation_items
@@ -1088,7 +995,7 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
                 payload = row.get("payload_json")
                 payload_text = payload if isinstance(payload, str) else str(payload or "")
                 for token in chunk:
-                    if token in unresolved and token in payload_text:
+                    if token in payload_text:
                         unresolved.discard(token)
                         _record_match(
                             token,
@@ -1103,16 +1010,6 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
 def _get_memory_metadata_store() -> Any:
     kernel = get_runtime_kernel()
     return getattr(kernel, "metadata_store", None) if kernel is not None else None
-
-
-def _query_memory_rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-    metadata_store = _get_memory_metadata_store()
-    if metadata_store is None or not hasattr(metadata_store, "query"):
-        return []
-    try:
-        return list(metadata_store.query(sql, params))
-    except Exception:
-        return []
 
 
 _MEMORY_RECORD_TYPES = {"paragraph", "entity", "relation", "fact", "episode"}
@@ -1132,6 +1029,7 @@ def _query_memory_records(sql: str, params: tuple[Any, ...] = ()) -> list[dict[s
     try:
         return [dict(row) for row in metadata_store.query(sql, params)]
     except Exception as exc:
+        logger.exception("查询长期记忆 metadata 失败")
         raise HTTPException(status_code=500, detail=f"查询长期记忆 metadata 失败: {exc}") from exc
 
 
@@ -1767,12 +1665,6 @@ def _memory_record_context(record_type: str, record_id: str, limit: int) -> dict
     }
 
 
-def _timeline_query_limit(limit: int, multiplier: int, minimum: int) -> Optional[int]:
-    if limit <= 0:
-        return None
-    return max(limit * multiplier, minimum)
-
-
 def _timeline_time_clause(
     time_start: Optional[float],
     time_end: Optional[float],
@@ -1814,31 +1706,15 @@ ON person_profile_snapshots(updated_at, person_id, profile_version, source_note,
 
 
 def _ensure_timeline_indexes() -> None:
-    """确保画像快照覆盖索引存在（一次生效，失败可容忍）。
-
-    画像收集器按 updated_at 顺序扫描全部快照，覆盖索引让扫描只读索引页，
-    否则每次请求都会把整表行页（约 80MB）拖进页缓存。
-    """
-
+    """按更新时间扫描快照时只读覆盖索引，避免读取大体积的 vector_evidence_json。"""
     global _TIMELINE_INDEXES_READY
     if _TIMELINE_INDEXES_READY:
         return
-    metadata_store = _get_memory_metadata_store()
-    if metadata_store is None:
-        return
+    metadata_store = _require_memory_metadata_store()
+    # query 不负责提交，DDL 必须走显式事务边界。
+    with metadata_store.transaction() as connection:
+        connection.execute(_PERSON_PROFILE_SNAPSHOT_COVERING_INDEX)
     _TIMELINE_INDEXES_READY = True
-    try:
-        # query 不负责提交，DDL 必须走显式事务边界，否则索引可能留在未决事务里不生效
-        with metadata_store.transaction() as connection:
-            connection.execute(_PERSON_PROFILE_SNAPSHOT_COVERING_INDEX)
-    except Exception as exc:
-        logger.warning("创建审计时间线覆盖索引失败（不影响功能）: %s", exc)
-
-
-def _append_limit(sql: str, limit: Optional[int]) -> str:
-    if limit is None:
-        return sql
-    return f"{sql}\n        LIMIT ?"
 
 
 def _timeline_paragraph_events(
@@ -1847,66 +1723,24 @@ def _timeline_paragraph_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 5, 200)
-    # WHERE 只做超集预筛（来源精确匹配 + metadata 模糊匹配），精确的聊天归属
-    # 仍由 _paragraph_matches_chat 在 Python 侧逐行校验，两者结论不会冲突。
-    # source IN 与 metadata LIKE 拆成两个子查询再 UNION ALL：OR 会同时废掉两个条件
-    # 的索引能力，拆开后 source 分支走 idx_paragraphs_source，LIKE 分支保留全扫描但
-    # 各自的 LIMIT 与时间下推都能收窄，最后在 Python 侧按段落哈希去重。
-    chat_sources = sorted(_timeline_sources_for_chat(chat.chat_id))
-    source_placeholders = ",".join("?" for _ in chat_sources)
-    time_clause, time_params = _timeline_time_clause(
-        time_start, time_end, ("created_at", "updated_at", "deleted_at")
-    )
-    order_clause = "ORDER BY COALESCE(updated_at, created_at, 0) DESC"
-    limit_clause = "\n            LIMIT ?" if query_limit is not None else ""
-    columns = "hash, content, created_at, updated_at, metadata, source, is_deleted, deleted_at"
-
-    def _branch_params(prefix: tuple[Any, ...]) -> tuple[Any, ...]:
-        branch_params: list[Any] = [*prefix, *time_params]
-        if query_limit is not None:
-            branch_params.append(query_limit)
-        return tuple(branch_params)
-
-    source_branch_params = _branch_params(tuple(chat_sources))
-    metadata_branch_params = _branch_params((f"%{chat.chat_id}%",))
-    rows = _query_memory_rows(
-        f"""
-        SELECT {columns} FROM (SELECT {columns} FROM paragraphs
-            WHERE source IN ({source_placeholders}){time_clause}
-            {order_clause}{limit_clause})
-        UNION ALL
-        SELECT {columns} FROM (SELECT {columns} FROM paragraphs
-            WHERE metadata LIKE ?{time_clause}
-            {order_clause}{limit_clause})
-        """,
-        (*source_branch_params, *metadata_branch_params),
-    )
-    # 两分支可能返回同一行（source 与 metadata 同时命中），按哈希去重避免重复事件
-    seen_hashes: set[str] = set()
-    unique_rows: list[dict[str, Any]] = []
+    # metadata 子串只用于预筛，精确核对聊天归属后再查询跳转目标。
+    matched_rows: List[Tuple[Dict[str, Any], str]] = []
     for row in rows:
-        paragraph_hash = str(row.get("hash") or "").strip()
-        if paragraph_hash in seen_hashes:
-            continue
-        seen_hashes.add(paragraph_hash)
-        unique_rows.append(row)
-    rows = unique_rows
+        matched, attribution = _paragraph_matches_chat(row, chat.chat_id)
+        if matched:
+            matched_rows.append((row, attribution))
     # 删除段落的跳转目标按批解析，避免逐哈希查询 delete_operation_items 的 N+1
     deleted_jump_targets = _delete_jump_targets_for_paragraphs(
         {
             str(row.get("hash") or "").strip()
-            for row in rows
+            for row, _ in matched_rows
             if bool(int(row.get("is_deleted") or 0))
         }
     )
     events: list[MemoryTimelineEvent] = []
-    for row in rows:
-        matched, attribution = _paragraph_matches_chat(row, chat.chat_id)
-        if not matched:
-            continue
+    for row, attribution in matched_rows:
         paragraph_hash = str(row.get("hash") or "").strip()
         source = str(row.get("source") or "").strip()
         content = str(row.get("content") or "").strip()
@@ -1987,25 +1821,8 @@ def _timeline_episode_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    sources = sorted(_timeline_sources_for_chat(chat.chat_id))
-    if not sources:
-        return []
-    placeholders = ",".join("?" for _ in sources)
-    query_limit = _timeline_query_limit(limit, 3, 100)
-    rows = _query_memory_rows(
-        _append_limit(
-            f"""
-        SELECT episode_id, source, title, summary, paragraph_count, created_at, updated_at, event_time_start, event_time_end
-        FROM episodes
-        WHERE source IN ({placeholders})
-        ORDER BY COALESCE(updated_at, created_at, event_time_start, 0) DESC
-        """,
-            query_limit,
-        ),
-        (*sources, *((query_limit,) if query_limit is not None else ())),
-    )
     events: list[MemoryTimelineEvent] = []
     for row in rows:
         episode_id = str(row.get("episode_id") or "").strip()
@@ -2083,28 +1900,11 @@ def _timeline_feedback_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 3, 100)
-    rows = _query_memory_rows(
-        _append_limit(
-            """
-        SELECT *
-        FROM memory_feedback_tasks
-        WHERE session_id = ?
-        ORDER BY COALESCE(updated_at, query_timestamp, created_at, 0) DESC
-        """,
-            query_limit,
-        ),
-        (chat.chat_id, *((query_limit,) if query_limit is not None else ())),
-    )
     events: list[MemoryTimelineEvent] = []
-    for row in rows:
-        task = dict(row)
-        task["query_snapshot"] = _decode_json_payload(task.get("query_snapshot_json"), {})
-        task["decision_payload"] = _decode_json_payload(task.get("decision_json"), {})
-        task["rollback_plan"] = _decode_json_payload(task.get("rollback_plan_json"), {})
-        task["rollback_result"] = _decode_json_payload(task.get("rollback_result_json"), {})
+    include_profiles = not accepted_types or bool(accepted_types.intersection({"profile", "profile_updated"}))
+    for task in rows:
         task_id = str(task.get("id") or "").strip()
         query_tool_id = str(task.get("query_tool_id") or "").strip()
         status = str(task.get("status") or "").strip()
@@ -2144,8 +1944,12 @@ def _timeline_feedback_events(
                     jump_target={"tab": "feedback", "params": {"task_id": task_id}},
                 )
             )
-        for person_id in _feedback_person_ids(task):
-            if updated_at is not None and _event_in_range(updated_at, time_start, time_end):
+        if include_profiles and updated_at is not None and _event_in_range(updated_at, time_start, time_end):
+            task["query_snapshot"] = _decode_json_payload(task.get("query_snapshot_json"), {})
+            task["decision_payload"] = _decode_json_payload(task.get("decision_json"), {})
+            task["rollback_plan"] = _decode_json_payload(task.get("rollback_plan_json"), {})
+            task["rollback_result"] = _decode_json_payload(task.get("rollback_result_json"), {})
+            for person_id in _feedback_person_ids(task):
                 events.append(
                     _timeline_event(
                         event_type="profile_updated",
@@ -2226,7 +2030,7 @@ def _matching_paragraph_hashes(paragraph_hashes: set[str], chat_id: str) -> set[
     matched: set[str] = set()
     for chunk in _iter_token_chunks(tokens):
         placeholders = ",".join("?" for _ in chunk)
-        rows = _query_memory_rows(
+        rows = _query_memory_records(
             f"SELECT hash, metadata, source FROM paragraphs WHERE hash IN ({placeholders})",
             tuple(chunk),
         )
@@ -2254,7 +2058,7 @@ def _resolve_chat_hashes(candidate_hashes: set[str], chat_id: str) -> set[str]:
     for chunk in _iter_token_chunks(tokens):
         placeholders = ",".join("?" for _ in chunk)
         relation_rows.extend(
-            _query_memory_rows(
+            _query_memory_records(
                 f"""
                 SELECT hash, source_paragraph FROM relations WHERE hash IN ({placeholders})
                 UNION
@@ -2264,7 +2068,7 @@ def _resolve_chat_hashes(candidate_hashes: set[str], chat_id: str) -> set[str]:
             )
         )
         entity_rows.extend(
-            _query_memory_rows(
+            _query_memory_records(
                 f"""
                 SELECT pe.entity_hash, p.hash, p.metadata, p.source
                 FROM paragraph_entities pe
@@ -2304,7 +2108,7 @@ def _load_delete_operation_items(
             type_placeholders = ",".join("?" for _ in item_types)
             type_clause = f" AND item_type IN ({type_placeholders})"
             params.extend(item_types)
-        rows = _query_memory_rows(
+        rows = _query_memory_records(
             f"""
             SELECT operation_id, item_type, item_hash, item_key, payload_json, created_at
             FROM delete_operation_items
@@ -2366,50 +2170,13 @@ def _timeline_delete_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 4, 200)
-    rows = _query_memory_rows(
-        _append_limit(
-            """
-        SELECT operation_id, mode, reason, requested_by, status, created_at, restored_at, summary_json
-        FROM delete_operations
-        ORDER BY COALESCE(restored_at, created_at, 0) DESC
-        """,
-            query_limit,
-        ),
-        (query_limit,) if query_limit is not None else (),
-    )
-    operation_ids = [str(row.get("operation_id") or "").strip() for row in rows]
-    operation_ids = [operation_id for operation_id in operation_ids if operation_id]
-    # selector 平均上百 KB（见 selector 超集体积），首轮不拉取不解码；
-    # 只有 summary 判定不了归属的操作才按需读取，明细兜底同理。
-    summaries_by_operation: dict[str, dict[str, Any]] = {}
-    selectors_by_operation: dict[str, Any] = {}
-    for row in rows:
-        operation_id = str(row.get("operation_id") or "").strip()
-        if not operation_id:
-            continue
-        summaries_by_operation[operation_id] = _decode_json_payload(row.get("summary_json"), {})
-        selectors_by_operation[operation_id] = None
-
-    def _selector_payload(operation_id: str) -> Any:
-        """按需解码选择器；None 表示无范围声明。"""
-
-        cached = selectors_by_operation.get(operation_id)
-        if cached is not None or operation_id not in selectors_by_operation:
-            return cached
-        selector_rows = _query_memory_rows(
-            "SELECT selector FROM delete_operations WHERE operation_id = ?",
-            (operation_id,),
-        )
-        raw_selector = selector_rows[0].get("selector") if selector_rows else None
-        decoded = _decode_json_payload(raw_selector, raw_selector)
-        selectors_by_operation[operation_id] = decoded if decoded is not None else None
-        return decoded
-
     # 第一轮只用 summary 判定归属（大多数操作在这里就能定），避免为全部操作解码 selector；
     # selector/明细动辄上百 KB、上万行，先解码会显著拖慢时间线。
+    summaries_by_operation = {
+        row["operation_id"]: _decode_json_payload(row.get("summary_json"), {}) for row in rows
+    }
     candidate_hashes: set[str] = set()
     for summary_payload in summaries_by_operation.values():
         _collect_payload_hashes(summary_payload, candidate_hashes)
@@ -2422,35 +2189,35 @@ def _timeline_delete_events(
 
     # 第二轮：summary 判定不了的操作再解码 selector 判定。
     summary_unmatched_ids = [
-        operation_id for operation_id in operation_ids if operation_id not in matched_operations
+        operation_id for operation_id in summaries_by_operation if operation_id not in matched_operations
     ]
     selector_hashes: set[str] = set()
-    for operation_id in summary_unmatched_ids:
-        selector_payload = _selector_payload(operation_id)
-        if selector_payload is not None:
-            _collect_payload_hashes(selector_payload, selector_hashes)
+    selectors_by_operation: Dict[str, Any] = {}
+    for chunk in _iter_token_chunks(summary_unmatched_ids):
+        placeholders = ",".join("?" for _ in chunk)
+        selector_rows = _query_memory_records(
+            f"SELECT operation_id, selector FROM delete_operations WHERE operation_id IN ({placeholders})",
+            tuple(chunk),
+        )
+        for row in selector_rows:
+            selector = _decode_json_payload(row["selector"], row["selector"])
+            selectors_by_operation[row["operation_id"]] = selector
+            _collect_payload_hashes(selector, selector_hashes)
     newly_seen_hashes = selector_hashes - candidate_hashes
     if newly_seen_hashes:
         chat_hashes |= _resolve_chat_hashes(newly_seen_hashes, chat.chat_id)
-    for operation_id in summary_unmatched_ids:
-        if operation_id in matched_operations:
-            continue
-        selector_payload = selectors_by_operation.get(operation_id)
+    for operation_id, selector_payload in selectors_by_operation.items():
         if _operation_payload_matches_chat(selector_payload, chat.chat_id, chat_hashes):
             matched_operations.add(operation_id)
 
     # 第三轮：选择器没判定归属的操作再查明细。关系/实体删除可由哈希反查归属，无需明细；
     # 段落删除后原行已不存在，只能靠明细里记录的对象元数据与外部引用判定，
     # 所以默认只取段落明细；选择器为空的操作没有任何范围声明，退回全部明细。
-    unmatched_ids = [operation_id for operation_id in operation_ids if operation_id not in matched_operations]
-    items_by_operation = _load_delete_operation_items(unmatched_ids, item_types=("paragraph",))
-    unscoped_ids = [
-        operation_id
-        for operation_id in unmatched_ids
-        if not selectors_by_operation.get(operation_id)
-    ]
-    for operation_id, items in _load_delete_operation_items(unscoped_ids).items():
-        items_by_operation.setdefault(operation_id, []).extend(items)
+    unmatched_ids = [operation_id for operation_id in summary_unmatched_ids if operation_id not in matched_operations]
+    scoped_ids = [operation_id for operation_id in unmatched_ids if selectors_by_operation.get(operation_id)]
+    unscoped_ids = [operation_id for operation_id in unmatched_ids if not selectors_by_operation.get(operation_id)]
+    items_by_operation = _load_delete_operation_items(scoped_ids, item_types=("paragraph",))
+    items_by_operation.update(_load_delete_operation_items(unscoped_ids))
 
     extra_hashes: set[str] = set()
     for items in items_by_operation.values():
@@ -2545,45 +2312,21 @@ def _timeline_profile_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 3, 100)
-    # 画像快照的 evidence_ids_json 记录本次画像用到的证据段落哈希，是 person_id 与段落之间
-    # 唯一可靠的关联；person_id 是人物哈希、entity hash 是内容哈希，两者不能直接相等比较。
-    # 两步走：先取出该聊天流的候选段落（走 paragraphs 索引），再用这批哈希过滤快照的
-    # json_each 结果；直接 JOIN paragraphs 会让每行快照都做一次段落匹配，代价高很多。
-    chat_sources = sorted(_timeline_sources_for_chat(chat.chat_id))
-    source_placeholders = ",".join("?" for _ in chat_sources)
-    chat_filter = f"(source IN ({source_placeholders}) OR metadata LIKE ?)"
-    chat_params: tuple[Any, ...] = (*chat_sources, f"%{chat.chat_id}%")
-    candidate_paragraphs = _query_memory_rows(
-        f"SELECT hash, metadata, source FROM paragraphs WHERE {chat_filter}", chat_params
-    )
-    # 快照的证据哈希通过子查询物化匹配（SQLite 会为子查询建自动索引 + bloom filter），
-    # 避免把上千个哈希写成字面量 IN（会退化为逐值线性比对，实测慢一个数量级以上）
-    time_clause, time_params = _timeline_time_clause(
-        time_start, time_end, ("pps.updated_at",)
-    )
-    rows = _query_memory_rows(
-        _append_limit(
-            f"""
-        SELECT DISTINCT pps.person_id, pps.profile_version, pps.updated_at, pps.source_note,
-                        pps.evidence_ids_json
-        FROM person_profile_snapshots pps, json_each(pps.evidence_ids_json) je
-        JOIN (SELECT DISTINCT hash FROM paragraphs WHERE {chat_filter}) candidate
-            ON candidate.hash = je.value{time_clause}
-        ORDER BY pps.updated_at DESC
-        """,
-            query_limit,
-        ),
-        (*chat_params, *time_params, *((query_limit,) if query_limit is not None else ())),
-    )
+    # evidence_ids_json 是画像与证据段落的关联。按页精确核对归属后再读取画像正文。
+    evidence_by_version = {
+        (row["person_id"], row["profile_version"]): set(_decode_json_payload(row["evidence_ids_json"], []))
+        for row in rows
+    }
+    owned = _matching_paragraph_hashes(set().union(*evidence_by_version.values()), chat.chat_id)
+    rows = [row for row in rows if owned.intersection(evidence_by_version[(row["person_id"], row["profile_version"])])]
     person_names = _resolve_source_person_names([str(row["person_id"]) for row in rows])
     # 先用覆盖索引筛出有限数量的快照，再读取正文和前一版本，避免扫描全部大行。
     snapshot_details: Dict[Tuple[str, int], Dict[str, Any]] = {}
     if rows:
         wanted_values = ",".join("(?, ?)" for _ in rows)
-        detail_rows = _query_memory_rows(
+        detail_rows = _query_memory_records(
             f"""
             WITH wanted(person_id, profile_version) AS (VALUES {wanted_values})
             SELECT current.person_id, current.profile_version, current.profile_text,
@@ -2602,23 +2345,11 @@ def _timeline_profile_events(
             tuple(value for row in rows for value in (row["person_id"], row["profile_version"])),
         )
         snapshot_details = {(row["person_id"], row["profile_version"]): row for row in detail_rows}
-    # 复用候选段落，并按单个快照去重计数；精确归属校验还要核对 metadata.chat_id，
-    # 不能把同一人物所有历史版本的证据累加到每一条事件上。
-    paragraphs_by_evidence = {
-        str(item.get("hash") or "").strip(): dict(item) for item in candidate_paragraphs
-    }
+    # 按单个快照去重计数，避免累加同一人物所有历史版本的证据。
     events: list[MemoryTimelineEvent] = []
     for row in rows:
         person_id = str(row.get("person_id") or "").strip()
-        evidence_ids = set(_decode_json_payload(row.get("evidence_ids_json"), []))
-        paragraph_rows = [
-            paragraphs_by_evidence[evidence_id]
-            for evidence_id in evidence_ids
-            if evidence_id in paragraphs_by_evidence
-            and _paragraph_matches_chat(paragraphs_by_evidence[evidence_id], chat.chat_id)[0]
-        ]
-        if not paragraph_rows:
-            continue
+        evidence_ids = evidence_by_version[(row["person_id"], row["profile_version"])]
         updated_at = _safe_float(row.get("updated_at"))
         if updated_at is None or not _event_in_range(updated_at, time_start, time_end):
             continue
@@ -2658,7 +2389,7 @@ def _timeline_profile_events(
                 chat=chat,
                 title=title,
                 summary=summary,
-                object_count=len(paragraph_rows),
+                object_count=len(owned.intersection(evidence_ids)),
                 key_id=person_id,
                 source=str(row.get("source_note") or ""),
                 attribution="profile.evidence_paragraph",
@@ -2675,25 +2406,25 @@ def _timeline_profile_events(
                 jump_target={"tab": "profiles", "params": {"person_id": person_id}},
             )
         )
-    override_limit = _timeline_query_limit(limit, 1, 100)
-    override_rows = _query_memory_rows(
-        _append_limit(
-            """
-        SELECT person_id, updated_at, updated_by, source
-        FROM person_profile_overrides
-        ORDER BY updated_at DESC
-        """,
-            override_limit,
-        ),
-        (override_limit,) if override_limit is not None else (),
-    )
-    for row in override_rows:
+    return [event for event in events if _types_match(event, accepted_types)]
+
+
+def _timeline_override_events(
+    *,
+    chat: MemoryTimelineChat,
+    time_start: Optional[float],
+    time_end: Optional[float],
+    accepted_types: set[str],
+    rows: List[Dict[str, Any]],
+) -> List[MemoryTimelineEvent]:
+    events: List[MemoryTimelineEvent] = []
+    for row in rows:
         source = str(row.get("source") or "").strip()
         person_id = str(row.get("person_id") or "").strip()
         updated_at = _safe_float(row.get("updated_at"))
         if updated_at is None or not _event_in_range(updated_at, time_start, time_end):
             continue
-        if not _source_matches_chat(source, chat.chat_id) and chat.chat_id not in source:
+        if chat.chat_id not in source.split(":"):
             continue
         events.append(
             _timeline_event(
@@ -2719,48 +2450,26 @@ def _timeline_maintenance_events(
     time_start: Optional[float],
     time_end: Optional[float],
     accepted_types: set[str],
-    limit: int,
+    rows: List[Dict[str, Any]],
 ) -> list[MemoryTimelineEvent]:
-    query_limit = _timeline_query_limit(limit, 4, 200)
-    # 无来源段落的关系在 Python 侧本来就无法匹配聊天流，因此这里直接用
-    # 内连接 + 超集预筛收窄候选行，精确归属仍由 _paragraph_matches_chat 校验。
-    chat_sources = sorted(_timeline_sources_for_chat(chat.chat_id))
-    source_placeholders = ",".join("?" for _ in chat_sources)
-    rows = _query_memory_rows(
-        _append_limit(
-            f"""
-        SELECT r.hash, r.subject, r.predicate, r.object, r.source_paragraph, r.last_reinforced,
-               r.created_at, r.last_access_reinforced_at, r.reinforcement_count,
-               r.inactive_since, r.protected_until, r.metadata, p.source, p.metadata AS paragraph_metadata
-        FROM relations r
-        JOIN paragraphs p ON p.hash = r.source_paragraph
-        WHERE p.source IN ({source_placeholders}) OR p.metadata LIKE ?
-        ORDER BY MAX(COALESCE(r.last_reinforced, 0), COALESCE(r.last_access_reinforced_at, 0),
-                     COALESCE(r.inactive_since, 0), COALESCE(r.protected_until, 0), r.created_at) DESC
-        """,
-            query_limit,
-        ),
-        (
-            *chat_sources,
-            f"%{chat.chat_id}%",
-            *((query_limit,) if query_limit is not None else ()),
-        ),
-    )
     # 显式强化使用已有 V5 操作审计；没有审计的旧记录不推断为人工操作。
     manual_reinforcements: Dict[str, Dict[str, Any]] = {}
-    if rows:
-        operation_rows = _query_memory_rows(
-            _append_limit(
-                """
+    if not accepted_types or accepted_types.intersection({"maintenance", "relation_reinforced"}):
+        hashes = [row["hash"] for row in rows if row["last_reinforced"] is not None]
+        if hashes:
+            placeholders = ",".join("?" for _ in hashes)
+            operation_rows = _query_memory_records(
+                f"""
                 SELECT operation_id, reason, updated_by, resolved_hashes_json, result_json
                 FROM memory_v5_operations
                 WHERE action IN ('reinforce', 'remember_forever')
+                  AND EXISTS (SELECT 1 FROM json_each(resolved_hashes_json) WHERE value IN ({placeholders}))
                 ORDER BY created_at DESC
                 """,
-                query_limit,
-            ),
-            (query_limit,) if query_limit is not None else (),
-        )
+                tuple(hashes),
+            )
+        else:
+            operation_rows = []
         for operation in operation_rows:
             result = _decode_json_payload(operation.get("result_json"), {})
             if not isinstance(result, dict) or not result.get("success"):
@@ -2796,7 +2505,7 @@ def _timeline_maintenance_events(
             ("relation_protected", "protected_until", "关系保护"),
         ):
             occurred_at = _safe_float(row.get(timestamp_key))
-            if occurred_at is None or not _event_in_range(occurred_at, time_start, time_end):
+            if occurred_at is None:
                 continue
             event_metadata: Dict[str, Any] = {
                 "relation_hash": relation_hash, "source_paragraph": row.get("source_paragraph")
@@ -2810,7 +2519,7 @@ def _timeline_maintenance_events(
                 elif int(row.get("reinforcement_count") or 0) == 1:
                     # 新增事件使用真实创建时间；不能把后续的检查时间当成创建时间。
                     created_at = _safe_float(row.get("created_at"))
-                    if created_at is None or not _event_in_range(created_at, time_start, time_end):
+                    if created_at is None:
                         continue
                     occurred_at = created_at
                     title = "新增关系"
@@ -2824,6 +2533,8 @@ def _timeline_maintenance_events(
                         "reinforcement_kind": "unknown",
                         "reason": "这条历史记录未保存触发途径，无法区分新增证据与显式强化",
                     })
+            if not _event_in_range(occurred_at, time_start, time_end):
+                continue
             events.append(
                 _timeline_event(
                     event_type=event_type,
@@ -2895,40 +2606,150 @@ async def _memory_timeline(
         for token in str(types or "").split(",")
         if token.strip() and token.strip() != "all"
     }
-    collectors = (
-        _timeline_paragraph_events,
-        _timeline_episode_events,
-        _timeline_feedback_events,
-        _timeline_delete_events,
-        _timeline_profile_events,
-        _timeline_maintenance_events,
-    )
 
     def _resolve_timeline_chat() -> MemoryTimelineChat:
         """定位聊天流并解析展示名；同步查库放在工作线程，避免阻塞 WebUI 事件循环。"""
-        chat_session = _find_real_chat_session(clean_chat_id)
+        chat_session = _chat_manager.get_existing_session_by_session_id(clean_chat_id)
         if chat_session is None:
             raise HTTPException(status_code=400, detail=f"聊天流不存在: {clean_chat_id}")
         return _timeline_chat_from_session(chat_session)
 
-    def _collect_timeline_events(chat: MemoryTimelineChat) -> list[MemoryTimelineEvent]:
-        _ensure_timeline_indexes()
-        collected: list[MemoryTimelineEvent] = []
-        for collector in collectors:
-            collected.extend(
-                collector(
-                    chat=chat,
-                    time_start=time_start,
-                    time_end=time_end,
-                    accepted_types=accepted_types,
-                    limit=safe_limit,
-                )
+    def _collect_timeline_events(chat: MemoryTimelineChat) -> List[MemoryTimelineEvent]:
+        """按请求的事件类型选择来源，在时间窗口内按时间上界和主键分批查询。"""
+        collected: List[MemoryTimelineEvent] = []
+
+        def collect(
+            build_events: Callable[..., List[MemoryTimelineEvent]],
+            sql: str,
+            params: Tuple[Any, ...],
+            key: str,
+            event_times: Dict[str, Tuple[str, ...]],
+        ) -> None:
+            columns = tuple(
+                column for column, kinds in event_times.items()
+                if not accepted_types or not accepted_types.isdisjoint(kinds)
             )
+            if not columns:
+                return
+            # 一行可能同时生成创建、更新、删除等事件。SQL 只按它能产生的最晚时间排序，
+            # 精确归属和事件类型在组装时核对，直到下一页不可能有更晚的入选事件。
+            time_clause, bounds = _timeline_time_clause(time_start, time_end, columns)
+            upper = columns[0] if len(columns) == 1 else (
+                "MAX(" + ", ".join(f"COALESCE({column}, 0)" for column in columns) + ")"
+            )
+            batch_size = min(max(32, safe_limit * 2), _QUERY_TOKEN_CHUNK_SIZE)
+            cursor: Tuple[Any, ...] = ()
+            selected: List[MemoryTimelineEvent] = []
+            while True:
+                seek = f" AND (page_time, {key}) < (?, ?)" if cursor else ""
+                rows = _query_memory_records(
+                    f"""
+                    SELECT *, {upper} AS page_time FROM ({sql})
+                    WHERE page_time IS NOT NULL{time_clause}{seek}
+                    ORDER BY page_time DESC, {key} DESC LIMIT ?
+                    """,
+                    (*params, *bounds, *cursor, batch_size),
+                )
+                if not rows:
+                    break
+                selected.extend(build_events(
+                    chat=chat, time_start=time_start, time_end=time_end, accepted_types=accepted_types, rows=rows,
+                ))
+                selected = sorted(
+                    _dedupe_timeline_events(selected), key=lambda event: event.occurred_at, reverse=True
+                )[:safe_limit]
+                if len(rows) < batch_size:
+                    break
+                cursor = (rows[-1]["page_time"], rows[-1][key])
+                if len(selected) == safe_limit and selected[-1].occurred_at >= cursor[0]:
+                    break
+            collected.extend(selected)
+
+        sources = tuple(sorted(_timeline_sources_for_chat(chat.chat_id)))
+        placeholders = ",".join("?" for _ in sources)
+        # 历史 metadata 可能是 UTF-8 字节。SQL 预筛后仍按解码出的真实聊天 ID 精确匹配。
+        paragraph_filter = f"source IN ({placeholders}) OR CAST(metadata AS TEXT) LIKE ?"
+        chat_params = (*sources, f"%{chat.chat_id}%")
+        collect(
+            _timeline_paragraph_events,
+            f"""SELECT hash, content, created_at, updated_at, metadata, source, is_deleted, deleted_at
+                FROM paragraphs WHERE {paragraph_filter}""",
+            chat_params, "hash",
+            {
+                "created_at": ("paragraph", "paragraph_created"),
+                "updated_at": ("paragraph", "paragraph_updated"),
+                "deleted_at": ("paragraph", "paragraph_deleted"),
+            },
+        )
+        collect(
+            _timeline_episode_events,
+            f"""SELECT episode_id, source, title, summary, paragraph_count, created_at, updated_at
+                FROM episodes WHERE source IN ({placeholders})""",
+            sources, "episode_id",
+            {"created_at": ("episode", "episode_created"), "updated_at": ("episode", "episode_updated")},
+        )
+        collect(
+            _timeline_feedback_events,
+            "SELECT * FROM memory_feedback_tasks WHERE session_id = ?",
+            (chat.chat_id,), "id",
+            {
+                "COALESCE(updated_at, query_timestamp, created_at)": (
+                    "feedback", "feedback_correction_applied", "profile", "profile_updated",
+                ),
+                "rolled_back_at": ("feedback", "feedback_correction_rollback"),
+            },
+        )
+        collect(
+            _timeline_delete_events,
+            """SELECT operation_id, mode, reason, requested_by, status, created_at, restored_at, summary_json
+               FROM delete_operations""",
+            (), "operation_id",
+            {"created_at": ("delete", "delete_executed"), "restored_at": ("delete", "delete_restored")},
+        )
+        if not accepted_types or accepted_types.intersection({"profile", "profile_updated"}):
+            _ensure_timeline_indexes()
+            # 用去重后的候选段落匹配画像证据，避免逐张快照反复扫描段落表。
+            collect(
+                _timeline_profile_events,
+                f"""SELECT DISTINCT pps.snapshot_id, pps.person_id, pps.profile_version, pps.updated_at,
+                           pps.source_note, pps.evidence_ids_json
+                    FROM person_profile_snapshots pps, json_each(pps.evidence_ids_json) je
+                    JOIN (SELECT DISTINCT hash FROM paragraphs WHERE {paragraph_filter}) candidate
+                      ON candidate.hash = je.value""",
+                chat_params, "snapshot_id",
+                {"updated_at": ("profile", "profile_updated")},
+            )
+        collect(
+            _timeline_override_events,
+            "SELECT person_id, updated_at, updated_by, source FROM person_profile_overrides WHERE instr(source, ?) > 0",
+            (chat.chat_id,), "person_id",
+            {"updated_at": ("profile", "profile_override_set")},
+        )
+        collect(
+            _timeline_maintenance_events,
+            f"""SELECT r.hash, r.subject, r.predicate, r.object, r.source_paragraph, r.last_reinforced,
+                       r.created_at, r.last_access_reinforced_at, r.reinforcement_count, r.inactive_since,
+                       r.protected_until, p.source, p.metadata AS paragraph_metadata
+                FROM relations r JOIN paragraphs p ON p.hash = r.source_paragraph
+                WHERE p.source IN ({placeholders}) OR CAST(p.metadata AS TEXT) LIKE ?""",
+            chat_params, "hash",
+            {
+                "last_reinforced": ("maintenance", "relation_reinforced"),
+                "created_at": ("maintenance", "relation_reinforced"),
+                "inactive_since": ("maintenance", "relation_frozen"),
+                "protected_until": ("maintenance", "relation_protected"),
+                "last_access_reinforced_at": ("maintenance", "relation_accessed"),
+            },
+        )
         return collected
 
     # 收集器内部是同步 SQLite 查询，放到工作线程执行，避免阻塞 WebUI 事件循环。
     chat = await asyncio.to_thread(_resolve_timeline_chat)
-    events = await asyncio.to_thread(_collect_timeline_events, chat)
+    try:
+        events = await asyncio.to_thread(_collect_timeline_events, chat)
+    except Exception:
+        logger.exception(f"查询记忆审计时间线失败: chat_id={chat.chat_id}, types={sorted(accepted_types)}")
+        raise
     events = _dedupe_timeline_events(events)
     events.sort(key=lambda item: item.occurred_at, reverse=True)
     items = events[:safe_limit]
@@ -2966,41 +2787,36 @@ async def _memory_timeline(
 
 
 def _load_import_chat_targets() -> ImportChatTargetsResponse:
-    """同步加载导入/时间线面板的聊天流列表；调用方需保证在工作线程执行。"""
-    try:
-        with get_db_session() as session:
-            rows = list(
-                session.exec(
-                    select(ChatSession).order_by(
-                        col(ChatSession.last_active_timestamp).desc(),
-                        col(ChatSession.created_timestamp).desc(),
-                    )
-                ).all()
-            )
-            session_ids = [str(chat_session.session_id or "").strip() for chat_session in rows]
-            latest_messages = _prefetch_latest_messages_by_session(session, [item for item in session_ids if item])
-            targets = [
-                ImportChatTarget(
-                    chat_id=chat_session.session_id,
-                    chat_name=_get_chat_name(chat_session, latest_messages),
-                    platform=chat_session.platform,
-                    group_id=chat_session.group_id,
-                    user_id=chat_session.user_id,
-                    account_id=chat_session.account_id,
-                    scope=chat_session.scope,
-                    is_group=bool(chat_session.group_id),
-                    last_active_at=chat_session.last_active_timestamp.timestamp()
-                    if chat_session.last_active_timestamp
-                    else None,
+    """同步加载导入/时间线面板的聊天流列表。"""
+    with get_db_session() as session:
+        rows = list(
+            session.exec(
+                select(ChatSession).order_by(
+                    col(ChatSession.last_active_timestamp).desc(),
+                    col(ChatSession.created_timestamp).desc(),
                 )
-                for chat_session in rows
-                if str(chat_session.session_id or "").strip()
-            ]
-        return ImportChatTargetsResponse(success=True, data=targets)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"获取导入聊天流失败: {exc}") from exc
+            ).all()
+        )
+        session_ids = [str(chat_session.session_id or "").strip() for chat_session in rows]
+        latest_messages = batch_latest_message_identities([item for item in session_ids if item], session)
+        targets = [
+            ImportChatTarget(
+                chat_id=chat_session.session_id,
+                chat_name=_get_chat_name(chat_session, latest_messages),
+                platform=chat_session.platform,
+                group_id=chat_session.group_id,
+                user_id=chat_session.user_id,
+                account_id=chat_session.account_id,
+                scope=chat_session.scope,
+                is_group=bool(chat_session.group_id),
+                last_active_at=chat_session.last_active_timestamp.timestamp()
+                if chat_session.last_active_timestamp
+                else None,
+            )
+            for chat_session in rows
+            if str(chat_session.session_id or "").strip()
+        ]
+    return ImportChatTargetsResponse(success=True, data=targets)
 
 async def _graph_get_node_detail(
     node_id: str,
@@ -3065,12 +2881,11 @@ def _format_graph_paragraph(row: dict[str, Any], entities: list[str], relations:
     }
 
 
-async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: int) -> dict:
+def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: int) -> dict:
     token = str(paragraph_hash or "").strip()
     if not token:
         raise HTTPException(status_code=400, detail="paragraph_hash 不能为空")
-    rows = await asyncio.to_thread(
-        _query_memory_rows,
+    rows = _query_memory_records(
         """
         SELECT hash, content, source, created_at, updated_at, metadata, is_deleted, deleted_at
         FROM paragraphs
@@ -3082,39 +2897,31 @@ async def _graph_get_paragraph_detail(paragraph_hash: str, evidence_node_limit: 
     if not rows:
         raise HTTPException(status_code=404, detail=f"未找到段落: {token}")
 
-    paragraph_row = dict(rows[0])
+    paragraph_row = rows[0]
     if bool(int(paragraph_row.get("is_deleted") or 0)) or paragraph_row.get("deleted_at") is not None:
         raise HTTPException(status_code=404, detail=f"段落已删除: {token}")
 
-    entity_rows = [
-        dict(row)
-        for row in await asyncio.to_thread(
-            _query_memory_rows,
-            """
-            SELECT e.hash, e.name, pe.mention_count
-            FROM paragraph_entities pe
-            LEFT JOIN entities e ON e.hash = pe.entity_hash
-            WHERE pe.paragraph_hash = ?
-            ORDER BY COALESCE(pe.mention_count, 1) DESC, e.name ASC
-            """,
-            (token,),
-        )
-    ]
-    relation_rows = [
-        dict(row)
-        for row in await asyncio.to_thread(
-            _query_memory_rows,
-            """
-            SELECT r.hash, r.subject, r.predicate, r.object, r.confidence
-            FROM paragraph_relations pr
-            JOIN relations r ON r.hash = pr.relation_hash
-            WHERE pr.paragraph_hash = ?
-              AND (r.is_inactive IS NULL OR r.is_inactive = 0)
-            ORDER BY r.confidence DESC, r.created_at DESC
-            """,
-            (token,),
-        )
-    ]
+    entity_rows = _query_memory_records(
+        """
+        SELECT e.hash, e.name, pe.mention_count
+        FROM paragraph_entities pe
+        LEFT JOIN entities e ON e.hash = pe.entity_hash
+        WHERE pe.paragraph_hash = ?
+        ORDER BY COALESCE(pe.mention_count, 1) DESC, e.name ASC
+        """,
+        (token,),
+    )
+    relation_rows = _query_memory_records(
+        """
+        SELECT r.hash, r.subject, r.predicate, r.object, r.confidence
+        FROM paragraph_relations pr
+        JOIN relations r ON r.hash = pr.relation_hash
+        WHERE pr.paragraph_hash = ?
+          AND (r.is_inactive IS NULL OR r.is_inactive = 0)
+        ORDER BY r.confidence DESC, r.created_at DESC
+        """,
+        (token,),
+    )
     entities = [str(row.get("name") or row.get("hash") or "").strip() for row in entity_rows]
     entities = [name for name in entities if name]
     paragraph = _format_graph_paragraph(paragraph_row, entities, relation_rows)
@@ -3277,7 +3084,9 @@ async def _episode_get(episode_id: str) -> dict:
     payload = await memory_service.episode_admin(action="get", episode_id=episode_id)
     if isinstance(payload, dict) and isinstance(payload.get("episode"), dict):
         payload = dict(payload)
-        payload["episode"] = await asyncio.to_thread(_enrich_episode_person_name, payload["episode"])
+        episode = payload["episode"]
+        identities = await asyncio.to_thread(_get_person_identities, [_episode_person_id(episode)])
+        payload["episode"] = _enrich_episode_person_name(episode, identities)
     return payload
 
 async def _profile_query(
@@ -3298,7 +3107,7 @@ async def _profile_query(
                 strict_known=False,
             )
         )
-    if not clean_person_id and str(person_keyword or "").strip() and _get_memory_metadata_store() is not None:
+    if not clean_person_id and person_keyword.strip():
         clean_person_id = await asyncio.to_thread(_resolve_exact_person_id_from_alias_overrides, person_keyword)
     return await memory_service.profile_admin(
         action="query",
@@ -3309,42 +3118,47 @@ async def _profile_query(
     )
 
 
-def _get_person_identities(person_ids: list[str]) -> dict[str, dict[str, Any]]:
-    """批量读取人物的可读身份字段：姓名、平台昵称与群名片。
+def _iter_person_identities(
+    person_ids: Optional[List[str]] = None, *, exclude_person_id: str = "",
+) -> Iterator[Tuple[str, str, str, List[str]]]:
+    """按需扫描人物身份，供画像展示、关键词检索和同名冲突核对共用。"""
+    statement = select(
+        PersonInfo.person_id,
+        PersonInfo.person_name,
+        PersonInfo.user_nickname,
+        PersonInfo.group_cardname,
+    )
+    if person_ids is not None:
+        clean_ids = list(dict.fromkeys(pid.strip() for pid in person_ids if pid.strip()))
+        if not clean_ids:
+            return
+        statement = statement.where(col(PersonInfo.person_id).in_(clean_ids))
 
-    画像快照只存不透明的 person_id（哈希），可读身份都在 PersonInfo 上。
-    这里一次性取回，避免逐条查库的 N+1；人物画像检索正是靠这些字段才能按
-    「群名片 / 昵称」这类用户实际会输入的内容命中。
-
-    Returns:
-        dict[str, dict[str, Any]]: person_id -> {person_name, user_nickname, group_cardname_list}；
-        查库失败时返回空字典（身份字段只用于展示与检索补充，缺失不应影响画像主体数据）。
-    """
-    clean_ids = [str(person_id or "").strip() for person_id in person_ids]
-    clean_ids = list(dict.fromkeys(person_id for person_id in clean_ids if person_id))
-    if not clean_ids:
-        return {}
-
-    identities: dict[str, dict[str, Any]] = {}
     try:
         with get_db_session(auto_commit=False) as session:
-            statement = select(
-                PersonInfo.person_id,
-                PersonInfo.person_name,
-                PersonInfo.user_nickname,
-                PersonInfo.group_cardname,
-            ).where(col(PersonInfo.person_id).in_(clean_ids))
             for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
-                # 群名片以 JSON 列表存储，复用统一解析器保证与写入侧一致
-                cardnames = parse_group_cardname_json(group_cardname) or []
-                identities[str(person_id or "").strip()] = {
-                    "person_name": str(person_name or "").strip(),
-                    "user_nickname": str(user_nickname or "").strip(),
-                    "group_cardname_list": [item.group_cardname for item in cardnames],
-                }
-    except Exception:
-        return {}
-    return identities
+                pid = person_id.strip()
+                if not pid or pid == exclude_person_id:
+                    continue
+                # 复用写入侧的群名片格式校验，确保身份匹配不会漏掉损坏的记录。
+                try:
+                    cardnames = parse_group_cardname_json(group_cardname, strict=True) or []
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"人物 {pid} 的群名片解析失败") from exc
+                yield pid, (person_name or "").strip(), user_nickname.strip(), [
+                    item.group_cardname for item in cardnames
+                ]
+    except Exception as exc:
+        logger.exception("查询记忆关联的人物身份失败")
+        raise HTTPException(status_code=500, detail="查询记忆关联的人物身份失败") from exc
+
+
+def _get_person_identities(person_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """按页批量读取人物姓名、平台昵称与群名片，供画像与 Episode 展示和检索。"""
+    return {
+        pid: {"person_name": name, "user_nickname": nickname, "group_cardname_list": cardnames}
+        for pid, name, nickname, cardnames in _iter_person_identities(person_ids)
+    }
 
 
 def _episode_person_id(item: dict) -> str:
@@ -3363,23 +3177,11 @@ def _episode_person_id(item: dict) -> str:
     return ""
 
 
-def _get_person_name_for_person_id(person_id: str) -> str:
-    clean_person_id = str(person_id or "").strip()
-    if not clean_person_id:
-        return ""
-    return _get_person_identities([clean_person_id]).get(clean_person_id, {}).get("person_name", "")
-
-
-def _enrich_episode_person_name(
-    item: dict, identities: Optional[dict[str, dict[str, Any]]] = None,
-) -> dict:
+def _enrich_episode_person_name(item: Dict[str, Any], identities: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     enriched = dict(item)
     item_person_id = _episode_person_id(enriched)
     enriched["person_id"] = item_person_id
-    if identities is not None and item_person_id in identities:
-        enriched["person_name"] = str(identities[item_person_id].get("person_name") or "")
-    else:
-        enriched["person_name"] = _get_person_name_for_person_id(item_person_id)
+    enriched["person_name"] = identities.get(item_person_id, {}).get("person_name", "")
     return enriched
 
 
@@ -3518,7 +3320,7 @@ def _get_person_profile_manual_aliases(person_ids: Optional[list[str]] = None) -
         for chunk in _iter_token_chunks(clean_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows.extend(
-                _query_memory_rows(
+                _query_memory_records(
                     f"""
                     SELECT person_id, aliases_json
                     FROM person_profile_alias_overrides
@@ -3528,7 +3330,7 @@ def _get_person_profile_manual_aliases(person_ids: Optional[list[str]] = None) -
                 )
             )
     else:
-        rows = _query_memory_rows(
+        rows = _query_memory_records(
             """
             SELECT person_id, aliases_json
             FROM person_profile_alias_overrides
@@ -3540,10 +3342,13 @@ def _get_person_profile_manual_aliases(person_ids: Optional[list[str]] = None) -
         pid = str(row.get("person_id") or "").strip()
         if not pid:
             continue
-        decoded = _decode_json_payload(row.get("aliases_json"), [])
-        if not isinstance(decoded, list):
-            continue
-        aliases = [str(alias).strip() for alias in decoded if isinstance(alias, str) and str(alias).strip()]
+        try:
+            decoded = json.loads(row["aliases_json"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise HTTPException(status_code=500, detail=f"人物 {pid} 的人工别名数据解析失败") from exc
+        if not isinstance(decoded, list) or not all(isinstance(alias, str) for alias in decoded):
+            raise HTTPException(status_code=500, detail=f"人物 {pid} 的人工别名必须是字符串列表")
+        aliases = [alias.strip() for alias in decoded if alias.strip()]
         if aliases:
             aliases_by_person[pid] = aliases
     return aliases_by_person
@@ -3562,60 +3367,36 @@ def _resolve_exact_person_id_from_alias_overrides(keyword: str) -> str:
         for pid, aliases in manual_aliases.items()
         if pid.casefold() == folded or any(alias.casefold() == folded for alias in aliases)
     }
-    if not override_candidates:
+    if len(override_candidates) != 1:
         return ""
 
-    all_candidates = set(override_candidates)
-    for row in _query_memory_rows(
+    candidate = next(iter(override_candidates))
+    for row in _query_memory_records(
         "SELECT DISTINCT person_id, alias FROM person_identity_aliases"
     ):
         pid = str(row.get("person_id") or "").strip()
         alias = str(row.get("alias") or "").strip()
-        if pid and alias and alias.casefold() == folded:
-            all_candidates.add(pid)
+        if pid and pid != candidate and alias.casefold() == folded:
+            return ""
 
-    try:
-        with get_db_session(auto_commit=False) as session:
-            statement = select(
-                PersonInfo.person_id,
-                PersonInfo.person_name,
-                PersonInfo.user_nickname,
-                PersonInfo.group_cardname,
-            )
-            for pid_raw, person_name, user_nickname, group_cardname in session.exec(statement):
-                pid = str(pid_raw or "").strip()
-                if not pid:
-                    continue
-                try:
-                    cardnames = parse_group_cardname_json(group_cardname) or []
-                except (json.JSONDecodeError, TypeError):
-                    cardnames = []
-                tokens = [
-                    pid,
-                    str(person_name or "").strip(),
-                    str(user_nickname or "").strip(),
-                    *(str(item.group_cardname or "").strip() for item in cardnames),
-                ]
-                if any(token and token.casefold() == folded for token in tokens):
-                    all_candidates.add(pid)
-    except Exception:
-        pass
-
-    return next(iter(all_candidates)) if len(all_candidates) == 1 else ""
+    for pid, name, nickname, cardnames in _iter_person_identities(exclude_person_id=candidate):
+        if any(token.casefold() == folded for token in (pid, name, nickname, *cardnames)):
+            return ""
+    return candidate
 
 
-def _find_person_ids_by_identity_keyword(keyword: str) -> list[str]:
+def _find_person_ids_by_identity_keyword(keyword: str, manual_aliases: Dict[str, List[str]]) -> List[str]:
     """按姓名、平台昵称、群名片及画像别名覆盖找出 person_id。"""
 
     needle = str(keyword or "").strip().casefold()
     if not needle:
         return []
     matched: list[str] = []
-    for pid, aliases in _get_person_profile_manual_aliases().items():
+    for pid, aliases in manual_aliases.items():
         if needle in pid.casefold() or any(needle in alias.casefold() for alias in aliases):
             matched.append(pid)
 
-    for row in _query_memory_rows(
+    for row in _query_memory_records(
         "SELECT DISTINCT person_id, alias FROM person_identity_aliases"
     ):
         pid = str(row.get("person_id") or "").strip()
@@ -3623,33 +3404,9 @@ def _find_person_ids_by_identity_keyword(keyword: str) -> list[str]:
         if pid and alias and needle in alias.casefold():
             matched.append(pid)
 
-    try:
-        with get_db_session(auto_commit=False) as session:
-            statement = select(
-                PersonInfo.person_id,
-                PersonInfo.person_name,
-                PersonInfo.user_nickname,
-                PersonInfo.group_cardname,
-            )
-            for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
-                try:
-                    cardnames = parse_group_cardname_json(group_cardname) or []
-                except (json.JSONDecodeError, TypeError):
-                    cardnames = []
-                haystack = "\n".join(
-                    [
-                        str(person_name or ""),
-                        str(user_nickname or ""),
-                        "\n".join(item.group_cardname for item in cardnames),
-                    ]
-                ).casefold()
-                if needle not in haystack:
-                    continue
-                token = str(person_id or "").strip()
-                if token:
-                    matched.append(token)
-    except Exception:
-        pass
+    for pid, name, nickname, cardnames in _iter_person_identities():
+        if any(needle in token.casefold() for token in (name, nickname, *cardnames)):
+            matched.append(pid)
     return list(dict.fromkeys(matched))
 
 
@@ -3756,7 +3513,7 @@ async def _profile_search(
     keyword = str(person_keyword or "").strip().casefold()
     matched_id_set: set[str] = set()
     manual_aliases_by_person: dict[str, list[str]] = {}
-    if keyword and _get_memory_metadata_store() is not None:
+    if keyword:
         manual_aliases_by_person = await asyncio.to_thread(
             _get_person_profile_manual_aliases,
             [clean_person_id] if clean_person_id else None,
@@ -3775,7 +3532,7 @@ async def _profile_search(
             pre_matched=item_person_id in matched_id_set,
         )
 
-    if clean_person_id and _get_memory_metadata_store() is not None:
+    if clean_person_id:
         direct_items = await asyncio.to_thread(_load_profile_search_items, [clean_person_id])
         return _profile_search_result(
             [item for item in direct_items if _item_score(item) > 0],
@@ -3788,23 +3545,11 @@ async def _profile_search(
 
     matched_ids: list[str] = []
     if keyword:
-        matched_ids = await asyncio.to_thread(_find_person_ids_by_identity_keyword, keyword)
+        matched_ids = await asyncio.to_thread(_find_person_ids_by_identity_keyword, keyword, manual_aliases_by_person)
         matched_id_set = set(matched_ids)
         payload = await _profile_list_covering(max(limit, 200))
     else:
-        fetch_limit = max(limit, 200)
-        payload = await _profile_list(fetch_limit)
-        if (
-            clean_person_id
-            and isinstance(payload, dict)
-            and isinstance(payload.get("items"), list)
-            and len(payload["items"]) >= fetch_limit
-            and not any(
-                isinstance(item, dict) and str(item.get("person_id", "") or "").strip() == clean_person_id
-                for item in payload["items"]
-            )
-        ):
-            payload = await _profile_list(_PROFILE_SEARCH_LIST_CAP)
+        payload = await _profile_list(max(limit, 200))
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return payload
 
@@ -3817,12 +3562,8 @@ async def _profile_search(
             scored_items.append((score, item))
 
     present = {str(item.get("person_id") or "").strip() for _score, item in scored_items}
-    missing = [
-        candidate_id
-        for candidate_id in matched_ids
-        if candidate_id not in present and (not clean_person_id or candidate_id == clean_person_id)
-    ]
-    if missing and _get_memory_metadata_store() is not None:
+    missing = [candidate_id for candidate_id in matched_ids if candidate_id not in present]
+    if missing:
         for loaded_item in await asyncio.to_thread(_load_profile_search_items, missing):
             score = _item_score(loaded_item)
             if score > 0:
@@ -3875,7 +3616,7 @@ async def _runtime_auto_save(enabled: bool | None = None) -> dict:
         return {"success": bool(config.get("success", False)), "auto_save": bool(config.get("auto_save", False))}
     return await memory_service.runtime_admin(action="set_auto_save", enabled=enabled)
 
-async def _memory_config_get_raw() -> dict:
+def _memory_config_get_raw() -> dict:
     raw_payload = a_memorix_host_service.get_raw_config_with_meta()
     return {
         "success": True,
@@ -3966,7 +3707,8 @@ async def _import_guide() -> dict:
     }
 
 async def _import_create(action: str, payload: dict[str, Any]) -> dict:
-    return await memory_service.import_admin(action=action, **_validate_import_chat_id(_unwrap_payload(payload)))
+    normalized = await _validate_import_chat_id(payload)
+    return await memory_service.import_admin(action=action, **normalized)
 
 
 async def _import_list(limit: int) -> dict:
@@ -4039,6 +3781,16 @@ async def _tuning_report(task_id: str, fmt: str) -> dict:
     }
 
 
+async def _parse_upload_payload(payload_json: str) -> Dict[str, Any]:
+    try:
+        payload = json.loads(payload_json)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"payload_json 不是有效 JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload_json 必须为对象")
+    return await _validate_import_chat_id(payload)
+
+
 async def _stage_upload_files(files: list[UploadFile]) -> tuple[Path, list[dict[str, Any]]]:
     payloads: list[tuple[str, bytes]] = []
     for index, upload in enumerate(files):
@@ -4064,6 +3816,15 @@ async def _stage_upload_files(files: list[UploadFile]) -> tuple[Path, list[dict[
         return staging_dir, staged_files
 
     return await asyncio.to_thread(write_payloads)
+
+
+def _cleanup_upload_staging(staging_dir: Path) -> None:
+    """清理失败需要留痕，同时保留导入服务已经给出的结果。"""
+    try:
+        shutil.rmtree(staging_dir)
+    except OSError:
+        logger.exception(f"清理记忆导入暂存目录失败: {staging_dir}")
+
 
 def _register_endpoints(
     handler: Callable[..., Any],
@@ -4201,11 +3962,11 @@ async def get_memory_graph_edge_detail(
     )
 
 @router.get("/graph/paragraph-detail")
-async def get_memory_graph_paragraph_detail(
+def get_memory_graph_paragraph_detail(
     paragraph_hash: str = Query(..., min_length=1),
     evidence_node_limit: int = Query(80, ge=12, le=200),
 ):
-    return await _graph_get_paragraph_detail(paragraph_hash, evidence_node_limit)
+    return _graph_get_paragraph_detail(paragraph_hash, evidence_node_limit)
 
 async def create_memory_node(payload: NodeRequest):
     return await memory_service.graph_admin(action='create_node', name=payload.name, reason=payload.reason, updated_by=payload.updated_by)
@@ -4560,11 +4321,11 @@ _register_endpoints(
 )
 
 @router.get("/config/schema")
-async def get_memory_config_schema():
+def get_memory_config_schema():
     return {'success': True, 'schema': a_memorix_host_service.get_config_schema(), 'path': str(a_memorix_host_service.get_config_path())}
 
 @router.get("/config")
-async def get_memory_config():
+def get_memory_config():
     return {'success': True, 'config': a_memorix_host_service.get_config(), 'path': str(a_memorix_host_service.get_config_path())}
 
 @router.put("/config")
@@ -4572,8 +4333,8 @@ async def update_memory_config(payload: MemoryConfigUpdateRequest):
     return await _memory_config_update(payload)
 
 @router.get("/config/raw")
-async def get_memory_config_raw():
-    return await _memory_config_get_raw()
+def get_memory_config_raw():
+    return _memory_config_get_raw()
 
 @router.put("/config/raw")
 async def update_memory_config_raw(payload: MemoryRawConfigUpdateRequest):
@@ -4761,26 +4522,17 @@ async def get_memory_delete_operation(operation_id: str):
 async def purge_memory_delete(payload: DeletePurgeRequest):
     return await memory_service.delete_admin(action='purge', grace_hours=payload.grace_hours, limit=payload.limit)
 
+@router.post("/corrections/preview")
 async def preview_memory_fuzzy_modify(payload: FuzzyModifyPreviewRequest):
     return await _memory_correction_preview(payload)
 
-_register_endpoints(
-    preview_memory_fuzzy_modify,
-    methods=["POST"],
-    webui_paths=("/fuzzy-modify/preview", "/corrections/preview"),
-    compat_paths=(),
-)
 
+@router.post("/corrections/execute")
 async def execute_memory_fuzzy_modify(payload: FuzzyModifyExecuteRequest):
     return await memory_service.memory_correction_admin(action='execute', plan_id=payload.plan_id, confirmed=payload.confirmed, requested_by=payload.requested_by, reason=payload.reason)
 
-_register_endpoints(
-    execute_memory_fuzzy_modify,
-    methods=["POST"],
-    webui_paths=("/fuzzy-modify/execute", "/corrections/execute"),
-    compat_paths=(),
-)
 
+@router.get("/corrections/plans")
 async def list_memory_fuzzy_modify_plans(
     limit: int = Query(50, ge=1, le=200),
     status: str = Query(""),
@@ -4793,32 +4545,15 @@ async def list_memory_fuzzy_modify_plans(
         scope=scope,
     )
 
-_register_endpoints(
-    list_memory_fuzzy_modify_plans,
-    methods=["GET"],
-    webui_paths=("/fuzzy-modify/plans", "/corrections/plans"),
-    compat_paths=(),
-)
 
+@router.get("/corrections/plans/{plan_id}")
 async def get_memory_fuzzy_modify_plan(plan_id: str):
     return await memory_service.memory_correction_admin(action="get", plan_id=plan_id)
 
-_register_endpoints(
-    get_memory_fuzzy_modify_plan,
-    methods=["GET"],
-    webui_paths=("/fuzzy-modify/plans/{plan_id}", "/corrections/plans/{plan_id}"),
-    compat_paths=(),
-)
 
+@router.post("/corrections/plans/{plan_id}/rollback")
 async def rollback_memory_fuzzy_modify_plan(plan_id: str, payload: FuzzyModifyRollbackRequest):
     return await memory_service.memory_correction_admin(action='rollback', plan_id=plan_id, requested_by=payload.requested_by, reason=payload.reason)
-
-_register_endpoints(
-    rollback_memory_fuzzy_modify_plan,
-    methods=["POST"],
-    webui_paths=("/fuzzy-modify/plans/{plan_id}/rollback", "/corrections/plans/{plan_id}/rollback"),
-    compat_paths=(),
-)
 
 async def get_memory_import_settings():
     return await memory_service.import_admin(action='get_settings')
@@ -4841,9 +4576,8 @@ _register_endpoints(
 )
 
 @router.get("/import/chat-targets", response_model=ImportChatTargetsResponse)
-async def get_memory_import_chat_targets():
-    # 同步查库放到工作线程，避免阻塞 WebUI 事件循环
-    return await asyncio.to_thread(_load_import_chat_targets)
+def get_memory_import_chat_targets() -> ImportChatTargetsResponse:
+    return _load_import_chat_targets()
 
 async def get_memory_import_guide():
     return await _import_guide()
@@ -4869,18 +4603,13 @@ async def create_memory_import_upload(
     files: list[UploadFile] = File(...),
     payload_json: str = Form("{}"),
 ):
+    payload = await _parse_upload_payload(payload_json)
     staging_dir, staged_files = await _stage_upload_files(files)
     try:
-        try:
-            payload = json.loads(payload_json or "{}")
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
         payload["staged_files"] = staged_files
-        return await _import_create("create_upload", payload)
+        return await memory_service.import_admin(action="create_upload", **payload)
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        await asyncio.to_thread(_cleanup_upload_staging, staging_dir)
 
 _register_endpoints(
     create_memory_import_upload,
@@ -4890,7 +4619,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_paste(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_paste', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_paste", payload)
 
 _register_endpoints(
     create_memory_import_paste,
@@ -4900,7 +4629,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_raw_scan(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_raw_scan', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_raw_scan", payload)
 
 _register_endpoints(
     create_memory_import_raw_scan,
@@ -4910,7 +4639,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_lpmm_openie(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_lpmm_openie', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_lpmm_openie", payload)
 
 _register_endpoints(
     create_memory_import_lpmm_openie,
@@ -4920,7 +4649,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_lpmm_convert(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_lpmm_convert', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_lpmm_convert", payload)
 
 _register_endpoints(
     create_memory_import_lpmm_convert,
@@ -4930,7 +4659,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_temporal_backfill(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_temporal_backfill', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_temporal_backfill", payload)
 
 _register_endpoints(
     create_memory_import_temporal_backfill,
@@ -4940,7 +4669,7 @@ _register_endpoints(
 )
 
 async def create_memory_import_maibot_migration(payload: dict[str, Any] = Body(default_factory=dict)):
-    return await memory_service.import_admin(action='create_maibot_migration', **_validate_import_chat_id(_unwrap_payload(payload)))
+    return await _import_create("create_maibot_migration", payload)
 
 _register_endpoints(
     create_memory_import_maibot_migration,
@@ -5014,15 +4743,9 @@ async def import_memory_bundle(
     payload_json: str = Form("{}"),
     preview: bool = Form(False),
 ):
+    payload = await _parse_upload_payload(payload_json)
     staging_dir, staged_files = await _stage_upload_files([file])
     try:
-        try:
-            payload = json.loads(payload_json or "{}")
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"payload_json 不是有效 JSON: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="payload_json 必须为对象")
-        payload = _validate_import_chat_id(_unwrap_payload(payload))
         staged_path = str(staged_files[0]["staged_path"])
         if preview:
             return await memory_service.bundle_admin(action="inspect", path=staged_path, timeout_ms=600000)
@@ -5033,7 +4756,7 @@ async def import_memory_bundle(
             **payload,
         )
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        await asyncio.to_thread(_cleanup_upload_staging, staging_dir)
 
 @router.get("/bundles")
 async def list_memory_bundles(limit: int = Query(50, ge=1, le=200)):
@@ -5125,7 +4848,7 @@ def list_image_writeback_jobs(
 ):
     payload = memory_automation_service.image_writeback.list_jobs(status, limit, offset)
     for item in payload['items']:
-        session = _find_real_chat_session(item['session_id'])
+        session = _chat_manager.get_existing_session_by_session_id(item['session_id'])
         item['chat_name'] = _get_chat_name(session, {}) if session is not None else '来源聊天流已移除'
     return payload
 
@@ -5147,7 +4870,7 @@ async def search_image_memories(
     asset_id: str, limit: int = Query(8, ge=1, le=100), threshold: float = Query(0.72, ge=-1, le=1),
     chat_id: Optional[str] = None,
 ):
-    if chat_id and (await asyncio.to_thread(_find_real_chat_session, chat_id)) is None:
+    if chat_id and (await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, chat_id)) is None:
         raise HTTPException(status_code=400, detail="聊天流不存在")
     asset = await memory_service.image_memory(action="get", asset_id=asset_id, chat_ids=None)
     if not asset.get("success"):
@@ -5248,7 +4971,7 @@ async def backfill_image_memories(
             counts["missing_source"] = counts.get("missing_source", 0) + 1
             failed_ids.add(record_id)
             continue
-        chat_session = await asyncio.to_thread(_find_real_chat_session, str(message.session_id))
+        chat_session = await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, str(message.session_id))
         chat_name = await asyncio.to_thread(_get_chat_name, chat_session, {}) if chat_session else "来源聊天流无法解析"
         for component_path, component in components:
             item = {"record_id": record_id, "message_id": message.message_id, "component_path": component_path,

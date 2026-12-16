@@ -78,7 +78,8 @@ class HeartflowManager:
         self._ensure_idle_sweep_started()
         try:
             self._ensure_chat_online(session_id)
-            if chat := self.heartflow_chat_list.get(session_id):
+            chat = self.heartflow_chat_list.get(session_id)
+            if chat is not None and not chat.stop_pending:
                 self._touch_chat(session_id)
                 return chat
 
@@ -87,8 +88,16 @@ class HeartflowManager:
                 self._ensure_running()
                 self._ensure_chat_online(session_id)
                 if chat := self.heartflow_chat_list.get(session_id):
-                    self._touch_chat(session_id)
-                    return chat
+                    if not chat.stop_pending:
+                        self._touch_chat(session_id)
+                        return chat
+                    # 上次清理中断的实例已关闭入站，先完成清理才能为新消息重建。
+                    self.heartflow_chat_list.pop(session_id)
+                    await self._stop_detached_chat(session_id, chat)
+                    tool_result_store.clear_session(session_id)
+                    replyer_manager.evict(session_id)
+                    self._ensure_running()
+                    self._ensure_chat_online(session_id)
 
                 chat_session = chat_manager.get_session_by_session_id(session_id)
                 if not chat_session:
@@ -104,7 +113,7 @@ class HeartflowManager:
                     self._ensure_running()
                     self._ensure_chat_online(session_id)
                 except BaseException:
-                    await new_chat.stop()
+                    await self._stop_detached_chat(session_id, new_chat)
                     raise
                 self.heartflow_chat_list[session_id] = new_chat
                 self._touch_chat(session_id)
@@ -132,14 +141,25 @@ class HeartflowManager:
         if session is not None and chat_pause_state.is_paused(session_id, session.is_group_session):
             raise ChatPausedError(f"聊天回复已暂停: {session_id}")
 
+    async def _stop_detached_chat(self, session_id: str, chat: Optional[MaisakaHeartFlowChatting]) -> None:
+        """持有会话锁时停止已摘除的实例。失败时保留实例供重试，避免重建后仍有旧任务运行。"""
+        previous_active = self._chat_last_active_at.pop(session_id, None)
+        if chat is None:
+            return
+        try:
+            await chat.stop()
+        except BaseException:
+            self.heartflow_chat_list[session_id] = chat
+            if previous_active is not None:
+                self._chat_last_active_at[session_id] = previous_active
+            raise
+
     async def stop_migrating_chats(self, session_ids: set[str]) -> None:
         """仅停止迁移双方，保留其他聊天流及其任务。"""
         for session_id in session_ids:
             async with self._session_lock(session_id):
                 chat = self.heartflow_chat_list.pop(session_id, None)
-                self._chat_last_active_at.pop(session_id, None)
-                if chat is not None:
-                    await chat.stop()
+                await self._stop_detached_chat(session_id, chat)
 
     async def stop_paused_chats(self) -> None:
         """等待在途创建结束，再停止暂停会话的思考、回复和唤醒任务。"""
@@ -149,17 +169,9 @@ class HeartflowManager:
                 chat = self.heartflow_chat_list.get(session_id)
                 if chat is None or not chat_pause_state.is_paused(session_id, chat.chat_stream.is_group_session):
                     continue
-                # 先摘除再停止，防止无锁快路径拿到正在停止的实例；停止失败则回滚登记以便重试。
+                # 先摘除再停止，防止无锁快路径拿到正在停止的实例。
                 self.heartflow_chat_list.pop(session_id, None)
-                prev_active = self._chat_last_active_at.pop(session_id, None)
-                try:
-                    await chat.stop()
-                except BaseException:
-                    if session_id not in self.heartflow_chat_list:
-                        self.heartflow_chat_list[session_id] = chat
-                        if prev_active is not None:
-                            self._chat_last_active_at[session_id] = prev_active
-                    raise
+                await self._stop_detached_chat(session_id, chat)
 
     def _ensure_running(self) -> None:
         if self._stopping:
@@ -267,43 +279,37 @@ class HeartflowManager:
                 return session_id
         return None
 
-    async def _evict_chat(self, session_id: str, *, reason: str) -> None:
+    async def _evict_chat(self, session_id: str, *, reason: str) -> bool:
         """在会话锁保护下停止并移除心流实例，防止与并发重建重叠或误清新建实例缓存。"""
         async with self._session_lock(session_id):
             if reason == "idle_sweep":
                 last_active = self._chat_last_active_at.get(session_id, 0.0)
                 if session_id in self.heartflow_chat_list and last_active > time.time() - self.active_retention_seconds:
-                    return
+                    return False
             chat = self.heartflow_chat_list.pop(session_id, None)
-            self._chat_last_active_at.pop(session_id, None)
             if chat is None and reason != "clear_context_command":
-                return
+                return False
             try:
-                if chat is not None and reason in {"clear_context_command", "adapter_policy_block"}:
+                if reason in {"clear_context_command", "adapter_policy_block"}:
                     await focus_mode_manager.clear_context(session_id)
             finally:
-                try:
-                    if chat is not None:
-                        await chat.stop()
-                        logger.info(f"已淘汰心流聊天 {session_id}: reason={reason}")
-                finally:
-                    tool_result_store.clear_session(session_id)
-                    replyer_manager.evict(session_id)
-                    chat_manager.evict_last_message(session_id)
+                await self._stop_detached_chat(session_id, chat)
+                tool_result_store.clear_session(session_id)
+                replyer_manager.evict(session_id)
+                chat_manager.evict_last_message(session_id)
+                if chat is not None:
+                    logger.info(f"已淘汰心流聊天 {session_id}: reason={reason}")
+            return chat is not None
 
     async def clear_chat_history_context(self, session_id: str) -> bool:
         """停止并移除当前会话运行时，使其短期历史上下文立即失效。"""
 
         from src.agent.planner_state import reset_planner_session
 
-        if session_id not in self.heartflow_chat_list:
-            await focus_mode_manager.clear_context(session_id)
-            await reset_planner_session(session_id)
-            return False
-
-        await self._evict_chat(session_id, reason="clear_context_command")
+        # 尚在启动的实例还没进入缓存，也必须等同一把会话锁。
+        had_runtime = await self._evict_chat(session_id, reason="clear_context_command")
         await reset_planner_session(session_id)
-        return True
+        return had_runtime
 
     async def close_policy_blocked_chats(self) -> None:
         """策略变更后停止并注销被禁用的运行实例，取消思考和所有唤醒任务。"""

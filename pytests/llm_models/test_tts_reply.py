@@ -112,7 +112,7 @@ async def test_preview_uses_form_connection_without_assignment(monkeypatch: pyte
         wav.setparams((1, 2, 24000, 0, "NONE", ""))
         wav.writeframes(bytes(480))
     provider = {"name": "套餐", "api_key": "saved-key", "base_url": "https://tts.test/step_plan/v1"}
-    monkeypatch.setattr(model_router, "_get_provider_config", lambda name: provider if name == "套餐" else None)
+    monkeypatch.setattr(model_router, "read_effective_config", lambda path: {"api_providers": [provider]})
 
     def receive(request: httpx.Request) -> httpx.Response:
         expected_url = "https://api.stepfun.com/v1/audio/speech" if draft else "https://tts.test/step_plan/v1/audio/speech"
