@@ -14,6 +14,7 @@ import time
 import unicodedata
 
 from src.common.prompt_i18n import load_prompt
+from src.llm_models.payload_content.resp_format import RespFormat, RespFormatType
 from src.services import llm_service
 
 from .hash import compute_hash
@@ -55,6 +56,38 @@ def observation_id(*, platform: str, chat_id: str, message_ids: Sequence[str], w
     if not chat_id or not (message_ids or window_id):
         raise ValueError("去重写入缺少真实会话或来源标识")
     return compute_hash(json.dumps([platform, chat_id, sorted(set(message_ids)), window_id], ensure_ascii=False))
+
+
+def _decision_format(candidates: Dict[str, List[Dict[str, Any]]]) -> RespFormat:
+    """让模型只能从当前事实的候选中选择，服务端仍独立核对每条决定。"""
+    variants = []
+    for fact_id, rows in candidates.items():
+        ids = [row["id"] for row in rows]
+        variants.append({
+            "type": "object",
+            "properties": {
+                "fact_id": {"enum": [fact_id]},
+                "action": {"enum": ["keep", "reuse", "possible_duplicate"] if ids else ["keep"]},
+                "target_id": {"enum": [None, *ids]},
+                "candidate_ids": {"type": "array", "items": {"enum": ids} if ids else {"type": "string"},
+                                  "maxItems": len(ids)},
+            },
+            "required": ["fact_id", "action", "target_id", "candidate_ids"],
+            "additionalProperties": False,
+        })
+    schema = {
+        "type": "object",
+        "properties": {
+            "decisions": {"type": "array", "items": {"anyOf": variants},
+                          "minItems": len(variants), "maxItems": len(variants)},
+            "relation_support": {"type": "object", "additionalProperties": {
+                "type": "array", "items": {"enum": list(candidates)},
+            }},
+        },
+        "required": ["decisions", "relation_support"],
+        "additionalProperties": False,
+    }
+    return RespFormat(RespFormatType.JSON_SCHEMA, {"name": "fact_deduplication", "schema": schema, "strict": False})
 
 
 class FactDeduplicator:
@@ -312,6 +345,7 @@ class FactDeduplicator:
                 llm_service.LLMServiceRequest(
                     task_name=self.task_name,
                     request_type="A_Memorix.FactDeduplication",
+                    response_format=_decision_format(model_candidates),
                     prompt=load_prompt(
                         "a_memorix_fact_deduplication",
                         payload=json.dumps(
