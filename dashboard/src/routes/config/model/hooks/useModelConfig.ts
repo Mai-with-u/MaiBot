@@ -324,10 +324,9 @@ export function useModelConfig() {
   // 自动保存 models / taskConfig（沿用既有 hook）
   const {
     cancelPendingTimers: cancelModelAutoSaveTimers,
-    commitSaveBarrier,
     initialLoadRef,
-    prepareSaveBarrier,
     resetSnapshots,
+    runSaveBarrier,
   } = useModelAutoSave({
     models,
     taskConfig,
@@ -564,18 +563,19 @@ export function useModelConfig() {
       nextProviders?: APIProvider[],
       renames?: Record<string, string>
     ) => {
-      const checkpoint = prepareSaveBarrier(nextModels, nextTaskConfig)
       // 与自动保存共用队列。跨小节的修改一次提交，未编辑的分工和提供商不随旧草稿回写。
-      await enqueueConfigWrite(async () => {
-        const changes = checkpoint.changes()
-        const cleanedProviders = nextProviders?.map(cleanProviderData)
-        if (cleanedProviders) changes.api_providers = cleanedProviders
-        if (renames) changes._model_renames = renames
-        if (Object.keys(changes).length) await updateModelConfig(changes)
-        if (cleanedProviders) setApiProviders(cleanedProviders)
+      const { applied } = await runSaveBarrier(nextModels, nextTaskConfig, async (checkpoint) => {
+        await enqueueConfigWrite(async () => {
+          const changes = checkpoint.changes()
+          const cleanedProviders = nextProviders?.map(cleanProviderData)
+          if (cleanedProviders) changes.api_providers = cleanedProviders
+          if (renames) changes._model_renames = renames
+          if (Object.keys(changes).length) await updateModelConfig(changes)
+          if (cleanedProviders) setApiProviders(cleanedProviders)
+        })
       })
 
-      const { applyModels, applyTaskConfig } = commitSaveBarrier(checkpoint)
+      const { applyModels, applyTaskConfig } = applied
       if (applyModels) setModels(nextModels)
       if (applyTaskConfig) setTaskConfig(nextTaskConfig)
       if (applyModels && applyTaskConfig) checkTaskConfigIssues(nextTaskConfig, nextModels)
@@ -583,9 +583,8 @@ export function useModelConfig() {
     },
     [
       checkTaskConfigIssues,
-      commitSaveBarrier,
       enqueueConfigWrite,
-      prepareSaveBarrier,
+      runSaveBarrier,
       setModels,
       updateModelConfig,
     ]

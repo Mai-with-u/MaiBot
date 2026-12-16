@@ -1,7 +1,7 @@
 /**
  * 模型配置页面 Tour 引导 Hook
  */
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 
 import { useTour } from '@/components/tour'
@@ -43,21 +43,38 @@ interface UseModelTourReturn {
 }
 
 export function useModelTour(options: UseModelTourOptions = {}): UseModelTourReturn {
-  const {
-    onOpenEditDialog,
-    onCloseEditDialog,
-    onOpenProviderDialog,
-    onCloseProviderDialog,
-    onOpenProvidersTab,
-    onOpenModelsTab,
-    onOpenTasksTab,
-    onOpenTaskEditor,
-    onCloseTaskEditor,
-  } = options
   const navigate = useNavigate()
   const { registerTour, startTour: startTourFn, stopTour, state: tourState, goToStep } = useTour()
   const prevTourStepRef = useRef(tourState.stepIndex)
   const taskEditorActiveRef = useRef(false)
+  const callbacksRef = useRef(options)
+  const stepIndexRef = useRef(tourState.stepIndex)
+  const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+
+  useLayoutEffect(() => {
+    callbacksRef.current = options
+    stepIndexRef.current = tourState.stepIndex
+  })
+
+  const clearTourTimers = useCallback(() => {
+    for (const timerId of timersRef.current) {
+      clearTimeout(timerId)
+    }
+    timersRef.current.clear()
+  }, [])
+
+  const scheduleStep = useCallback(
+    (nextStep: number) => {
+      const timerId = setTimeout(() => {
+        timersRef.current.delete(timerId)
+        goToStep(nextStep)
+      }, 300)
+      timersRef.current.add(timerId)
+    },
+    [goToStep]
+  )
+
+  useEffect(() => clearTourTimers, [clearTourTimers])
 
   const didClickTourTarget = useCallback((event: MouseEvent, selector: string) => {
     const target = event.target instanceof Element ? event.target : null
@@ -95,14 +112,15 @@ export function useModelTour(options: UseModelTourOptions = {}): UseModelTourRet
   }, [tourState.stepIndex, tourState.activeTourId, tourState.isRunning, navigate])
 
   useEffect(() => {
+    const callbacks = callbacksRef.current
     const taskEditorActive =
       tourState.activeTourId === MODEL_ASSIGNMENT_TOUR_ID &&
       tourState.isRunning &&
       tourState.stepIndex === 19
     if (taskEditorActive !== taskEditorActiveRef.current) {
       taskEditorActiveRef.current = taskEditorActive
-      if (taskEditorActive) onOpenTaskEditor?.()
-      else onCloseTaskEditor?.()
+      if (taskEditorActive) callbacks.onOpenTaskEditor?.()
+      else callbacks.onCloseTaskEditor?.()
     }
 
     if (tourState.activeTourId !== MODEL_ASSIGNMENT_TOUR_ID || !tourState.isRunning) {
@@ -113,119 +131,111 @@ export function useModelTour(options: UseModelTourOptions = {}): UseModelTourRet
     const currentStep = tourState.stepIndex
 
     if (currentStep <= 2) {
-      onOpenProvidersTab?.()
+      callbacks.onOpenProvidersTab?.()
     }
 
     if (prevStep >= 3 && prevStep <= 9 && currentStep < 3) {
-      onCloseProviderDialog?.()
+      callbacks.onCloseProviderDialog?.()
     }
 
     if (prevStep <= 2 && currentStep >= 3 && currentStep <= 9) {
-      onOpenProviderDialog?.()
+      callbacks.onOpenProviderDialog?.()
     }
 
     if (currentStep === 10 || currentStep === 11) {
-      onCloseProviderDialog?.()
-      onOpenModelsTab?.()
+      callbacks.onCloseProviderDialog?.()
+      callbacks.onOpenModelsTab?.()
     }
 
     if (prevStep >= 12 && prevStep <= 17 && currentStep < 12) {
-      onCloseEditDialog?.()
+      callbacks.onCloseEditDialog?.()
     }
 
     if (prevStep <= 11 && currentStep >= 12 && currentStep <= 17) {
-      onOpenEditDialog?.()
+      callbacks.onOpenEditDialog?.()
     }
 
     if (currentStep === 19) {
-      onOpenTasksTab?.()
+      callbacks.onOpenTasksTab?.()
     }
 
     prevTourStepRef.current = currentStep
-  }, [
-    tourState.stepIndex,
-    tourState.activeTourId,
-    tourState.isRunning,
-    onOpenEditDialog,
-    onCloseEditDialog,
-    onOpenProviderDialog,
-    onCloseProviderDialog,
-    onOpenProvidersTab,
-    onOpenModelsTab,
-    onOpenTasksTab,
-    onOpenTaskEditor,
-    onCloseTaskEditor,
-  ])
+  }, [tourState.stepIndex, tourState.activeTourId, tourState.isRunning])
 
   useEffect(() => {
     if (tourState.activeTourId !== MODEL_ASSIGNMENT_TOUR_ID || !tourState.isRunning) return
 
     const handleTourClick = (event: MouseEvent) => {
-      const currentStep = tourState.stepIndex
+      const currentStep = stepIndexRef.current
+      const callbacks = callbacksRef.current
 
       if (currentStep === 1 && didClickTourTarget(event, '[data-tour="providers-tab-trigger"]')) {
-        onOpenProvidersTab?.()
-        setTimeout(() => goToStep(2), 300)
+        callbacks.onOpenProvidersTab?.()
+        scheduleStep(2)
       } else if (
         currentStep === 2 &&
         didClickTourTarget(event, '[data-tour="add-provider-button"]')
       ) {
-        setTimeout(() => goToStep(3), 300)
+        scheduleStep(3)
       } else if (
         currentStep === 9 &&
         didClickTourTarget(event, '[data-tour="provider-cancel-button"]')
       ) {
-        onCloseProviderDialog?.()
-        setTimeout(() => goToStep(10), 300)
+        callbacks.onCloseProviderDialog?.()
+        scheduleStep(10)
       } else if (
         currentStep === 10 &&
         didClickTourTarget(event, '[data-tour="models-tab-trigger"]')
       ) {
-        onOpenModelsTab?.()
-        setTimeout(() => goToStep(11), 300)
+        callbacks.onOpenModelsTab?.()
+        scheduleStep(11)
       } else if (
         currentStep === 11 &&
         didClickTourTarget(event, '[data-tour="add-model-button"]')
       ) {
-        onOpenEditDialog?.()
-        setTimeout(() => goToStep(12), 300)
+        callbacks.onOpenEditDialog?.()
+        scheduleStep(12)
       } else if (
         currentStep === 17 &&
         didClickTourTarget(event, '[data-tour="model-cancel-button"]')
       ) {
-        onCloseEditDialog?.()
-        setTimeout(() => goToStep(18), 300)
+        callbacks.onCloseEditDialog?.()
+        scheduleStep(18)
       } else if (
         currentStep === 18 &&
         didClickTourTarget(event, '[data-tour="tasks-tab-trigger"]')
       ) {
-        onOpenTasksTab?.()
-        setTimeout(() => goToStep(19), 300)
+        callbacks.onOpenTasksTab?.()
+        scheduleStep(19)
       }
     }
 
     document.addEventListener('click', handleTourClick, true)
-    return () => document.removeEventListener('click', handleTourClick, true)
+    return () => {
+      document.removeEventListener('click', handleTourClick, true)
+      clearTourTimers()
+    }
   }, [
-    tourState,
-    goToStep,
-    onOpenEditDialog,
-    onCloseEditDialog,
-    onCloseProviderDialog,
-    onOpenProvidersTab,
-    onOpenModelsTab,
-    onOpenTasksTab,
+    tourState.activeTourId,
+    tourState.isRunning,
     didClickTourTarget,
+    scheduleStep,
+    clearTourTimers,
   ])
 
   const handleStartTour = useCallback(() => {
-    onOpenProvidersTab?.()
+    callbacksRef.current.onOpenProvidersTab?.()
     startTourFn(MODEL_ASSIGNMENT_TOUR_ID)
-  }, [startTourFn, onOpenProvidersTab])
+  }, [startTourFn])
+
+  const handleStopTour = useCallback(() => {
+    clearTourTimers()
+    stopTour()
+  }, [clearTourTimers, stopTour])
 
   return {
     startTour: handleStartTour,
-    stopTour,
+    stopTour: handleStopTour,
     isRunning: tourState.isRunning && tourState.activeTourId === MODEL_ASSIGNMENT_TOUR_ID,
     stepIndex: tourState.stepIndex,
   }

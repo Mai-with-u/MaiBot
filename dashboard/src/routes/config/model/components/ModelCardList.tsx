@@ -2,7 +2,7 @@ import { Card } from '@/components/ui/card'
 /**
  * 模型列表 - 移动端卡片视图
  */
-import React from 'react'
+import React, { useMemo } from 'react'
 import { Loader2, Pencil, Trash2, Zap } from 'lucide-react'
 
 import type { ModelTestResult } from '@/lib/config-api'
@@ -84,6 +84,16 @@ export const ModelCardList = React.memo(function ModelCardList({
   modelTestResults,
   searchQuery,
 }: ModelCardListProps) {
+  const modelIndexMap = useMemo(() => {
+    const map = new Map<ModelInfo, number>()
+    for (let index = 0; index < allModels.length; index += 1) {
+      if (!map.has(allModels[index])) {
+        map.set(allModels[index], index)
+      }
+    }
+    return map
+  }, [allModels])
+
   if (paginatedModels.length === 0) {
     return (
       <Card className="text-muted-foreground py-8 text-center md:hidden">
@@ -95,7 +105,7 @@ export const ModelCardList = React.memo(function ModelCardList({
   return (
     <div className="space-y-2.5 md:hidden">
       {paginatedModels.map((model, displayIndex) => {
-        const actualIndex = allModels.findIndex((m) => m === model)
+        const actualIndex = modelIndexMap.get(model) ?? -1
         const used = isModelUsed(model.name)
         const isTesting = testingModels.has(model.name)
         const testResult = modelTestResults.get(model.name)
