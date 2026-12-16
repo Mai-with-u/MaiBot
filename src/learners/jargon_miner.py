@@ -4,7 +4,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypedDict
 
 from weakref import WeakValueDictionary
 
-from sqlalchemy import false, func
+from sqlalchemy import false, func, tuple_
 from sqlmodel import col, select
 
 import asyncio
@@ -265,16 +265,28 @@ class JargonMiner:
         removed_count = 0
 
         with get_db_session() as session:
+            keys = list(dict.fromkeys(
+                (ref["platform"], ref["message_id"]) for group in evidence_groups for ref in group
+            ))
+            # 消息编号仅在部分平台全局唯一。先限定实际来源，再拒绝仍有多条匹配的引用。
+            sources = set(jargon_obj.session_id_list)
+            if not sources and jargon_obj.scope_kind == "chat" and jargon_obj.scope_id:
+                sources.add(jargon_obj.scope_id)
+            evidence_by_key: Dict[Tuple[str, str], Optional[Messages]] = {}
+            for offset in range(0, len(keys), 400):
+                statement = select(Messages).where(
+                    tuple_(col(Messages.platform), col(Messages.message_id)).in_(keys[offset:offset + 400])
+                )
+                for message in session.exec(statement):
+                    if sources and message.session_id not in sources:
+                        continue
+                    key = (message.platform, message.message_id)
+                    evidence_by_key[key] = None if key in evidence_by_key else message
             for group in evidence_groups:
                 messages: List[Messages] = []
                 group_missing = False
                 for ref in group:
-                    message = session.exec(
-                        select(Messages)
-                        .where(col(Messages.platform) == ref["platform"])
-                        .where(col(Messages.message_id) == ref["message_id"])
-                        .limit(1)
-                    ).first()
+                    message = evidence_by_key.get((ref["platform"], ref["message_id"]))
                     if message is None:
                         group_missing = True
                         break
@@ -304,7 +316,7 @@ class JargonMiner:
         cleaned_evidence_messages = json.dumps(valid_groups, ensure_ascii=False) if valid_groups else None
         changed = removed_count > 0 or cleaned_evidence_messages != jargon_obj.evidence_messages
         if removed_count:
-            logger.info(f"jargon {jargon_obj.content} 移除了 {removed_count} 组缺失或无有效文本的证据消息引用")
+            logger.info(f"jargon {jargon_obj.content} 移除了 {removed_count} 组缺失、归属不明或无有效文本的证据消息引用")
         return context_texts, cleaned_evidence_messages, changed
 
     @staticmethod
