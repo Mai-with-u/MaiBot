@@ -287,7 +287,8 @@ async def test_creative_reply_and_translation_are_separate_reasoning_records(rep
             item["text_parts"] for item in payload["output_items"] if item["item_type"] == "ReasoningItem"
         ]
         assert reasoning_parts == [[reasoning]]
-        related = reasoning_process.list_related_reasoning_records("test-session", stage, record.stem).records
+        assert record.json_path is not None
+        related = reasoning_process.get_reasoning_prompt_file(record.json_path, include_related=True).related_records
         assert {item.stage for item in related} == expected_stages
 
 

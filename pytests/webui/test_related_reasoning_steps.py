@@ -39,12 +39,35 @@ def test_related_steps_use_persistent_index_and_isolate_sessions(tmp_path, monke
     monkeypatch.setattr(routes, "_list_stage_names", lambda: pytest.fail("关联索引不应扫描历史目录"))
     read = Mock(wraps=routes._read_prompt_snapshot)
     monkeypatch.setattr(routes, "_read_prompt_snapshot", read)
-    records = routes.list_related_reasoning_records("chat", "replyer", "104").records
+    records = routes.get_reasoning_prompt_file("replyer/chat/104.json", include_related=True).related_records
     assert [record.stage for record in records] == stages
     read.assert_called_once_with(tmp_path / "replyer/chat/104.json")
     assert all(record.session == "chat" for record in records)
     remove_reasoning_step(tmp_path, tmp_path / "expression_selector/chat/102.json")
     assert len(find_reasoning_steps(tmp_path, trace, "chat")) == 5  # 含尚未清理的失效路径
+
+
+def test_indexed_single_step_planner_skips_directory_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(routes, "PROMPT_LOG_ROOT", tmp_path)
+    trace = "d" * 32
+    planner = tmp_path / "planner/chat/100.json"
+    planner.parent.mkdir(parents=True)
+    planner.write_text(
+        json.dumps(
+            {
+                "metadata": {"reasoning_trace_id": trace},
+                "output_items": [{"item_type": "FunctionCallItem", "tool_call": {"call_id": "call-wait"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    register_reasoning_step(tmp_path, planner, trace)
+    monkeypatch.setattr(routes, "_list_stage_names", lambda: pytest.fail("已索引单步记录不应回退扫描目录"))
+
+    detail = routes.get_reasoning_prompt_file("planner/chat/100.json", include_related=True)
+    assert [(record.stage, record.session, record.stem) for record in detail.related_records] == [
+        ("planner", "chat", "100")
+    ]
 
 
 def test_related_steps_keep_legacy_passive_source(tmp_path, monkeypatch):
@@ -65,7 +88,6 @@ def test_related_steps_keep_legacy_passive_source(tmp_path, monkeypatch):
         ("planner", "100"), ("replyer", "200"),
     ]
     read.assert_called_once_with(reply)
-    assert routes.list_related_reasoning_records("chat", "replyer", "200").records == detail.related_records
 
 
 def test_related_steps_report_corrupt_selected_record_and_skip_corrupt_candidate(tmp_path, monkeypatch):
@@ -79,12 +101,12 @@ def test_related_steps_report_corrupt_selected_record_and_skip_corrupt_candidate
     reply = tmp_path / "replyer/chat/200.json"
     reply.parent.mkdir(parents=True)
     reply.write_text(json.dumps({"request": {"selection_reason": "调用ID: tool-1"}}), encoding="utf-8")
-    records = routes.list_related_reasoning_records("chat", "replyer", "200").records
+    records = routes.get_reasoning_prompt_file("replyer/chat/200.json", include_related=True).related_records
     assert [r.stem for r in records] == ["100", "200"]
 
     reply.write_text("{", encoding="utf-8")
     with pytest.raises(HTTPException, match="200.json") as exc:
-        routes.list_related_reasoning_records("chat", "replyer", "200")
+        routes.get_reasoning_prompt_file("replyer/chat/200.json", include_related=True)
     assert exc.value.status_code == 500
 
 
