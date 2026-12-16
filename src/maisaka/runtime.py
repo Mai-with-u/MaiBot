@@ -1493,6 +1493,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
         self._last_processed_index = len(self.message_cache)
         self._fixed_message_debouncer.consume()
+        self._prune_processed_message_cache()
+        self._message_turn_scheduler.discard_pending_window()
         # logger.info(
         # f"{self.log_prefix} 已从消息缓存区[{start_index}:{self._last_processed_index}] "
         # f"收集 {len(pending_messages)} 条新消息"

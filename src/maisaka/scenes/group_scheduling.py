@@ -179,6 +179,10 @@ class GroupTurnScheduler(MessageTurnScheduler):
     def end_logical_turn(self) -> None:
         self._logical_turn_id = None
 
+    def discard_pending_window(self) -> None:
+        self._pending = None
+        self._last_batch = ([], 0)
+
     def observe_message(self) -> None:
         self._arm_silence_check()
 
