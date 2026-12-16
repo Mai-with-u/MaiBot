@@ -49,13 +49,12 @@ export function isTransferJobRunning(
 function useTransferJobPolling(
   job: DataTransferJob | null,
   onUpdate: (job: DataTransferJob) => void,
-  onError: (error: unknown) => void,
-  paused = false
+  onError: (error: unknown) => void
 ) {
   const jobId = job?.job_id
   const running = isTransferJobRunning(job)
   useEffect(() => {
-    if (!jobId || !running || paused) return
+    if (!jobId || !running) return
     let cancelled = false
     let timerId: number
     const poll = async () => {
@@ -76,7 +75,7 @@ function useTransferJobPolling(
       cancelled = true
       window.clearTimeout(timerId)
     }
-  }, [jobId, running, paused, onUpdate, onError])
+  }, [jobId, running, onUpdate, onError])
 }
 
 export function useDataTransfer(): DataTransferViewModel {
@@ -129,7 +128,7 @@ export function useDataTransfer(): DataTransferViewModel {
 
   useEffect(() => {
     void refreshHistory()
-  }, [refreshHistory, exportJob?.status])
+  }, [refreshHistory])
 
   const reportJobFailure = useCallback(
     (job: DataTransferJob) => {
@@ -145,11 +144,14 @@ export function useDataTransfer(): DataTransferViewModel {
   const updateExportJob = useCallback(
     (job: DataTransferJob) => {
       setExportJob(job)
-      if (!isTransferJobRunning(job)) setExportCancelling(false)
+      if (!isTransferJobRunning(job)) {
+        setExportCancelling(false)
+        void refreshHistory()
+      }
       if (job.status === 'cancelled') toast({ title: job.message })
       reportJobFailure(job)
     },
-    [reportJobFailure, toast]
+    [refreshHistory, reportJobFailure, toast]
   )
   const updateImportJob = useCallback(
     (job: DataTransferJob) => {
@@ -169,7 +171,7 @@ export function useDataTransfer(): DataTransferViewModel {
     [toast]
   )
   useTransferJobPolling(exportJob, updateExportJob, reportPollingError)
-  useTransferJobPolling(importJob, updateImportJob, reportPollingError, importUploading)
+  useTransferJobPolling(importJob, updateImportJob, reportPollingError)
 
   const createExport = async () => {
     if (exportCreating || isTransferJobRunning(exportJob)) return
@@ -178,6 +180,9 @@ export function useDataTransfer(): DataTransferViewModel {
       const job = await createDataExportJob(exportOptions)
       if (!mounted.current) return
       setExportJob(job)
+      if (!isTransferJobRunning(job)) {
+        void refreshHistory()
+      }
       toast({ title: '已开始导出 MaiBot 数据' })
     } catch (error) {
       if (mounted.current)
@@ -254,35 +259,12 @@ export function useDataTransfer(): DataTransferViewModel {
     setImportUploading(true)
     setImportUploadProgress(0)
     try {
-      const response = await createDataImportJob(importFile, importOptions, (progress) => {
+      const job = await createDataImportJob(importFile, importOptions, (progress) => {
         if (mounted.current) setImportUploadProgress(progress)
       })
       if (!mounted.current) return
-      // 上传已创建任务。先记住任务 ID，即使首次读取状态失败也继续跟踪，避免误以为未导入而重复提交。
-      const acceptedJob: DataTransferJob = {
-        job_id: response.job_id,
-        kind: 'import',
-        status: response.status,
-        progress: 0,
-        message: '正在读取导入进度',
-        total_files: 0,
-        processed_files: 0,
-        total_bytes: 0,
-        processed_bytes: 0,
-        filename: importFile.name,
-        download_url: null,
-        manifest: null,
-        error: null,
-      }
-      setImportJob(acceptedJob)
-      try {
-        const job = await getDataTransferJob(response.job_id)
-        if (!mounted.current) return
-        updateImportJob(job)
-        if (isTransferJobRunning(job)) toast({ title: '已开始导入 MaiBot 数据' })
-      } catch (error) {
-        if (mounted.current) reportPollingError(error)
-      }
+      updateImportJob(job)
+      if (isTransferJobRunning(job)) toast({ title: '已开始导入 MaiBot 数据' })
     } catch (error) {
       if (mounted.current)
         toast({

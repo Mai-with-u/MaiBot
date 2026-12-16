@@ -26,6 +26,7 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 from src.common.paths import get_instance_root, resolve_plugin_config_path
 from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
 
+from .atomic_io import atomic_write_text
 from .binding_store import JOURNAL, commit_binding_delete, recover_binding_delete
 from .codec import (
     GROUP_EVENTS,
@@ -777,11 +778,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
 
     def _save_id_map(self, id_map: Dict[str, Dict[str, str]]) -> None:
         """原子替换映射文件，失败向命令调用方传播，不把未持久化的绑定报告为成功。"""
-        path = self._id_map_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(id_map, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(path)
+        atomic_write_text(self._id_map_path(), json.dumps(id_map, ensure_ascii=False, indent=2))
 
     @Command(
         "assign_group_id", description="绑定当前 QQ 官方群的真实群号",
@@ -1950,21 +1947,14 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             return {"success": False, "error": f"无法解析消息 {normalized_msg_id} 所在会话的 OpenID"}
 
         try:
-            session = self._require_session()
-            token = await self._authorize()
-            async with session.delete(self._api_url(path), headers={"Authorization": f"QQBot {token}"}) as response:
-                if response.status >= 400:
-                    body = await response.text()
-                    try:
-                        error_data = json.loads(body)
-                    except ValueError:
-                        error_data = None
-                    if isinstance(error_data, Mapping) and (
-                        error_data.get("code") == 40062003 or error_data.get("err_code") == 40062003
-                    ):
-                        self.ctx.logger.warning("QQ 撤回无操作权限: HTTP %s %s", response.status, body)
-                        return {"success": False, "error": "无法撤回此消息，可能是因为没有开启权限，或用户是群主或管理员"}
-                    return {"success": False, "error": f"QQ 撤回失败: HTTP {response.status} {body[:200]}"}
+            status, error_data, body = await self._api_request("DELETE", path)
+            if status >= 400:
+                if isinstance(error_data, Mapping) and (
+                    error_data.get("code") == 40062003 or error_data.get("err_code") == 40062003
+                ):
+                    self.ctx.logger.warning("QQ 撤回无操作权限: HTTP %s %s", status, body)
+                    return {"success": False, "error": "无法撤回此消息，可能是因为没有开启权限，或用户是群主或管理员"}
+                return {"success": False, "error": f"QQ 撤回失败: HTTP {status} {body[:200]}"}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
@@ -1996,11 +1986,14 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         sent_ids: List[str] = []
         try:
             # 统一 ID 反查回 OpenID 后才能调用官方 API
-            reverse_map = {kind: {v: k for k, v in mapping.items()} for kind, mapping in self._id_map.items()}
+            group_reverse_map = {v: k for k, v in self._id_map["group"].items()}
             group_info = message.get("message_info", {}).get("group_info") or {}
             group_id = str(group_info.get("group_id") or "")
-            group_openid = reverse_map["group"].get(group_id, group_id)
-            reverse_map["user"] = self._reverse_user_map(group_openid)
+            group_openid = group_reverse_map.get(group_id, group_id)
+            reverse_map = {
+                "group": group_reverse_map,
+                "user": self._reverse_user_map(group_openid),
+            }
             if not group_openid:
                 user_id = str(message.get("message_info", {}).get("additional_config", {}).get("platform_io_target_user_id") or "")
                 if not self._resolve_user_openid(user_id):
@@ -2170,37 +2163,66 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
         self._proactive_msg_seq = self._proactive_msg_seq % 10000 + 1
         return {"msg_seq": self._proactive_msg_seq}
 
-    async def _api_get(self, path: str) -> Mapping[str, Any]:
-        """调用官方 OpenAPI（GET），HTTP 错误时带上平台错误码与说明抛出。"""
+    async def _api_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Optional[Mapping[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Tuple[int, Optional[Mapping[str, Any]], str]:
+        """发送带 QQBot 鉴权的官方 OpenAPI 请求并解析 JSON 响应。"""
         session = self._require_session()
         token = await self._authorize()
-        async with session.get(
-            self._api_url(path),
-            headers={"Authorization": f"QQBot {token}"},
-        ) as response:
+        request_options: Dict[str, Any] = {"headers": {"Authorization": f"QQBot {token}"}}
+        if payload is not None:
+            request_options["json"] = dict(payload)
+        if timeout is not None:
+            request_options["timeout"] = ClientTimeout(total=timeout)
+        url = self._api_url(path)
+        if method == "GET":
+            request_ctx = session.get(url, **request_options)
+        elif method == "POST":
+            request_ctx = session.post(url, **request_options)
+        elif method == "DELETE":
+            request_ctx = session.delete(url, **request_options)
+        else:
+            raise ValueError(f"不支持的 QQ OpenAPI 请求方法: {method}")
+        async with request_ctx as response:
             text = await response.text()
             try:
-                result = json.loads(text) if text.strip() else {}
+                parsed = json.loads(text) if text.strip() else {}
             except ValueError:
-                result = None
-            if response.status >= 400 or not isinstance(result, Mapping):
-                detail = (
-                    f"code={result.get('code')} message={result.get('message')}"
-                    if isinstance(result, Mapping)
-                    else text[:200]
-                )
-                raise RuntimeError(f"QQ 接口 {path.rsplit('/', 1)[-1]} 失败: HTTP {response.status} {detail}")
+                parsed = None
+            result = parsed if isinstance(parsed, Mapping) else None
+            return response.status, result, text
+
+    async def _api_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Optional[Mapping[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Mapping[str, Any]:
+        status, result, text = await self._api_request(method, path, payload=payload, timeout=timeout)
+        if status >= 400 or result is None:
+            detail = (
+                f"code={result.get('code')} message={result.get('message')}"
+                if result is not None
+                else text[:200]
+            )
+            raise RuntimeError(f"QQ 接口 {path.rsplit('/', 1)[-1]} 失败: HTTP {status} {detail}")
         return result
+
+    async def _api_get(self, path: str) -> Mapping[str, Any]:
+        """调用官方 OpenAPI（GET），HTTP 错误时带上平台错误码与说明抛出。"""
+        return await self._api_json("GET", path)
 
     async def _api_post(
         self, path: str, payload: Mapping[str, Any], *, timeout: Optional[float] = None,
     ) -> Mapping[str, Any]:
         """调用官方 OpenAPI（POST），HTTP 错误时带上平台错误码与说明抛出。"""
-        session = self._require_session()
-        token = await self._authorize()
-        request_options: Dict[str, Any] = {}
-        if timeout is not None:
-            request_options["timeout"] = ClientTimeout(total=timeout)
         # 在实际消息请求前记录最终凭证，覆盖每个分片及绑定回执；上传请求不计为发言。
         if self.config.advanced.show_debug_info and path.endswith("/messages"):
             passive_target = payload.get("msg_id")
@@ -2212,25 +2234,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 payload.get("msg_seq"),
                 payload.get("msg_type"),
             )
-        async with session.post(
-            self._api_url(path),
-            headers={"Authorization": f"QQBot {token}"},
-            json=dict(payload),
-            **request_options,
-        ) as response:
-            text = await response.text()
-            try:
-                result = json.loads(text) if text.strip() else {}
-            except ValueError:
-                result = None
-            if response.status >= 400 or not isinstance(result, Mapping):
-                detail = (
-                    f"code={result.get('code')} message={result.get('message')}"
-                    if isinstance(result, Mapping)
-                    else text[:200]
-                )
-                raise RuntimeError(f"QQ 接口 {path.rsplit('/', 1)[-1]} 失败: HTTP {response.status} {detail}")
-        return result
+        return await self._api_json("POST", path, payload=payload, timeout=timeout)
 
     async def _download_outbound_file(self, url: str, expected_size: int) -> bytes:
         """读取 Host 签发的附件；允许本机 HTTP 文件服务，拒绝重定向及大小不符。"""

@@ -319,7 +319,6 @@ export function SharedGroupsSettings({
   fullHeight = false,
 }: {
   fullHeight?: boolean
-  onSectionSaved?: (sectionName: string, value: Record<string, unknown>) => void
 } = {}) {
   const queryClient = useQueryClient()
   const query = useQuery({ queryKey: ['sharing-groups'], queryFn: getSharingGroups })

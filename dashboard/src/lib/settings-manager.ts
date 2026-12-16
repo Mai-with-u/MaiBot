@@ -318,15 +318,19 @@ export function resetAllNotificationStates(): number {
  * 清除所有本地缓存
  * 注意：认证信息现在存储在 HttpOnly Cookie 中，不受此函数影响
  */
-export function clearLocalCache(): { clearedKeys: string[]; preservedKeys: string[] } {
+export function clearLocalCache(): { clearedKeys: string[] } {
   const clearedKeys: string[] = []
-  const preservedKeys: string[] = []
 
   // 遍历所有 localStorage 项
   const keysToRemove: string[] = []
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i)
-    if (key && (key.startsWith('maibot') || key.startsWith('accent-color'))) {
+    if (
+      key &&
+      (key.startsWith('maibot') ||
+        key.startsWith('accent-color') ||
+        key === STORAGE_KEYS.ENABLE_ANIMATIONS)
+    ) {
       keysToRemove.push(key)
     }
   }
@@ -337,7 +341,7 @@ export function clearLocalCache(): { clearedKeys: string[]; preservedKeys: strin
     clearedKeys.push(key)
   }
 
-  return { clearedKeys, preservedKeys }
+  return { clearedKeys }
 }
 
 /**

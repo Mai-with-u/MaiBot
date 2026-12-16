@@ -693,8 +693,4 @@ export const ExpressionGroupsHook: FieldHookComponent = ({
   )
 }
 
-export const JargonGroupsHook = ExpressionGroupsHook
-
-export const AMemorixSharedMemoryGroupsHook = ExpressionGroupsHook
-
 export const FocusGroupsHook = ExpressionGroupsHook

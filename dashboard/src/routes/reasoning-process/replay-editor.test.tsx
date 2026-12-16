@@ -196,16 +196,6 @@ async function waitUntilReplayEnabled() {
 }
 
 beforeEach(() => {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-
   vi.mocked(getModelConfig).mockResolvedValue(makeModelConfig('gpt-test', 'other-model'))
   vi.mocked(replayReasoningPrompt).mockResolvedValue(makeReplayResponse())
 })

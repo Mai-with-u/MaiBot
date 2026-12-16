@@ -219,7 +219,6 @@ export function useModelConfig() {
   const [models, setModelList] = useState<ModelInfo[]>([])
   const [apiProviders, setApiProviders] = useState<ProviderConfig[]>([])
   const providers = useMemo(() => apiProviders.map((provider) => provider.name), [apiProviders])
-  const modelNames = useMemo(() => models.map((model) => model.name), [models])
   const [taskConfig, setTaskConfig] = useState<ModelTaskConfig | null>(null)
   const [webConfig, setWebConfig] = useState<WebSearchConfig>(() => readWebSearchConfig(undefined))
 
@@ -256,7 +255,7 @@ export function useModelConfig() {
     confirmImpact: boolean
   } | null>(null)
 
-  // ---- 搜索 / 分页 / 批量选择 ----
+  // ---- 搜索 / 批量选择 ----
   const [searchQuery, setSearchQuery] = useState('')
   const [modelProviderFilter, setModelProviderFilter] = useState('')
   const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set())
@@ -270,9 +269,6 @@ export function useModelConfig() {
     })
   }, [])
   const [batchDeleteDialogOpen, setBatchDeleteDialogOpen] = useState(false)
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
-  const [jumpToPage, setJumpToPage] = useState('')
 
   // ---- 提供商连接测试 ----
   const [testingProviders, setTestingProviders] = useState<Set<string>>(new Set())
@@ -540,20 +536,23 @@ export function useModelConfig() {
         return { models: nextModels, taskConfig: sourceTaskConfig }
       }
 
+      let tasksChanged = false
       const nextTaskConfig: ModelTaskConfig = {}
       for (const [taskName, task] of Object.entries(sourceTaskConfig)) {
         if (taskName === 'web_search') {
           nextTaskConfig[taskName] = task
           continue
         }
-        nextTaskConfig[taskName] = {
-          ...task,
-          model_list: (task?.model_list || []).filter(
-            (modelName) => !removedModelNames.has(modelName)
-          ),
+        const currentList = task?.model_list || []
+        const filteredList = currentList.filter((modelName) => !removedModelNames.has(modelName))
+        if (filteredList.length !== currentList.length) {
+          tasksChanged = true
+          nextTaskConfig[taskName] = { ...task, model_list: filteredList }
+        } else {
+          nextTaskConfig[taskName] = task
         }
       }
-      return { models: nextModels, taskConfig: nextTaskConfig }
+      return { models: nextModels, taskConfig: tasksChanged ? nextTaskConfig : sourceTaskConfig }
     },
     []
   )
@@ -653,31 +652,6 @@ export function useModelConfig() {
   const persistCurrentDraft = useCallback(async () => {
     return persistModelConfigDraft(models, taskConfig)
   }, [models, persistModelConfigDraft, taskConfig])
-
-  // 保存配置（手动保存）
-  const saveConfig = useCallback(async () => {
-    try {
-      setSaving(true)
-
-      const canReload = await persistCurrentDraft()
-      toast({
-        title: '保存成功',
-        description: '模型配置已保存',
-      })
-      if (canReload) {
-        await loadConfig() // 保存期间没有新编辑时再重新加载，避免覆盖屏障后的草稿。
-      }
-    } catch (error) {
-      console.error('保存配置失败:', error)
-      toast({
-        title: '保存失败',
-        description: (error as Error).message,
-        variant: 'destructive',
-      })
-    } finally {
-      setSaving(false)
-    }
-  }, [loadConfig, persistCurrentDraft, toast])
 
   const handleCreateConfigVersion = useCallback(
     async (label: string) => {
@@ -1259,12 +1233,6 @@ export function useModelConfig() {
     [toast]
   )
 
-  const handleTestAllProviderConnections = useCallback(async () => {
-    for (const provider of apiProviders) {
-      await handleTestProviderConnection(provider.name)
-    }
-  }, [apiProviders, handleTestProviderConnection])
-
   const handleTestModelCapability = useCallback(
     async (modelName: string) => {
       setTestingModels((prev) => new Set(prev).add(modelName))
@@ -1327,7 +1295,6 @@ export function useModelConfig() {
   )
 
   useEffect(() => {
-    setPage(1)
     setSelectedModels(new Set())
   }, [modelProviderFilter, searchQuery])
 
@@ -1430,22 +1397,6 @@ export function useModelConfig() {
     [checkTaskConfigIssues, detectEmbeddingChange, models, setPreviousEmbedding, taskConfig]
   )
 
-  // ---- 分页 ----
-  const totalPages = Math.ceil(filteredModels.length / pageSize)
-  const paginatedModels = useMemo(
-    () => filteredModels.slice((page - 1) * pageSize, page * pageSize),
-    [filteredModels, page, pageSize]
-  )
-
-  // 页码跳转
-  const handleJumpToPage = useCallback(() => {
-    const targetPage = parseInt(jumpToPage)
-    if (targetPage >= 1 && targetPage <= totalPages) {
-      setPage(targetPage)
-      setJumpToPage('')
-    }
-  }, [jumpToPage, totalPages])
-
   // 检查模型是否被任务使用
   const isModelUsed = useCallback(
     (modelName: string): boolean => (taskUsageMap.get(modelName)?.length ?? 0) > 0,
@@ -1470,7 +1421,6 @@ export function useModelConfig() {
     models,
     providers,
     apiProviders,
-    modelNames,
     taskConfig,
     taskConfigSchema,
     // 加载 / 保存
@@ -1486,7 +1436,6 @@ export function useModelConfig() {
     creatingConfigVersion,
     loadConfig,
     loadConfigVersions,
-    saveConfig,
     handleCreateConfigVersion,
     handleSwitchConfigVersion,
     handleDeleteConfigVersion,
@@ -1529,7 +1478,6 @@ export function useModelConfig() {
     testingProviders,
     testResults,
     handleTestProviderConnection,
-    handleTestAllProviderConnections,
     testingModels,
     modelTestResults,
     selectedModelTestResult,
@@ -1546,20 +1494,12 @@ export function useModelConfig() {
     handleConfirmBatchDelete,
     // 任务配置
     updateTaskConfig,
-    // 搜索 / 分页
+    // 搜索 / 筛选
     searchQuery,
     setSearchQuery,
     modelProviderFilter,
     setModelProviderFilter,
     filteredModels,
-    paginatedModels,
-    page,
-    setPage,
-    pageSize,
-    setPageSize,
-    jumpToPage,
-    setJumpToPage,
-    handleJumpToPage,
     isModelUsed,
     providerSnapshot,
     taskUsageMap,

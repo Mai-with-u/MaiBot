@@ -1,8 +1,7 @@
 from contextlib import contextmanager
 from time import perf_counter
-from typing import ContextManager, Generator, TYPE_CHECKING
+from typing import Generator, TYPE_CHECKING
 
-from rich.traceback import install
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
@@ -17,8 +16,6 @@ from src.common.logger import get_logger
 
 if TYPE_CHECKING:
     from sqlite3 import Connection as SQLite3Connection
-
-install(extra_lines=3)
 
 logger = get_logger("database")
 
@@ -147,11 +144,6 @@ _RUNTIME_PERFORMANCE_INDEXES = (
     (
         "ix_individuals_display_name",
         "CREATE INDEX IF NOT EXISTS ix_individuals_display_name ON individuals (display_name)",
-    ),
-    (
-        "ix_jargons_snapshot_scope",
-        "CREATE INDEX IF NOT EXISTS ix_jargons_snapshot_scope "
-        "ON jargons (scope_id, lower(trim(content))) WHERE scope_kind = 'snapshot'",
     ),
     (
         "ix_jargon_learning_records_scope",
@@ -286,38 +278,5 @@ def get_db_session(auto_commit: bool = True) -> Generator[Session, None, None]:
     except Exception:
         session.rollback()
         raise
-    finally:
-        session.close()
-
-
-def get_db_session_manual() -> ContextManager[Session]:
-    """获取数据库会话的上下文管理器 (手动提交模式)。
-
-    Returns:
-        ContextManager[Session]: 手动提交模式的数据库会话上下文管理器。
-    """
-    return get_db_session(auto_commit=False)
-
-
-def get_db() -> Generator[Session, None, None]:
-    """
-    获取数据库会话的生成器函数。
-
-    适用于依赖注入场景(如 FastAPI)。
-
-    使用示例 (FastAPI):
-    ----
-    .. code-block:: python
-        @app.get("/users/{user_id}")
-        def read_user(user_id: int, db: Session = Depends(get_db)):
-            return db.get(User, user_id)
-
-    Yields:
-        Session: SQLAlchemy 数据库会话
-    """
-    initialize_database()
-    session = SessionLocal()
-    try:
-        yield session
     finally:
         session.close()

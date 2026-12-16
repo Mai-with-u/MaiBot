@@ -29,7 +29,6 @@ from src.plugin_runtime.protocol.envelope import (
     HealthPayload,
     MessageType,
     RegisterPluginPayload,
-    ReloadPluginResultPayload,
     ReloadPluginsResultPayload,
     RunnerReadyPayload,
     RunnerStartupProgressPayload,
@@ -114,7 +113,7 @@ class _RunnerBoundary:
         self.startups: Deque[_Startup] = deque()
         self.spawned: List[_Process] = []
         self.health = HealthPayload(healthy=True, loaded_plugins=[_QQ])
-        self.result: ReloadPluginResultPayload | ReloadPluginsResultPayload | UnloadPluginsResultPayload | None = None
+        self.result: ReloadPluginsResultPayload | UnloadPluginsResultPayload | None = None
         self.recovery_calls: List[List[str]] = []
 
     async def spawn(self) -> None:
@@ -133,12 +132,12 @@ class _RunnerBoundary:
             return request.make_response(payload={"accepted": True})
         if method == "plugin.health":
             return request.make_response(payload=self.health.model_dump())
-        if method in {"plugin.reload", "plugin.reload_batch", "plugin.unload_batch", "plugin.recover"}:
+        if method in {"plugin.reload_batch", "plugin.unload_batch", "plugin.recover"}:
             result = self.result
             assert result is not None
             if method == "plugin.recover":
                 self.recovery_calls.append(kwargs["payload"]["plugin_ids"])
-                assert isinstance(result, (ReloadPluginResultPayload, ReloadPluginsResultPayload))
+                assert isinstance(result, ReloadPluginsResultPayload)
                 for plugin_id in result.reloaded_plugins:
                     await _register(
                         self.supervisor, plugin_id, "adapter" if plugin_id.startswith("gateway.") else "extension"

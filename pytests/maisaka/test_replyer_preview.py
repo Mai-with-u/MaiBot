@@ -5,8 +5,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from src.chat.message_receive.chat_manager import BotChatSession
-from src.chat.replyer import maisaka_generator_base as generator_module
-from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator, MaisakaReplyContext
+from src.chat.replyer import maisaka_generator as generator_module
+from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator, MaisakaReplyContext
 from src.common.data_models.llm_service_data_models import LLMResponseResult, PromptMessage
 from src.common.data_models.reply_generation_data_models import ReplyGenerationResult
 from src.common.prompt_i18n import load_prompt
@@ -25,7 +25,7 @@ from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispat
 
 
 def test_normal_replyer_persistence_returns_generation_link(monkeypatch):
-    generator = object.__new__(generator_module.BaseMaisakaReplyGenerator)
+    generator = object.__new__(generator_module.MaisakaReplyGenerator)
     generator.request_type = "maisaka.replyer"
     monkeypatch.setattr(generator, "_resolve_session_id", lambda stream_id: stream_id)
     monkeypatch.setattr(generator_module.global_config.debug, "save_maisaka_reasoning", True)
@@ -51,7 +51,7 @@ def test_normal_replyer_persistence_returns_generation_link(monkeypatch):
 
 
 def test_persist_reply_preview_syncs_sanitized_generation_attempts(monkeypatch):
-    generator = object.__new__(generator_module.BaseMaisakaReplyGenerator)
+    generator = object.__new__(generator_module.MaisakaReplyGenerator)
     generator.request_type = "maisaka.replyer"
     monkeypatch.setattr(generator, "_resolve_session_id", lambda stream_id: stream_id)
     monkeypatch.setattr(generator_module.global_config.debug, "save_maisaka_reasoning", True)
@@ -89,7 +89,7 @@ def _make_generator_for_attempts(
     responses: List[LLMResponseResult],
     supports_continuation: bool = False,
     hook_handler=None,
-) -> BaseMaisakaReplyGenerator:
+) -> MaisakaReplyGenerator:
     monkeypatch.setattr(generator_module.global_config.debug, "save_maisaka_reasoning", False)
     monkeypatch.setattr(generator_module.global_config.experimental, "super_creative_mode", False)
     monkeypatch.setattr(generator_module.global_config.debug, "gemini_reply_compatibility", False)
@@ -112,7 +112,7 @@ def _make_generator_for_attempts(
         return queue.pop(0)
 
     model = SimpleNamespace(task_name="replyer", generate_response_with_context=generate_response_with_context)
-    generator = BaseMaisakaReplyGenerator(
+    generator = MaisakaReplyGenerator(
         chat_stream=cast(BotChatSession, SimpleNamespace(session_id="test-session", is_group_session=True)),
         llm_client_cls=lambda **kwargs: model,
         load_prompt_func=load_prompt,

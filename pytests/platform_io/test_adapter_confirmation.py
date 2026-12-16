@@ -15,7 +15,6 @@ import pytest
 from src.platform_io.dedupe import mark_inbound_consumed
 from src.platform_io.manager import PlatformIOManager
 from src.platform_io.types import DriverKind, InboundMessageEnvelope, RouteBinding, RouteKey
-from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor, _MessageGatewayRuntimeState
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType
 from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
@@ -56,7 +55,6 @@ async def test_telegram_offset_waits_for_host_commit_and_retries_failed_update(
     )
     monkeypatch.setattr(supervisor, "_resolve_message_gateway_entry", lambda *_: gateway)
     monkeypatch.setattr(supervisor, "_evaluate_inbound_adapter_policy", lambda *_: {})
-    supervisor._message_gateway = Mock(build_session_message=PluginMessageUtils._build_session_message_from_dict)
 
     async def route_message(**payload: Any) -> bool:
         request = Envelope(request_id=1, message_type=MessageType.REQUEST, plugin_id="adapter", payload=payload)

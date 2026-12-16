@@ -113,6 +113,16 @@ class ImageWritebackJournal:
             )
         return cursor.rowcount
 
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def __enter__(self) -> "ImageWritebackJournal":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         """复用进程内持久连接；锁保证同一连接不会被多个线程同时使用。"""

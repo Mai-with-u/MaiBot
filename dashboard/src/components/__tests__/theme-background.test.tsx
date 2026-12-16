@@ -141,6 +141,9 @@ function ThemeProbe() {
       <button type="button" onClick={() => updateThemeConfig({ dashboardStyle: 'future-retro' })}>
         切到复古
       </button>
+      <button type="button" onClick={() => updateThemeConfig({ dashboardStyle: 'modern' })}>
+        切到原版
+      </button>
       <button type="button" onClick={resetTheme}>
         重置主题
       </button>
@@ -337,6 +340,83 @@ describe('ThemeProvider', () => {
 
     expect(mocks.getCommonSettings).not.toHaveBeenCalled()
     expect(mocks.saveWebUIStyle).not.toHaveBeenCalled()
+  })
+
+  it('仅在 future-retro 风格下写入复古纸面纹理，切离时清理', () => {
+    render(
+      <ThemeProvider>
+        <ThemeProbe />
+      </ThemeProvider>
+    )
+
+    expect(document.documentElement.dataset.retroTextureStyle).toBeUndefined()
+    expect(
+      document.documentElement.style.getPropertyValue('--retro-configured-paper-texture')
+    ).toBe('')
+
+    fireEvent.click(screen.getByRole('button', { name: '切到复古' }))
+    expect(document.documentElement.dataset.retroTextureStyle).toBe('coarse')
+    expect(
+      document.documentElement.style.getPropertyValue('--retro-configured-paper-texture')
+    ).not.toBe('')
+
+    fireEvent.click(screen.getByRole('button', { name: '切到原版' }))
+    expect(document.documentElement.dataset.retroTextureStyle).toBeUndefined()
+    expect(
+      document.documentElement.style.getPropertyValue('--retro-configured-paper-texture')
+    ).toBe('')
+  })
+
+  it('快切 modern→future-retro→modern 期间未完成保存不会放行远端旧值回写', async () => {
+    const resolvers: Array<() => void> = []
+    mocks.saveWebUIStyle.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        })
+    )
+    mocks.getCommonSettings
+      .mockResolvedValueOnce({ webui: { webui_style: 0 } })
+      .mockResolvedValue({ webui: { webui_style: 1 } })
+
+    render(
+      <ThemeProvider>
+        <ThemeProbe />
+      </ThemeProvider>
+    )
+    await act(async () => {})
+
+    // 连切 modern -> future-retro -> modern
+    fireEvent.click(screen.getByRole('button', { name: '切到原版' }))
+    fireEvent.click(screen.getByRole('button', { name: '切到复古' }))
+    fireEvent.click(screen.getByRole('button', { name: '切到原版' }))
+
+    // 第 1 次 modern 保存完成后仍有 2 个在途保存，可见性同步必须跳过
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+    await act(async () => {
+      resolvers.shift()?.()
+    })
+    mocks.getCommonSettings.mockClear()
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await act(async () => {})
+    expect(mocks.getCommonSettings).not.toHaveBeenCalled()
+    expect(screen.getByTestId('theme-state')).toHaveTextContent('system:light:modern')
+
+    // 其余在途保存全部结束后才允许远端同步
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+    await act(async () => {
+      resolvers.shift()?.()
+    })
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+    await act(async () => {
+      resolvers.shift()?.()
+    })
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await waitFor(() => expect(mocks.getCommonSettings).toHaveBeenCalledTimes(1))
   })
 })
 

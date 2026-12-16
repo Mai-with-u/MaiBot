@@ -807,51 +807,68 @@ class AgentTaskTracker:
         scope.config_options = normalized
         return [dict(item) for item in normalized]
 
-    def session_config_options(self, scope_key: str) -> List[Dict[str, Any]]:
+    def get_session_modes(self, scope_key: str) -> Optional[Dict[str, Any]]:
+        """返回指定作用域当前已记录的会话模式状态副本（含 current_mode_id 与 available_modes）。"""
+        scope = self._scopes.get(scope_key)
+        if scope is None or scope.modes is None:
+            return None
+        return {
+            "current_mode_id": scope.modes["current_mode_id"],
+            "available_modes": [dict(item) for item in scope.modes["available_modes"]],
+        }
+
+    def get_session_config_options(self, scope_key: str) -> List[Dict[str, Any]]:
+        """返回指定作用域当前已记录的会话配置选项列表副本。"""
         scope = self._scopes.get(scope_key)
         if scope is None:
             return []
         return [dict(item) for item in scope.config_options]
 
-    def session_mode_metadata(self, scope_key: str) -> Dict[str, Any]:
-        """导出当前作用域已记录的 modes 与 configOptions（ACP 协议字段名格式），供会话恢复期模式核验使用。"""
+    def apply_scalar_config_option(self, scope_key: str, config_id: str, value: Union[str, bool]) -> bool:
+        """当 session/set_config_option 仅返回标量值时，仅在选项仍存在时更新，不复活已移除项。"""
+        cleaned_id = config_id.strip()
+        scope = self._scopes.get(scope_key)
+        if not cleaned_id or scope is None:
+            return False
+        for item in scope.config_options:
+            if item.get("id") != cleaned_id:
+                continue
+            if item.get("type") == "boolean":
+                item["current_value"] = bool(value)
+                return True
+            if isinstance(value, str):
+                item["current_value"] = value.strip()[:_MAX_OPTION_TEXT_LEN]
+                return True
+            return False
+        return False
+
+    def restore_session_controls(
+        self,
+        scope_key: str,
+        modes: Optional[Dict[str, Any]],
+        config_options: List[Dict[str, Any]],
+    ) -> None:
+        """回滚会话控件状态（供 connect 落盘失败回滚使用）。"""
         scope = self._scopes.get(scope_key)
         if scope is None:
-            return {}
-        payload: Dict[str, Any] = {}
-        if scope.modes is not None:
-            payload["modes"] = {
-                "currentModeId": scope.modes.get("current_mode_id", ""),
-                "availableModes": list(scope.modes.get("available_modes", [])),
+            if modes is None and not config_options:
+                return
+            scope = self._ensure_scope(scope_key)
+        scope.modes = (
+            {
+                "current_mode_id": modes["current_mode_id"],
+                "available_modes": [dict(item) for item in modes["available_modes"]],
             }
-        if scope.config_options:
-            payload["configOptions"] = [
-                {
-                    "id": opt.get("id", ""),
-                    "category": opt.get("category", ""),
-                    "type": opt.get("type", "select"),
-                    "currentValue": opt.get("current_value", ""),
-                    "options": list(opt.get("options", [])),
-                }
-                for opt in scope.config_options
-            ]
-        return payload
+            if modes is not None
+            else None
+        )
+        scope.config_options = [dict(item) for item in config_options]
 
     def clear_session_controls(self, scope_key: str) -> None:
         scope = self._scopes.get(scope_key)
         if scope is not None:
             scope.modes = None
             scope.config_options = []
-
-    def update_config_option_value(self, scope_key: str, config_id: str, value: Union[str, bool]) -> bool:
-        scope = self._scopes.get(scope_key)
-        if scope is None:
-            return False
-        for item in scope.config_options:
-            if item.get("id") == config_id:
-                item["current_value"] = value
-                return True
-        return False
 
     def add_pending_permission(
         self,
@@ -920,10 +937,6 @@ class AgentTaskTracker:
 
     def find_task(self, task_id: str) -> Optional[AgentTaskRecord]:
         return self._tasks.get(task_id)
-
-    def scope_for_task(self, task_id: str) -> Optional[str]:
-        record = self._tasks.get(task_id)
-        return record.scope_key if record is not None else None
 
     def aggregate_state(self) -> ScopeActivityState:
         if any(scope.state == "tool" for scope in self._scopes.values()):

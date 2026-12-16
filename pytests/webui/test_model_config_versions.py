@@ -141,8 +141,8 @@ async def test_model_edits_preserve_task_versions_and_migrate_references(
             await config_routes.update_model_config(unversioned)
         assert missing.value.status_code == 400
     assert config_routes.get_model_config()["config"] == before
-    task_save = await config_routes.update_model_config_section(
-        "model_task_config", {"replyer": {"temperature": 0.9}}, task_revision=before["_task_revision"]
+    task_save = await config_routes.update_model_config(
+        {"model_task_config": {"replyer": {"temperature": 0.9}}, "_task_revision": before["_task_revision"]}
     )
     before["models"][0]["price_in"] = 1.25
     price_save = await config_routes.update_model_config(
@@ -151,15 +151,15 @@ async def test_model_edits_preserve_task_versions_and_migrate_references(
     current = config_routes.get_model_config()["config"]
     assert current["_shared_catalog"]["revision"] == price_save["catalog_revision"]
     with pytest.raises(config_routes.HTTPException) as stale_models:
-        await config_routes.update_model_config_section(
-            "models", before["models"], catalog_revision=task_save["catalog_revision"]
+        await config_routes.update_model_config(
+            {"models": before["models"]}, catalog_revision=task_save["catalog_revision"]
         )
     assert stale_models.value.status_code == 409
     assert current["model_task_config"]["replyer"] == {"model_list": ["chat"], "temperature": 0.9}
     assert current["_task_revision"] == task_save["task_revision"]
     with pytest.raises(config_routes.HTTPException) as error:
-        await config_routes.update_model_config_section(
-            "model_task_config", {"replyer": {"temperature": 0.3}}, task_revision=before["_task_revision"]
+        await config_routes.update_model_config(
+            {"model_task_config": {"replyer": {"temperature": 0.3}}, "_task_revision": before["_task_revision"]}
         )
     assert error.value.status_code == 409
     # 其他窗口修改价格后，分工独立保存，同时按现有模型目录检查引用。

@@ -3,14 +3,15 @@
 from typing import Any, AsyncIterator, Dict, Mapping, Protocol, Set, Tuple
 from urllib.parse import quote, urljoin, urlsplit
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, NamedPipeConnector, UnixConnector, WSMsgType
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, WSMsgType
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from yarl import URL
 
 import asyncio
-import os
 import re
+
+from src.common.ipc import http_connector
 
 from .supervisor import BotSupervisor
 
@@ -85,13 +86,6 @@ def _response_headers(headers: Mapping[str, str], bot_id: str) -> Dict[str, str]
 _POOL_LIMIT = 64
 
 
-def _ipc_connector(endpoint: str) -> UnixConnector | NamedPipeConnector:
-    """进程间通道没有 DNS；按通道类型建连接池，上限与 TCP 池的 limit 对齐。"""
-    if os.name == "nt":
-        return NamedPipeConnector(endpoint, limit=_POOL_LIMIT)
-    return UnixConnector(endpoint, limit=_POOL_LIMIT)
-
-
 class BotProxy:
     """按 (bot_id, endpoint) 复用 ClientSession；地址变化、停止 Bot 或宿主关闭时回收。"""
 
@@ -124,7 +118,7 @@ class BotProxy:
             stale_keys = [item for item in self._clients if item[0] == bot_id]
             stale_sessions = [self._clients.pop(item) for item in stale_keys]
             current = ClientSession(
-                connector=_ipc_connector(endpoint),
+                connector=http_connector(endpoint, limit=_POOL_LIMIT),
                 timeout=ClientTimeout(total=None, sock_connect=5, sock_read=None),
                 auto_decompress=False, cookie_jar=DummyCookieJar(),
             )

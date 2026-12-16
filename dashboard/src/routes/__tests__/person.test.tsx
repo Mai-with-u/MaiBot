@@ -59,9 +59,6 @@ const groups: IndividualDirectoryEntry[] = [
 
 beforeEach(() => {
   vi.clearAllMocks()
-  Element.prototype.hasPointerCapture = () => false
-  Element.prototype.setPointerCapture = () => {}
-  Element.prototype.releasePointerCapture = () => {}
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.getPersonStats).mockResolvedValue({
     total: 3,

@@ -10,13 +10,12 @@ import io
 import json
 
 import pytest
-from starlette.websockets import WebSocketDisconnect, WebSocketState
+from starlette.websockets import WebSocketState
 
 from src.common.git_source import GitSource
 from src.plugin_market import service
 from src.plugin_runtime.runner.manifest_validator import ManifestValidator
 from src.webui.logs_ws import load_recent_logs
-from src.webui.routers.plugin import progress as progress_module
 from src.webui.routers.websocket.manager import UnifiedWebSocketManager
 
 
@@ -72,37 +71,6 @@ async def test_send_queue_is_bounded_and_stops_after_sender_task() -> None:
     assert "conn" not in manager.connections
     assert connection.send_queue.qsize() <= queued_before
     websocket.release.set()
-
-
-class _ProgressSocket:
-    def __init__(self, exc: BaseException) -> None:
-        self.exc = exc
-        self.accepted = False
-
-    async def accept(self) -> None:
-        self.accepted = True
-
-    async def send_text(self, text: str) -> None:
-        return None
-
-    async def receive_text(self) -> str:
-        raise self.exc
-
-
-@pytest.mark.asyncio
-async def test_plugin_progress_disconnect_discards_connection() -> None:
-    """断开或取消后 active_connections 必须移除该连接。"""
-
-    progress_module.active_connections.clear()
-    disconnected = _ProgressSocket(WebSocketDisconnect())
-    await progress_module.websocket_plugin_progress(disconnected)  # type: ignore[arg-type]
-    assert disconnected not in progress_module.active_connections
-
-    cancelled = _ProgressSocket(asyncio.CancelledError())
-    with pytest.raises(asyncio.CancelledError):
-        await progress_module.websocket_plugin_progress(cancelled)  # type: ignore[arg-type]
-    assert cancelled not in progress_module.active_connections
-    assert progress_module.active_connections == set()
 
 
 def test_logs_ws_tail_read_returns_last_lines_without_reading_whole_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -293,3 +261,49 @@ async def test_plugin_market_list_reuses_parsed_manifest_cache(monkeypatch: pyte
     assert second["plugins"][0]["id"] == "example.plugin"
     assert parsed_once > 0
     assert calls["count"] == parsed_once
+
+
+def test_global_exception_handler_formats_500_and_preserves_http_exception() -> None:
+    from fastapi import HTTPException
+    from fastapi.testclient import TestClient
+
+    from src.webui.app import create_app
+
+    app = create_app()
+
+    @app.get("/_test/boom")
+    def boom() -> None:
+        raise RuntimeError("boom detail")
+
+    @app.get("/_test/http-404")
+    def missing() -> None:
+        raise HTTPException(status_code=404, detail="resource missing")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    boom_resp = client.get("/_test/boom")
+    assert boom_resp.status_code == 500
+    assert boom_resp.json() == {"detail": "boom detail"}
+
+    missing_resp = client.get("/_test/http-404")
+    assert missing_resp.status_code == 404
+    assert missing_resp.json() == {"detail": "resource missing"}
+
+
+def test_format_log_entry_populates_module_display_name() -> None:
+    from src.common.logger import MODULE_ALIASES
+    from src.webui.logs_ws import _format_log_entry
+
+    sample_module, sample_display = next(iter(MODULE_ALIASES.items()))
+    entry = _format_log_entry(
+        {
+            "timestamp": "2026-01-01 00:00:00",
+            "level": "INFO",
+            "module": sample_module,
+            "message": "hello",
+        },
+        "log-1",
+    )
+    assert entry["moduleDisplayName"] == sample_display
+
+    unknown_entry = _format_log_entry({"module": "custom_mod", "message": "hi"}, "log-2")
+    assert unknown_entry["moduleDisplayName"] == "custom_mod"

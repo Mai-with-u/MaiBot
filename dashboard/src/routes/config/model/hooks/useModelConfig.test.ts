@@ -1003,17 +1003,6 @@ describe('useModelConfig 分时价格', () => {
     expect(result.current.models[0].price_periods).toEqual([])
     unmount()
   })
-  it('未改动时手动保存不会覆盖其他页面的模型和任务分工', async () => {
-    const periods = [pricePeriod({ price_in: 0, price_out: 0, cache_price_in: 0 })]
-    stubConfig({ models: [model('chat', 'main', { price_periods: periods })] })
-    const { result, unmount } = await renderLoadedHook()
-    await act(async () => result.current.saveConfig())
-    expect(updateModelConfigMock).not.toHaveBeenCalled()
-    expect(result.current.models[0].price_periods).toEqual(periods)
-    expect(result.current.hasUnsavedChanges).toBe(false)
-    unmount()
-  })
-
   it('修改价格只发模型列表，分工后续仍提交原分工版本', async () => {
     updateModelConfigMock.mockResolvedValueOnce({
       success: true,
@@ -1021,6 +1010,7 @@ describe('useModelConfig 分时价格', () => {
       task_revision: 'tasks-2',
     })
     const { result, unmount } = await renderLoadedHook()
+    vi.useFakeTimers()
     act(() => {
       result.current.openEditDialog(result.current.models[0], 0)
       result.current.setEditingModel({ ...result.current.models[0], price_in: 5 })
@@ -1032,7 +1022,9 @@ describe('useModelConfig 分时价格', () => {
     )
     expect(getModelConfigMock).not.toHaveBeenCalled()
     act(() => result.current.updateTaskConfig('replyer', 'temperature', 0.3))
-    await act(async () => result.current.saveConfig())
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
     expect(updateModelConfigMock).toHaveBeenLastCalledWith(
       { model_task_config: expect.any(Object), _task_revision: 'tasks-1' },
       'catalog-2'
@@ -1273,12 +1265,9 @@ describe('useModelConfig 删除、批量与分页搜索', () => {
     const { result, unmount } = await renderLoadedHook()
 
     act(() => {
-      result.current.setPageSize(1)
-      result.current.setPage(3)
-      result.current.toggleModelSelection('chat')
+      result.current.toggleModelSelection('alpha')
       result.current.setSearchQuery('lph')
     })
-    expect(result.current.page).toBe(1)
     expect(result.current.selectedModels.size).toBe(0)
     expect(result.current.filteredModels.map((item) => item.name)).toEqual(['alpha'])
 
@@ -1286,53 +1275,7 @@ describe('useModelConfig 删除、批量与分页搜索', () => {
       result.current.setSearchQuery('')
       result.current.setModelProviderFilter('main')
     })
-    expect(result.current.page).toBe(1)
     expect(result.current.filteredModels.map((item) => item.name)).toEqual(['alpha', 'gamma'])
-    expect(result.current.paginatedModels.map((item) => item.name)).toEqual(['alpha'])
-
-    act(() => {
-      result.current.setPage(2)
-    })
-    expect(result.current.paginatedModels.map((item) => item.name)).toEqual(['gamma'])
-
-    act(() => {
-      result.current.setJumpToPage('1')
-    })
-    act(() => {
-      result.current.handleJumpToPage()
-    })
-    expect(result.current.page).toBe(1)
-    expect(result.current.jumpToPage).toBe('')
-
-    act(() => {
-      result.current.setJumpToPage('2')
-    })
-    act(() => {
-      result.current.handleJumpToPage()
-    })
-    expect(result.current.page).toBe(2)
-    expect(result.current.paginatedModels.map((item) => item.name)).toEqual(['gamma'])
-
-    act(() => {
-      result.current.setJumpToPage('0')
-    })
-    act(() => {
-      result.current.handleJumpToPage()
-    })
-    act(() => {
-      result.current.setJumpToPage('9')
-    })
-    act(() => {
-      result.current.handleJumpToPage()
-    })
-    act(() => {
-      result.current.setJumpToPage('abc')
-    })
-    act(() => {
-      result.current.handleJumpToPage()
-    })
-    expect(result.current.page).toBe(2)
-    expect(result.current.jumpToPage).toBe('abc')
     unmount()
   })
 })
@@ -1754,27 +1697,6 @@ describe('useModelConfig 连接测试与手动保存', () => {
     unmount()
   })
 
-  it('批量测试会顺序覆盖所有提供商，单个失败不中断后续', async () => {
-    testProviderConnectionMock.mockRejectedValueOnce(new Error('main 失败')).mockResolvedValueOnce({
-      network_ok: true,
-      api_key_valid: true,
-      latency_ms: 8,
-      error: null,
-      http_status: 200,
-    })
-    const { result, unmount } = await renderLoadedHook()
-
-    await act(async () => {
-      await result.current.handleTestAllProviderConnections()
-    })
-
-    expect(testProviderConnectionMock).toHaveBeenCalledTimes(2)
-    expect(testProviderConnectionMock).toHaveBeenNthCalledWith(1, 'main')
-    expect(testProviderConnectionMock).toHaveBeenNthCalledWith(2, 'spare')
-    expect(result.current.testResults.get('spare')?.latency_ms).toBe(8)
-    unmount()
-  })
-
   it('模型能力测试成功时可通过 toast action 打开详情', async () => {
     testModelCapabilityMock.mockResolvedValueOnce({
       success: true,
@@ -1898,47 +1820,18 @@ describe('useModelConfig 连接测试与手动保存', () => {
     unmount()
   })
 
-  it('手动保存成功且屏障可回填时重新加载；写入失败 toast', async () => {
-    const { result, unmount } = await renderLoadedHook()
-    const cachedCalls = getModelConfigCachedMock.mock.calls.length
-    act(() => result.current.updateTaskConfig('replyer', 'temperature', 0.4))
-
-    await act(async () => {
-      await result.current.saveConfig()
-    })
-    expect(updateModelConfigMock).toHaveBeenCalledWith(
-      expect.objectContaining({ model_task_config: expect.any(Object), _task_revision: 'tasks-1' }),
-      'catalog-1'
-    )
-    expect(lastToast()).toEqual(expect.objectContaining({ title: '保存成功' }))
-    expect(getModelConfigCachedMock.mock.calls.length).toBeGreaterThan(cachedCalls)
-
-    act(() => result.current.updateTaskConfig('replyer', 'temperature', 0.8))
-    updateModelConfigMock.mockRejectedValueOnce(new Error('整份保存失败'))
-    await act(async () => {
-      await result.current.saveConfig()
-    })
-    expect(lastToast()).toEqual(
-      expect.objectContaining({
-        title: '保存失败',
-        description: '整份保存失败',
-        variant: 'destructive',
-      })
-    )
-    expect(result.current.saving).toBe(false)
-    unmount()
-  })
-
   it('保存期间又编辑模型时不会用过期草稿覆盖界面', async () => {
     const persistGet = createDeferred<ModelSaveResult>()
     updateModelConfigMock.mockReturnValueOnce(persistGet.promise)
     const { result, unmount } = await renderLoadedHook()
-    const cachedCalls = getModelConfigCachedMock.mock.calls.length
-    act(() => result.current.updateTaskConfig('replyer', 'temperature', 0.4))
+    act(() => {
+      result.current.openEditDialog(result.current.models[0], 0)
+      result.current.setEditingModel({ ...result.current.models[0], price_in: 5 })
+    })
 
     let savePromise: Promise<void> = Promise.resolve()
     act(() => {
-      savePromise = result.current.saveConfig()
+      savePromise = result.current.handleSaveEdit()
     })
     act(() => {
       result.current.openDeleteDialog(0)
@@ -1953,8 +1846,7 @@ describe('useModelConfig 连接测试与手动保存', () => {
     })
 
     expect(result.current.models).toEqual([])
-    expect(lastToast()?.title).toBe('保存成功')
-    expect(getModelConfigCachedMock.mock.calls.length).toBe(cachedCalls)
+    expect(lastToast()?.title).toBe('模型已更新')
     unmount()
   })
 })

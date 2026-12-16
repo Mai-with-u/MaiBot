@@ -9,6 +9,7 @@ from src.platform_io.drivers.legacy_driver import LegacyPlatformDriver
 from src.platform_io.drivers.plugin_driver import PluginPlatformDriver
 from src.plugin_runtime import avatar_provider
 from src.plugin_runtime.host.api_registry import APIRegistry
+from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
 
 
 @pytest.fixture
@@ -83,7 +84,7 @@ async def test_routes_to_matching_adapter_and_rejects_ambiguous_default(provider
 @pytest.mark.asyncio
 async def test_provider_failure_is_not_reported_as_absent(provider):
     add_adapter(provider, "adapter", "1")
-    provider[2].return_value = SimpleNamespace(error={"message": "connection failed"}, payload={})
+    provider[2].side_effect = RPCError(ErrorCode.E_UNKNOWN, "connection failed")
     with pytest.raises(RuntimeError, match="connection failed"):
         await avatar_provider.query_adapter_avatar("custom", "person", "user", account_id="1")
 

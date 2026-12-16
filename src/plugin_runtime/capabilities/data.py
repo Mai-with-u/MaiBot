@@ -852,8 +852,7 @@ class RuntimeDataCapabilityMixin:
             if not success:
                 return {"success": False, "message": f"删除表情包失败: {emoji_hash}", "hash": emoji_hash}
 
-            emoji_manager.emojis = [item for item in emoji_manager.emojis if item.file_hash != emoji_hash]
-            emoji_manager._emoji_num = len(emoji_manager.emojis)
+            emoji_manager.remove_emojis_by_hash([emoji_hash])
             return {"success": True, "message": f"成功删除表情包: {emoji_hash}", "hash": emoji_hash, "keep_desc": keep_desc}
         except Exception as e:
             logger.error(f"[cap.emoji.delete] 执行失败: {e}", exc_info=True)

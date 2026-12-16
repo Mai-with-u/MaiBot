@@ -7,6 +7,8 @@ import asyncio
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import TypeAdapter
+from tomlkit.container import Container
+from tomlkit.items import Item
 import tomlkit
 
 from src.common.logger import get_logger
@@ -42,11 +44,8 @@ def _to_builtin_data(obj: Any) -> Any:
         Any: 转换后的内建数据结构。
     """
 
-    if hasattr(obj, "unwrap"):
-        try:
-            obj = obj.unwrap()
-        except Exception:
-            pass
+    if isinstance(obj, (Container, Item)):
+        obj = obj.unwrap()
 
     if isinstance(obj, dict):
         return {str(key): _to_builtin_data(value) for key, value in obj.items()}
@@ -151,21 +150,6 @@ def _unfold_virtual_general_into_root(config_patch: Dict[str, Any]) -> None:
     config_patch.update(general_patch)
 
 
-def _build_toml_document(config_data: Dict[str, Any]) -> tomlkit.TOMLDocument:
-    """将普通字典转换为 TOML 文档对象。
-
-    Args:
-        config_data: 原始配置字典。
-
-    Returns:
-        tomlkit.TOMLDocument: 解析后的 TOML 文档。
-    """
-
-    if not config_data:
-        return tomlkit.document()
-    return tomlkit.parse(tomlkit.dumps(config_data))
-
-
 def _load_plugin_raw_config_from_disk(plugin_id: str, plugin_path: Path) -> str:
     """从磁盘读取插件原始 TOML 配置文本。"""
 
@@ -242,40 +226,34 @@ async def get_plugin_config_bundle(plugin_id: str) -> Dict[str, Any]:
 
     logger.info(f"获取插件配置初始化数据: {plugin_id}")
 
-    try:
-        plugin_path = await asyncio.to_thread(find_plugin_path_by_id, plugin_id)
-        if plugin_path is None:
-            raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
+    plugin_path = await asyncio.to_thread(find_plugin_path_by_id, plugin_id)
+    if plugin_path is None:
+        raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
 
-        config_path = get_plugin_config_path(plugin_id, plugin_path)
-        runtime_snapshot = await _inspect_plugin_config_via_runtime(plugin_id)
-        raw_config = await asyncio.to_thread(_load_plugin_raw_config_from_disk, plugin_id, plugin_path)
-        if runtime_snapshot.config_error:
-            return {
-                "success": True, "schema": None, "config": {}, "raw_config": raw_config,
-                "config_error": runtime_snapshot.config_error,
-            }
-        current_config = dict(runtime_snapshot.normalized_config)
-        # 表单按 Schema 的 general 节读写根级扁平字段，返回与 Schema 一致的形状
-        if virtual_general_fields := _get_virtual_general_field_names(runtime_snapshot):
-            current_config = _fold_root_fields_into_virtual_general(current_config, virtual_general_fields)
-        schema = dict(runtime_snapshot.config_schema)
-        if not schema:
-            raise HTTPException(status_code=500, detail="插件未提供配置定义")
-        message = "配置文件不存在，已返回默认配置" if not await asyncio.to_thread(config_path.exists) else ""
-
+    config_path = get_plugin_config_path(plugin_id, plugin_path)
+    runtime_snapshot = await _inspect_plugin_config_via_runtime(plugin_id)
+    raw_config = await asyncio.to_thread(_load_plugin_raw_config_from_disk, plugin_id, plugin_path)
+    if runtime_snapshot.config_error:
         return {
-            "success": True,
-            "schema": schema,
-            "config": current_config,
-            "raw_config": raw_config,
-            "message": message,
+            "success": True, "schema": None, "config": {}, "raw_config": raw_config,
+            "config_error": runtime_snapshot.config_error,
         }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"获取插件配置初始化数据失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}") from e
+    current_config = dict(runtime_snapshot.normalized_config)
+    # 表单按 Schema 的 general 节读写根级扁平字段，返回与 Schema 一致的形状
+    if virtual_general_fields := _get_virtual_general_field_names(runtime_snapshot):
+        current_config = _fold_root_fields_into_virtual_general(current_config, virtual_general_fields)
+    schema = dict(runtime_snapshot.config_schema)
+    if not schema:
+        raise HTTPException(status_code=500, detail="插件未提供配置定义")
+    message = "配置文件不存在，已返回默认配置" if not await asyncio.to_thread(config_path.exists) else ""
+
+    return {
+        "success": True,
+        "schema": schema,
+        "config": current_config,
+        "raw_config": raw_config,
+        "message": message,
+    }
 
 
 @router.get("/config/{plugin_id}/schema")
@@ -291,22 +269,16 @@ async def get_plugin_config_schema(plugin_id: str) -> Dict[str, Any]:
 
     logger.info(f"获取插件配置 Schema: {plugin_id}")
 
-    try:
-        plugin_path = find_plugin_path_by_id(plugin_id)
-        if plugin_path is None:
-            raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
+    plugin_path = await asyncio.to_thread(find_plugin_path_by_id, plugin_id)
+    if plugin_path is None:
+        raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
 
-        runtime_snapshot = await _inspect_plugin_config_via_runtime(plugin_id)
-        if runtime_snapshot.config_error:
-            raise HTTPException(status_code=400, detail=runtime_snapshot.config_error)
-        if not runtime_snapshot.config_schema:
-            raise HTTPException(status_code=500, detail="插件未提供配置定义")
-        return {"success": True, "schema": dict(runtime_snapshot.config_schema)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"获取插件配置 Schema 失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}") from e
+    runtime_snapshot = await _inspect_plugin_config_via_runtime(plugin_id)
+    if runtime_snapshot.config_error:
+        raise HTTPException(status_code=400, detail=runtime_snapshot.config_error)
+    if not runtime_snapshot.config_schema:
+        raise HTTPException(status_code=500, detail="插件未提供配置定义")
+    return {"success": True, "schema": dict(runtime_snapshot.config_schema)}
 
 
 @router.get("/config/{plugin_id}/raw")
@@ -322,22 +294,16 @@ def get_plugin_config_raw(plugin_id: str) -> Dict[str, Any]:
 
     logger.info(f"获取插件原始配置: {plugin_id}")
 
-    try:
-        plugin_path = find_plugin_path_by_id(plugin_id)
-        if plugin_path is None:
-            raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
+    plugin_path = find_plugin_path_by_id(plugin_id)
+    if plugin_path is None:
+        raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
 
-        config_path = get_plugin_config_path(plugin_id, plugin_path)
-        if not config_path.exists():
-            return {"success": True, "config": "", "message": "配置文件不存在"}
+    config_path = get_plugin_config_path(plugin_id, plugin_path)
+    if not config_path.exists():
+        return {"success": True, "config": "", "message": "配置文件不存在"}
 
-        with open(config_path, "r", encoding="utf-8") as file_obj:
-            return {"success": True, "config": file_obj.read()}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"获取插件原始配置失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}") from e
+    with open(config_path, "r", encoding="utf-8") as file_obj:
+        return {"success": True, "config": file_obj.read()}
 
 
 @router.put("/config/{plugin_id}/raw")
@@ -357,47 +323,41 @@ async def update_plugin_config_raw(
 
     logger.info(f"更新插件原始配置: {plugin_id}")
 
+    plugin_path = await asyncio.to_thread(find_plugin_path_by_id, plugin_id)
+    if plugin_path is None:
+        raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
+
+    config_path = get_plugin_config_path(plugin_id, plugin_path)
     try:
-        plugin_path = await asyncio.to_thread(find_plugin_path_by_id, plugin_id)
-        if plugin_path is None:
-            raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
-
-        config_path = get_plugin_config_path(plugin_id, plugin_path)
-        try:
-            await asyncio.to_thread(tomlkit.loads, request.config)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"TOML 格式错误: {str(e)}") from e
-
-        def save() -> None:
-            backup_path = backup_file(config_path, "backup")
-            if backup_path is not None:
-                logger.info(f"已备份配置文件: {backup_path}")
-            config_path.parent.mkdir(parents=True, exist_ok=True)
-            config_path.write_text(request.config, encoding="utf-8")
-
-        async def write_config() -> None:
-            await asyncio.to_thread(save)
-
-        from src.plugin_runtime.integration import get_plugin_runtime_manager
-
-        runtime_status = await run_on_main_loop(
-            get_plugin_runtime_manager().apply_plugin_config(plugin_id, write_config)
-        )
-
-        logger.info(f"已更新插件原始配置: {plugin_id}")
-        return {
-            "success": True, "message": "配置已保存", "runtime_status": runtime_status,
-            "note": (
-                "宿主正在准备插件依赖，完成后自动恢复" if runtime_status == "pending_dependencies" else
-                "配置仍有错误，插件业务暂停" if runtime_status == "config_error" else
-                "运行时尚未启动" if runtime_status == "stopped" else "配置已同步到插件运行时"
-            ),
-        }
-    except HTTPException:
-        raise
+        await asyncio.to_thread(tomlkit.loads, request.config)
     except Exception as e:
-        logger.error(f"更新插件原始配置失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}") from e
+        raise HTTPException(status_code=400, detail=f"TOML 格式错误: {str(e)}") from e
+
+    def save() -> None:
+        backup_path = backup_file(config_path, "backup")
+        if backup_path is not None:
+            logger.info(f"已备份配置文件: {backup_path}")
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(request.config, encoding="utf-8")
+
+    async def write_config() -> None:
+        await asyncio.to_thread(save)
+
+    from src.plugin_runtime.integration import get_plugin_runtime_manager
+
+    runtime_status = await run_on_main_loop(
+        get_plugin_runtime_manager().apply_plugin_config(plugin_id, write_config)
+    )
+
+    logger.info(f"已更新插件原始配置: {plugin_id}")
+    return {
+        "success": True, "message": "配置已保存", "runtime_status": runtime_status,
+        "note": (
+            "宿主正在准备插件依赖，完成后自动恢复" if runtime_status == "pending_dependencies" else
+            "配置仍有错误，插件业务暂停" if runtime_status == "config_error" else
+            "运行时尚未启动" if runtime_status == "stopped" else "配置已同步到插件运行时"
+        ),
+    }
 
 
 @router.get("/config/{plugin_id}")
@@ -413,20 +373,14 @@ async def get_plugin_config(plugin_id: str) -> Dict[str, Any]:
 
     logger.info(f"获取插件配置: {plugin_id}")
 
-    try:
-        plugin_path = find_plugin_path_by_id(plugin_id)
-        if plugin_path is None:
-            raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
+    plugin_path = await asyncio.to_thread(find_plugin_path_by_id, plugin_id)
+    if plugin_path is None:
+        raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
 
-        runtime_snapshot = await _inspect_plugin_config_via_runtime(plugin_id)
-        if runtime_snapshot.config_error:
-            raise HTTPException(status_code=400, detail=runtime_snapshot.config_error)
-        return {"success": True, "config": dict(runtime_snapshot.normalized_config)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"获取插件配置失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}") from e
+    runtime_snapshot = await _inspect_plugin_config_via_runtime(plugin_id)
+    if runtime_snapshot.config_error:
+        raise HTTPException(status_code=400, detail=runtime_snapshot.config_error)
+    return {"success": True, "config": dict(runtime_snapshot.normalized_config)}
 
 
 @router.put("/config/{plugin_id}")
@@ -477,11 +431,6 @@ async def update_plugin_config(
         return {"success": True, "message": "配置已保存", "note": "配置更改将自动热更新到对应插件", "config": config_data}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"更新插件配置失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}") from e
 
 
 @router.post("/config/{plugin_id}/reset")
@@ -497,23 +446,17 @@ def reset_plugin_config(plugin_id: str) -> Dict[str, Any]:
 
     logger.info(f"重置插件配置: {plugin_id}")
 
-    try:
-        plugin_path = find_plugin_path_by_id(plugin_id)
-        if plugin_path is None:
-            raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
+    plugin_path = find_plugin_path_by_id(plugin_id)
+    if plugin_path is None:
+        raise HTTPException(status_code=404, detail=f"未找到插件: {plugin_id}")
 
-        config_path = get_plugin_config_path(plugin_id, plugin_path)
-        if not config_path.exists():
-            return {"success": True, "message": "配置文件不存在，无需重置"}
+    config_path = get_plugin_config_path(plugin_id, plugin_path)
+    if not config_path.exists():
+        return {"success": True, "message": "配置文件不存在，无需重置"}
 
-        backup_path = backup_file(config_path, "reset", move_file=True)
-        logger.info(f"已重置插件配置: {plugin_id}，备份: {backup_path}")
-        return {"success": True, "message": "配置已重置，运行时将自动刷新为默认配置", "backup": str(backup_path)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"重置插件配置失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}") from e
+    backup_path = backup_file(config_path, "reset", move_file=True)
+    logger.info(f"已重置插件配置: {plugin_id}，备份: {backup_path}")
+    return {"success": True, "message": "配置已重置，运行时将自动刷新为默认配置", "backup": str(backup_path)}
 
 
 @router.post("/config/{plugin_id}/toggle")
@@ -579,11 +522,6 @@ async def toggle_plugin(plugin_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=f"插件状态同步失败：{exc}") from exc
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"切换插件状态失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}") from e
 
 
 async def _request_config_widgets(plugin_id: str, action_id: Optional[str] = None) -> Dict[str, Any]:

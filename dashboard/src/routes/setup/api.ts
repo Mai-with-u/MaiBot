@@ -1,7 +1,7 @@
 // 设置向导API调用函数
 
 import i18n from '@/i18n'
-import { authApi, backendApi } from '@/lib/http'
+import { ApiError, authApi, backendApi } from '@/lib/http'
 import {
   getBotConfig,
   getModelConfig,
@@ -317,6 +317,10 @@ export async function saveModelSetupConfig(
   testRole?: SetupModelRole
 ) {
   const modelConfig = (await getModelConfig()) as ModelConfig
+  const catalogRevision = modelConfig._shared_catalog?.revision?.trim()
+  if (!catalogRevision || (!testRole && !modelConfig._task_revision?.trim())) {
+    throw new ApiError('模型配置缺少目录或分工版本，请重新加载')
+  }
   const providers = modelConfig.api_providers
   const providerName = provider.provider_name.trim()
   const baseUrl = provider.base_url.trim()
@@ -373,7 +377,7 @@ export async function saveModelSetupConfig(
       utils: { model_list: [names.planner] },
     }
   }
-  await updateModelConfig(changes, modelConfig._shared_catalog.revision)
+  await updateModelConfig(changes, catalogRevision)
   return names
 }
 

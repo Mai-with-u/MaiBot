@@ -405,30 +405,6 @@ class PersonFactWritebackService:
         return items[:5]
 
     @staticmethod
-    def _parse_fact_list(raw: str) -> List[str]:
-        text = str(raw or "").strip()
-        if not text:
-            return []
-        try:
-            payload = parse_llm_json(text, repair=True)
-        except Exception:
-            payload = None
-        if not isinstance(payload, list):
-            return []
-
-        items: List[str] = []
-        seen = set()
-        for item in payload:
-            fact = str(item or "").strip().strip("- ")
-            if not fact or len(fact) < 4:
-                continue
-            if fact in seen:
-                continue
-            seen.add(fact)
-            items.append(fact)
-        return items[:5]
-
-    @staticmethod
     def _looks_ephemeral(text: str) -> bool:
         content = str(text or "").strip()
         if not content:
@@ -686,13 +662,6 @@ class ChatSummaryWritebackService:
         return await asyncio.to_thread(read_completed_count)
 
     @staticmethod
-    def _paragraph_created_at(paragraph: dict[str, Any]) -> float:
-        try:
-            return float(paragraph.get("created_at") or 0.0)
-        except Exception:
-            return 0.0
-
-    @staticmethod
     def _paragraph_metadata(paragraph: dict[str, Any]) -> dict[str, Any]:
         metadata = paragraph.get("metadata")
         if isinstance(metadata, dict):
@@ -719,35 +688,23 @@ class ChatSummaryWritebackService:
         return max(0, number)
 
     @staticmethod
-    def _resolve_session_id(message: Any) -> str:
-        return str(
-            getattr(message, "session_id", "") or getattr(getattr(message, "session", None), "session_id", "") or ""
-        ).strip()
+    def _resolve_session_id(message: SessionMessage) -> str:
+        return message.session_id.strip()
 
     @staticmethod
-    def _extract_session_user_id(message: Any) -> str:
-        return str(
-            getattr(getattr(message, "session", None), "user_id", "") or getattr(message, "user_id", "") or ""
-        ).strip()
+    def _extract_session_user_id(message: SessionMessage) -> str:
+        return message.message_info.user_info.user_id.strip()
 
     @staticmethod
-    def _extract_session_group_id(message: Any) -> str:
-        return str(
-            getattr(getattr(message, "session", None), "group_id", "") or getattr(message, "group_id", "") or ""
-        ).strip()
+    def _extract_session_group_id(message: SessionMessage) -> str:
+        group_info = message.message_info.group_info
+        return group_info.group_id.strip() if group_info is not None else ""
 
     @staticmethod
-    def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp: Any = getattr(message, "timestamp", None)
+    def _extract_message_timestamp(message: SessionMessage) -> float | None:
+        raw_timestamp = message.timestamp
         if isinstance(raw_timestamp, datetime):
             return raw_timestamp.timestamp()
-        timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
-        if callable(timestamp_method):
-            try:
-                called: Any = timestamp_method()
-                return float(called)
-            except Exception:
-                return None
         if isinstance(raw_timestamp, (int, float)):
             return float(raw_timestamp)
         return None
@@ -794,6 +751,8 @@ class ImageMemoryWritebackService:
         if self._journal is None:
             journal = await asyncio.to_thread(ImageWritebackJournal, self._journal_path)
             if self._worker_task is not None and not self._worker_task.done():
+                if journal is not self._journal:
+                    await asyncio.to_thread(journal.close)
                 return
             self._journal = journal
         self._stopping = False
@@ -818,15 +777,16 @@ class ImageMemoryWritebackService:
             except asyncio.CancelledError:
                 pass
 
+        journal = self._journal
         self._journal = None
+        if journal is not None:
+            await asyncio.to_thread(journal.close)
 
     async def enqueue(self, message: Any) -> None:
         if not self._enabled() or self._stopping:
             return
         if not any(iter_message_image_components(message.raw_message.components)):
             return
-        if self._journal is None:
-            await self.start()
         if self._journal is None:
             raise RuntimeError("图片写回服务初始化未完成")
         await asyncio.to_thread(self._journal.enqueue, str(message.session_id), str(message.message_id))
@@ -838,12 +798,12 @@ class ImageMemoryWritebackService:
 
     def list_jobs(self, status: str = "", limit: int = 25, offset: int = 0) -> Dict[str, Any]:
         # 管理服务独立读取任务，不启动消息接收或模型调用。
-        journal = ImageWritebackJournal(self._journal_path)
-        return journal.list_jobs(status, limit, offset)
+        with ImageWritebackJournal(self._journal_path) as journal:
+            return journal.list_jobs(status, limit, offset)
 
     def retry_failed(self) -> int:
-        journal = ImageWritebackJournal(self._journal_path)
-        return journal.retry_failed()
+        with ImageWritebackJournal(self._journal_path) as journal:
+            return journal.retry_failed()
 
     async def backfill_messages(self, messages: List[Any]) -> Dict[str, int]:
         """同步回填一批历史消息；出现外部引用保证重复执行仍然幂等。"""
@@ -1050,7 +1010,7 @@ class ImageMemoryWritebackService:
                 description = (
                     f"[图片：{cached_description}]" if cached_description else str(component.content or "").strip()
                 )
-                if result.get("success") and description:
+                if description:
                     await memory_service.image_memory(
                         action="describe",
                         content_hash=str(result.get("content_hash") or component.binary_hash),
@@ -1092,13 +1052,9 @@ class MemoryAutomationService:
         self._started = False
 
     async def on_incoming_message(self, message: Any) -> None:
-        if not self._started:
-            await self.start()
         await self._run_message_tasks(self._observe_sender_identity(message), self.image_writeback.enqueue(message))
 
     async def on_message_sent(self, message: Any) -> None:
-        if not self._started:
-            await self.start()
         await self._run_message_tasks(
             self._observe_sender_identity(message),
             self.fact_writeback.enqueue(message),

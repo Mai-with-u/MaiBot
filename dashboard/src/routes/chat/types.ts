@@ -63,13 +63,16 @@ export interface ChatTab {
   label: string
   virtualConfig?: VirtualIdentityConfig
   messages: ChatMessage[]
+  rawHistoryMessages?: ChatMessage[]
+  clearedAt?: number | null
   draftImages?: ChatImageAttachment[]
   draftFiles?: Array<{ file_ref: string; name: string }>
   uploadingFiles?: boolean
   sending?: boolean
   isConnected: boolean
   isTyping: boolean
-  runtimeStatus?: ChatRuntimeStatus | null
+  wsRuntimeStatus?: ChatRuntimeStatus | null
+  wsRuntimeUpdatedAt?: number
   sessionInfo: {
     session_id?: string
     user_id?: string

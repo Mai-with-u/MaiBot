@@ -176,12 +176,12 @@ export const agentApi = {
           : { text, scope_key: scopeKey }
         : { text },
     }),
-  resume: (signal: AbortSignal) =>
+  resume: (signal?: AbortSignal) =>
     backendApi.post<{ agent_state: string; error: string }>(`${root}/control`, {
       body: { operation: 'resume' },
       signal,
     }),
-  pause: (signal: AbortSignal) =>
+  pause: (signal?: AbortSignal) =>
     backendApi.post<{ agent_state: string; error: string }>(`${root}/control`, {
       body: { operation: 'pause' },
       signal,

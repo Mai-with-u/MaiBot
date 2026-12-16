@@ -111,9 +111,7 @@ class FocusToolRouter:
                 continue
             specs = await runtime._tool_registry.list_tools(availability_context(runtime))
             for original in specs:
-                if original.provider_name == "maisaka_builtin" and (
-                    not is_builtin_tool_in_action_stage(original) or get_builtin_tool_visibility(original) == "hidden"
-                ):
+                if original.provider_name == "maisaka_builtin" and not is_builtin_tool_in_action_stage(original):
                     continue
                 identity = original.identity
                 name = identities.get(identity)
@@ -230,25 +228,25 @@ class FocusToolRouter:
         original = route.variants.get(session_id) if route is not None else None
         if original is None:
             return failure(f"工具 {tool_name} 在目标聊天不可用，请先使用 tool_search 查询。")
-        try:
-            await asyncio.to_thread(validate, arguments, routed_schema(original, session_id))
-        except ValidationError as exc:
-            return failure(f"工具参数不符合目标聊天的声明：{exc.message}")
+        if "session_id" in (original.parameters_schema or {}).get("properties", {}):
+            extra_keys = set(arguments) - {"session_id", "tool_arguments"}
+            raw_tool_arguments = arguments.get("tool_arguments")
+            if extra_keys or not isinstance(raw_tool_arguments, dict):
+                return failure("工具参数不符合目标聊天的声明：请通过 tool_arguments 对象传递业务参数。")
+            native_arguments = dict(raw_tool_arguments)
+        else:
+            native_arguments = {key: value for key, value in arguments.items() if key != "session_id"}
         scope = availability_context(runtime)
         current = await runtime._tool_registry.get_tool_spec(original.name, scope)
         if current is None and original.name in await runtime._tool_registry.get_blocked_tool_names(scope):
             return failure(f"工具已被插件在当前会话禁用：{tool_name}")
         if current is None or current.identity != original.identity:
             return failure("工具来源或目标权限已经变化，请重新查询工具。")
-        if "session_id" in (original.parameters_schema or {}).get("properties", {}):
-            native_arguments = dict(arguments["tool_arguments"])
-        else:
-            native_arguments = {key: value for key, value in arguments.items() if key != "session_id"}
         native_arguments = runtime.expand_message_id_aliases(native_arguments)
         try:
             await asyncio.to_thread(validate, native_arguments, current.parameters_schema or {"type": "object"})
         except ValidationError as exc:
-            return failure(f"工具参数声明已经变化：{exc.message}")
+            return failure(f"工具参数不符合目标聊天的声明：{exc.message}")
         invocation.arguments = native_arguments
         invocation.metadata["focus_scope_id"] = self.group.scope_id
         native = ToolInvocation(

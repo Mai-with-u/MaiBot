@@ -242,16 +242,12 @@ describe('importThemeJSON', () => {
     const result = importThemeJSON('{}')
 
     expect(result.success).toBe(false)
-    expect(result.errors).toEqual([
-      'selectedPreset must be a string',
-      'accentColor must be a string',
-    ])
+    expect(result.errors).toEqual(['accentColor must be a string'])
   })
 
   it('可选字段类型错误时报告错误且不写入存储', () => {
     const result = importThemeJSON(
       JSON.stringify({
-        selectedPreset: 'light',
         accentColor: '#123456',
         styleTokenOverrides: 'oops',
         dashboardStyle: 42,
@@ -263,10 +259,10 @@ describe('importThemeJSON', () => {
       'styleTokenOverrides must be an object',
       'dashboardStyle must be a string',
     ])
-    expect(localStorage.getItem(THEME_STORAGE_KEYS.PRESET)).toBeNull()
+    expect(localStorage.getItem(THEME_STORAGE_KEYS.ACCENT)).toBeNull()
   })
 
-  it('合法配置导入成功并落盘', () => {
+  it('合法配置导入成功并落盘，同时宽容忽略旧 JSON 的 selectedPreset', () => {
     const result = importThemeJSON(
       JSON.stringify({
         selectedPreset: 'dark',
@@ -277,7 +273,7 @@ describe('importThemeJSON', () => {
     )
 
     expect(result).toEqual({ success: true, errors: [] })
-    expect(localStorage.getItem(THEME_STORAGE_KEYS.PRESET)).toBe('dark')
+    expect(localStorage.getItem(THEME_STORAGE_KEYS.PRESET)).toBeNull()
     expect(localStorage.getItem(THEME_STORAGE_KEYS.ACCENT)).toBe('200 50% 40%')
     expect(localStorage.getItem(THEME_STORAGE_KEYS.DASHBOARD_STYLE)).toBe('modern')
     expect(JSON.parse(localStorage.getItem(THEME_STORAGE_KEYS.STYLE_CUSTOM_CSS)!)).toEqual({

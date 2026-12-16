@@ -188,6 +188,7 @@ export function useSearchIndex(open: boolean) {
 
     return () => {
       cancelled = true
+      setConfigIndexLoading(false)
     }
   }, [configIndexReady, language, open, retryCount])
 

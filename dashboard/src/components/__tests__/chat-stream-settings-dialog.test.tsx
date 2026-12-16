@@ -17,7 +17,9 @@ const detail = {
   prompts: { base_prompt: '', chat_prompts: [] },
   talk_frequency: {
     active_group: '工作日',
+    base_value: 0.2,
     base_value_label: '0.2',
+    effective_value: 0.2,
     effective_value_label: '0.2',
     current_time: '09:00',
     matched_rules: [],

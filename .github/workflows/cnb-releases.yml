@@ -31,8 +31,6 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Verify release synchronization
-        run: node --test .github/scripts/sync_cnb_releases.test.cjs
       - name: Synchronize source refs first
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}

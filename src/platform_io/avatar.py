@@ -59,7 +59,7 @@ class AvatarService:
 
     def __init__(self) -> None:
         self._pending: Dict[str, asyncio.Task[AvatarResult]] = {}
-        self._metadata: OrderedDict[str, Tuple[Tuple[int, int], AvatarResult]] = OrderedDict()
+        self._metadata: OrderedDict[str, AvatarResult] = OrderedDict()
         self._client: Optional[AsyncClient] = None
         self._client_lock = asyncio.Lock()
         self._remote_cleanup_at = 0.0
@@ -151,31 +151,16 @@ class AvatarService:
         if result.expires_at <= time.time():
             self._metadata.pop(key, None)
             return
-        metadata_path = AVATAR_CACHE_ROOT / "remote" / f"{key}.json"
-        try:
-            info = metadata_path.stat()
-        except FileNotFoundError:
-            return
-        self._metadata[key] = ((info.st_mtime_ns, info.st_size), result)
+        self._metadata[key] = result
         self._metadata.move_to_end(key)
         while len(self._metadata) > _METADATA_LIMIT:
             self._metadata.popitem(last=False)
 
     def _remembered(self, key: str) -> Optional[AvatarResult]:
-        cached = self._metadata.get(key)
-        if cached is None:
+        result = self._metadata.get(key)
+        if result is None:
             return None
-        signature, result = cached
         if result.expires_at <= time.time():
-            self._metadata.pop(key, None)
-            return None
-        metadata_path = AVATAR_CACHE_ROOT / "remote" / f"{key}.json"
-        try:
-            info = metadata_path.stat()
-        except FileNotFoundError:
-            self._metadata.pop(key, None)
-            return None
-        if (info.st_mtime_ns, info.st_size) != signature:
             self._metadata.pop(key, None)
             return None
         self._metadata.move_to_end(key)
@@ -220,14 +205,14 @@ class AvatarService:
             raise ValueError("头像图片为空")
         return bytes(image_bytes)
 
-    def _cleanup_remote_cache(self) -> None:
+    def _cleanup_remote_cache(self) -> List[str]:
         now_mono = time.monotonic()
         if now_mono - self._remote_cleanup_at < _REMOTE_CLEANUP_SECONDS:
-            return
+            return []
         self._remote_cleanup_at = now_mono
         cache_dir = AVATAR_CACHE_ROOT / "remote"
         if not cache_dir.is_dir():
-            return
+            return []
         now = time.time()
         expired: List[Path] = []
         fresh: List[Tuple[float, Path]] = []
@@ -238,13 +223,17 @@ class AvatarService:
                 expired.append(metadata_path)
                 continue
             fresh.append((metadata_path.stat().st_mtime, metadata_path))
+        evicted_keys: List[str] = []
         for metadata_path in expired:
             self._unlink_cached_avatar(metadata_path)
+            evicted_keys.append(metadata_path.stem)
         if len(fresh) > _REMOTE_FILE_LIMIT:
             fresh.sort()
             overflow = fresh[: len(fresh) - _REMOTE_FILE_LIMIT]
             for _mtime, metadata_path in overflow:
                 self._unlink_cached_avatar(metadata_path)
+                evicted_keys.append(metadata_path.stem)
+        return evicted_keys
 
     @staticmethod
     def _unlink_cached_avatar(metadata_path: Path) -> None:
@@ -293,13 +282,15 @@ class AvatarService:
             suffix = await asyncio.to_thread(self._image_suffix, image_bytes)
             path = AVATAR_CACHE_ROOT / "remote" / f"{key}{suffix}"
         result = AvatarResult(status=status, url=url, path=path, expires_at=time.time() + ttl)
-        await asyncio.to_thread(self._store_cache, key, result, image_bytes)
+        evicted_keys = await asyncio.to_thread(self._store_cache, key, result, image_bytes)
+        for evicted_key in evicted_keys:
+            self._metadata.pop(evicted_key, None)
         self._remember(key, result)
         return result
 
-    def _store_cache(self, key: str, result: AvatarResult, image_bytes: Optional[bytes]) -> None:
+    def _store_cache(self, key: str, result: AvatarResult, image_bytes: Optional[bytes]) -> List[str]:
         self._write_cache(key, result, image_bytes)
-        self._cleanup_remote_cache()
+        return self._cleanup_remote_cache()
 
 
 avatar_service = AvatarService()

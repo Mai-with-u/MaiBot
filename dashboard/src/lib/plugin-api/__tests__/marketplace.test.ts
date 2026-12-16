@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { MaimaiVersion, PluginLoadProgress } from '../types'
+import type { MaimaiVersion } from '../types'
 
 const MARKET_LIST_STORAGE_KEY = 'maibot-plugin-market-list-cache-v4'
 
@@ -27,17 +27,9 @@ const httpMocks = vi.hoisted(() => {
   }
 })
 
-const progressClientMocks = vi.hoisted(() => ({
-  subscribe: vi.fn(),
-}))
-
 vi.mock('@/lib/http', () => ({
   ApiError: httpMocks.ApiError,
   backendApi: httpMocks.backendApi,
-}))
-
-vi.mock('@/lib/plugin-progress-client', () => ({
-  pluginProgressClient: progressClientMocks,
 }))
 
 async function loadMarketplace() {
@@ -185,15 +177,12 @@ describe('plugin-api/marketplace', () => {
       })
     })
 
-    it('HTTP 错误按无法检测处理，401 与网络层失败向上抛出', async () => {
+    it('HTTP 错误、401 与网络层失败均向上抛出', async () => {
       httpMocks.backendApi.get.mockRejectedValueOnce(
         new httpMocks.ApiError('服务器错误', { status: 500 })
       )
       const marketplace = await loadMarketplace()
-      await expect(marketplace.checkGitStatus()).resolves.toEqual({
-        installed: false,
-        error: '无法检测 Git 安装状态',
-      })
+      await expect(marketplace.checkGitStatus()).rejects.toThrow('服务器错误')
 
       httpMocks.backendApi.get.mockRejectedValueOnce(
         new httpMocks.ApiError('未认证', { status: 401 })
@@ -280,41 +269,94 @@ describe('plugin-api/marketplace', () => {
     })
   })
 
-  describe('connectPluginProgressWebSocket', () => {
-    it('订阅成功时返回底层清理函数', async () => {
-      const cleanup = vi.fn(async () => {})
-      progressClientMocks.subscribe.mockResolvedValue(cleanup)
-      const marketplace = await loadMarketplace()
-      const onProgress = vi.fn()
+  describe('comparePluginVersions / isVersionNewer / isMarketPluginCompatible', () => {
+    const currentVersion: MaimaiVersion = {
+      version: '1.2.0',
+      version_major: 1,
+      version_minor: 2,
+      version_patch: 0,
+    }
 
-      const result = await marketplace.connectPluginProgressWebSocket(onProgress)
-      expect(result).toBe(cleanup)
-      expect(progressClientMocks.subscribe).toHaveBeenCalledWith(onProgress)
+    it('统一处理 v 前缀、snapshot 后缀与多段版本号比较', async () => {
+      const marketplace = await loadMarketplace()
+      expect(marketplace.comparePluginVersions('v1.2.0', '1.2.0')).toBe(0)
+      expect(marketplace.comparePluginVersions('1.2.0-snapshot.3', '1.2.0')).toBe(0)
+      expect(marketplace.isVersionNewer('v1.3.0', '1.2.9')).toBe(true)
+      expect(marketplace.isVersionNewer('1.2.0', '1.2.0')).toBe(false)
+      expect(marketplace.isVersionNewer('1.1.9', '1.2.0')).toBe(false)
     })
 
-    it('订阅失败时回调 onError 并返回可安全调用的空清理函数', async () => {
-      const subscribeError = new Error('订阅失败')
-      progressClientMocks.subscribe.mockRejectedValueOnce(subscribeError)
+    it('存在后端 release 结论时直接采信，否则回退离线 manifest 校验', async () => {
       const marketplace = await loadMarketplace()
-      const onError = vi.fn()
+      const baseManifest = {
+        manifest_version: 2,
+        name: 'demo',
+        version: '1.0.0',
+        description: '',
+        author: { name: 'a' },
+        license: 'MIT',
+        host_application: { min_version: '1.0.0' },
+        keywords: [],
+        default_locale: 'zh-CN',
+      }
 
-      const cleanup = await marketplace.connectPluginProgressWebSocket(vi.fn(), onError)
-      expect(onError).toHaveBeenCalledWith(subscribeError)
-      await expect(cleanup()).resolves.toBeUndefined()
-    })
+      expect(
+        marketplace.isMarketPluginCompatible(
+          {
+            manifest: { ...baseManifest, host_application: { min_version: '9.0.0' } },
+            releases: {
+              id: 'demo',
+              repositoryUrl: 'https://github.com/test/demo',
+              mode: 'releases',
+              recommended_version: '1.0.0',
+              versions: [],
+            },
+          },
+          currentVersion
+        )
+      ).toBe(true)
 
-    it('非 Error 拒绝原因被归一化为固定错误', async () => {
-      progressClientMocks.subscribe.mockRejectedValueOnce('oops')
-      const marketplace = await loadMarketplace()
-      const onError = vi.fn()
+      expect(
+        marketplace.isMarketPluginCompatible(
+          {
+            manifest: baseManifest,
+            releases: {
+              id: 'demo',
+              repositoryUrl: 'https://github.com/test/demo',
+              mode: 'releases',
+              recommended_version: null,
+              versions: [],
+            },
+          },
+          currentVersion
+        )
+      ).toBe(false)
 
-      await marketplace.connectPluginProgressWebSocket(
-        vi.fn<(progress: PluginLoadProgress) => void>(),
-        onError
-      )
-      expect(onError).toHaveBeenCalledTimes(1)
-      const receivedError = onError.mock.calls[0][0] as Error
-      expect(receivedError.message).toBe('插件进度订阅失败')
+      expect(
+        marketplace.isMarketPluginCompatible(
+          {
+            manifest: baseManifest,
+            releases: {
+              id: 'demo',
+              repositoryUrl: 'https://github.com/test/demo',
+              mode: 'branch',
+              recommended_version: null,
+              branch_compatible: false,
+              versions: [],
+            },
+          },
+          currentVersion
+        )
+      ).toBe(false)
+
+      expect(
+        marketplace.isMarketPluginCompatible(
+          {
+            manifest: { ...baseManifest, manifest_version: 1 },
+          },
+          currentVersion
+        )
+      ).toBe(false)
     })
   })
 })

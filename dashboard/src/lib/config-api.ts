@@ -6,7 +6,7 @@
  * 公开函数遵循 throw 契约：成功返回数据，失败抛 ApiError。
  */
 
-import { ApiError, backendApi, requireSuccess, type SuccessEnvelope } from '@/lib/http'
+import { backendApi, requireSuccess, type SuccessEnvelope } from '@/lib/http'
 import { queryClient } from '@/lib/query'
 import type { ConfigDataResponse, ConfigSchema, ConfigSchemaResponse } from '@/types/config-schema'
 
@@ -34,10 +34,6 @@ export type ModelSaveResult = Record<string, unknown> &
     task_revision: string
   }
 
-function hasRevision(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0
-}
-
 type BotSaveResult = Record<string, unknown> & {
   revision?: string
   revisions?: Record<string, string>
@@ -49,9 +45,6 @@ async function fetchConfig(url: string): Promise<BotConfigData> {
     errorMessage: '获取配置失败',
   })
   const { config, revisions } = requireSuccess(data, '获取配置失败')
-  if (!config || typeof config !== 'object' || Array.isArray(config)) {
-    throw new ApiError('配置响应缺少有效的 config')
-  }
   return revisions ? { ...config, _section_revisions: revisions } : config
 }
 
@@ -63,11 +56,7 @@ function getCachedSchema(key: string, url: string): Promise<ConfigSchema> {
 
   const request = backendApi
     .get<ConfigSchemaResponse>(url, { cache: 'no-store', errorMessage: '获取配置架构失败' })
-    .then((data) => {
-      const { schema } = requireSuccess(data, '获取配置架构失败')
-      if (!Array.isArray(schema?.fields)) throw new ApiError('配置架构缺少 fields')
-      return schema
-    })
+    .then((data) => requireSuccess(data, '获取配置架构失败').schema)
     .catch((error: unknown) => {
       // 只复用进行中或成功的请求；失败后释放缓存，让后续读取可以重新请求。
       if (schemaRequestCache.get(key) === request) {
@@ -154,15 +143,7 @@ export async function getBotConfigCached(refresh = false): Promise<BotConfigData
  * 获取模型配置数据
  */
 export async function getModelConfig(): Promise<ModelConfigData> {
-  const config = await fetchConfig(`${API_BASE}/model`)
-  const shared = config._shared_catalog as { revision?: unknown } | undefined
-  if (!hasRevision(shared?.revision) || !hasRevision(config._task_revision)) {
-    throw new ApiError('模型配置缺少目录或分工版本，请重新加载')
-  }
-  if (!Array.isArray(config.models) || !Array.isArray(config.api_providers)) {
-    throw new ApiError('模型或供应商列表格式错误')
-  }
-  return config as ModelConfigData
+  return (await fetchConfig(`${API_BASE}/model`)) as ModelConfigData
 }
 
 /** Cached model config data for lightweight status summaries. */
@@ -196,7 +177,6 @@ export async function getBotConfigRaw(): Promise<{ content: string; revision: st
     }
   )
   const { content, revision } = requireSuccess(data, '获取原始配置失败')
-  if (typeof content !== 'string' || !revision) throw new ApiError('原始配置响应缺少内容或版本')
   return { content, revision }
 }
 
@@ -216,7 +196,6 @@ export async function updateBotConfigRaw(
     }
   )
   requireSuccess(result, '更新配置失败')
-  if (!result.revision) throw new ApiError('保存响应缺少配置版本')
   invalidateConfigDataCache('bot')
   notifyBotConfigUpdated()
   return result
@@ -236,9 +215,6 @@ export async function updateModelConfig(
   })
   requireSuccess(result, '更新配置失败')
   invalidateConfigDataCache('model')
-  if (!hasRevision(result.catalog_revision) || !hasRevision(result.task_revision)) {
-    throw new ApiError('保存响应缺少模型目录或分工版本，请重新加载')
-  }
   return result
 }
 

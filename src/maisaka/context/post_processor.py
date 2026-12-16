@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
 from .compaction import ContextSummaryMessage
-from .history import collect_tool_turn_anchor_indices, drop_leading_orphan_tool_results, normalize_tool_call_result_pairs
+from .history import collect_tool_turn_anchor_indices, get_logical_turn_id, normalize_tool_call_result_pairs
 from .messages import (
     LLMContextMessage,
     ModelOutputContextMessage,
@@ -96,16 +96,9 @@ def _normalize_history_structure(
         chat_history,
         pending_call_ids=pending_call_ids,
     )
-    processed_history, leading_orphan_removed_count = drop_leading_orphan_tool_results(processed_history)
-    removed_count = (
-        normalize_stats["orphan_tool_results"]
-        + normalize_stats["unanswered_tool_calls"]
-        + normalize_stats["invalid_tool_turns"]
-        + leading_orphan_removed_count
-    )
     return (
         processed_history,
-        removed_count,
+        normalize_stats["removed_messages"],
         normalize_stats["moved_tool_results"],
     )
 
@@ -127,7 +120,7 @@ def _trim_history_to_context_target(
     media_turn_ids = {
         call.call_id: turn_id
         for message in chat_history if isinstance(message, ModelOutputContextMessage)
-        if (turn_id := _get_logical_turn_id(message)) in tool_turn_ids
+        if (turn_id := get_logical_turn_id(message)) in tool_turn_ids
         for call in message.tool_calls
     }
     protected_start = max(0, len(chat_history) - 1)
@@ -138,7 +131,7 @@ def _trim_history_to_context_target(
             protected_start = index
         turn_id = (
             media_turn_ids.get(message.tool_call_id)
-            if isinstance(message, ToolResultMediaMessage) else _get_logical_turn_id(message)
+            if isinstance(message, ToolResultMediaMessage) else get_logical_turn_id(message)
         )
         if turn_id in tool_turn_ids:
             turn_indexes.setdefault(turn_id, []).append(index)
@@ -159,7 +152,7 @@ def _trim_history_to_context_target(
         if isinstance(message, ModelOutputContextMessage) and any(
             call.call_id in (pending_call_ids or set()) for call in message.tool_calls
         ):
-            turn_id = _get_logical_turn_id(message)
+            turn_id = get_logical_turn_id(message)
             anchor_index = index if turn_id is None else anchors.get(turn_id, index)
             protected_start = min(protected_start, anchor_index)
 
@@ -197,16 +190,6 @@ def _strict_span_interior(spans: List[Tuple[int, int]], length: int) -> set[int]
     return blocked
 
 
-def _get_logical_turn_id(message: LLMContextMessage) -> str | None:
-    """读取参与模型工具循环的历史条目逻辑轮次。"""
-
-    if isinstance(message, ModelOutputContextMessage):
-        return message.output_item.meta.logical_turn_id
-    if isinstance(message, ToolResultMessage):
-        return message.logical_turn_id
-    return None
-
-
 def _collect_tool_turn_ids(chat_history: list[LLMContextMessage]) -> set[str]:
     """收集至少包含一次 function call/output 的逻辑工具轮次。"""
 
@@ -214,6 +197,6 @@ def _collect_tool_turn_ids(chat_history: list[LLMContextMessage]) -> set[str]:
         logical_turn_id
         for message in chat_history
         if isinstance(message, (ModelOutputContextMessage, ToolResultMessage))
-        if (logical_turn_id := _get_logical_turn_id(message))
+        if (logical_turn_id := get_logical_turn_id(message))
         if isinstance(message, ToolResultMessage) or bool(message.tool_calls)
     }

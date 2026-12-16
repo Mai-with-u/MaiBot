@@ -721,6 +721,11 @@ BOT_CONFIG_UPGRADE_HOOKS: tuple[ConfigUpgradeHook, ...] = (
         migrate=_remove_talk_value_rules_switch,
     ),
     ConfigUpgradeHook(
+        target_version="8.16.18",
+        config_names=("bot_config.toml",),
+        migrate=_group_talk_value_rules,
+    ),
+    ConfigUpgradeHook(
         target_version="8.16.46",
         config_names=("bot_config.toml",),
         migrate=_migrate_nonfinite_agent_acp_timeout,
@@ -779,9 +784,6 @@ def apply_config_upgrade_hooks(
         hook_reasons = hook.migrate(data)
         for reason in hook_reasons:
             migrated_reasons.append(f"{hook.target_version}:{reason}")
-
-    if config_name == "bot_config.toml" and _version_in_upgrade_range(old_ver, "8.16.18", new_ver):
-        migrated_reasons.extend(f"8.16.18:{reason}" for reason in _group_talk_value_rules(data))
 
     reason = ",".join(migrated_reasons)
     return ConfigUpgradeHookResult(data=data, migrated=bool(migrated_reasons), reason=reason)

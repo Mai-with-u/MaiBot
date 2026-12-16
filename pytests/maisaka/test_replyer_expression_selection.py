@@ -9,7 +9,7 @@ from src.chat.replyer.maisaka_expression_selector import (
     MaisakaExpressionSelector,
     expression_vector_index,
 )
-from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator, maisaka_expression_selector
+from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator, maisaka_expression_selector
 from src.common.utils.utils_config import ExpressionConfigUtils
 from src.config.config import global_config, model_config
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
@@ -17,7 +17,7 @@ from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 
 @pytest.mark.asyncio
 async def test_reply_context_preserves_expression_selection(monkeypatch) -> None:
-    generator = object.__new__(BaseMaisakaReplyGenerator)
+    generator = object.__new__(MaisakaReplyGenerator)
     monkeypatch.setattr(generator, "_resolve_session_id", lambda stream_id: stream_id)
     selection = MaisakaExpressionSelectionResult(
         expression_habits="测试表达", selected_expression_ids=[1],
@@ -176,7 +176,7 @@ async def test_expression_hooks_respect_limit_and_only_clean_new_styles(
 
 @pytest.mark.asyncio
 async def test_fast_reply_context_does_not_require_selector_runner(monkeypatch) -> None:
-    generator = object.__new__(BaseMaisakaReplyGenerator)
+    generator = object.__new__(MaisakaReplyGenerator)
     monkeypatch.setattr(global_config.expression, "use_vector_expression", False)
     monkeypatch.setattr(generator, "_resolve_session_id", lambda stream_id: stream_id)
     select_for_reply = AsyncMock(return_value=MaisakaExpressionSelectionResult(

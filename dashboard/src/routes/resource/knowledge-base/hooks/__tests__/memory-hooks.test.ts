@@ -990,25 +990,22 @@ describe('useMemoryCorrection', () => {
     )
   })
 
-  it('候选上限优先读顶层，其次 integration / a_memorix.integration；用户改过不再被配置覆盖', async () => {
+  it('候选上限直接读顶层 fuzzy_modify_candidate_limit；用户改过不再被配置覆盖', async () => {
     const { result, rerender } = renderCorrection({
       runtimeConfig: makeRuntime({
         fuzzy_modify_candidate_limit: 0,
         config: { integration: { fuzzy_modify_candidate_limit: 9 } },
       }),
     })
-    await waitFor(() => expect(result.current.candidateLimitMax).toBe(9))
-    expect(result.current.candidateLimit).toBe('9')
+    expect(result.current.candidateLimitMax).toBeNull()
+    expect(result.current.candidateLimit).toBe('')
 
     rerender({
       active: true,
-      runtimeConfig: makeRuntime({
-        config: {
-          a_memorix: { integration: { fuzzy_modify_candidate_limit: 4 } },
-        },
-      }),
+      runtimeConfig: makeRuntime({ fuzzy_modify_candidate_limit: 4 }),
     })
     await waitFor(() => expect(result.current.candidateLimit).toBe('4'))
+    expect(result.current.candidateLimitMax).toBe(4)
 
     act(() => {
       result.current.setCandidateLimit((current) => `${current}0`)

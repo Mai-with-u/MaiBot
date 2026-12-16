@@ -11,17 +11,6 @@ import { FloatingPanel } from '../floating-panel'
 import { KeyValueEditor } from '../key-value-editor'
 import { MultiSelect } from '../multi-select'
 
-// jsdom 未实现 Pointer Capture，浮动面板拖拽与 Radix 浮层会调用这些方法
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 const dndState = vi.hoisted(() => ({
   onDragEnd: undefined as
     | ((event: { active: { id: unknown }; over: { id: unknown } | null }) => void)

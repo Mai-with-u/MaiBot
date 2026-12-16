@@ -58,7 +58,6 @@ import { useTheme } from '@/components/use-theme'
 import { CodeEditor } from '@/components/CodeEditor'
 import { DynamicConfigForm } from '@/components/dynamic-form'
 import { ConfigSectionDialog } from '@/components/dynamic-form/ConfigSectionDialog'
-import { RestartOverlay } from '@/components/restart-overlay'
 import { useToast } from '@/hooks/use-toast'
 import { usePinnedConfigTabs } from '@/hooks/use-pinned-config-tabs'
 import {
@@ -72,26 +71,22 @@ import {
   updateBotConfigSection,
 } from '@/lib/config-api'
 import { buildTabGroupsFromSchema, type TabGroup } from '@/lib/config-tab-groups'
-import { fieldHooks } from '@/lib/field-hooks'
+import { fieldHooks, type FieldHookComponent, type FieldHookType } from '@/lib/field-hooks'
 import { getConfigSearchField, scrollToConfigSearchField } from '@/lib/config-search-navigation'
-import { RestartProvider, useRestart } from '@/lib/restart-context'
 import { cn } from '@/lib/utils'
 import { SharedGroupsSettings } from '@/routes/chat-management'
 
 import type { ConfigSchema } from '@/types/config-schema'
 import {
   AliasNamesHook,
-  AMemorixSharedMemoryGroupsHook,
   AMemorixRetrievalChatsHook,
   AMemorixRetrievalFilterGroupHook,
   FocusGroupsHook,
   ChatPromptsHook,
   ChatTalkRuleGroupsHook,
-  ExpressionGroupsHook,
   ExpressionLearningListHook,
   LearningBlacklistHook,
   FocusWhitelistHook,
-  JargonGroupsHook,
   JargonLearningListHook,
   HiddenFieldHook,
   MCPRootItemsHook,
@@ -115,12 +110,59 @@ type BotSettingsMode = 'groups' | 'detail' | 'commands' | 'source' | 'common'
 type BotConfigView =
   Exclude<BotSettingsMode, 'source'> | Awaited<ReturnType<typeof getBotConfigRaw>>
 // ==================== 常量定义 ====================
-/** Toast 显示前的延迟时间 (毫秒) */
-const TOAST_DISPLAY_DELAY = 500
 const FILE_MODE_NOTICE_DISMISSED_KEY = 'bot-config-file-mode-notice-dismissed'
 const EXPERIMENTAL_FEATURES_NOTICE_DISMISSED_KEY =
   'bot-config-experimental-features-notice-dismissed'
 const CONFIG_DIALOG_SECTIONS = new Set(['chat.reply_style'])
+
+const BOT_CONFIG_FIELD_HOOKS: ReadonlyArray<
+  readonly [string, FieldHookComponent, FieldHookType?]
+> = [
+  ['desktop_pet.skin_id', DesktopPetSkinField],
+  ['desktop_pet.show_current_task', DesktopPetCurrentTaskField],
+  ['desktop_pet.message_sound', DesktopPetSoundField, 'wrapper'],
+  ['agent.connection', AgentConnectionSettings, 'wrapper'],
+  ['agent.desktop_manifest', AgentDesktopField, 'wrapper'],
+  ['agent.acp_args', AgentCustomArgs, 'wrapper'],
+  ['agent.acp_command', AgentACPField, 'wrapper'],
+  ['agent.acp_cwd', AgentACPField, 'wrapper'],
+  ['agent.acp_env', AgentACPField, 'wrapper'],
+  ['agent.acp_model', AgentACPField, 'wrapper'],
+  ['agent.acp_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_turn_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_idle_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_approval_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_permission_policy', AgentACPField, 'wrapper'],
+  ['agent.session_scope', AgentACPField, 'wrapper'],
+  ['agent.max_chat_sessions', AgentACPField, 'wrapper'],
+  ['agent.max_concurrent_turns', AgentACPField, 'wrapper'],
+
+  ['bot.platform', HiddenFieldHook, 'hidden'],
+  ['bot.alias_names', AliasNamesHook],
+  ['bot.qq_account', HiddenFieldHook, 'hidden'],
+  ['bot.platforms', HiddenFieldHook, 'hidden'],
+  ['personality.multiple_reply_style', MultipleReplyStyleHook],
+  ['chat.reply_style.chat_prompts', ChatPromptsHook],
+  ['chat.reply_timing.talk_rule_groups', ChatTalkRuleGroupsHook],
+  ['chat.reply_timing.private_reply_pause_rules', PrivateReplyPauseRulesHook],
+  ['experimental.focus_chat_whitelist', FocusWhitelistHook],
+  ['experimental.focus_groups', FocusGroupsHook],
+  ['expression.learning_list', ExpressionLearningListHook],
+  ['expression.learning_blacklist', LearningBlacklistHook],
+  ['jargon.learning_blacklist', LearningBlacklistHook],
+  ['jargon.learning_list', JargonLearningListHook],
+  ['a_memorix.plugin.enabled', MemorySwitchGuard, 'wrapper'],
+  ['a_memorix.person_profile.enabled', MemorySwitchGuard, 'wrapper'],
+  ['a_memorix.integration.heuristic_memory_recall_enabled', MemorySwitchGuard, 'wrapper'],
+  ['a_memorix.image_memory.enabled', MemorySwitchGuard, 'wrapper'],
+  ['a_memorix.filter.chats', AMemorixRetrievalChatsHook],
+  ['a_memorix.filter.retrieval', AMemorixRetrievalFilterGroupHook, 'wrapper'],
+  ['a_memorix.filter.retrieval.chat_stream.chats', AMemorixRetrievalChatsHook],
+  ['a_memorix.filter.retrieval.chat_summary.chats', AMemorixRetrievalChatsHook],
+  ['a_memorix.filter.retrieval.episode.chats', AMemorixRetrievalChatsHook],
+  ['mcp.client.roots.items', MCPRootItemsHook],
+  ['mcp.servers', MCPServersHook],
+]
 
 // ==================== Tab 分组类型与构建 ====================
 
@@ -132,15 +174,10 @@ interface SubtabPane {
   presentation?: 'tab' | 'dialog'
 }
 
-// 主导出组件：包装 RestartProvider
 export function BotConfigPage() {
   const search = useRouterState({ select: (state) => state.location.searchStr })
   if (new URLSearchParams(search).get('mode') === 'common') return <CommonSettings />
-  return (
-    <RestartProvider>
-      <BotConfigPageContent />
-    </RestartProvider>
-  )
+  return <BotConfigPageContent />
 }
 
 // 内部实现组件
@@ -163,7 +200,6 @@ function BotConfigPageContent() {
     () => localStorage.getItem(FILE_MODE_NOTICE_DISMISSED_KEY) !== 'true'
   )
   const { toast } = useToast()
-  const { triggerRestart, isRestarting } = useRestart()
   const routeSearch = useRouterState({ select: (state) => state.location.searchStr })
   const searchFieldPath = useMemo(() => getConfigSearchField(routeSearch), [routeSearch])
   const lastRouteSearchRef = useRef<string | null>(null)
@@ -386,67 +422,16 @@ function BotConfigPageContent() {
   }, [loadConfig])
 
   useEffect(() => {
-    const hookEntries = [
-      ['desktop_pet.skin_id', DesktopPetSkinField],
-      ['desktop_pet.show_current_task', DesktopPetCurrentTaskField],
-      ['desktop_pet.message_sound', DesktopPetSoundField, 'wrapper'],
-      ['agent.connection', AgentConnectionSettings, 'wrapper'],
-      ['agent.desktop_manifest', AgentDesktopField, 'wrapper'],
-      ['agent.acp_args', AgentCustomArgs, 'wrapper'],
-      ['agent.acp_command', AgentACPField, 'wrapper'],
-      ['agent.acp_cwd', AgentACPField, 'wrapper'],
-      ['agent.acp_env', AgentACPField, 'wrapper'],
-      ['agent.acp_model', AgentACPField, 'wrapper'],
-      ['agent.acp_timeout', AgentACPField, 'wrapper'],
-      ['agent.acp_turn_timeout', AgentACPField, 'wrapper'],
-      ['agent.acp_idle_timeout', AgentACPField, 'wrapper'],
-      ['agent.acp_approval_timeout', AgentACPField, 'wrapper'],
-      ['agent.acp_permission_policy', AgentACPField, 'wrapper'],
-      ['agent.session_scope', AgentACPField, 'wrapper'],
-      ['agent.max_chat_sessions', AgentACPField, 'wrapper'],
-      ['agent.max_concurrent_turns', AgentACPField, 'wrapper'],
-
-      ['bot.platform', HiddenFieldHook, 'hidden'],
-      ['bot.alias_names', AliasNamesHook],
-      ['bot.qq_account', HiddenFieldHook, 'hidden'],
-      ['bot.platforms', HiddenFieldHook, 'hidden'],
-      ['personality.multiple_reply_style', MultipleReplyStyleHook],
-      ['chat.reply_style.chat_prompts', ChatPromptsHook],
-      ['chat.reply_timing.talk_rule_groups', ChatTalkRuleGroupsHook],
-      ['chat.reply_timing.private_reply_pause_rules', PrivateReplyPauseRulesHook],
-      ['experimental.focus_chat_whitelist', FocusWhitelistHook],
-      ['experimental.focus_groups', FocusGroupsHook],
-      ['expression.expression_groups', ExpressionGroupsHook],
-      ['expression.learning_list', ExpressionLearningListHook],
-      ['expression.learning_blacklist', LearningBlacklistHook],
-      ['jargon.learning_blacklist', LearningBlacklistHook],
-      ['jargon.jargon_groups', JargonGroupsHook],
-      ['jargon.learning_list', JargonLearningListHook],
-      ['a_memorix.global_memory_sharing_enabled', HiddenFieldHook, 'hidden'],
-      ['a_memorix.plugin.enabled', MemorySwitchGuard, 'wrapper'],
-      ['a_memorix.person_profile.enabled', MemorySwitchGuard, 'wrapper'],
-      ['a_memorix.integration.heuristic_memory_recall_enabled', MemorySwitchGuard, 'wrapper'],
-      ['a_memorix.image_memory.enabled', MemorySwitchGuard, 'wrapper'],
-      ['a_memorix.shared_memory_groups', AMemorixSharedMemoryGroupsHook],
-      ['a_memorix.filter.chats', AMemorixRetrievalChatsHook],
-      ['a_memorix.filter.retrieval', AMemorixRetrievalFilterGroupHook, 'wrapper'],
-      ['a_memorix.filter.retrieval.chat_stream.chats', AMemorixRetrievalChatsHook],
-      ['a_memorix.filter.retrieval.chat_summary.chats', AMemorixRetrievalChatsHook],
-      ['a_memorix.filter.retrieval.episode.chats', AMemorixRetrievalChatsHook],
-      ['mcp.client.roots.items', MCPRootItemsHook],
-      ['mcp.servers', MCPServersHook],
-    ] as const
-
-    for (const [fieldPath, hookComponent, hookType = 'replace'] of hookEntries) {
+    for (const [fieldPath, hookComponent, hookType = 'replace'] of BOT_CONFIG_FIELD_HOOKS) {
       fieldHooks.register(fieldPath, hookComponent, hookType)
     }
 
     return () => {
-      for (const [fieldPath] of hookEntries) {
+      for (const [fieldPath] of BOT_CONFIG_FIELD_HOOKS) {
         fieldHooks.unregister(fieldPath)
       }
     }
-  })
+  }, [])
 
   const saveSection = useCallback(async (section: string, data: unknown) => {
     const revisions = revisionsRef.current
@@ -466,11 +451,14 @@ function BotConfigPageContent() {
     })
 
   // 等待先前的分节写入返回最新版本，再校验并提交完整表单。
-  const saveFullConfig = (config: Record<string, unknown>) =>
-    runWithAutoSaveBarrier(async () => {
-      const result = await updateBotConfig({ ...config, _section_revisions: revisionsRef.current })
-      revisionsRef.current = result.revisions
-    })
+  const saveFullConfig = (config: Record<string, unknown>, sections?: readonly string[]) =>
+    runWithAutoSaveBarrier(
+      async () => {
+        const result = await updateBotConfig({ ...config, _section_revisions: revisionsRef.current })
+        revisionsRef.current = result.revisions
+      },
+      sections ? { sections } : undefined
+    )
 
   const dismissFileModeNotice = useCallback(() => {
     localStorage.setItem(FILE_MODE_NOTICE_DISMISSED_KEY, 'true')
@@ -591,38 +579,6 @@ function BotConfigPageContent() {
     })
   }
 
-  // 重启麦麦
-  const handleRestart = async () => {
-    await triggerRestart()
-  }
-
-  // 保存并重启
-  const handleSaveAndRestart = async () => {
-    try {
-      setSaving(true)
-      const configToSave = buildFullConfig()
-      await saveFullConfig(configToSave)
-      toast({
-        title: '保存成功',
-        description: '配置已保存，即将重启麦麦...',
-      })
-      // 等待一下让用户看到保存成功的提示
-      await new Promise((resolve) => setTimeout(resolve, TOAST_DISPLAY_DELAY))
-      await handleRestart()
-    } catch (error) {
-      console.error('保存失败:', error)
-      toast({
-        title: '保存失败',
-        description: (error as Error).message,
-        variant: 'destructive',
-      })
-    } finally {
-      setSaving(false)
-    }
-  }
-  // 保留给后续恢复重启入口或快捷操作复用；当前页面不渲染重启按钮。
-  void handleSaveAndRestart
-
   const savePersonality = async (value: ConfigSectionData) => {
     const { group_chat_prompt, private_chat_prompts, ...personality } = value
     const chat = {
@@ -635,11 +591,8 @@ function BotConfigPageContent() {
     }
     const configToSave = { ...buildFullConfig(), personality, chat }
     setSectionValues((current) => ({ ...current, personality, chat }))
-    // 标记两部分的待保存修订，再通过现有写入屏障一次保存，避免分区自动保存竞争。
-    triggerAutoSave('personality', personality)
-    triggerAutoSave('chat', chat)
     try {
-      await saveFullConfig(configToSave)
+      await saveFullConfig(configToSave, ['personality', 'chat'])
     } catch (error) {
       toast({
         title: '保存人设失败',
@@ -863,7 +816,7 @@ function BotConfigPageContent() {
             </Tabs>
             <Button
               onClick={handleReloadFromFile}
-              disabled={saving || autoSaving || isRestarting}
+              disabled={saving || autoSaving}
               size="sm"
               variant="outline"
               className="h-9 w-9 flex-none px-0"
@@ -887,7 +840,7 @@ function BotConfigPageContent() {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-44">
                 <DropdownMenuItem
-                  disabled={saving || autoSaving || !hasUnsavedChanges || isRestarting}
+                  disabled={saving || autoSaving || !hasUnsavedChanges}
                   onSelect={() =>
                     void (typeof view === 'string' ? saveConfig() : saveSourceCode(view.revision))
                   }
@@ -1006,14 +959,7 @@ function BotConfigPageContent() {
           </div>
         )}
 
-        {editMode === 'groups' && (
-          <SharedGroupsSettings
-            onSectionSaved={(sectionName, value) => {
-              configRef.current = { ...configRef.current, [sectionName]: value }
-              setSectionValues((current) => ({ ...current, [sectionName]: value }))
-            }}
-          />
-        )}
+        {editMode === 'groups' && <SharedGroupsSettings />}
 
         {/* 详细设置模式（原可视化模式） */}
         {editMode === 'detail' && (
@@ -1027,7 +973,6 @@ function BotConfigPageContent() {
             sectionValues={sectionValues}
             setSectionValue={setSectionValue}
             onPersonalityChange={savePersonality}
-            setHasUnsavedChanges={setFormDirty}
             searchFieldPath={searchFieldPath}
           />
         )}
@@ -1038,21 +983,16 @@ function BotConfigPageContent() {
               pluginSection={sectionValues.plugin ?? null}
               onChange={(value) => {
                 setSectionValue('plugin', value)
-                setFormDirty(true)
               }}
             />
             <CommandPermissions
               pluginSection={sectionValues.plugin ?? null}
               onChange={(value) => {
                 setSectionValue('plugin', value)
-                setFormDirty(true)
               }}
             />
           </>
         )}
-
-        {/* 重启遮罩层 */}
-        <RestartOverlay />
       </div>
     </ScrollArea>
   )
@@ -1099,7 +1039,6 @@ interface DynamicConfigTabsProps {
   tabGroups: TabGroup[]
   sectionValues: Record<string, ConfigSectionData | null>
   setSectionValue: (sectionName: string, value: ConfigSectionData) => void
-  setHasUnsavedChanges: (v: boolean) => void
   searchFieldPath: string
 }
 
@@ -1134,7 +1073,6 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     configSchema,
     searchFieldPath,
     sectionValues,
-    setHasUnsavedChanges,
     setSectionValue,
     onPersonalityChange,
     tabGroups,
@@ -1257,7 +1195,6 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         : updateNestedValue(currentSectionValue, restPath, value)
 
     setSectionValue(sectionName, nextSectionValue)
-    setHasUnsavedChanges(true)
   }
 
   const renderChatSettings = (quick = false) =>

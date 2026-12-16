@@ -18,11 +18,12 @@ from urllib.parse import urlencode
 import asyncio
 import base64
 import os
-import tempfile
 import time
 
 import qrcode
 import tomlkit
+
+from .atomic_io import atomic_write_text
 
 
 def render_qr(url: str) -> str:
@@ -52,16 +53,7 @@ def save_credentials(path: Path, app_id: str, secret: str) -> Dict[str, Any]:
     document["qq_official"]["app_id"] = app_id
     document["qq_official"]["app_secret"] = secret
     document["plugin"]["enabled"] = True
-    fd, temporary = tempfile.mkstemp(prefix=".qq-login-", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-            stream.write(tomlkit.dumps(document))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    atomic_write_text(path, tomlkit.dumps(document), prefix=".qq-login-", newline="")
     return document.unwrap()
 
 

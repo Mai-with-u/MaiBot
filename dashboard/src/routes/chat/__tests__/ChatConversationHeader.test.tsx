@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ChatConversationHeader } from '../ChatConversationHeader'
 import type { ChatTab } from '../types'
@@ -8,19 +8,6 @@ import type { ChatTab } from '../types'
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }))
-
-/** jsdom 未实现 Pointer Capture，Radix Popover 打开时会调用 */
-function stubPointerCapture() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-}
 
 function makeTab(): ChatTab {
   return {
@@ -33,10 +20,6 @@ function makeTab(): ChatTab {
     sessionInfo: {},
   }
 }
-
-beforeEach(() => {
-  stubPointerCapture()
-})
 
 afterEach(() => {
   cleanup()

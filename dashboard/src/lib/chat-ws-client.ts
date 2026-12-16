@@ -1,4 +1,4 @@
-import { unifiedWsClient, type ConnectionStatus } from './unified-ws'
+import { unifiedWsClient } from './unified-ws'
 
 const SESSION_RELEASE_DELAY_MS = 5 * 60 * 1000
 
@@ -269,14 +269,6 @@ class ChatWsClient {
 
   onConnectionChange(listener: (connected: boolean) => void): () => void {
     return unifiedWsClient.onConnectionChange(listener)
-  }
-
-  onStatusChange(listener: (status: ConnectionStatus) => void): () => void {
-    return unifiedWsClient.onStatusChange(listener)
-  }
-
-  async restart(): Promise<void> {
-    await unifiedWsClient.restart()
   }
 }
 

@@ -1,7 +1,6 @@
 from asyncio import Task
 from typing import Any, Awaitable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
-from rich.traceback import install
 from sqlmodel import col, select
 
 import asyncio
@@ -23,9 +22,6 @@ from src.common.data_models.message_component_data_model import (
     TextComponent,
     VoiceComponent,
 )
-
-
-install(extra_lines=3)
 
 logger = get_logger("chat_message")
 
@@ -74,8 +70,8 @@ def _missing_mention_ids(components: Sequence[StandardMessageComponents]) -> Ite
 
 def _load_mention_names(platform: str, group_id: Optional[str], user_ids: List[str]) -> Dict[str, _MentionName]:
     """在工作线程中解析机器人身份和本群名片，只返回展示所需字段。"""
-    from src.common.utils.system_utils import is_bot_self
     from src.config.config import global_config
+    from src.services.bot_account_service import is_bot_self
 
     names: Dict[str, _MentionName] = {}
     pending: List[str] = []
@@ -344,40 +340,11 @@ class SessionMessage(MaiMessage):
         raw_type = str(component_data.get("type") or "dict").strip().lower()
         raw_payload = component_data.get("data", component_data)
 
-        if raw_type == "file" and isinstance(raw_payload, dict):
-            return self._build_file_component_text(raw_payload)
         if raw_type == "json" and isinstance(raw_payload, dict):
             return str(raw_payload.get("text") or raw_payload.get("prompt") or "[json]")
         if raw_type:
             return f"[{raw_type}]"
         return "[复杂消息]"
-
-    @staticmethod
-    def _build_file_component_text(payload: Dict[str, object]) -> str:
-        """构造文件字典组件的可读文本。"""
-
-        file_name = str(
-            payload.get("name")
-            or payload.get("file")
-            or payload.get("file_name")
-            or payload.get("filename")
-            or ""
-        ).strip()
-        file_size = str(payload.get("size") or payload.get("file_size") or "").strip()
-        file_url = str(payload.get("url") or payload.get("file_url") or "").strip()
-
-        text_parts: List[str] = []
-        if file_name:
-            text_parts.append(file_name)
-        if file_size:
-            text_parts.append(f"大小: {file_size}")
-
-        file_text = "[文件]"
-        if text_parts:
-            file_text = f"[文件] {'，'.join(text_parts)}"
-        if file_url:
-            file_text = f"{file_text}，链接: {file_url}"
-        return file_text
 
     async def process_image_component(
         self,
@@ -402,6 +369,7 @@ class SessionMessage(MaiMessage):
 
         # 先保存图片再获取描述；保存失败时上抛并保留原始字节，供调用方处理失败。
         desc = await image_manager.get_image_description(
+            image_hash=component.binary_hash or None,
             image_bytes=component.binary_data,
             wait_for_build=enable_heavy_media_analysis,
         )
@@ -437,6 +405,7 @@ class SessionMessage(MaiMessage):
 
         # 获取表情包描述。原件缓存失败时保留字节，供入站重试。
         tuple_content = await emoji_manager.get_emoji_description(
+            emoji_hash=component.binary_hash or None,
             emoji_bytes=component.binary_data,
             session_id=self.session_id,
             wait_for_build=enable_heavy_media_analysis,

@@ -18,8 +18,8 @@ import './styles/desktop-embedded.css'
 import { ElectronShell } from './components/electron/electron-shell'
 import { AnnouncerProvider } from './components/ui/announcer'
 import { AssetStoreProvider } from './components/asset-provider'
-import { AnimationProvider } from './components/animation-provider'
 import { MotionProvider } from './components/motion'
+import { RestartOverlay } from './components/restart-overlay'
 import { ThemeProvider } from './components/theme-provider'
 import { TourProvider } from './components/tour/tour-provider'
 import { LazyTourRenderer } from './components/tour/lazy-tour-renderer'
@@ -29,6 +29,7 @@ import { installMillenniumIconStyle } from './components/ui/millennium-icon-set'
 import { Toaster } from './components/ui/toaster'
 import { CodeUpdateConfirmation } from './components/code-update-confirmation'
 import { applyDesktopEmbedding } from './lib/desktop-host'
+import { RestartProvider } from './lib/restart-context'
 import { isElectron } from './lib/runtime'
 import { queryClient } from './lib/query'
 import { router } from './router'
@@ -54,17 +55,18 @@ void Promise.all([initI18n(), bootstrapHostRuntime()])
                 <ThemeProvider defaultTheme="system">
                   <HostRuntimeObserver />
                   <HostVersionCompatibility />
-                  <AnimationProvider>
-                    <MotionProvider>
+                  <MotionProvider>
+                    <RestartProvider>
                       <TourProvider>
                         {isElectron() && <ElectronShell />}
                         <RouterProvider router={router} />
                         <LazyTourRenderer />
                         <Toaster />
                         <CodeUpdateConfirmation />
+                        <RestartOverlay />
                       </TourProvider>
-                    </MotionProvider>
-                  </AnimationProvider>
+                    </RestartProvider>
+                  </MotionProvider>
                 </ThemeProvider>
               </AssetStoreProvider>
             </AnnouncerProvider>

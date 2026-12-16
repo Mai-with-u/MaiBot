@@ -8,7 +8,6 @@ import {
   getInstalledPlugins,
   getMaimaiVersion,
   getPluginConfigBundle,
-  isPluginCompatible,
   resetPluginConfig,
   togglePlugin,
   uninstallPlugin,
@@ -79,19 +78,22 @@ vi.mock('@/lib/plugin-progress-client', () => ({
   pluginProgressClient: { subscribe: progressClient.subscribe },
 }))
 
-vi.mock('@/lib/plugin-api', () => ({
-  fetchPluginList: vi.fn(),
-  getInstalledPlugins: vi.fn(),
-  getMaimaiVersion: vi.fn(),
-  isPluginCompatible: vi.fn(() => true),
-  togglePlugin: vi.fn(),
-  getPluginConfigBundle: vi.fn(),
-  updatePluginConfig: vi.fn(),
-  updatePluginConfigRaw: vi.fn(),
-  resetPluginConfig: vi.fn(),
-  uninstallPlugin: vi.fn(),
-  updatePlugin: vi.fn(),
-}))
+vi.mock('@/lib/plugin-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-api')>()
+  return {
+    ...actual,
+    fetchPluginList: vi.fn(),
+    getInstalledPlugins: vi.fn(),
+    getMaimaiVersion: vi.fn(),
+    togglePlugin: vi.fn(),
+    getPluginConfigBundle: vi.fn(),
+    updatePluginConfig: vi.fn(),
+    updatePluginConfigRaw: vi.fn(),
+    resetPluginConfig: vi.fn(),
+    uninstallPlugin: vi.fn(),
+    updatePlugin: vi.fn(),
+  }
+})
 
 const defaultMaimaiVersion: MaimaiVersion = {
   version: '1.1.0',
@@ -258,7 +260,6 @@ beforeEach(() => {
     blockerState.status = 'unblocked'
   })
   window.history.replaceState(null, '', '/plugin-config')
-  vi.mocked(isPluginCompatible).mockReturnValue(true)
   vi.mocked(getInstalledPlugins).mockResolvedValue([
     makePlugin('test.emoji', { manifest: { name: 'Emoji Plugin' } }),
   ])

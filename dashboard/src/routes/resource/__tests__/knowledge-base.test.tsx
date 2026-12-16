@@ -523,15 +523,6 @@ function feedbackDetail(
 describe('KnowledgeBasePage import workflow', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('zh')
-    if (!Element.prototype.hasPointerCapture) {
-      Element.prototype.hasPointerCapture = vi.fn()
-    }
-    if (!Element.prototype.setPointerCapture) {
-      Element.prototype.setPointerCapture = vi.fn()
-    }
-    if (!Element.prototype.releasePointerCapture) {
-      Element.prototype.releasePointerCapture = vi.fn()
-    }
     if (!Element.prototype.scrollIntoView) {
       Element.prototype.scrollIntoView = vi.fn()
     }

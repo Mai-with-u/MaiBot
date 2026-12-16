@@ -26,7 +26,6 @@ type Theme = 'dark' | 'light' | 'system'
 type ThemeProviderProps = {
   children: ReactNode
   defaultTheme?: Theme
-  storageKey?: string
 }
 
 type WebUIStyleConfigValue = 0 | 1 | 2
@@ -72,7 +71,7 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
     [themeConfig, dashboardStylePreview]
   )
   const [systemThemeTick, setSystemThemeTick] = useState(0)
-  const pendingWebUIStyleRef = useRef<WebUIStyleConfigValue | null>(null)
+  const inFlightSavesRef = useRef(0)
 
   const resolvedTheme = useMemo<'dark' | 'light'>(() => {
     void systemThemeTick
@@ -111,35 +110,48 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
 
     const isDark = resolvedTheme === 'dark'
     const dashboardStyle = displayedThemeConfig.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE
-    const futureRetroConfig = {
-      ...DEFAULT_FUTURE_RETRO_STYLE_CONFIG,
-      ...displayedThemeConfig.styleConfig?.futureRetro,
-    }
 
     root.dataset.dashboardStyle = dashboardStyle
-    root.dataset.colorfulIcons = String(
-      displayedThemeConfig.styleConfig?.millennium?.colorfulIcons === true
-    )
-    applyMillenniumFonts(loadMillenniumFont(), loadMillenniumCjkFont())
-    root.dataset.retroTextureStyle = futureRetroConfig.textureStyle
-    root.style.setProperty('--retro-paper-warmth', `${futureRetroConfig.paperWarmth}%`)
-    root.style.setProperty('--retro-panel-depth', String(futureRetroConfig.panelDepth / 100))
-    root.style.setProperty(
-      '--retro-configured-paper-texture',
-      buildFutureRetroTexture(
-        futureRetroConfig.textureStyle,
-        futureRetroConfig.textureIntensity,
-        isDark
+    if (dashboardStyle === 'millennium') {
+      root.dataset.colorfulIcons = String(
+        displayedThemeConfig.styleConfig?.millennium?.colorfulIcons === true
       )
-    )
-    const textureSize = {
-      fine: '220px 220px',
-      coarse: '260px 260px',
-      'dot-grid': '24px 24px',
-      ruled: '40px 28px',
-      none: 'auto',
-    }[futureRetroConfig.textureStyle]
-    root.style.setProperty('--retro-paper-texture-size', textureSize)
+      applyMillenniumFonts(loadMillenniumFont(), loadMillenniumCjkFont())
+    } else {
+      delete root.dataset.colorfulIcons
+    }
+
+    if (dashboardStyle === 'future-retro') {
+      const futureRetroConfig = {
+        ...DEFAULT_FUTURE_RETRO_STYLE_CONFIG,
+        ...displayedThemeConfig.styleConfig?.futureRetro,
+      }
+      root.dataset.retroTextureStyle = futureRetroConfig.textureStyle
+      root.style.setProperty('--retro-paper-warmth', `${futureRetroConfig.paperWarmth}%`)
+      root.style.setProperty('--retro-panel-depth', String(futureRetroConfig.panelDepth / 100))
+      root.style.setProperty(
+        '--retro-configured-paper-texture',
+        buildFutureRetroTexture(
+          futureRetroConfig.textureStyle,
+          futureRetroConfig.textureIntensity,
+          isDark
+        )
+      )
+      const textureSize = {
+        fine: '220px 220px',
+        coarse: '260px 260px',
+        'dot-grid': '24px 24px',
+        ruled: '40px 28px',
+        none: 'auto',
+      }[futureRetroConfig.textureStyle]
+      root.style.setProperty('--retro-paper-texture-size', textureSize)
+    } else {
+      delete root.dataset.retroTextureStyle
+      root.style.removeProperty('--retro-paper-warmth')
+      root.style.removeProperty('--retro-panel-depth')
+      root.style.removeProperty('--retro-configured-paper-texture')
+      root.style.removeProperty('--retro-paper-texture-size')
+    }
 
     applyThemePipeline(displayedThemeConfig, isDark)
   }, [resolvedTheme, displayedThemeConfig])
@@ -161,14 +173,14 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
     if (
       !settingsAvailable ||
       !shouldSyncRemoteWebUIStyle() ||
-      pendingWebUIStyleRef.current !== null
+      inFlightSavesRef.current !== 0
     ) {
       return
     }
 
     try {
       const result = await getCommonSettings()
-      if (pendingWebUIStyleRef.current === null) applyRemoteWebUIStyle(result.webui.webui_style)
+      if (inFlightSavesRef.current === 0) applyRemoteWebUIStyle(result.webui.webui_style)
     } catch (error) {
       console.debug('同步 WebUI 风格配置失败:', error)
     }
@@ -181,7 +193,7 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
       }
 
       const webuiStyle = dashboardStyleToConfigValue(style)
-      pendingWebUIStyleRef.current = webuiStyle
+      inFlightSavesRef.current += 1
 
       try {
         const request = styleSaveChainRef.current
@@ -192,7 +204,7 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
       } catch (error) {
         console.warn('保存 WebUI 风格配置失败:', error)
       } finally {
-        if (pendingWebUIStyleRef.current === webuiStyle) pendingWebUIStyleRef.current = null
+        inFlightSavesRef.current -= 1
       }
     },
     [settingsAvailable]
@@ -211,27 +223,13 @@ export function ThemeProvider({ children, defaultTheme = 'system' }: ThemeProvid
   useEffect(() => {
     void requestRemoteWebUIStyle()
 
-    let queued = false
-    const schedule = () => {
-      if (queued) return
-      queued = true
-      queueMicrotask(() => {
-        queued = false
-        void requestRemoteWebUIStyle()
-      })
-    }
-    const handleFocus = () => {
-      schedule()
-    }
     const handleVisibilityChange = () => {
-      if (!document.hidden) schedule()
+      if (!document.hidden) void requestRemoteWebUIStyle()
     }
 
-    window.addEventListener('focus', handleFocus)
     document.addEventListener('visibilitychange', handleVisibilityChange)
 
     return () => {
-      window.removeEventListener('focus', handleFocus)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
   }, [requestRemoteWebUIStyle])

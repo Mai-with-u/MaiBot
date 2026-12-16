@@ -19,8 +19,8 @@ from src.common.data_models.message_component_data_model import (
     MessageSequence,
 )
 from src.common.database.database_model import PersonInfo
-from src.common.utils import system_utils
 from src.config.config import global_config
+from src.services import bot_account_service
 
 
 @pytest.mark.asyncio
@@ -53,7 +53,7 @@ async def test_mentions_share_one_query_with_forwarded_nodes(tmp_path: Path, mon
 
     monkeypatch.setattr(message_module, "get_db_session", lambda auto_commit: Session(engine))
     monkeypatch.setattr(global_config.bot, "nickname", "机器人")
-    monkeypatch.setattr(system_utils, "is_bot_self", lambda platform, user_id: user_id == "bot")
+    monkeypatch.setattr(bot_account_service, "is_bot_self", lambda platform, user_id: user_id == "bot")
     message = SessionMessage(message_id="m1", platform="adapter-qq", timestamp=datetime.now())
     message.message_info = MessageInfo(user_info=UserInfo("sender", "发送者"), group_info=GroupInfo("g1", "群"))
     first = AtComponent("a")
@@ -92,7 +92,7 @@ async def test_mentions_only_query_missing_people_and_propagate_failures(monkeyp
 
     monkeypatch.setattr(message_module, "get_db_session", unavailable)
     monkeypatch.setattr(global_config.bot, "nickname", "机器人")
-    monkeypatch.setattr(system_utils, "is_bot_self", lambda platform, user_id: user_id == "bot")
+    monkeypatch.setattr(bot_account_service, "is_bot_self", lambda platform, user_id: user_id == "bot")
     message = SessionMessage(message_id="m1", platform="qq", timestamp=datetime.now())
     message.message_info = MessageInfo(user_info=UserInfo("sender", "发送者"))
     message.raw_message = MessageSequence([AtComponent("known", target_user_nickname="已知"), AtComponent("bot")])

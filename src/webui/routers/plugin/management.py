@@ -12,7 +12,7 @@ from src.common.runtime_loop import run_on_main_loop
 from src.plugin_market import service as market_service
 from src.plugin_market.errors import MarketError
 from src.plugin_market.releases import PluginRelease, PluginReleaseEntry
-from src.webui.services.git_mirror_service import finish_plugin_update, get_git_mirror_service
+from src.webui.services.git_mirror_service import clone_repository, finish_plugin_update, pull_repository
 
 from .progress import update_progress
 from .release_install import (
@@ -139,7 +139,7 @@ async def _install_or_update_plugin(request: InstallPluginRequest | UpdatePlugin
                 try:
                     return await install_release(
                         request.plugin_id, entry, release, existing=installed, plugin_paths=paths, updating=updating,
-                        automatic=request.version == "latest", mirror_id=request.mirror_id,
+                        automatic=request.version == "latest",
                         force=request.force if updating else False,
                         expected_commit=request.expected_commit if updating else None,
                     )
@@ -286,13 +286,16 @@ async def _clone_branch(
         stage="loading", progress=15, message=f"准备克隆仓库: {owner}/{repo}",
         operation=operation, plugin_id=request.plugin_id,
     )
-    result = await get_git_mirror_service().clone_repository(
-        owner=owner, repo=repo, target_path=candidate, branch=request.branch,
-        mirror_id=request.mirror_id, custom_url=None if "github.com" in repo_url else repo_url,
-        depth=1, operation=operation, plugin_id=request.plugin_id,
+    await clone_repository(
+        owner=owner,
+        repo=repo,
+        target_path=candidate,
+        branch=request.branch,
+        custom_url=None if "github.com" in repo_url else repo_url,
+        depth=1,
+        operation=operation,
+        plugin_id=request.plugin_id,
     )
-    if not result["success"]:
-        raise HTTPException(status_code=result.get("status_code", 500), detail=result["error"])
     return await commit_plugin_candidate(candidate, asyncio.to_thread(validate_and_replace))
 
 
@@ -432,7 +435,7 @@ async def _update_from_branch(request: UpdatePluginRequest, plugin_path: Optiona
         stage="loading", progress=10, message=f"当前版本: {old_version}，准备更新...",
         operation="update", plugin_id=plugin_id,
     )
-    if not (plugin_path / ".git").is_dir():
+    if not await asyncio.to_thread((plugin_path / ".git").is_dir):
         return await _update_non_git_plugin(plugin_id, plugin_path, manifest, request)
 
     await update_progress(
@@ -443,12 +446,13 @@ async def _update_from_branch(request: UpdatePluginRequest, plugin_path: Optiona
         urls = manifest.get("urls")
         source_url = urls.get("repository") if isinstance(urls, dict) else None
         source_url = source_url or manifest.get("repository_url")
-    result = await get_git_mirror_service().pull_repository(
-        repository_path=plugin_path, branch=request.branch, remote_url=source_url,
-        mirror_id=request.mirror_id, force=request.force, expected_commit=request.expected_commit,
+    result = await pull_repository(
+        repository_path=plugin_path,
+        branch=request.branch,
+        remote_url=source_url,
+        force=request.force,
+        expected_commit=request.expected_commit,
     )
-    if not result["success"]:
-        raise HTTPException(status_code=result.get("status_code", 500), detail=result.get("conflict", result["error"]))
 
     # Git 写入前已校验固定提交的插件 ID，版本与名称也取自同一份清单。
     new_manifest = result["manifest"]

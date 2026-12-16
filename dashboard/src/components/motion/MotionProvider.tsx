@@ -1,7 +1,7 @@
 import { useContext, useLayoutEffect, useMemo, type ReactNode } from 'react'
 import { MotionConfig, MotionGlobalConfig, useReducedMotion } from 'motion/react'
 
-import { AnimationContext } from '@/lib/animation-context'
+import { useAnimation } from '@/hooks/use-animation'
 import {
   MotionContext,
   buildMotionCssVariables,
@@ -23,14 +23,13 @@ export interface MotionProviderProps {
  */
 export function MotionProvider({ children }: MotionProviderProps) {
   const themeContext = useContext(ThemeProviderContext)
-  const animationContext = useContext(AnimationContext)
+  const { enableAnimations } = useAnimation()
   const reducedMotion = useReducedMotion() === true || MotionGlobalConfig.skipAnimations === true
 
   const style = themeContext.themeConfig.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE
   const durationToken =
     themeContext.themeConfig.styleTokenOverrides?.[style]?.animation?.['anim-duration-normal']
   const speedScale = resolveMotionSpeedScale(durationToken)
-  const enableAnimations = animationContext?.enableAnimations ?? true
 
   const runtime = useMemo(
     () => createMotionRuntime(style, speedScale, enableAnimations, reducedMotion),
@@ -39,6 +38,7 @@ export function MotionProvider({ children }: MotionProviderProps) {
 
   useLayoutEffect(() => {
     const root = document.documentElement
+    root.classList.toggle('no-animations', !enableAnimations)
     root.dataset.motionEnabled = runtime.enabled ? 'true' : 'false'
     root.dataset.motionStyle = runtime.style
 
@@ -46,7 +46,7 @@ export function MotionProvider({ children }: MotionProviderProps) {
     for (const [key, value] of Object.entries(vars)) {
       root.style.setProperty(key, value)
     }
-  }, [runtime])
+  }, [enableAnimations, runtime])
 
   return (
     <MotionContext.Provider value={runtime}>

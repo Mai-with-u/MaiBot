@@ -39,7 +39,7 @@ from src.llm_models.openai_compat import (
 )
 from src.maisaka import reply_supplement as reply_supplement_module
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
-from src.maisaka.builtin_tool.reply import _normalize_reply_arguments, get_tool_spec
+from src.maisaka.builtin_tool.reply import get_tool_spec
 from src.maisaka.context.compaction import PlannerRequestSnapshot
 from src.maisaka.context.messages import SessionBackedMessage
 from src.maisaka.reasoning_engine import (
@@ -407,37 +407,15 @@ def test_pbt_normalize_emoji_attachment_reference_unwrapping_and_idempotence() -
             normalize(malformed)
 
 
-def test_pbt_normalize_reply_arguments_and_slot_separation() -> None:
-    """reply 顶层单键 arguments JSON 对象字符串自动解包，正常多键原样保留，畸形单键精确返回结构错误。"""
+def test_pbt_reply_spec_slot_separation() -> None:
+    """reply 工具参数声明区分客观局面分析与本轮回复意图，不再暴露旧的顶层 arguments 包裹字段。"""
 
-    rng = random.Random(2026120507)
     spec = get_tool_spec()
     assert spec.parameters_schema is not None
     props = spec.parameters_schema["properties"]
     assert "chat_anlyze" in props
     assert "reply_intent" in props
-
-    for idx in range(80):
-        inner = {
-            "chat_anlyze": f"局面分析_{idx}",
-            "reply_intent": f"回复意图_{idx}",
-            "after_reply": rng.choice(["wait", "continue"]),
-        }
-        serialized = json.dumps(inner, ensure_ascii=False)
-        if rng.random() < 0.35:
-            serialized = f"```json\n{serialized}\n```"
-
-        unwrapped, err = _normalize_reply_arguments({"arguments": serialized})
-        assert err == ""
-        assert unwrapped == inner
-
-        direct, direct_err = _normalize_reply_arguments(dict(inner))
-        assert direct_err == ""
-        assert direct == inner
-
-    for bad_wrapped in [123, None, ["a"], "[1, 2, 3]", '"just_a_string"', "{broken_json"]:
-        _, err = _normalize_reply_arguments({"arguments": bad_wrapped})
-        assert err.startswith("reply 工具参数结构错误")
+    assert "arguments" not in props
 
 
 # ============================================================================

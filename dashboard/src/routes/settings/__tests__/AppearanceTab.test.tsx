@@ -15,7 +15,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AppearanceTab } from '../AppearanceTab'
-import type { AnimationSettings } from '@/lib/animation-context'
+import type { AnimationSettings } from '@/hooks/use-animation'
 import type { ThemeProviderState } from '@/lib/theme-context'
 import { DEFAULT_ACCENT_COLOR_HEX, DEFAULT_ACCENT_COLOR_HSL, hexToHSL } from '@/lib/theme/palette'
 import { applyThemePipeline } from '@/lib/theme/pipeline'
@@ -27,17 +27,6 @@ import {
   defaultLightTokens,
 } from '@/lib/theme/tokens'
 import type { BackgroundEffects, ThemeTokens, UserThemeConfig } from '@/lib/theme/tokens'
-
-// Radix Select / Slider 在 jsdom 里会读 pointer capture；setup 未补，用普通函数避免 restoreMocks 清空
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
 
 const toastMock = vi.fn()
 

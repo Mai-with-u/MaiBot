@@ -14,15 +14,6 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
 if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {}
 }
@@ -46,22 +37,25 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('@/lib/http', () => ({
   backendApi: { get: vi.fn(), post: vi.fn() },
 }))
-vi.mock('@/lib/plugin-api', () => ({
-  checkGitStatus: vi.fn(),
-  checkPluginInstalled: vi.fn(),
-  fetchPluginList: vi.fn(),
-  fetchPluginDetail: vi.fn(),
-  fetchPluginDocument: vi.fn(),
-  getCachedPluginList: vi.fn(),
-  getInstalledPluginVersion: vi.fn(),
-  getInstalledPlugins: vi.fn(),
-  getMaimaiVersion: vi.fn(),
-  installPlugin: vi.fn(),
-  isPluginCompatibilityMode: vi.fn(),
-  isPluginCompatible: vi.fn(),
-  uninstallPlugin: vi.fn(),
-  updatePlugin: vi.fn(),
-}))
+vi.mock('@/lib/plugin-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-api')>()
+  return {
+    ...actual,
+    checkGitStatus: vi.fn(),
+    checkPluginInstalled: vi.fn(),
+    fetchPluginList: vi.fn(),
+    fetchPluginDetail: vi.fn(),
+    fetchPluginDocument: vi.fn(),
+    getCachedPluginList: vi.fn(),
+    getInstalledPluginVersion: vi.fn(),
+    getInstalledPlugins: vi.fn(),
+    getMaimaiVersion: vi.fn(),
+    installPlugin: vi.fn(),
+    isPluginCompatibilityMode: vi.fn(),
+    uninstallPlugin: vi.fn(),
+    updatePlugin: vi.fn(),
+  }
+})
 vi.mock('@/lib/plugin-progress-client', () => ({
   pluginProgressClient: { subscribe: vi.fn(async () => async () => undefined) },
 }))
@@ -158,7 +152,6 @@ beforeEach(() => {
     version_patch: 0,
   })
   vi.mocked(pluginApi.isPluginCompatibilityMode).mockReturnValue(false)
-  vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(true)
   vi.mocked(pluginApi.checkPluginInstalled).mockReturnValue(false)
   vi.mocked(pluginApi.getInstalledPluginVersion).mockReturnValue(undefined)
   vi.mocked(pluginApi.installPlugin).mockResolvedValue(undefined as never)
@@ -326,7 +319,12 @@ describe('PluginDetailPage 详情渲染', () => {
   })
 
   it('版本不兼容时展示不兼容徽标并禁用安装', async () => {
-    vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(false)
+    vi.mocked(pluginApi.getMaimaiVersion).mockResolvedValue({
+      version: '0.9.0',
+      version_major: 0,
+      version_minor: 9,
+      version_patch: 0,
+    })
     renderPage()
     await waitDetailReady()
 
@@ -514,7 +512,12 @@ describe('PluginDetailPage 配置信息卡与交互', () => {
   })
 
   it('不兼容且声明 max_version 时安装按钮 title 含版本区间', async () => {
-    vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(false)
+    vi.mocked(pluginApi.getMaimaiVersion).mockResolvedValue({
+      version: '0.9.0',
+      version_major: 0,
+      version_minor: 9,
+      version_patch: 0,
+    })
     vi.mocked(pluginApi.fetchPluginList).mockResolvedValue([
       makePlugin({
         manifest: {
@@ -533,7 +536,6 @@ describe('PluginDetailPage 配置信息卡与交互', () => {
 
   it('麦麦版本未就绪时暂停需要版本检查的安装，不展示不兼容徽标', async () => {
     vi.mocked(pluginApi.getMaimaiVersion).mockReturnValue(new Promise(() => {}))
-    vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(false)
     renderPage()
     await waitDetailReady()
 

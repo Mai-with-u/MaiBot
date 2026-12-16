@@ -2,7 +2,6 @@
 
 from typing import Any
 
-from src.llm_models.payload_content.native_tool import NativeToolCallSummary
 from src.llm_models.payload_content.tool_option import (
     TOOL_CALL_SOURCE_EXTRA_KEY,
     TOOL_CALL_SOURCE_REASONING,
@@ -49,7 +48,8 @@ def format_tool_call_for_display(tool_call: Any) -> dict[str, Any]:
     """将不同来源的工具调用对象规范化为统一展示结构。"""
 
     if isinstance(tool_call, dict):
-        function_info = tool_call.get("function", {})
+        raw_function_info = tool_call.get("function")
+        function_info = raw_function_info if isinstance(raw_function_info, dict) else {}
         extra_content = tool_call.get("extra_content")
         source = _normalize_tool_call_source(
             tool_call.get(TOOL_CALL_SOURCE_EXTRA_KEY)
@@ -57,9 +57,9 @@ def format_tool_call_for_display(tool_call: Any) -> dict[str, Any]:
             or (extra_content.get(TOOL_CALL_SOURCE_EXTRA_KEY) if isinstance(extra_content, dict) else "")
         )
         payload = {
-            "id": tool_call.get("id"),
-            "name": function_info.get("name", tool_call.get("name")),
-            "arguments": function_info.get("arguments", tool_call.get("arguments")),
+            "id": tool_call.get("id", tool_call.get("call_id")),
+            "name": function_info.get("name", tool_call.get("name", tool_call.get("func_name"))),
+            "arguments": function_info.get("arguments", tool_call.get("arguments", tool_call.get("args"))),
         }
         if source:
             payload["source"] = source
@@ -78,27 +78,6 @@ def format_tool_call_for_display(tool_call: Any) -> dict[str, Any]:
         "arguments": getattr(tool_call, "args", getattr(tool_call, "arguments", None)),
         **({"source": source, "source_label": format_tool_call_source_label(source)} if source else {}),
         **({"extra_content": extra_content} if isinstance(extra_content, dict) and extra_content else {}),
-    }
-
-
-def format_native_tool_call_for_display(tool_call: NativeToolCallSummary) -> dict[str, Any]:
-    """将 Provider 原生工具摘要投影为现有推理记录使用的工具调用结构。"""
-
-    arguments: dict[str, Any] = {}
-    if tool_call.action_type:
-        arguments["action_type"] = tool_call.action_type
-    if tool_call.status:
-        arguments["status"] = tool_call.status
-    if tool_call.details:
-        arguments["details"] = list(tool_call.details)
-    if tool_call.source_count:
-        arguments["source_count"] = tool_call.source_count
-    return {
-        "id": tool_call.call_id,
-        "name": tool_call.tool_type,
-        "arguments": arguments,
-        "source": _TOOL_CALL_SOURCE_PROVIDER,
-        "source_label": "Provider 原生调用",
     }
 
 

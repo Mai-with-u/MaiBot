@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+import asyncio
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -132,7 +133,7 @@ def test_concurrent_chat_and_config_edits_keep_both_changes(bot_config, monkeypa
         if second_writer == "prompt":
             routes._write_chat_prompt_rule(_group("2"), None, routes.ChatPromptUpdateRequest(prompt="另一个群"))
         else:
-            config.update_bot_config_section("personality", {"personality": "新人设"})
+            asyncio.run(config.update_bot_config_section("personality", {"personality": "新人设"}))
 
     monkeypatch.setattr(toml_utils, "write_private", hold_first_write)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -161,7 +162,9 @@ def test_config_editors_reject_stale_snapshots_and_return_updated_revisions(bot_
     routes._write_chat_prompt_rule(_group(), None, routes.ChatPromptUpdateRequest(prompt="新规则"))
     current = bot_config.read_bytes()
     for stale_write in (
-        lambda: config.update_bot_config_section("chat", original["config"]["chat"].unwrap(), old["chat"]),
+        lambda: asyncio.run(
+            config.update_bot_config_section("chat", original["config"]["chat"].unwrap(), old["chat"])
+        ),
         lambda: config.update_bot_config({**original["config"].unwrap(), "_section_revisions": old}),
         lambda: config.update_bot_config_raw(raw["content"], raw["revision"]),
     ):
@@ -171,8 +174,8 @@ def test_config_editors_reject_stale_snapshots_and_return_updated_revisions(bot_
         assert bot_config.read_bytes() == current
 
     # 另一个分区的旧页面仍可编辑自己的内容。
-    first = config.update_bot_config_section("personality", {"personality": "第一次"}, old["personality"])
-    second = config.update_bot_config_section("personality", {"personality": "第二次"}, first["revision"])
+    first = asyncio.run(config.update_bot_config_section("personality", {"personality": "第一次"}, old["personality"]))
+    second = asyncio.run(config.update_bot_config_section("personality", {"personality": "第二次"}, first["revision"]))
     updated = config.get_bot_config()
     assert second["revision"] == updated["revisions"]["personality"]
     saved = config.update_bot_config({**updated["config"].unwrap(), "_section_revisions": updated["revisions"]})

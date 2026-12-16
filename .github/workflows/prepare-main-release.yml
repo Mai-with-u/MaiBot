@@ -185,27 +185,6 @@ jobs:
           FORCE_PUSH="false"
           OLD_REMOTE_SHA=""
 
-          has_single_parent() {
-            local candidate="$1"
-            local expected_parent="$2"
-            local parents_line
-            local -a parts=()
-            parents_line=$(git rev-list --parents -n 1 "$candidate" 2>/dev/null) || return 1
-            read -r -a parts <<< "$parents_line" || true
-            [ "${#parts[@]}" -eq 2 ] && [ "${parts[1]}" = "$expected_parent" ]
-          }
-
-          matches_dev_base() {
-            local candidate="$1"
-            if [ "$MAIN_IS_ANCESTOR" = "true" ]; then
-              [ "$candidate" = "$DEV_SHA" ]
-              return
-            fi
-            has_single_parent "$candidate" "$MAIN_SHA" || return 1
-            git log -1 --format=%B "$candidate" | grep -Fxq "Source-Commit: ${DEV_SHA}" || return 1
-            [ "$(git rev-parse "${candidate}^{tree}")" = "$DEV_TREE" ]
-          }
-
           checkout_dev_release_base() {
             if [ "$MAIN_IS_ANCESTOR" = "true" ]; then
               git checkout -B "$BRANCH" "$DEV_SHA"
@@ -228,23 +207,10 @@ jobs:
             fi
             git fetch origin "$BRANCH"
             OLD_REMOTE_SHA=$(git rev-parse FETCH_HEAD)
-            SAME_BASE="false"
-            if matches_dev_base "$OLD_REMOTE_SHA"; then
-              SAME_BASE="true"
-            else
-              PARENT_LINE=$(git rev-list --parents -n 1 "$OLD_REMOTE_SHA" 2>/dev/null || true)
-              PARENT_PARTS=()
-              read -r -a PARENT_PARTS <<< "$PARENT_LINE" || true
-              if [ "${#PARENT_PARTS[@]}" -eq 2 ] && matches_dev_base "${PARENT_PARTS[1]}"; then
-                CHANGED_FILES=$(git diff --name-only "$DEV_SHA" "$OLD_REMOTE_SHA" | sort)
-                EXTRA_FILES=$(printf '%s\n' "$CHANGED_FILES" | grep -Ev '^(pyproject\.toml|requirements\.txt)$' || true)
-                if [ -z "$EXTRA_FILES" ]; then
-                  SAME_BASE="true"
-                fi
-              fi
-            fi
-
-            if [ "$SAME_BASE" = "true" ]; then
+            if uv run --no-project --with packaging --with tomlkit python .github/scripts/release_version.py check-release-branch \
+              --candidate "$OLD_REMOTE_SHA" \
+              --dev "$DEV_SHA" \
+              --main "$MAIN_SHA"; then
               # 同一 dev 提交上的纯粹重试：沿用原发布分支，保证完全幂等不产生新 SHA。
               git checkout -B "$BRANCH" "$OLD_REMOTE_SHA"
             else
@@ -317,50 +283,10 @@ jobs:
           WEBUI_VERSION: ${{ steps.dashboard-version.outputs.version }}
         run: |
           set -euo pipefail
-
-          rm -rf .webui_dist_pkg
-          mkdir -p .webui_dist_pkg/maibot_dashboard/dist
-          cat > .webui_dist_pkg/pyproject.toml <<EOF
-          [project]
-          name = "maibot-dashboard"
-          version = "${WEBUI_VERSION}"
-          description = "MaiBot WebUI static assets"
-          readme = "README.md"
-          license = "GPL-3.0-only"
-          requires-python = ">=3.10"
-
-          [build-system]
-          requires = ["setuptools>=80.9.0", "wheel"]
-          build-backend = "setuptools.build_meta"
-
-          [tool.setuptools]
-          include-package-data = true
-
-          [tool.setuptools.packages.find]
-          where = ["."]
-          include = ["maibot_dashboard"]
-          exclude = ["maibot_dashboard.dist*"]
-
-          [tool.setuptools.package-data]
-          maibot_dashboard = ["dist/**"]
-          EOF
-          cat > .webui_dist_pkg/README.md <<'EOF'
-          # MaiBot WebUI Dist
-
-          该包仅包含 MaiBot WebUI 的前端构建产物（dist）。
-          EOF
-          cat > .webui_dist_pkg/maibot_dashboard/__init__.py <<'EOF'
-          from .resources import get_dist_path
-
-          __all__ = ["get_dist_path"]
-          EOF
-          cat > .webui_dist_pkg/maibot_dashboard/resources.py <<'EOF'
-          from pathlib import Path
-
-          def get_dist_path() -> Path:
-              return Path(__file__).parent / "dist"
-          EOF
-          cp -a dashboard/dist/. .webui_dist_pkg/maibot_dashboard/dist/
+          uv run --no-project --with packaging --with tomlkit python .github/scripts/maibot_release.py prepare-webui-pkg \
+            --version "$WEBUI_VERSION" \
+            --dist dashboard/dist \
+            --out .webui_dist_pkg
 
       - name: Build and validate Dashboard stable package
         if: steps.dashboard-version.outputs.published == 'false'

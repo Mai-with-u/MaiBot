@@ -1,8 +1,7 @@
 """本地聊天室路由 - WebUI 与麦麦直接对话。"""
 
 from datetime import datetime
-from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional, cast
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -43,7 +42,7 @@ from src.config.official_configs import (
     get_active_talk_rule_group,
 )
 from src.core.chat_pause import chat_pause_state
-from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
+from src.maisaka.scenes.group_scheduling import GroupTurnScheduler
 from src.platform_io import (
     AdapterIdentity,
     AdapterPolicyManager,
@@ -54,6 +53,11 @@ from src.platform_io import (
 )
 from src.services.chat_data_scopes import CHAT_DATA_SCOPES, ChatDataScope
 from src.services.chat_migration_gate import chat_migration_gate
+from src.webui.services.chat_display_resolver import (
+    batch_latest_message_identities,
+    session_display_name,
+    session_needs_latest_message_name,
+)
 from src.webui.utils.toml_utils import config_revision, edit_bot_config
 
 from .service import (
@@ -181,165 +185,71 @@ def _get_chat_target_id(chat_session: ChatSession) -> str:
     return chat_session.group_id or chat_session.user_id or ""
 
 
-def _get_chat_display_name(chat_session: ChatSession, latest_message: Optional[Any]) -> str:
-    """优先展示聊天流实际名称，缺失时再退回到可读的 ID 名称。"""
-
-    if chat_session.group_id:
-        # 群聊会话只能使用仍带群聊身份的消息补齐名称，避免发送侧消息缺少群信息时显示成私聊。
-        if latest_message and latest_message.group_id:
-            group_name = str(latest_message.group_name or "").strip()
-            if group_name:
-                return group_name
-        if chat_session.group_name:
-            return chat_session.group_name
-        return f"群聊{chat_session.group_id}"
-
-    if latest_message and not latest_message.group_id:
-        private_name = str(
-            latest_message.user_cardname
-            or latest_message.user_nickname
-            or (f"用户{latest_message.user_id}" if latest_message.user_id else "")
-        ).strip()
-        if private_name:
-            return f"{private_name}的私聊"
-
-    private_name = chat_session.user_cardname or chat_session.user_nickname or (
-        f"用户{chat_session.user_id}" if chat_session.user_id else ""
-    )
-    return f"{private_name}的私聊" if private_name else chat_session.session_id
-
-
-def _needs_latest_message_for_display_name(chat_session: ChatSession) -> bool:
-    """判断是否需要读取最新消息来补齐聊天流名称。"""
-
-    if chat_session.group_id:
-        return not str(chat_session.group_name or "").strip()
-    return not str(
-        chat_session.user_cardname
-        or chat_session.user_nickname
-        or (f"用户{chat_session.user_id}" if chat_session.user_id else "")
-    ).strip()
-
-
-def _get_latest_messages_by_session(session_ids: List[str]) -> Dict[str, Any]:
-    """批量获取每个聊天流的最新消息。"""
-
-    if not session_ids:
-        return {}
-
-    with get_db_session() as session:
-        latest_timestamp_subquery = (
-            select(
-                col(Messages.session_id),
-                func.max(col(Messages.timestamp)).label("latest_timestamp"),
-            )
-            .where(col(Messages.session_id).in_(session_ids))
-            .group_by(col(Messages.session_id))
-            .subquery()
-        )
-        statement = (
-            cast(Any, select)(
-                col(Messages.session_id),
-                col(Messages.group_id),
-                col(Messages.group_name),
-                col(Messages.user_id),
-                col(Messages.user_nickname),
-                col(Messages.user_cardname),
-                col(Messages.timestamp),
-            )
-            .join(
-                latest_timestamp_subquery,
-                and_(
-                    col(Messages.session_id) == latest_timestamp_subquery.c.session_id,
-                    col(Messages.timestamp) == latest_timestamp_subquery.c.latest_timestamp,
-                ),
-            )
-            .order_by(col(Messages.session_id).asc(), col(Messages.id).desc())
-        )
-        latest_messages: Dict[str, Any] = {}
-        for row in session.exec(statement).all():
-            session_id = str(row.session_id or "").strip()
-            if session_id and session_id not in latest_messages:
-                latest_messages[session_id] = SimpleNamespace(
-                    session_id=row.session_id,
-                    group_id=row.group_id,
-                    group_name=row.group_name,
-                    user_id=row.user_id,
-                    user_nickname=row.user_nickname,
-                    user_cardname=row.user_cardname,
-                    timestamp=row.timestamp,
-                )
-        return latest_messages
-
-
-def _get_message_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
+def _get_message_counts_by_session(session: Session, session_ids: List[str]) -> Dict[str, int]:
     """批量统计每个聊天流的消息数量。"""
 
     if not session_ids:
         return {}
 
-    with get_db_session() as session:
-        statement = (
-            select(col(Messages.session_id), func.count(col(Messages.id)))
-            .where(col(Messages.session_id).in_(session_ids))
-            .group_by(col(Messages.session_id))
-        )
-        return {
-            str(session_id): int(count)
-            for session_id, count in session.exec(statement).all()
-            if session_id
-        }
+    statement = (
+        select(col(Messages.session_id), func.count(col(Messages.id)))
+        .where(col(Messages.session_id).in_(session_ids))
+        .group_by(col(Messages.session_id))
+    )
+    return {
+        str(session_id): int(count)
+        for session_id, count in session.exec(statement).all()
+        if session_id
+    }
 
 
-def _get_expression_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
+def _get_expression_counts_by_session(session: Session, session_ids: List[str]) -> Dict[str, int]:
     """批量统计每个聊天流的表达数量。"""
 
     if not session_ids:
         return {}
 
-    with get_db_session() as session:
-        statement = (
-            select(col(Expression.session_id), func.count(col(Expression.id)))
-            .where(col(Expression.session_id).in_(session_ids))
-            .group_by(col(Expression.session_id))
-        )
-        return {
-            str(session_id): int(count)
-            for session_id, count in session.exec(statement).all()
-            if session_id
-        }
+    statement = (
+        select(col(Expression.session_id), func.count(col(Expression.id)))
+        .where(col(Expression.session_id).in_(session_ids))
+        .group_by(col(Expression.session_id))
+    )
+    return {
+        str(session_id): int(count)
+        for session_id, count in session.exec(statement).all()
+        if session_id
+    }
 
 
-def _get_jargon_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
+def _get_jargon_counts_by_session(session: Session, session_ids: List[str]) -> Dict[str, int]:
     """批量统计每个聊天流关联的黑话数量。"""
 
     if not session_ids:
         return {}
 
-    with get_db_session(auto_commit=False) as session:
-        counts = dict(session.exec(select(Jargon.scope_id, func.count()).where(
-            Jargon.scope_kind == "chat", col(Jargon.scope_id).in_(session_ids), col(Jargon.archived).is_(False)
-        ).group_by(Jargon.scope_id)).all())
-        # 每个快照只统计一次总词数；扣除该聊天已分离（包括已归档）的词。
-        for chat, inherited in session.connection().exec_driver_sql("""WITH members AS (
-                SELECT * FROM jargon_snapshot_members WHERE chat IN (SELECT value FROM json_each(?))
-            ), sizes AS (
-                SELECT scope_id,count(*) n FROM jargons WHERE scope_kind='snapshot'
-                AND scope_id IN (SELECT snapshot FROM members) GROUP BY scope_id
-            ), overrides AS (
-                SELECT m.chat,count(*) n FROM jargons j JOIN members m ON m.end_id=(
-                    SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id>=-j.id)
-                WHERE j.id<0 GROUP BY m.chat
-            )
-            SELECT m.chat,s.n-coalesce(o.n,0) FROM members m JOIN sizes s ON m.snapshot=s.scope_id
-            LEFT JOIN overrides o ON o.chat=m.chat""", (json.dumps(session_ids),)):
-            counts[chat] = counts.get(chat, 0) + inherited
-        return counts
+    counts = dict(session.exec(select(Jargon.scope_id, func.count()).where(
+        Jargon.scope_kind == "chat", col(Jargon.scope_id).in_(session_ids), col(Jargon.archived).is_(False)
+    ).group_by(Jargon.scope_id)).all())
+    # 每个快照只统计一次总词数；扣除该聊天已分离（包括已归档）的词。
+    for chat, inherited in session.connection().exec_driver_sql("""WITH members AS (
+            SELECT * FROM jargon_snapshot_members WHERE chat IN (SELECT value FROM json_each(?))
+        ), sizes AS (
+            SELECT scope_id,count(*) n FROM jargons WHERE scope_kind='snapshot'
+            AND scope_id IN (SELECT snapshot FROM members) GROUP BY scope_id
+        ), overrides AS (
+            SELECT m.chat,count(*) n FROM jargons j JOIN members m ON m.end_id=(
+                SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id>=-j.id)
+            WHERE j.id<0 GROUP BY m.chat
+        )
+        SELECT m.chat,s.n-coalesce(o.n,0) FROM members m JOIN sizes s ON m.snapshot=s.scope_id
+        LEFT JOIN overrides o ON o.chat=m.chat""", (json.dumps(session_ids),)):
+        counts[chat] = counts.get(chat, 0) + inherited
+    return counts
 
 
 def _chat_session_to_response(
     chat_session: ChatSession,
-    latest_message: Optional[Any],
+    latest_identity: Optional[Dict[str, Optional[str]]],
     message_count: int,
     expression_count: int,
     jargon_count: int,
@@ -350,7 +260,7 @@ def _chat_session_to_response(
     return {
         "id": chat_session.id,
         "session_id": chat_session.session_id,
-        "display_name": _get_chat_display_name(chat_session, latest_message),
+        "display_name": session_display_name(chat_session, latest_identity=latest_identity),
         "chat_type": chat_type,
         "target_id": _get_chat_target_id(chat_session),
         "platform": chat_session.platform,
@@ -366,8 +276,6 @@ def _chat_session_to_response(
         "jargon_count": jargon_count,
         "created_at": _datetime_to_timestamp(chat_session.created_timestamp),
         "last_active_at": _datetime_to_timestamp(chat_session.last_active_timestamp),
-        "latest_message": "",
-        "latest_message_at": _datetime_to_timestamp(latest_message.timestamp) if latest_message else None,
     }
 
 
@@ -388,8 +296,11 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
         if platform and item_id
     }
 
-    with get_db_session() as session:
-        for rule_type, target_attr in (("group", "group_id"), ("private", "user_id")):
+    with get_db_session(auto_commit=False) as session:
+        for rule_type, target_column, target_getter in (
+            ("group", col(ChatSession.group_id), lambda row: row.group_id),
+            ("private", col(ChatSession.user_id), lambda row: row.user_id),
+        ):
             scoped_keys = [(platform, item_id) for platform, item_id, key_rule_type in query_keys if key_rule_type == rule_type]
             if not scoped_keys:
                 continue
@@ -400,7 +311,7 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
                 select(ChatSession)
                 .where(
                     col(ChatSession.platform).in_(platform_values),
-                    col(getattr(ChatSession, target_attr)).in_(item_values),
+                    target_column.in_(item_values),
                 )
                 .order_by(
                     case((col(ChatSession.last_active_timestamp).is_(None), 1), else_=0),
@@ -410,17 +321,17 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
             )
             for chat_session in session.exec(statement).all():
                 platform = str(chat_session.platform or "").strip()
-                item_id = str(getattr(chat_session, target_attr) or "").strip()
+                item_id = str(target_getter(chat_session) or "").strip()
                 key = (platform, item_id, rule_type)
                 if key in query_keys and key not in resolved_by_key:
                     resolved_by_key[key] = chat_session
 
-    fallback_session_ids = [
-        chat_session.session_id
-        for chat_session in resolved_by_key.values()
-        if chat_session.session_id and _needs_latest_message_for_display_name(chat_session)
-    ]
-    latest_messages = _get_latest_messages_by_session(fallback_session_ids)
+        fallback_session_ids = [
+            chat_session.session_id
+            for chat_session in resolved_by_key.values()
+            if chat_session.session_id and session_needs_latest_message_name(chat_session)
+        ]
+        latest_identities = batch_latest_message_identities(fallback_session_ids, session)
 
     results: List[Dict[str, Any]] = []
     for key in normalized_targets:
@@ -434,7 +345,7 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
                 "found": True,
                 "session": _chat_session_to_response(
                     chat_session=chat_session,
-                    latest_message=latest_messages.get(chat_session.session_id),
+                    latest_identity=latest_identities.get(chat_session.session_id),
                     message_count=0,
                     expression_count=0,
                     jargon_count=0,
@@ -967,7 +878,7 @@ def _chat_session_detail_to_response(chat_session: ChatSession) -> Dict[str, Any
     jargon_use, jargon_learn = JargonConfigUtils.get_jargon_config_for_chat(session_id)
     return {
         "session_id": session_id,
-        "display_name": _get_chat_display_name(chat_session, None),
+        "display_name": session_display_name(chat_session),
         "chat_type": _get_chat_type(chat_session),
         "platform": chat_session.platform,
         "target_id": _get_chat_target_id(chat_session),
@@ -1051,13 +962,7 @@ def _get_adapter_policy_details(chat_session: ChatSession) -> List[Dict[str, Any
 def _summarize_session_adapter_allowance(chat_session: ChatSession) -> Dict[str, Any]:
     """汇总单个聊天流是否被适配器放行，供聊天页侧边栏分组展示。"""
 
-    platform = str(chat_session.platform or "").strip().lower()
-    # 只统计同平台适配器，避免其它平台的默认放行结果把阻止结果掩盖掉
-    platform_adapters = [
-        adapter
-        for adapter in _get_adapter_policy_details(chat_session)
-        if str(adapter.get("platform") or "").strip().lower() == platform
-    ]
+    platform_adapters = _get_adapter_policy_details(chat_session)
     # 正在承载当前聊天流的适配器优先，没有接入记录时退回同平台的全部适配器
     candidates = [adapter for adapter in platform_adapters if adapter.get("routed")] or platform_adapters
     if not candidates:
@@ -1258,20 +1163,16 @@ def get_chat_history(
 @router.get("/platforms")
 def get_available_platforms() -> Dict[str, object]:
     """获取可用平台列表。"""
-    try:
-        with get_db_session() as session:
-            statement = (
-                select(PersonInfo.platform, func.count().label("count"))
-                .group_by(PersonInfo.platform)
-                .order_by(func.count().desc())
-            )
-            platforms = session.exec(statement).all()
+    with get_db_session(auto_commit=False) as session:
+        statement = (
+            select(PersonInfo.platform, func.count().label("count"))
+            .group_by(PersonInfo.platform)
+            .order_by(func.count().desc())
+        )
+        platforms = session.exec(statement).all()
 
-        result = [{"platform": platform, "count": count} for platform, count in platforms if platform]
-        return {"success": True, "platforms": result}
-    except Exception as e:
-        logger.error(f"获取平台列表失败: {e}")
-        return {"success": False, "error": str(e), "platforms": []}
+    result = [{"platform": platform, "count": count} for platform, count in platforms if platform]
+    return {"success": True, "platforms": result}
 
 
 @router.get("/targets")
@@ -1315,40 +1216,36 @@ def get_persons_by_platform(
     limit: int = Query(default=50, ge=1, le=200),
 ) -> Dict[str, object]:
     """获取指定平台的用户列表。"""
-    try:
-        statement = select(PersonInfo).join(
-            Individual, col(PersonInfo.individual_id) == col(Individual.individual_id)
-        ).where(col(PersonInfo.platform) == platform)
-        if search:
-            statement = statement.where(
-                (col(Individual.display_name).contains(search))
-                | (col(PersonInfo.user_nickname).contains(search))
-                | (col(PersonInfo.user_id).contains(search))
-            )
+    statement = select(PersonInfo).join(
+        Individual, col(PersonInfo.individual_id) == col(Individual.individual_id)
+    ).where(col(PersonInfo.platform) == platform)
+    if search:
+        statement = statement.where(
+            (col(Individual.display_name).contains(search))
+            | (col(PersonInfo.user_nickname).contains(search))
+            | (col(PersonInfo.user_id).contains(search))
+        )
 
-        statement = statement.order_by(
-            case((col(PersonInfo.last_known_time).is_(None), 1), else_=0),
-            col(PersonInfo.last_known_time).desc(),
-        ).limit(limit)
+    statement = statement.order_by(
+        case((col(PersonInfo.last_known_time).is_(None), 1), else_=0),
+        col(PersonInfo.last_known_time).desc(),
+    ).limit(limit)
 
-        with get_db_session() as session:
-            persons = session.exec(statement).all()
-            result = [
-                {
-                    "person_id": person.person_id,
-                    "user_id": person.user_id,
-                    "person_name": person.individual.display_name,
-                    "nickname": person.user_nickname,
-                    "is_known": person.individual.is_known,
-                    "platform": person.platform,
-                    "display_name": person.individual.display_name or person.user_nickname or person.user_id,
-                }
-                for person in persons
-            ]
-        return {"success": True, "persons": result, "total": len(result)}
-    except Exception as e:
-        logger.error(f"获取用户列表失败: {e}")
-        return {"success": False, "error": str(e), "persons": []}
+    with get_db_session(auto_commit=False) as session:
+        persons = session.exec(statement).all()
+        result = [
+            {
+                "person_id": person.person_id,
+                "user_id": person.user_id,
+                "person_name": person.individual.display_name,
+                "nickname": person.user_nickname,
+                "is_known": person.individual.is_known,
+                "platform": person.platform,
+                "display_name": person.individual.display_name or person.user_nickname or person.user_id,
+            }
+            for person in persons
+        ]
+    return {"success": True, "persons": result, "total": len(result)}
 
 
 @router.get("/sessions")
@@ -1358,7 +1255,7 @@ def get_chat_sessions(
 ) -> Dict[str, object]:
     """获取已存在的聊天流列表。"""
 
-    with get_db_session() as session:
+    with get_db_session(auto_commit=False) as session:
         statement = (
             select(ChatSession)
             .order_by(
@@ -1371,27 +1268,26 @@ def get_chat_sessions(
             .limit(limit)
         )
         chat_sessions = session.exec(statement).all()
-
-    session_ids = [chat_session.session_id for chat_session in chat_sessions if chat_session.session_id]
-    display_fallback_session_ids = [
-        chat_session.session_id
-        for chat_session in chat_sessions
-        if chat_session.session_id and _needs_latest_message_for_display_name(chat_session)
-    ]
-    latest_messages = _get_latest_messages_by_session(display_fallback_session_ids)
-    message_counts = _get_message_counts_by_session(session_ids)
-    expression_counts = _get_expression_counts_by_session(session_ids)
-    jargon_counts = _get_jargon_counts_by_session(session_ids)
-    items = [
-        _chat_session_to_response(
-            chat_session=chat_session,
-            latest_message=latest_messages.get(chat_session.session_id),
-            message_count=message_counts.get(chat_session.session_id, 0),
-            expression_count=expression_counts.get(chat_session.session_id, 0),
-            jargon_count=jargon_counts.get(chat_session.session_id, 0),
-        )
-        for chat_session in chat_sessions
-    ]
+        session_ids = [chat_session.session_id for chat_session in chat_sessions if chat_session.session_id]
+        display_fallback_session_ids = [
+            chat_session.session_id
+            for chat_session in chat_sessions
+            if chat_session.session_id and session_needs_latest_message_name(chat_session)
+        ]
+        latest_identities = batch_latest_message_identities(display_fallback_session_ids, session)
+        message_counts = _get_message_counts_by_session(session, session_ids)
+        expression_counts = _get_expression_counts_by_session(session, session_ids)
+        jargon_counts = _get_jargon_counts_by_session(session, session_ids)
+        items = [
+            _chat_session_to_response(
+                chat_session=chat_session,
+                latest_identity=latest_identities.get(chat_session.session_id),
+                message_count=message_counts.get(chat_session.session_id, 0),
+                expression_count=expression_counts.get(chat_session.session_id, 0),
+                jargon_count=jargon_counts.get(chat_session.session_id, 0),
+            )
+            for chat_session in chat_sessions
+        ]
     return {"success": True, "sessions": items, "total": len(items)}
 
 
@@ -1420,20 +1316,6 @@ def get_chat_sessions_adapter_status(request: SessionAdapterStatusRequest) -> Di
             if chat_session.session_id
         },
     }
-
-
-@router.get("/resolve-target")
-def resolve_chat_target(
-    platform: str = Query(..., description="平台名称"),
-    item_id: str = Query(..., description="群号或用户 ID"),
-    rule_type: str = Query(default="group", description="聊天类型：group/private"),
-) -> Dict[str, object]:
-    """按配置目标解析真实聊天流，用于配置页即时校验。"""
-
-    result = _resolve_chat_targets(
-        [ChatTargetResolveItem(platform=platform, item_id=item_id, rule_type=rule_type)]
-    )[0]
-    return {"success": True, **result}
 
 
 @router.post("/resolve-targets")

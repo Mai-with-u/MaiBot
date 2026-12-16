@@ -1,19 +1,19 @@
 from datetime import datetime
-from maim_message import MessageBase, Seg
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+
+from maim_message import MessageBase, Seg
 from sqlalchemy import update
 from sqlmodel import Session, col, select
-from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import asyncio
 import base64
-import hashlib
 import msgpack
 import random
 import re
 import threading
 
+from src.common.atomic_file import write_bytes_atomic
 from src.common.data_models.message_component_data_model import (
     AtComponent,
     DictComponent,
@@ -31,10 +31,10 @@ from src.common.data_models.message_component_data_model import (
 from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 from src.config.config import global_config
+from src.services.bot_account_service import is_bot_self
 
 from .image_path import resolve_stored_image_path, serialize_stored_image_path
-from .math_utils import number_to_short_id, TimestampMode, translate_timestamp_to_human_readable
-from .system_utils import is_bot_self
+from .math_utils import TimestampMode, number_to_short_id, translate_timestamp_to_human_readable
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
@@ -214,7 +214,11 @@ class MessageUtils:
         from src.common.database.database import get_db_session
 
         MessageUtils.fill_reply_frequency_if_available(message)
-        prepared_image_paths = MessageUtils.process_message_components_before_store(message.raw_message.components)
+        prepared_voices: Dict[int, Tuple[str, Path]] = {}
+        prepared_image_paths = MessageUtils.process_message_components_before_store(
+            message.raw_message.components,
+            prepared_voices=prepared_voices,
+        )
         persisted_voices: List[VoiceComponent] = []
         with _DB_WRITE_THREAD_LOCK:
             with get_db_session() as session:
@@ -223,6 +227,7 @@ class MessageUtils:
                     session,
                     prepared_image_paths,
                     persisted_voices=persisted_voices,
+                    prepared_voices=prepared_voices,
                 )
                 db_message = message.to_db_instance()
                 session.add(db_message)
@@ -262,6 +267,7 @@ class MessageUtils:
     @staticmethod
     def process_message_components_before_store(
         components: List[StandardMessageComponents],
+        prepared_voices: Optional[Dict[int, Tuple[str, Path]]] = None,
     ) -> Dict[int, Path]:
         """在获取数据库写锁前完成图片解码与图片、语音落盘。"""
 
@@ -272,11 +278,16 @@ class MessageUtils:
                 if image_path is not None:
                     prepared_image_paths[id(component)] = image_path
             elif isinstance(component, VoiceComponent) and component.binary_data:
-                MessageUtils._write_voice_file(component.binary_data)
+                staged_voice = MessageUtils._write_voice_file(component.binary_data)
+                if prepared_voices is not None:
+                    prepared_voices[id(component)] = staged_voice
             elif isinstance(component, ForwardNodeComponent):
                 for forward_component in component.forward_components:
                     prepared_image_paths.update(
-                        MessageUtils.process_message_components_before_store(forward_component.content)
+                        MessageUtils.process_message_components_before_store(
+                            forward_component.content,
+                            prepared_voices=prepared_voices,
+                        )
                     )
         return prepared_image_paths
 
@@ -286,30 +297,17 @@ class MessageUtils:
         if not image_hash:
             return None
         image_dir = get_instance_root() / "data" / "images"
-        image_dir.mkdir(parents=True, exist_ok=True)
         image_format = MessageUtils._detect_image_format(component.binary_data)
         image_path = image_dir / f"{image_hash}.{image_format}"
         if not image_path.exists():
-            with TemporaryDirectory(dir=image_path.parent) as staging:
-                staged = Path(staging) / image_path.name
-                staged.write_bytes(component.binary_data)
-                staged.replace(image_path)
+            write_bytes_atomic(image_path, component.binary_data)
         return image_path
 
     @staticmethod
-    def _write_voice_file(data: bytes) -> None:
-        from .audio_format import detect_audio_format
+    def _write_voice_file(data: bytes) -> Tuple[str, Path]:
+        from .utils_file import FileUtils
 
-        digest = hashlib.sha256(data).hexdigest()
-        extension, _ = detect_audio_format(data)
-        path = get_instance_root() / "data" / "voices" / f"{digest}.{extension or 'bin'}"
-        if path.is_file():
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=path.parent) as staging:
-            staged = Path(staging) / path.name
-            staged.write_bytes(data)
-            staged.replace(path)
+        return FileUtils.write_voice_file(data)
 
     @staticmethod
     def store_voice_component(component: VoiceComponent) -> None:
@@ -322,10 +320,10 @@ class MessageUtils:
         from .utils_file import FileUtils
 
         voice_bytes = component.binary_data
-        MessageUtils._write_voice_file(voice_bytes)
+        staged_voice = MessageUtils._write_voice_file(voice_bytes)
         with _DB_WRITE_THREAD_LOCK:
             with get_db_session() as session:
-                digest = FileUtils.store_voice(session, voice_bytes)
+                digest = FileUtils.store_voice(session, voice_bytes, staged=staged_voice)
         component.binary_hash = digest
         component.binary_data = b""
 
@@ -340,6 +338,7 @@ class MessageUtils:
         session: Session,
         prepared_image_paths: Optional[Dict[int, Path]] = None,
         persisted_voices: Optional[List[VoiceComponent]] = None,
+        prepared_voices: Optional[Dict[int, Tuple[str, Path]]] = None,
     ) -> None:
         """保存消息及转发节点中的图片和语音原件。"""
         from src.common.database.database_model import Images, ImageType
@@ -351,7 +350,8 @@ class MessageUtils:
                     component, session, Images, ImageType, prepared_image_paths
                 )
             elif isinstance(component, VoiceComponent) and component.binary_data:
-                component.binary_hash = FileUtils.store_voice(session, component.binary_data)
+                staged_voice = prepared_voices.get(id(component)) if prepared_voices is not None else None
+                component.binary_hash = FileUtils.store_voice(session, component.binary_data, staged=staged_voice)
                 if persisted_voices is not None:
                     persisted_voices.append(component)
             elif isinstance(component, ForwardNodeComponent):
@@ -361,6 +361,7 @@ class MessageUtils:
                         session,
                         prepared_image_paths,
                         persisted_voices=persisted_voices,
+                        prepared_voices=prepared_voices,
                     )
 
     @staticmethod
@@ -389,12 +390,9 @@ class MessageUtils:
 
         image_path = prepared_image_paths.get(id(component)) if prepared_image_paths is not None else None
         if image_path is None:
-            image_dir = get_instance_root() / "data" / "images"
-            image_dir.mkdir(parents=True, exist_ok=True)
-            image_format = MessageUtils._detect_image_format(component.binary_data)
-            image_path = image_dir / f"{image_hash}.{image_format}"
-            if not image_path.exists():
-                image_path.write_bytes(component.binary_data)
+            image_path = MessageUtils._write_image_file(component)
+            if image_path is None:
+                return
 
         if existing_record is not None:
             existing_record.description = component.content.strip()

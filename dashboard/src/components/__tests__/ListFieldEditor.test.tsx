@@ -48,17 +48,6 @@ vi.mock('@dnd-kit/sortable', async (importOriginal) => {
   }
 })
 
-// jsdom 未实现 Pointer Capture，Radix Select 打开选项时会调用这些方法
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 describe('ListFieldEditor', () => {
   beforeEach(() => {
     Element.prototype.scrollIntoView = vi.fn()

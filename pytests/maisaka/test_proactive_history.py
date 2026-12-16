@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Optional
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 from sqlalchemy import create_engine
 from sqlmodel import SQLModel, Session
@@ -33,7 +33,7 @@ def _runtime(group_id: Optional[str]) -> MaisakaHeartFlowChatting:
             msg, raw_message=msg.raw_message, visible_text=msg.processed_plain_text or "", source_kind=source_kind
         )
 
-    runtime._reasoning_engine = Mock(_build_history_message=AsyncMock(side_effect=as_context))
+    runtime._reasoning_engine = Mock(_build_history_message=Mock(side_effect=as_context))
     return runtime
 
 

@@ -274,13 +274,13 @@ def _patch_timeline(
             return None
         return chat if chat_id == chat.session_id else None
 
-    monkeypatch.setattr(memory_router_module, "_find_real_chat_session", find)
+    monkeypatch.setattr(memory_router_module._chat_manager, "get_existing_session_by_session_id", find)
     monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
     monkeypatch.setattr(memory_router_module, "_TIMELINE_INDEXES_READY", isinstance(store, _FakeMemoryMetadataStore))
     monkeypatch.setattr(
         memory_router_module,
-        "_prefetch_latest_messages_by_session",
-        lambda db_session, session_ids: {} if messages is None else messages,
+        "batch_latest_message_identities",
+        lambda session_ids, db_session: {} if messages is None else messages,
     )
     if session_name is not None:
         monkeypatch.setattr(memory_router_module._chat_manager, "get_session_name", lambda chat_id: session_name)
@@ -629,10 +629,6 @@ _CORRECTION_PREVIEW_KWARGS = {
     "request_text": "把小明喜欢蓝色修正为喜欢绿色", "scope": "person_profile", "person_id": "person-1",
     "person_keyword": "", "chat_id": "", "limit": 5, "requested_by": "tester", "reason": "manual correction",
 }
-_FUZZY_PREVIEW_KWARGS = {
-    "request_text": "旧接口兼容测试", "scope": "person_profile", "person_id": "person-1",
-    "person_keyword": "", "chat_id": "", "limit": None, "requested_by": "webui", "reason": "",
-}
 _DEFAULT_LIMIT_KWARGS = {
     "request_text": "按配置默认候选上限", "scope": "person_profile", "person_id": "person-1",
     "person_keyword": "", "chat_id": "", "limit": None, "requested_by": "webui", "reason": "",
@@ -722,19 +718,6 @@ def test_memory_admin_forwards_action_arguments(client, monkeypatch, method, pat
             ("list", {"limit": 7, "status": "pending", "scope": "person_profile"}),
             ("get", {"plan_id": "corr-1"}),
             ("rollback", {"plan_id": "corr-1", "requested_by": "tester", "reason": "undo"}),
-        ]),
-        _seq("fuzzy-modify-compat", "memory_correction_admin", [
-            _step("post", "/api/webui/memory/fuzzy-modify/preview", body={"request_text": "旧接口兼容测试", "scope": "person_profile", "person_id": "person-1"}, result={"success": True, "action": "preview"}, check=True),
-            _step("post", "/api/webui/memory/fuzzy-modify/execute", body={"plan_id": "corr-1", "confirmed": True}, result={"success": True, "action": "execute"}),
-            _step("get", "/api/webui/memory/fuzzy-modify/plans", params={"limit": 3, "status": "pending"}),
-            _step("get", "/api/webui/memory/fuzzy-modify/plans/corr-1"),
-            _step("post", "/api/webui/memory/fuzzy-modify/plans/corr-1/rollback", body={}),
-        ], [
-            ("preview", _FUZZY_PREVIEW_KWARGS),
-            ("execute", {"plan_id": "corr-1", "confirmed": True, "requested_by": "webui", "reason": ""}),
-            ("list", {"limit": 3, "status": "pending", "scope": ""}),
-            ("get", {"plan_id": "corr-1"}),
-            ("rollback", {"plan_id": "corr-1", "requested_by": "webui", "reason": ""}),
         ]),
         _seq("correction-default-limit", "memory_correction_admin", [
             _step("post", "/api/webui/memory/corrections/preview", body={"request_text": "按配置默认候选上限", "scope": "person_profile", "person_id": "person-1"}),
@@ -1809,7 +1792,7 @@ def test_import_chat_targets_route(client: TestClient, monkeypatch):
         account_id="bot-1", scope="default", last_active_timestamp=None,
     )
     monkeypatch.setattr(memory_router_module._chat_manager, "get_session_name", lambda chat_id: "")
-    monkeypatch.setattr(memory_router_module, "_prefetch_latest_messages_by_session", lambda db_session, session_ids: {})
+    monkeypatch.setattr(memory_router_module, "batch_latest_message_identities", lambda session_ids, db_session: {})
     monkeypatch.setattr(
         memory_router_module,
         "get_db_session",
@@ -2076,8 +2059,8 @@ def test_memory_correction_preview_resolves_fuzzy_chat_id(client: TestClient, mo
             return _FakeExecResult([chat_session] if self.exec_count == 1 else [message])
 
     spy = _patch_admin(monkeypatch, "memory_correction_admin", [{"success": True, "plan": {"plan_id": "corr-1"}}])
-    monkeypatch.setattr(memory_router_module, "_find_real_chat_session", lambda chat_id: None)
-    monkeypatch.setattr(memory_router_module, "_prefetch_latest_messages_by_session", lambda db_session, session_ids: {})
+    monkeypatch.setattr(memory_router_module._chat_manager, "get_existing_session_by_session_id", lambda chat_id: None)
+    monkeypatch.setattr(memory_router_module, "batch_latest_message_identities", lambda session_ids, db_session: {})
     monkeypatch.setattr(memory_router_module._chat_manager, "get_session_name", lambda chat_id: "测试群")
     monkeypatch.setattr(memory_router_module, "get_db_session", lambda: _FakeDbContext(_FakeSession()))
 

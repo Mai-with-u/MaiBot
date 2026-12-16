@@ -27,6 +27,7 @@ import sys
 import time
 import tomllib
 
+from .atomic_file import write_private
 from .git_source import GitSource
 from .package_update import (
     PACKAGE_INDEXES,
@@ -194,10 +195,7 @@ def _result_path(root: Path) -> Path:
 def _write_json(path: Path, payload: Dict[str, Any]) -> None:
     """先写临时文件再替换，避免读到写了一半的状态文件。"""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(f"{path.name}.tmp")
-    temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp_path, path)
+    write_private(path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def _run_command(command: List[str], root: Path, timeout: float) -> "subprocess.CompletedProcess[str]":

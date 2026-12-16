@@ -1,13 +1,34 @@
 """麦麦小工具：断句后注入错字，以及按关键词追加反应提示。纠正消息仍由主程序编排。"""
 
+from functools import lru_cache
 from maibot_sdk import HookHandler, MaiBotPlugin, PluginConfigBase
-from typing import Any, ClassVar, Dict, List, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, TypedDict, cast
 
 import asyncio
 import random
 
 from .keyword_reaction import build_reaction_prompt
 from .settings import ChineseTypoPluginConfig, TypoSettings
+
+if TYPE_CHECKING:
+    from .typo_generator import ChineseTypoGenerator
+
+
+@lru_cache(maxsize=8)
+def _get_rule_generator(
+    error_rate: float,
+    min_freq: int,
+    tone_error_rate: float,
+    word_replace_rate: float,
+) -> "ChineseTypoGenerator":
+    from .typo_generator import ChineseTypoGenerator
+
+    return ChineseTypoGenerator(
+        error_rate=error_rate,
+        min_freq=min_freq,
+        tone_error_rate=tone_error_rate,
+        word_replace_rate=word_replace_rate,
+    )
 
 
 class ReplySegment(TypedDict):
@@ -28,13 +49,11 @@ def apply_typos(segments: List[ReplySegment], config: TypoSettings) -> List[Repl
             config.dictionary_probability,
         )
     else:
-        from .typo_generator import ChineseTypoGenerator
-
-        rule_generator = ChineseTypoGenerator(
-            error_rate=config.error_rate,
-            min_freq=config.min_freq,
-            tone_error_rate=config.tone_error_rate,
-            word_replace_rate=config.word_replace_rate,
+        rule_generator = _get_rule_generator(
+            config.error_rate,
+            config.min_freq,
+            config.tone_error_rate,
+            config.word_replace_rate,
         )
     output: List[ReplySegment] = []
     for index, segment in enumerate(segments):

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   BatchDeleteConfirmDialog,
@@ -19,19 +19,6 @@ import type { Jargon, JargonChatInfo } from '@/types/jargon'
 afterEach(() => {
   cleanup()
   vi.clearAllMocks()
-})
-
-beforeEach(() => {
-  // Radix Select 打开下拉时会调用 pointer-capture，jsdom 未实现
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
 })
 
 // toast 断言用稳定引用的 spy（vi.mock 工厂被提升，必须用 vi.hoisted）

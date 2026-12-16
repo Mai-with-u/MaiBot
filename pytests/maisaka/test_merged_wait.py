@@ -107,9 +107,8 @@ async def test_reply_pause_defaults_and_time(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arguments", [
     {"after_reply": "stop"},
-    {"wait_seconds": 1, "wait_until": "2026-11-13T20:00:00+08:00"},
     {"after_reply": "continue", "wait_seconds": 0},
-    {"wait_until": "invalid-date"},
+    {"wait_seconds": -1},
 ])
 async def test_invalid_reply_control_does_not_send(monkeypatch: pytest.MonkeyPatch, arguments: Dict[str, Any]) -> None:
     execute = AsyncMock()
@@ -181,7 +180,7 @@ async def test_ordinary_reply_pause_cancels_later_tools_and_keeps_failures_runni
     engine._log_tool_call_source = Mock()
     def build_tool_invocation(tool_call: ToolCall, latest_thought: str) -> ToolInvocation:
         del latest_thought
-        return cast(ToolInvocation, SimpleNamespace(tool_name=tool_call.func_name))
+        return ToolInvocation(tool_name=tool_call.func_name, arguments={})
 
     engine._build_tool_invocation = build_tool_invocation
     engine._record_tool_execution_effects = AsyncMock()

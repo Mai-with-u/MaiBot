@@ -409,9 +409,7 @@ def test_emoji_cleanup_preserves_failed_files_and_their_records(
     monkeypatch.setattr(system_routes, "_EMOJI_DIR", root)
     monkeypatch.setattr(system_routes, "_EMOJI_THUMBNAIL_DIR", thumbs)
     manager = emoji_manager_module.emoji_manager
-    monkeypatch.setattr(manager, "emojis", [])
     monkeypatch.setattr(manager, "_emoji_by_hash", {})
-    monkeypatch.setattr(manager, "_emoji_num", 0)
 
     with Session(engine) as session:
         for name in ("removed", "locked", "missing", "outside", "unselected"):
@@ -766,7 +764,7 @@ def test_reasoning_all_stages_summary_cache_and_batch_session_names(
 
     metrics["queries"] = 0
     with fake_get_db_session() as db_session:
-        batch_names = reasoning_routes._batch_chat_names_from_latest_messages(
+        batch_names = reasoning_routes.batch_latest_message_display_names(
             [f"rs-{idx:02d}" for idx in range(20)],
             db_session,
         )

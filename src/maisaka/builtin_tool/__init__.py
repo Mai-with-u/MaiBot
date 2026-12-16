@@ -41,21 +41,17 @@ BuiltinToolRawHandler = Callable[
     [BuiltinToolRuntimeContext, ToolInvocation, Optional[ToolExecutionContext]],
     Awaitable[ToolExecutionResult],
 ]
-BuiltinToolStage = Literal["action", "both"]
-BuiltinToolVisibility = Literal["visible", "deferred", "hidden"]
-BuiltinToolChatScope = Literal["all", "group", "private"]
+BuiltinToolVisibility = Literal["visible", "deferred"]
 
 
 @dataclass(frozen=True)
 class BuiltinToolEntry:
-    """内置工具目录项，集中声明工具所属阶段与默认可见性。"""
+    """内置工具目录项，集中声明工具与默认可见性。"""
 
     name: str
     get_spec: Callable[[], ToolSpec]
     handle_tool: BuiltinToolRawHandler
-    stage: BuiltinToolStage
     visibility: BuiltinToolVisibility = "visible"
-    chat_scope: BuiltinToolChatScope = "all"
 
     def build_spec(self, context: Optional[ToolAvailabilityContext] = None) -> ToolSpec:
         """生成带统一可见性元数据的工具声明。"""
@@ -67,7 +63,6 @@ class BuiltinToolEntry:
         else:
             tool_spec = self.get_spec()
         tool_spec = deepcopy(tool_spec)
-        tool_spec.metadata["builtin_stage"] = self.stage
         tool_spec.metadata["visibility"] = self.visibility
         return tool_spec
 
@@ -91,58 +86,35 @@ def _get_query_image_memory_tool_spec() -> ToolSpec:
 
 
 BUILTIN_TOOL_ENTRIES: List[BuiltinToolEntry] = [
-    BuiltinToolEntry("wait", get_wait_tool_spec, handle_wait_tool, stage="both"),
-    BuiltinToolEntry("reply", get_reply_tool_spec, handle_reply_tool, stage="action"),
-    BuiltinToolEntry("schedule", get_schedule_tool_spec, handle_schedule_tool, stage="action"),
+    BuiltinToolEntry("wait", get_wait_tool_spec, handle_wait_tool),
+    BuiltinToolEntry("reply", get_reply_tool_spec, handle_reply_tool),
+    BuiltinToolEntry("schedule", get_schedule_tool_spec, handle_schedule_tool),
     BuiltinToolEntry(
         "view_forward_message",
         get_view_forward_message_tool_spec,
         handle_view_forward_message_tool,
-        stage="action",
         visibility="deferred",
     ),
-    BuiltinToolEntry("query_memory", _get_query_memory_tool_spec, handle_query_memory_tool, stage="action"),
-    BuiltinToolEntry(
-        "query_image_memory",
-        _get_query_image_memory_tool_spec,
-        handle_query_image_memory_tool,
-        stage="action",
-    ),
-    BuiltinToolEntry(
-        "query_person_profile",
-        _get_query_person_profile_tool_spec,
-        handle_query_person_profile_tool,
-        stage="action",
-    ),
-    BuiltinToolEntry("tool_search", get_tool_search_tool_spec, handle_tool_search_tool, stage="action"),
-    BuiltinToolEntry("subagent", get_subagent_tool_spec, handle_subagent_tool, stage="action"),
-    BuiltinToolEntry("subagent_status", get_subagent_status_tool_spec, handle_subagent_status_tool, stage="action"),
-    BuiltinToolEntry("subagent_stop", get_subagent_stop_tool_spec, handle_subagent_stop_tool, stage="action"),
-    BuiltinToolEntry(
-        "read_tool_result",
-        get_read_tool_result_tool_spec,
-        handle_read_tool_result_tool,
-        stage="action",
-    ),
+    BuiltinToolEntry("query_memory", _get_query_memory_tool_spec, handle_query_memory_tool),
+    BuiltinToolEntry("query_image_memory", _get_query_image_memory_tool_spec, handle_query_image_memory_tool),
+    BuiltinToolEntry("query_person_profile", _get_query_person_profile_tool_spec, handle_query_person_profile_tool),
+    BuiltinToolEntry("tool_search", get_tool_search_tool_spec, handle_tool_search_tool),
+    BuiltinToolEntry("subagent", get_subagent_tool_spec, handle_subagent_tool),
+    BuiltinToolEntry("subagent_status", get_subagent_status_tool_spec, handle_subagent_status_tool),
+    BuiltinToolEntry("subagent_stop", get_subagent_stop_tool_spec, handle_subagent_stop_tool),
+    BuiltinToolEntry("read_tool_result", get_read_tool_result_tool_spec, handle_read_tool_result_tool),
 ]
 
 
 def _get_builtin_tool_entries(
     *,
-    stage: Optional[BuiltinToolStage] = None,
     visibility: Optional[BuiltinToolVisibility] = None,
-    context: Optional[ToolAvailabilityContext] = None,
 ) -> List[BuiltinToolEntry]:
-    """按阶段与可见性筛选内置工具目录项。"""
+    """按配置与可见性筛选内置工具目录项。"""
 
-    entries = BUILTIN_TOOL_ENTRIES
-    entries = [entry for entry in entries if _is_builtin_tool_enabled_by_config(entry)]
-    if stage is not None:
-        entries = [entry for entry in entries if entry.stage in {stage, "both"}]
+    entries = [entry for entry in BUILTIN_TOOL_ENTRIES if _is_builtin_tool_enabled_by_config(entry)]
     if visibility is not None:
         entries = [entry for entry in entries if entry.visibility == visibility]
-    if context is not None:
-        entries = [entry for entry in entries if _is_builtin_tool_available(entry, context)]
     return entries
 
 
@@ -161,42 +133,24 @@ def _is_builtin_tool_enabled_by_config(entry: BuiltinToolEntry) -> bool:
     return True
 
 
-def _is_builtin_tool_available(entry: BuiltinToolEntry, context: ToolAvailabilityContext) -> bool:
-    """判断内置工具是否适用于当前聊天。"""
-
-    if entry.chat_scope == "all":
-        return True
-    if entry.chat_scope == "group":
-        return context.is_group_chat is True
-    if entry.chat_scope == "private":
-        return context.is_group_chat is False
-    return True
-
-
 def get_builtin_tool_visibility(tool_spec: ToolSpec) -> BuiltinToolVisibility:
     """读取工具声明里的可见性。"""
 
-    raw_visibility = str(tool_spec.metadata.get("visibility") or "").strip()
-    if raw_visibility == "deferred":
+    if str(tool_spec.metadata.get("visibility") or "").strip() == "deferred":
         return "deferred"
-    if raw_visibility == "hidden":
-        return "hidden"
     return "visible"
 
 
 def is_builtin_tool_in_action_stage(tool_spec: ToolSpec, *, passive_replyer: bool = False) -> bool:
     """判断内置工具是否属于当前模式的 Planner 工具集。"""
 
-    if tool_spec.name == "reply" and passive_replyer:
-        return False
-
-    return str(tool_spec.metadata.get("builtin_stage") or "").strip() in {"action", "both"}
+    return not (passive_replyer and tool_spec.name == "reply")
 
 
 def get_all_builtin_tool_specs(context: Optional[ToolAvailabilityContext] = None) -> List[ToolSpec]:
     """获取全部内置工具声明。"""
 
-    return [entry.build_spec(context) for entry in _get_builtin_tool_entries(context=context)]
+    return [entry.build_spec(context) for entry in _get_builtin_tool_entries()]
 
 
 def get_blocked_builtin_tools(context: Optional[ToolAvailabilityContext]) -> Set[str]:
@@ -214,7 +168,7 @@ def get_builtin_tools(
     blocked_tools = get_blocked_builtin_tools(context)
     tool_specs = [
         entry.build_spec(context)
-        for entry in _get_builtin_tool_entries(stage="action", visibility="visible", context=context)
+        for entry in _get_builtin_tool_entries(visibility="visible")
         if entry.name not in blocked_tools
     ]
     return [

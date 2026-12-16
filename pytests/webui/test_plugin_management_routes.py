@@ -9,7 +9,7 @@ import sys
 import tomllib
 
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from src.plugin_runtime import integration as integration_module
@@ -201,7 +201,8 @@ def test_duplicate_manifests_block_file_changes(client: TestClient, monkeypatch,
     duplicate.mkdir()
     manifest = (original / "_manifest.json").read_bytes()
     (duplicate / "_manifest.json").write_bytes(manifest)
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: pytest.fail("重复插件不应下载"))
+    monkeypatch.setattr(management_module, "clone_repository", AsyncMock(side_effect=AssertionError("重复插件不应下载")))
+    monkeypatch.setattr(management_module, "pull_repository", AsyncMock(side_effect=AssertionError("重复插件不应下载")))
     response = client.post(
         f"/api/webui/plugins/{operation}",
         json={"plugin_id": plugin_id, "repository_url": "https://github.com/test/demo"},
@@ -221,7 +222,7 @@ def test_branch_install_rejects_custom_existing_directory_before_cleanup(client:
     (target / "config.toml").write_text("value = 1\n", encoding="utf-8")
     scan = Mock(wraps=support_module.iter_plugin_directories)
     monkeypatch.setattr(support_module, "iter_plugin_directories", scan)
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: pytest.fail("已安装插件不应下载"))
+    monkeypatch.setattr(management_module, "clone_repository", AsyncMock(side_effect=AssertionError("已安装插件不应下载")))
     response = client.post(
         "/api/webui/plugins/install",
         json={"plugin_id": "test.demo", "repository_url": "https://github.com/test/demo"},
@@ -548,25 +549,24 @@ def test_install_plugin_rejects_mismatching_manifest_id(client: TestClient, monk
     refresh = AsyncMock(side_effect=RuntimeError("不应刷新目录"))
     monkeypatch.setattr(manager, "refresh_plugin_catalog", refresh)
 
-    class FakeGitMirrorService:
-        async def clone_repository(self, **kwargs):
-            target_path = kwargs["target_path"]
-            target_path.mkdir(parents=True, exist_ok=True)
-            (target_path / "_manifest.json").write_text(
-                json.dumps(
-                    {
-                        "manifest_version": 2,
-                        "id": "author.declared",
-                        "name": "Declared Plugin",
-                        "version": "1.0.0",
-                        "author": {"name": "author"},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            return {"success": True}
+    async def fake_clone_repository(**kwargs):
+        target_path = kwargs["target_path"]
+        target_path.mkdir(parents=True, exist_ok=True)
+        (target_path / "_manifest.json").write_text(
+            json.dumps(
+                {
+                    "manifest_version": 2,
+                    "id": "author.declared",
+                    "name": "Declared Plugin",
+                    "version": "1.0.0",
+                    "author": {"name": "author"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"success": True}
 
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: FakeGitMirrorService())
+    monkeypatch.setattr(management_module, "clone_repository", fake_clone_repository)
 
     response = client.post(
         "/api/webui/plugins/install",
@@ -585,24 +585,23 @@ def test_install_plugin_rejects_mismatching_manifest_id(client: TestClient, monk
 
 
 def test_install_plugin_rejects_missing_manifest_id(client: TestClient, monkeypatch):
-    class FakeGitMirrorService:
-        async def clone_repository(self, **kwargs):
-            target_path = kwargs["target_path"]
-            target_path.mkdir(parents=True, exist_ok=True)
-            (target_path / "_manifest.json").write_text(
-                json.dumps(
-                    {
-                        "manifest_version": 2,
-                        "name": "Legacy Plugin",
-                        "version": "1.0.0",
-                        "author": {"name": "author"},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            return {"success": True}
+    async def fake_clone_repository(**kwargs):
+        target_path = kwargs["target_path"]
+        target_path.mkdir(parents=True, exist_ok=True)
+        (target_path / "_manifest.json").write_text(
+            json.dumps(
+                {
+                    "manifest_version": 2,
+                    "name": "Legacy Plugin",
+                    "version": "1.0.0",
+                    "author": {"name": "author"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"success": True}
 
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: FakeGitMirrorService())
+    monkeypatch.setattr(management_module, "clone_repository", fake_clone_repository)
 
     response = client.post(
         "/api/webui/plugins/install",
@@ -626,28 +625,27 @@ def test_install_plugin_preserves_config_only_residue(client: TestClient, monkey
     original = "[plugin]\nenabled = false\n"
     (residue_path / "config.toml").write_text(original, encoding="utf-8")
 
-    class FakeGitMirrorService:
-        async def clone_repository(self, **kwargs):
-            target_path = kwargs["target_path"]
-            assert target_path != residue_path
-            assert (residue_path / "config.toml").read_text(encoding="utf-8") == original
-            target_path.mkdir()
-            (target_path / "config.toml").write_text("[plugin]\nenabled = true\n", encoding="utf-8")
-            (target_path / "_manifest.json").write_text(
-                json.dumps(
-                    {
-                        "manifest_version": 2,
-                        "id": "market.residue",
-                        "name": "Residue Plugin",
-                        "version": "1.0.0",
-                        "author": {"name": "market"},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            return {"success": True}
+    async def fake_clone_repository(**kwargs):
+        target_path = kwargs["target_path"]
+        assert target_path != residue_path
+        assert (residue_path / "config.toml").read_text(encoding="utf-8") == original
+        target_path.mkdir()
+        (target_path / "config.toml").write_text("[plugin]\nenabled = true\n", encoding="utf-8")
+        (target_path / "_manifest.json").write_text(
+            json.dumps(
+                {
+                    "manifest_version": 2,
+                    "id": "market.residue",
+                    "name": "Residue Plugin",
+                    "version": "1.0.0",
+                    "author": {"name": "market"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"success": True}
 
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: FakeGitMirrorService())
+    monkeypatch.setattr(management_module, "clone_repository", fake_clone_repository)
 
     response = client.post(
         "/api/webui/plugins/install",
@@ -681,11 +679,10 @@ def test_clone_conflict_preserves_existing_directories(client: TestClient, monke
     async def refuse_clone(target_path, **kwargs):
         target_path.mkdir()
         (target_path / "foreign.txt").write_text("existing", encoding="utf-8")
-        return {"success": False, "status_code": 409, "error": "克隆目标已存在"}
+        raise HTTPException(status_code=409, detail="克隆目标已存在")
 
-    service = SimpleNamespace(clone_repository=refuse_clone)
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: service)
-    monkeypatch.setattr(release_module, "get_git_mirror_service", lambda: service)
+    monkeypatch.setattr(management_module, "clone_repository", refuse_clone)
+    monkeypatch.setattr(release_module, "clone_repository", refuse_clone)
     progress = AsyncMock()
     monkeypatch.setattr(management_module, "update_progress", progress)
     operation = "update" if mode == "update" else "install"
@@ -720,7 +717,7 @@ def test_branch_install_preserves_success_when_catalog_refresh_fails(client: Tes
     manager = integration_module.get_plugin_runtime_manager()
     progress = AsyncMock()
     monkeypatch.setattr(management_module, "update_progress", progress)
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: SimpleNamespace(clone_repository=clone))
+    monkeypatch.setattr(management_module, "clone_repository", clone)
     monkeypatch.setattr(manager, "refresh_plugin_catalog", AsyncMock(side_effect=RuntimeError("索引不可用")))
     response = client.post(
         "/api/webui/plugins/install",
@@ -744,9 +741,10 @@ def test_clone_repository_reports_plugin_and_mirror_progress(tmp_path, monkeypat
     run = AsyncMock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
     monkeypatch.setattr(mirror_service_module, "_run_git_process", run)
 
-    service = mirror_service_module.GitMirrorService()
     target = tmp_path / "repo"
-    result = asyncio.run(service.clone_repository("owner", "repo", target, depth=1, plugin_id="market.plugin"))
+    result = asyncio.run(
+        mirror_service_module.clone_repository("owner", "repo", target, depth=1, plugin_id="market.plugin")
+    )
 
     assert result["success"] is True and target.is_dir()
     assert run.call_args.args[0][:4] == ["git", "clone", "--depth", "1"]
@@ -765,24 +763,21 @@ def test_clone_repository_cleans_partial_directory(tmp_path, monkeypatch, cancel
             raise asyncio.CancelledError
         return SimpleNamespace(returncode=128, stdout="", stderr="network failed")
 
-    service = mirror_service_module.GitMirrorService()
     monkeypatch.setattr(mirror_service_module, "_run_git_process", fake_run)
-    clone = service.clone_repository("owner", "repo", target, custom_url="https://example.com/repo.git")
+    clone = mirror_service_module.clone_repository("owner", "repo", target, custom_url="https://example.com/repo.git")
     if cancel:
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(clone)
     else:
-        result = asyncio.run(clone)
-        assert result["success"] is False
-        assert "network failed" in result["error"]
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(clone)
+        assert exc_info.value.status_code == 502
+        assert "network failed" in str(exc_info.value.detail)
     assert not target.exists()
 
 
 @pytest.mark.parametrize("target_name", [".", "existing", "empty"])
 def test_clone_repository_refuses_occupied_target(tmp_path, monkeypatch, target_name):
-    from src.webui.routers.plugin import repository
-
-    monkeypatch.setattr(repository, "get_plugins_dir", lambda: tmp_path)
     run = AsyncMock()
     monkeypatch.setattr(mirror_service_module, "_run_git_process", run)
     (tmp_path / "empty").mkdir()
@@ -790,13 +785,16 @@ def test_clone_repository_refuses_occupied_target(tmp_path, monkeypatch, target_
     config = tmp_path / "existing" / "config.toml"
     config.write_text("enabled = true", encoding="utf-8")
 
-    app = FastAPI()
-    app.include_router(repository.router)
-    response = TestClient(app).post("/clone", json={
-        "owner": "owner", "repo": "repo", "target_path": target_name,
-        "custom_url": "https://example.com/repo.git",
-    })
-    assert response.status_code == 409
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            mirror_service_module.clone_repository(
+                "owner",
+                "repo",
+                (tmp_path / target_name).resolve(),
+                custom_url="https://example.com/repo.git",
+            )
+        )
+    assert exc_info.value.status_code == 409
     run.assert_not_called()
     assert config.read_text(encoding="utf-8") == "enabled = true"
     assert (tmp_path / "empty").is_dir()
@@ -897,7 +895,7 @@ def test_release_operation_uses_single_index_snapshot(
         directories.append(path)
     scan = Mock(return_value=directories)
     monkeypatch.setattr(release_module, "iter_plugin_directories", scan)
-    monkeypatch.setattr(release_module, "get_git_mirror_service", lambda: SimpleNamespace(clone_repository=clone))
+    monkeypatch.setattr(release_module, "clone_repository", clone)
     monkeypatch.setattr(release_module, "_git", lambda *args: release.commit)
     manager = integration_module.get_plugin_runtime_manager()
     refresh = AsyncMock(wraps=manager._plugin_catalog.refresh)
@@ -926,28 +924,27 @@ def test_update_non_git_plugin_reinstalls_and_preserves_known_user_files(client:
     config_backup_dir.mkdir()
     (config_backup_dir / "config.toml.backup").write_text("[plugin]\nenabled = true\n", encoding="utf-8")
 
-    class FakeGitMirrorService:
-        async def clone_repository(self, **kwargs):
-            assert kwargs["operation"] == "update"
-            target_path = kwargs["target_path"]
-            target_path.mkdir(parents=True, exist_ok=True)
-            (target_path / ".git").mkdir()
-            (target_path / "plugin.py").write_text("new source", encoding="utf-8")
-            (target_path / "config.toml").write_text("[plugin]\nenabled = true\n", encoding="utf-8")
-            (target_path / "_manifest.json").write_text(
-                json.dumps(
-                    {
-                        "manifest_version": 2,
-                        "id": "test.demo",
-                        "name": "Demo Plugin",
-                        "version": "1.1.0",
-                    }
-                ),
-                encoding="utf-8",
-            )
-            return {"success": True}
+    async def fake_clone_repository(**kwargs):
+        assert kwargs["operation"] == "update"
+        target_path = kwargs["target_path"]
+        target_path.mkdir(parents=True, exist_ok=True)
+        (target_path / ".git").mkdir()
+        (target_path / "plugin.py").write_text("new source", encoding="utf-8")
+        (target_path / "config.toml").write_text("[plugin]\nenabled = true\n", encoding="utf-8")
+        (target_path / "_manifest.json").write_text(
+            json.dumps(
+                {
+                    "manifest_version": 2,
+                    "id": "test.demo",
+                    "name": "Demo Plugin",
+                    "version": "1.1.0",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"success": True}
 
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: FakeGitMirrorService())
+    monkeypatch.setattr(management_module, "clone_repository", fake_clone_repository)
 
     response = client.post(
         "/api/webui/plugins/update",
@@ -979,26 +976,25 @@ def test_update_non_git_plugin_rolls_back_when_manifest_id_mismatches(client: Te
     (plugin_path / "plugin.py").write_text("old source", encoding="utf-8")
     (plugin_path / "custom.json").write_text('{"user": true}', encoding="utf-8")
 
-    class FakeGitMirrorService:
-        async def clone_repository(self, **kwargs):
-            target_path = kwargs["target_path"]
-            target_path.mkdir(parents=True, exist_ok=True)
-            (target_path / ".git").mkdir()
-            (target_path / "plugin.py").write_text("wrong source", encoding="utf-8")
-            (target_path / "_manifest.json").write_text(
-                json.dumps(
-                    {
-                        "manifest_version": 2,
-                        "id": "other.demo",
-                        "name": "Other Plugin",
-                        "version": "1.1.0",
-                    }
-                ),
-                encoding="utf-8",
-            )
-            return {"success": True}
+    async def fake_clone_repository(**kwargs):
+        target_path = kwargs["target_path"]
+        target_path.mkdir(parents=True, exist_ok=True)
+        (target_path / ".git").mkdir()
+        (target_path / "plugin.py").write_text("wrong source", encoding="utf-8")
+        (target_path / "_manifest.json").write_text(
+            json.dumps(
+                {
+                    "manifest_version": 2,
+                    "id": "other.demo",
+                    "name": "Other Plugin",
+                    "version": "1.1.0",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"success": True}
 
-    monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: FakeGitMirrorService())
+    monkeypatch.setattr(management_module, "clone_repository", fake_clone_repository)
 
     response = client.post(
         "/api/webui/plugins/update",
@@ -1134,7 +1130,7 @@ def test_disconnect_after_update_starts_writing_reports_result(client: TestClien
 
         monkeypatch.setattr(management_module, "update_progress", progress)
         monkeypatch.setattr(management_module, "commit_plugin_candidate", commit)
-        monkeypatch.setattr(management_module, "get_git_mirror_service", lambda: SimpleNamespace(clone_repository=clone))
+        monkeypatch.setattr(management_module, "clone_repository", clone)
         monkeypatch.setattr(manager, "refresh_plugin_catalog", refresh)
         request = management_module.UpdatePluginRequest.model_validate({
             "plugin_id": "test.demo", "repository_url": "https://github.com/test/demo",
@@ -1162,8 +1158,7 @@ def test_git_update_reports_applied_commit_when_disconnected(tmp_path, monkeypat
         monkeypatch.setattr(mirror_service_module, "update_conflict", Mock(return_value={}))
         monkeypatch.setattr(mirror_service_module, "backup_code", Mock())
         monkeypatch.setattr(mirror_service_module, "replace_code", replace)
-        service = mirror_service_module.GitMirrorService()
-        update = asyncio.create_task(service._apply_plugin_code(tmp_path, "HEAD", False))
+        update = asyncio.create_task(mirror_service_module._apply_plugin_code(tmp_path, "HEAD", False))
         result = await update
         assert result["success"] and result["manifest"] == json.loads(path.read_text(encoding="utf-8"))
 

@@ -5,7 +5,6 @@
 export { useAutoSave } from './useAutoSave'
 export {
   AliasNamesHook,
-  AMemorixSharedMemoryGroupsHook,
   BotPlatformAccountsHook,
   ChatPromptsHook,
   ChatTalkRuleGroupsHook,
@@ -13,7 +12,6 @@ export {
   ExpressionLearningListHook,
   FocusGroupsHook,
   FocusWhitelistHook,
-  JargonGroupsHook,
   JargonLearningListHook,
   HiddenFieldHook,
   MCPRootItemsHook,

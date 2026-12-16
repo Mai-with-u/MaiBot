@@ -31,7 +31,7 @@ from src.common.runtime_loop import run_on_main_loop
 from src.config.config import MODEL_CONFIG_PATH
 from src.config.model_configs import APIProvider, ModelInfo, TaskConfig
 from src.config.shared_models import read_effective_config
-from src.llm_models.exceptions import RespNotOkException, RespParseException
+from src.llm_models.exceptions import LLMRequestError, RespNotOkException
 from src.llm_models.model_client import (
     ensure_builtin_client_types_loaded,
     ensure_client_type_loaded,
@@ -230,7 +230,7 @@ async def preview_speech(request: SpeechPreviewRequest) -> Response:
     try:
         async with asyncio.timeout(60):
             audio = await _preview_audio(provider, request)
-    except RespParseException as exc:
+    except LLMRequestError as exc:
         raise HTTPException(status_code=502, detail="插件语音合成失败，请查看插件日志") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -831,20 +831,6 @@ async def _test_provider_connection(
             result["api_key_valid"] = None
 
     return result
-
-
-@router.get("/test-connection")
-async def test_provider_connection(
-    base_url: str = Query(..., description="提供商的基础 URL"),
-    api_key: Optional[str] = Query(None, description="API Key（可选，用于验证 Key 有效性）"),
-    client_type: str = Query("openai", description="客户端类型"),
-):
-    """测试指定厂商地址，支持本机与内网服务。"""
-    return await _test_provider_connection(
-        base_url=base_url,
-        api_key=api_key,
-        client_type=client_type,
-    )
 
 
 @router.post("/test-connection-by-name")

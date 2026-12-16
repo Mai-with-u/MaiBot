@@ -38,6 +38,7 @@ from .legacy_migration import (
 from .model_configs import APIProvider, ModelInfo, ModelTaskConfig
 from .shared_settings import merge_shared_settings, shared_settings_path, strip_shared_settings
 from .shared_models import CATALOG_FILENAME, merge_catalog, model_config_warnings, parse_catalog, shared_models_path
+from .versions import CONFIG_VERSION, MODEL_CONFIG_VERSION
 from .official_configs import (
     AMemorixConfig,
     BotConfig,
@@ -78,8 +79,6 @@ BOT_CONFIG_PATH: Path = (CONFIG_DIR / "bot_config.toml").resolve().absolute()
 MODEL_CONFIG_PATH: Path = (CONFIG_DIR / "model_config.toml").resolve().absolute()
 LEGACY_ENV_PATH: Path = (PROJECT_ROOT / ".env").resolve().absolute()
 MMC_VERSION: str = read_project_version(PROJECT_ROOT)
-CONFIG_VERSION: str = "8.16.47"
-MODEL_CONFIG_VERSION: str = "1.17.31"
 
 logger = get_logger("config")
 
@@ -264,18 +263,6 @@ class ConfigManager:
     def is_vlm_task_configured(self) -> bool:
         """判断当前视觉识别任务是否配置了模型。"""
         return any(name.strip() for name in self.get_model_config().model_task_config.vlm.model_list)
-
-    def load_global_config(self) -> Config:
-        config, updated = load_config_from_file(Config, self.bot_config_path, CONFIG_VERSION)
-        if updated:
-            logger.info("bot_config.toml 已自动升级，将继续使用更新后的配置")
-        return config
-
-    def load_model_config(self) -> ModelConfig:
-        config, updated = load_config_from_file(ModelConfig, self.model_config_path, MODEL_CONFIG_VERSION, True)
-        if updated:
-            logger.info("model_config.toml 已自动升级，将继续使用更新后的配置")
-        return config
 
     def get_global_config(self) -> Config:
         if self.global_config is None:
@@ -810,39 +797,21 @@ def _parse_config(
     if hook_result.migrated:
         logger.warning(f"检测到配置升级钩子变更，已应用: {hook_result.reason}")
     config_data = hook_result.data
-    # 保留一份“干净”的原始数据副本，避免第一次 from_dict 过程中对 dict 的就地修改
-    original_data: dict[str, Any] = copy.deepcopy(config_data)
     try:
         rewritten: bytes | None = None
-        try:
-            if config_class is ModelConfig:
-                catalog = parse_catalog(shared) if shared_models_path() is not None else None
-                effective_data = merge_catalog(config_data, catalog)
-            else:
-                settings = tomllib.loads(shared.decode("utf-8")) if shared is not None else None
-                effective_data = merge_shared_settings(config_data, settings)
-            target_config = config_class.from_dict(attribute_data, effective_data)
-        except TypeError as e:
-            # 可拔插的旧配置修复（仅针对 bot_config.toml 的已知结构变更）
-            if legacy_migration_enabled:
-                # 基于未被部分构造污染的 original_data 做迁移尝试
-                mig = try_migrate_legacy_bot_config_dict(original_data)
-                if mig.migrated:
-                    logger.warning(t("config.legacy_migrated", reason=mig.reason))
-                    legacy_config_migration_applied = True
-                    legacy_config_migration_reasons.append(mig.reason)
-                    migrated_data = mig.data
-                    target_config = config_class.from_dict(attribute_data, migrated_data)
-                else:
-                    raise e
-            else:
-                raise e
-        legacy_typo = original_data.get("chinese_typo") if config_class is Config else None
+        if config_class is ModelConfig:
+            catalog = parse_catalog(shared) if shared_models_path() is not None else None
+            effective_data = merge_catalog(config_data, catalog)
+        else:
+            settings = tomllib.loads(shared.decode("utf-8")) if shared is not None else None
+            effective_data = merge_shared_settings(config_data, settings)
+        target_config = config_class.from_dict(attribute_data, effective_data)
+        legacy_typo = config_data.get("chinese_typo") if config_class is Config else None
         if legacy_typo is not None:
             if not isinstance(legacy_typo, Mapping):
                 raise TypeError("旧错字配置 chinese_typo 必须是 TOML 表")
             migrate_builtin_typo_config(legacy_typo)
-        legacy_keyword_reaction = original_data.get("keyword_reaction") if config_class is Config else None
+        legacy_keyword_reaction = config_data.get("keyword_reaction") if config_class is Config else None
         if legacy_keyword_reaction is not None:
             if not isinstance(legacy_keyword_reaction, Mapping):
                 raise TypeError("旧关键词反应配置 keyword_reaction 必须是 TOML 表")
@@ -856,18 +825,7 @@ def _parse_config(
             or legacy_keyword_reaction is not None
         ):
             output_config_changes(attribute_data, logger, old_ver, new_ver, config_path.name)
-            output_config = target_config
-            if config_class is ModelConfig:
-                # 升级只写本 Bot 的条目；共享密钥与模型不能被物化进实例文件。
-                output_model_config = cast(ModelConfig, target_config.model_copy(deep=True))
-                local_models = {item["name"] for item in original_data.get("models", [])}
-                local_providers = {item["name"] for item in original_data.get("api_providers", [])}
-                output_model_config.models = [item for item in output_model_config.models if item.name in local_models]
-                output_model_config.api_providers = [
-                    item for item in output_model_config.api_providers if item.name in local_providers
-                ]
-                output_config = output_model_config
-            rewritten = write_config_to_file(output_config, config_path, new_ver, override_repr)
+            rewritten = write_config_to_file(target_config, config_path, new_ver, override_repr)
             if env_migration_applied:
                 remove_legacy_env_file(LEGACY_ENV_PATH)
         if legacy_migration_enabled:
@@ -906,8 +864,6 @@ def write_config_to_file(
         ):
             continue
         if not config_item.repr and not override_repr:
-            continue
-        if config_item_name in ["field_docs", "_validate_any", "suppress_any_warning"]:
             continue
         config_field = getattr(config, config_item_name)
         if isinstance(config_field, ConfigBase):

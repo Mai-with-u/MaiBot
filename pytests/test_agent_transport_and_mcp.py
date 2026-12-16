@@ -306,21 +306,17 @@ async def test_planner_default_permission_and_minimal_v1_handshake_and_grant_val
     async def fake_start(*_args: Any, **_kwargs: Any) -> None:
         return None
 
-    async def fake_request_with_seq(
+    async def fake_request(
         method: str,
         params: Dict[str, Any],
         timeout: Optional[float] = None,
-        *,
-        on_response: Optional[Callable[[int, Any], None]] = None,
-    ) -> Tuple[Any, int]:
+    ) -> Any:
+        _ = timeout
         recorded_reqs.append((method, params))
-        result = {"protocolVersion": 1} if method == "initialize" else {"sessionId": "min-sess-1"}
-        if on_response is not None:
-            on_response(len(recorded_reqs), result)
-        return result, len(recorded_reqs)
+        return {"protocolVersion": 1} if method == "initialize" else {"sessionId": "min-sess-1"}
 
     min_conn.start = fake_start  # type: ignore[method-assign]
-    min_conn.request_with_seq = fake_request_with_seq  # type: ignore[method-assign]
+    min_conn.request = fake_request  # type: ignore[method-assign]
     caps = await min_conn.initialize(AgentConfig(enabled=True), tmp_path, "test-client")
     assert caps == {}
     await min_conn.open_session(
@@ -339,7 +335,7 @@ async def test_planner_default_permission_and_minimal_v1_handshake_and_grant_val
     )
     agent = AcpAgent(service)
     service.agent = agent
-    agent._session_to_scope["sid-grant"] = "chat_g"
+    agent._bind_open_session("chat_g", "sid-grant")
     # 缺少活跃回合 token 时必须 fail-closed 返回 cancelled。
     no_turn_outcome = await agent._handle_permission_request(
         {
@@ -349,7 +345,7 @@ async def test_planner_default_permission_and_minimal_v1_handshake_and_grant_val
         }
     )
     assert no_turn_outcome == {"outcome": {"outcome": "cancelled"}}
-    agent._scope_turn_tokens["chat_g"] = "turn-g"
+    agent.register_scope_turn("chat_g", "turn-g")
     missing_sid_outcome = await agent._handle_permission_request(
         {
             "toolCall": {"kind": "execute", "name": "run_cmd"},
@@ -376,7 +372,6 @@ async def test_planner_default_permission_and_minimal_v1_handshake_and_grant_val
     agent.resolve_permission(req_id, "reject_always", option_id="rej-all")
     outcome = await perm_task
     assert outcome == {"outcome": {"outcome": "selected", "optionId": "rej-all"}}
-    assert not hasattr(agent, "_session_permission_grants")
 
 
 @pytest.mark.asyncio

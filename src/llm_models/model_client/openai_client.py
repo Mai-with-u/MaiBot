@@ -1,16 +1,8 @@
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Coroutine, Dict, List, Mapping, Set, Tuple, cast
-from urllib.parse import urlparse
+from typing import Any, Callable, Dict, List, Mapping, Set, Tuple, cast
 from uuid import uuid4
 
 from httpx import Response
-
-import asyncio
-import base64
-import io
-import json
-import re
-
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI, AsyncStream, DefaultAsyncHttpxClient
 from openai._types import Omit, RequestOptions, omit
 from openai.types.chat import (
@@ -27,12 +19,18 @@ from openai.types.chat import (
     ChatCompletionToolParam,
     ChatCompletionUserMessageParam,
 )
-from openai.types.shared_params.function_definition import FunctionDefinition
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
+from openai.types.shared_params.function_definition import FunctionDefinition
 
+import asyncio
+import base64
+import io
+import json
+import re
+
+from src.common.http_client import get_shared_ssl_context
 from src.common.llm_json import parse_llm_json
 from src.common.logger import get_logger
-from src.common.http_client import get_shared_ssl_context
 from src.config.model_configs import APIProvider, ReasoningParseMode, ToolArgumentParseMode
 from src.llm_models.exceptions import (
     EmptyResponseException,
@@ -80,8 +78,6 @@ from src.llm_models.payload_content.tool_option import (
 
 from .adapter_base import (
     AdapterClient,
-    ProviderResponseParser,
-    ProviderStreamResponseHandler,
     await_task_with_interrupt,
 )
 from .asr_audio import transcription_filename
@@ -96,44 +92,35 @@ from .base_client import (
     UsageTuple,
     client_registry,
 )
+from .image_embedding_protocols import (
+    build_compatible_image_embedding_fingerprint,
+    build_native_image_embedding_fingerprint,
+    build_native_image_embedding_request,
+    build_native_text_embedding_request,
+    extract_embedding_from_mapping,
+    extract_mapping_embedding_usage,
+    get_native_embedding_protocol,
+    parse_native_embedding_response,
+    resolve_compatible_image_embedding_input,
+    resolve_native_embedding_protocol,
+)
 from .openai_dialects import (
     ASR_ONLY_EXTRA_KEYS,
     CHAT_DIALECT_EXTRA_KEYS,
     EMBEDDING_PROTOCOL_EXTRA_KEYS,
     IMAGE_EMBEDDING_ONLY_EXTRA_KEYS,
-    OpenAIChatDialectSpec,
     REPLYER_METADATA_EXTRA_KEYS,
     TEXT_EMBEDDING_ONLY_EXTRA_KEYS,
     TTS_ONLY_EXTRA_KEYS,
-    build_compatible_image_embedding_fingerprint,
-    build_native_image_embedding_diagnostic_payload,
-    build_native_image_embedding_fingerprint,
-    build_native_image_embedding_request,
-    build_native_text_embedding_request,
+    OpenAIChatDialectSpec,
     build_openai_tts_request,
-    extract_embedding_from_mapping,
-    extract_mapping_embedding_usage,
-    get_native_embedding_protocol,
     merge_chat_extra_tools,
     normalize_protocol_name,
-    parse_native_embedding_response,
-    parse_native_image_embedding_response,
     render_payload_template,
     resolve_chat_dialect_options,
-    resolve_compatible_image_embedding_input,
-    resolve_native_embedding_protocol,
     resolve_openai_asr_request,
     resolve_openai_chat_dialect,
     validate_tts_audio_response,
-)
-from ..request_snapshot import (
-    attach_request_snapshot,
-    has_request_snapshot,
-    save_failed_request_snapshot,
-    serialize_audio_request_snapshot,
-    serialize_embedding_request_snapshot,
-    serialize_image_embedding_request_snapshot,
-    serialize_response_request_snapshot,
 )
 
 logger = get_logger("llm_models")
@@ -184,15 +171,6 @@ _MODELS_REQUIRING_MAX_COMPLETION_TOKENS: Set[Tuple[str, str]] = set()
 """记录本进程内已确认「仅支持 max_completion_tokens」的模型，键为 (base_url, model_identifier)。
 命中后直接使用 max_completion_tokens，避免重复触发首次失败重试。"""
 
-OpenAIStreamResponseHandler = Callable[
-    [AsyncStream[ChatCompletionChunk], asyncio.Event | None],
-    Coroutine[Any, Any, Tuple[APIResponse, UsageTuple | None]],
-]
-"""OpenAI 流式响应处理函数类型。"""
-
-OpenAIResponseParser = Callable[[ChatCompletion], Tuple[APIResponse, UsageTuple | None]]
-"""OpenAI 非流式响应解析函数类型。"""
-
 
 def _build_fallback_tool_call_id(prefix: str) -> str:
     """为缺失原始调用 ID 的工具调用生成唯一兜底标识。"""
@@ -230,42 +208,6 @@ def _extract_reasoning_content(message_part: Any, reasoning_key: str | Tuple[str
         if isinstance(native_reasoning, str) and native_reasoning:
             return native_reasoning
     return None
-
-
-def _normalize_reasoning_parse_mode(parse_mode: str | ReasoningParseMode) -> ReasoningParseMode:
-    """将配置中的推理解析模式收敛为枚举值。
-
-    Args:
-        parse_mode: 原始解析模式配置。
-
-    Returns:
-        ReasoningParseMode: 规范化后的解析模式；未知值会回退为 `AUTO`。
-    """
-    if isinstance(parse_mode, ReasoningParseMode):
-        return parse_mode
-    try:
-        return ReasoningParseMode(parse_mode)
-    except ValueError:
-        logger.warning(f"未识别的推理解析模式 {parse_mode}，已回退为 auto")
-        return ReasoningParseMode.AUTO
-
-
-def _normalize_tool_argument_parse_mode(parse_mode: str | ToolArgumentParseMode) -> ToolArgumentParseMode:
-    """将配置中的工具参数解析模式收敛为枚举值。
-
-    Args:
-        parse_mode: 原始解析模式配置。
-
-    Returns:
-        ToolArgumentParseMode: 规范化后的解析模式；未知值会回退为 `AUTO`。
-    """
-    if isinstance(parse_mode, ToolArgumentParseMode):
-        return parse_mode
-    try:
-        return ToolArgumentParseMode(parse_mode)
-    except ValueError:
-        logger.warning(f"未识别的工具参数解析模式 {parse_mode}，已回退为 auto")
-        return ToolArgumentParseMode.AUTO
 
 
 def _build_text_content_part(text: str) -> ChatCompletionContentPartTextParam:
@@ -980,32 +922,20 @@ def _coerce_openai_argument(value: Any) -> Any | Omit:
     return value
 
 
-def _snapshot_openai_argument(value: Any | Omit) -> Any | None:
-    """将 OpenAI SDK 参数转换为适合写入快照的普通值。"""
-    if value is omit:
-        return None
-    return value
-
-
-def _prepare_embedding_extra_body(extra_body: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def _prepare_embedding_extra_body(extra_body: Dict[str, Any]) -> Dict[str, Any]:
     """准备嵌入请求的 extra_body，不把 encoding_format 作为 SDK 顶层参数。
 
-    未配置时默认发送 float。显式要求省略时，SDK 侧使用 omit 让该字段离开 HTTP body，
-    快照侧删除该字段，避免失败快照无法 JSON 序列化。
+    未配置时默认发送 float。显式要求省略时，SDK 侧使用 omit 让该字段离开 HTTP body。
     """
-
-    snapshot_extra_body = dict(extra_body)
     sdk_extra_body = dict(extra_body)
     if "encoding_format" not in sdk_extra_body:
         sdk_extra_body["encoding_format"] = "float"
-        snapshot_extra_body["encoding_format"] = "float"
-        return sdk_extra_body, snapshot_extra_body
+        return sdk_extra_body
 
     raw_format = sdk_extra_body.get("encoding_format")
     if raw_format in {None, "", "omit"}:
         sdk_extra_body["encoding_format"] = omit
-        snapshot_extra_body.pop("encoding_format", None)
-    return sdk_extra_body, snapshot_extra_body
+    return sdk_extra_body
 
 
 def _build_api_status_message(error: APIStatusError) -> str:
@@ -1154,14 +1084,6 @@ class _OpenAIStreamAccumulator:
             return
 
         if not isinstance(content_chunk, str) or content_chunk == "":
-            return
-
-        if self.reasoning_parse_mode == ReasoningParseMode.NONE:
-            self.content_buffer.write(content_chunk)
-            return
-
-        if self.reasoning_parse_mode == ReasoningParseMode.NATIVE:
-            self.content_buffer.write(content_chunk)
             return
 
         self.content_buffer.write(content_chunk)
@@ -1433,7 +1355,7 @@ def _default_normal_response_parser(
     )
 
 
-class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletion]):
+class OpenaiClient(AdapterClient):
     """OpenAI 兼容客户端。"""
 
     client: AsyncOpenAI
@@ -1451,11 +1373,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         """
         super().__init__(api_provider)
         client_config = build_openai_compatible_client_config(api_provider)
-        self.reasoning_parse_mode = _normalize_reasoning_parse_mode(api_provider.reasoning_parse_mode)
+        self.reasoning_parse_mode = ReasoningParseMode(api_provider.reasoning_parse_mode)
         self.chat_dialect = resolve_openai_chat_dialect(client_config.base_url)
         self.reasoning_keys = self.chat_dialect.reasoning_keys
         self.reasoning_key = self.reasoning_keys[0]
-        self.tool_argument_parse_mode = _normalize_tool_argument_parse_mode(api_provider.tool_argument_parse_mode)
+        self.tool_argument_parse_mode = ToolArgumentParseMode(api_provider.tool_argument_parse_mode)
         default_headers = _canonicalize_authorization_header(client_config.default_headers)
         # api_key 为空表示鉴权不交给 SDK（none/header/query 或自定义 Bearer 前缀）；
         # 此时若没有自定义 Authorization 头覆盖占位密钥，每次请求都要显式省略它
@@ -1482,24 +1404,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
     async def aclose(self) -> None:
         """关闭复用的 HTTP 客户端。"""
         await self.client.close()
-
-    def _save_failed_response_snapshot(
-        self,
-        error: Exception,
-        request: ResponseRequest,
-        provider_request: Dict[str, Any],
-    ) -> Any:
-        """在工作线程内序列化失败快照，避免阻塞事件循环。"""
-        return save_failed_request_snapshot(
-            api_provider=self.api_provider,
-            client_type="openai",
-            error=error,
-            internal_request=serialize_response_request_snapshot(request),
-            model_info=request.model_info,
-            operation="chat.completions.create",
-            provider_request=provider_request,
-            trace_context=request.trace_context,
-        )
 
     def _build_request_headers(self, extra_headers: Dict[str, str]) -> Dict[str, str | Omit] | None:
         """构造单次请求的附加请求头。
@@ -1537,93 +1441,20 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             model_identifier=request.model_info.model_identifier,
         )
 
-    def _build_default_stream_response_handler(
-        self,
-        request: ResponseRequest,
-    ) -> ProviderStreamResponseHandler[AsyncStream[ChatCompletionChunk]]:
-        """构建 OpenAI 默认流式响应处理器。
-
-        Args:
-            request: 统一响应请求对象。
-
-        Returns:
-            ProviderStreamResponseHandler[AsyncStream[ChatCompletionChunk]]: 默认流式处理器。
-        """
-        chat_options, _ = resolve_chat_dialect_options(self.chat_dialect, request.extra_params)
-        reasoning_scope = self._build_reasoning_scope(
-            request, replay_enabled=chat_options.replay_reasoning_content
-        )
-
-        async def default_stream_handler(
-            resp_stream: AsyncStream[ChatCompletionChunk],
-            flag: asyncio.Event | None,
-        ) -> Tuple[APIResponse, UsageTuple | None]:
-            """包装默认流式解析器。"""
-            return await _default_stream_response_handler(
-                resp_stream,
-                flag,
-                reasoning_parse_mode=self.reasoning_parse_mode,
-                tool_argument_parse_mode=self.tool_argument_parse_mode,
-                reasoning_key=chat_options.reasoning_keys,
-                logical_turn_id=request.logical_turn_id,
-                max_tokens=request.max_tokens,
-                trace_context=request.trace_context,
-                reasoning_scope=reasoning_scope,
-            )
-
-        return default_stream_handler
-
-    def _build_default_response_parser(
-        self,
-        request: ResponseRequest,
-    ) -> ProviderResponseParser[ChatCompletion]:
-        """构建 OpenAI 默认非流式响应解析器。
-
-        Args:
-            request: 统一响应请求对象。
-
-        Returns:
-            ProviderResponseParser[ChatCompletion]: 默认非流式解析器。
-        """
-        chat_options, _ = resolve_chat_dialect_options(self.chat_dialect, request.extra_params)
-        reasoning_scope = self._build_reasoning_scope(
-            request, replay_enabled=chat_options.replay_reasoning_content
-        )
-
-        def default_response_parser(
-            response: ChatCompletion,
-        ) -> Tuple[APIResponse, UsageTuple | None]:
-            """包装默认非流式解析器。"""
-            return _default_normal_response_parser(
-                response,
-                reasoning_parse_mode=self.reasoning_parse_mode,
-                tool_argument_parse_mode=self.tool_argument_parse_mode,
-                reasoning_key=chat_options.reasoning_keys,
-                logical_turn_id=request.logical_turn_id,
-                max_tokens=request.max_tokens,
-                trace_context=request.trace_context,
-                reasoning_scope=reasoning_scope,
-            )
-
-        return default_response_parser
-
     async def _execute_response_request(
         self,
         request: ResponseRequest,
-        stream_response_handler: ProviderStreamResponseHandler[AsyncStream[ChatCompletionChunk]],
-        response_parser: ProviderResponseParser[ChatCompletion],
     ) -> Tuple[APIResponse, UsageTuple | None]:
         """执行 OpenAI 兼容的文本/多模态响应请求。
 
         Args:
             request: 统一响应请求对象。
-            stream_response_handler: 流式响应处理器。
-            response_parser: 非流式响应解析器。
 
         Returns:
             Tuple[APIResponse, UsageTuple | None]: 统一响应对象与可选使用量信息。
         """
         chat_options, sanitized_extra_params = resolve_chat_dialect_options(self.chat_dialect, request.extra_params)
+        reasoning_scope = self._build_reasoning_scope(request, replay_enabled=chat_options.replay_reasoning_content)
         chat_extra_params = {
             key: value
             for key, value in sanitized_extra_params.items()
@@ -1632,15 +1463,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             and key not in EMBEDDING_PROTOCOL_EXTRA_KEYS
             and key not in ASR_ONLY_EXTRA_KEYS
             and key not in TTS_ONLY_EXTRA_KEYS
-        }
-        snapshot_provider_request = {
-            "base_url": self.api_provider.base_url,
-            "endpoint": "/chat/completions",
-            "method": "POST",
-            "operation": "chat.completions.create",
-            "organization": self.api_provider.organization,
-            "project": self.api_provider.project,
-            "request_kwargs": {},
         }
         model_info = request.model_info
 
@@ -1652,11 +1474,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             )
             messages_payload = _convert_messages(
                 request_messages,
-                reasoning_scope=(
-                    self._build_reasoning_scope(request, replay_enabled=chat_options.replay_reasoning_content)
-                    if request.tool_options
-                    else None
-                ),
+                reasoning_scope=reasoning_scope if request.tool_options else None,
             )
             tools_payload: List[ChatCompletionToolParam] | None = (
                 _convert_tool_options(request.tool_options) if request.tool_options else None
@@ -1681,7 +1499,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 omit if "temperature" in request_overrides.extra_body else _coerce_openai_argument(request.temperature)
             )
 
-            async def _dispatch(use_max_completion_tokens: bool) -> Tuple[APIResponse, UsageTuple | None]:
+            async def _dispatch(
+                use_max_completion_tokens: bool,
+            ) -> Tuple[APIResponse, UsageTuple | None, Dict[str, Any] | None]:
                 """构造并发起一次 chat.completions 请求。
 
                 Args:
@@ -1710,25 +1530,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                     "max_completion_tokens",
                     extra_body.get("max_tokens", None if max_tokens_argument is omit else max_tokens_argument),
                 )
-                snapshot_provider_request["request_kwargs"] = {
-                    "extra_body": extra_body or None,
-                    "extra_headers": request_overrides.extra_headers or None,
-                    "extra_query": request_overrides.extra_query or None,
-                    "max_tokens": _snapshot_openai_argument(max_tokens_argument),
-                    "messages": messages_payload,
-                    "model": model_info.model_identifier,
-                    "response_format": _snapshot_openai_argument(openai_response_format),
-                    "stream": bool(model_info.force_stream_mode),
-                    "temperature": _snapshot_openai_argument(temperature_argument),
-                    "tools": tools_payload,
-                }
+                sent_extra_body = extra_body or None
 
                 if model_info.force_stream_mode:
-                    active_stream_handler = (
-                        stream_response_handler
-                        if request.stream_response_handler is not None
-                        else self._build_default_stream_response_handler(request.copy_with(max_tokens=effective_max_tokens))
-                    )
                     stream_task: asyncio.Task[AsyncStream[ChatCompletionChunk]] = asyncio.create_task(
                         self.client.chat.completions.create(
                             model=model_info.model_identifier,
@@ -1740,7 +1544,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                             response_format=openai_response_format,
                             extra_headers=self._build_request_headers(request_overrides.extra_headers),
                             extra_query=request_overrides.extra_query or None,
-                            extra_body=extra_body or None,
+                            extra_body=sent_extra_body,
                         )
                     )
                     raw_response = cast(
@@ -1748,16 +1552,22 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                         await await_task_with_interrupt(stream_task, request.interrupt_flag),
                     )
                     try:
-                        return await active_stream_handler(raw_response, request.interrupt_flag)
+                        parsed_response, parsed_usage = await _default_stream_response_handler(
+                            raw_response,
+                            request.interrupt_flag,
+                            reasoning_parse_mode=self.reasoning_parse_mode,
+                            tool_argument_parse_mode=self.tool_argument_parse_mode,
+                            reasoning_key=chat_options.reasoning_keys,
+                            logical_turn_id=request.logical_turn_id,
+                            max_tokens=effective_max_tokens,
+                            trace_context=request.trace_context,
+                            reasoning_scope=reasoning_scope,
+                        )
                     finally:
                         # 包括取消路径，及时关闭连接，不保留已失效的响应流。
                         await raw_response.close()
+                    return parsed_response, parsed_usage, sent_extra_body
 
-                active_response_parser = (
-                    response_parser
-                    if request.async_response_parser is not None
-                    else self._build_default_response_parser(request.copy_with(max_tokens=effective_max_tokens))
-                )
                 completion_task: asyncio.Task[ChatCompletion] = asyncio.create_task(
                     self.client.chat.completions.create(
                         model=model_info.model_identifier,
@@ -1769,14 +1579,24 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                         response_format=openai_response_format,
                         extra_headers=self._build_request_headers(request_overrides.extra_headers),
                         extra_query=request_overrides.extra_query or None,
-                        extra_body=extra_body or None,
+                        extra_body=sent_extra_body,
                     )
                 )
                 raw_response = cast(
                     ChatCompletion,
                     await await_task_with_interrupt(completion_task, request.interrupt_flag),
                 )
-                return active_response_parser(raw_response)
+                parsed_response, parsed_usage = _default_normal_response_parser(
+                    raw_response,
+                    reasoning_parse_mode=self.reasoning_parse_mode,
+                    tool_argument_parse_mode=self.tool_argument_parse_mode,
+                    reasoning_key=chat_options.reasoning_keys,
+                    logical_turn_id=request.logical_turn_id,
+                    max_tokens=effective_max_tokens,
+                    trace_context=request.trace_context,
+                    reasoning_scope=reasoning_scope,
+                )
+                return parsed_response, parsed_usage, sent_extra_body
 
             # 已知仅支持 max_completion_tokens 的模型直接走对应分支；否则先按常规发送，
             # 命中「max_tokens 不被支持」的 400 错误时自动改用 max_completion_tokens 重试并记忆。
@@ -1790,68 +1610,28 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 or (request.max_tokens is not None and "max_completion_tokens" not in request_overrides.extra_body)
             )
             try:
-                response_result = await _dispatch(use_mct)
+                response, usage_record, sent_extra_body = await _dispatch(use_mct)
             except APIStatusError as exc:
                 if sent_legacy_max_tokens and _is_max_tokens_unsupported_error(exc):
                     _MODELS_REQUIRING_MAX_COMPLETION_TOKENS.add(cache_key)
                     logger.info(
                         f"模型 '{model_info.name}' 不支持 max_tokens，自动改用 max_completion_tokens 重试并记忆该模型。"
                     )
-                    response_result = await _dispatch(True)
+                    response, usage_record, sent_extra_body = await _dispatch(True)
                 else:
                     raise
-            response, usage_record = response_result
-            request_kwargs = snapshot_provider_request["request_kwargs"]
             response.wire_protocol = "chat_completions"
             response.request_wire_payload = {
-                "extra_body": request_kwargs.get("extra_body"),
-                "messages": request_kwargs.get("messages"),
-                "response_format": request_kwargs.get("response_format"),
-                "tools": request_kwargs.get("tools"),
+                "extra_body": sent_extra_body,
+                "messages": messages_payload,
+                "response_format": None if openai_response_format is omit else openai_response_format,
+                "tools": tools_payload,
             }
             return response, usage_record
-        except (EmptyResponseException, RespParseException) as exc:
-            snapshot_path = await asyncio.to_thread(
-                self._save_failed_response_snapshot,
-                exc,
-                request,
-                snapshot_provider_request,
-            )
-            attach_request_snapshot(exc, snapshot_path)
-            raise
         except APIConnectionError as exc:
-            snapshot_path = await asyncio.to_thread(
-                self._save_failed_response_snapshot,
-                exc,
-                request,
-                snapshot_provider_request,
-            )
-            wrapped_error = NetworkConnectionError(str(exc))
-            attach_request_snapshot(wrapped_error, snapshot_path)
-            raise wrapped_error from exc
+            raise NetworkConnectionError(str(exc)) from exc
         except APIStatusError as exc:
-            snapshot_path = await asyncio.to_thread(
-                self._save_failed_response_snapshot,
-                exc,
-                request,
-                snapshot_provider_request,
-            )
-            wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
-            attach_request_snapshot(wrapped_error, snapshot_path)
-            raise wrapped_error from exc
-        except ReqAbortException:
-            raise
-        except Exception as exc:
-            if has_request_snapshot(exc):
-                raise
-            snapshot_path = await asyncio.to_thread(
-                self._save_failed_response_snapshot,
-                exc,
-                request,
-                snapshot_provider_request,
-            )
-            attach_request_snapshot(exc, snapshot_path)
-            raise
+            raise RespNotOkException(exc.status_code, _build_api_status_message(exc)) from exc
 
     def _resolve_explicit_native_embedding_protocol(self, embedding_protocol: str) -> str:
         """把显式声明的 `embedding_protocol` 解析为已注册的原生协议名。"""
@@ -1937,23 +1717,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         if image_input is None:
             raise ValueError("图片嵌入请求模板缺少 input")
         request_overrides = split_openai_request_overrides(extra_params)
-        sdk_extra_body, snapshot_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
-        provider_request = {
-            "base_url": self.api_provider.base_url,
-            "endpoint": "/embeddings",
-            "method": "POST",
-            "operation": "embeddings.create.image",
-            "request_kwargs": {
-                "extra_body": snapshot_extra_body,
-                "extra_headers": request_overrides.extra_headers or None,
-                "extra_query": request_overrides.extra_query or None,
-                "image": {
-                    "byte_size": len(request.image_bytes),
-                    "mime_type": request.mime_type,
-                },
-                "model": model_info.model_identifier,
-            },
-        }
+        sdk_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
         try:
             raw_response = await self.client.embeddings.create(
                 model=model_info.model_identifier,
@@ -1963,34 +1727,17 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 extra_body=sdk_extra_body or None,
             )
         except APIConnectionError as exc:
-            wrapped_error: Exception = NetworkConnectionError(str(exc))
+            raise NetworkConnectionError(str(exc)) from exc
         except APIStatusError as exc:
-            wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
-        except Exception as exc:
-            wrapped_error = exc
-        else:
-            usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
-            if request.trace_context is not None and usage_record is not None:
-                request.trace_context.reported_usage = usage_record
-            if not raw_response.data:
-                wrapped_error = RespParseException(raw_response, "图片嵌入响应缺少 embeddings 数据")
-            else:
-                response = APIResponse(embedding=raw_response.data[0].embedding, raw_data=raw_response)
-                return self._attach_usage_record(response, model_info, usage_record)
+            raise RespNotOkException(exc.status_code, _build_api_status_message(exc)) from exc
 
-        snapshot_path = await asyncio.to_thread(
-            save_failed_request_snapshot,
-            api_provider=self.api_provider,
-            client_type="openai",
-            error=wrapped_error,
-            internal_request=serialize_image_embedding_request_snapshot(request),
-            model_info=model_info,
-            operation="embeddings.create.image",
-            provider_request=provider_request,
-            trace_context=request.trace_context,
-        )
-        attach_request_snapshot(wrapped_error, snapshot_path)
-        raise wrapped_error
+        usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
+        if request.trace_context is not None and usage_record is not None:
+            request.trace_context.reported_usage = usage_record
+        if not raw_response.data:
+            raise RespParseException(raw_response, "图片嵌入响应缺少 embeddings 数据")
+        response = APIResponse(embedding=raw_response.data[0].embedding, raw_data=raw_response)
+        return self._attach_usage_record(response, model_info, usage_record)
 
     async def _get_native_image_embedding(
         self,
@@ -1999,7 +1746,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         *,
         extra_params: Dict[str, Any] | None = None,
     ) -> APIResponse:
-        """调用已注册的多模态图片嵌入原生协议。
+        """调用内置的多模态图片嵌入原生协议。
 
         复用同一个 AsyncOpenAI 客户端向原生端点的完整 URL 发送请求：
         绝对地址由 SDK 原样使用，鉴权头、默认 headers/query、超时与连接池均不变，
@@ -2016,23 +1763,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             mime_type=request.mime_type,
             extra_params=request.extra_params if extra_params is None else extra_params,
         )
-        provider_request = {
-            "base_url": self.api_provider.base_url,
-            "endpoint": urlparse(native_request.endpoint_url).path,
-            "method": "POST",
-            "operation": f"{protocol}_image_embedding",
-            "request_kwargs": {
-                "extra_headers": native_request.extra_headers or None,
-                "extra_query": native_request.extra_query or None,
-                "image": {
-                    "byte_size": len(request.image_bytes),
-                    "mime_type": request.mime_type,
-                },
-                "model": model_info.model_identifier,
-                # 写入快照前用占位符替换 Data URI，避免原图 Base64 落盘
-                "payload": build_native_image_embedding_diagnostic_payload(native_request.payload),
-            },
-        }
         options: RequestOptions = {}
         request_headers = self._build_request_headers(native_request.extra_headers)
         if request_headers:
@@ -2047,53 +1777,35 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 options=options,
             )
         except APIConnectionError as exc:
-            wrapped_error: Exception = NetworkConnectionError(str(exc))
+            raise NetworkConnectionError(str(exc)) from exc
         except APIStatusError as exc:
-            wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
-        else:
-            try:
-                parsed = parse_native_image_embedding_response(protocol, raw_response)
-            except Exception as exc:
-                wrapped_error = RespParseException(raw_response, f"图片嵌入响应解析失败: {exc}")
-            else:
-                response = APIResponse(
-                    embedding=parsed.embedding,
-                    raw_data=raw_response,
-                    request_protocol_hash=build_native_image_embedding_fingerprint(
-                        native_request,
-                        model_info.model_identifier,
-                    ),
-                )
-                return self._attach_usage_record(response, model_info, parsed.usage)
+            raise RespNotOkException(exc.status_code, _build_api_status_message(exc)) from exc
 
-        snapshot_path = await asyncio.to_thread(
-            save_failed_request_snapshot,
-            api_provider=self.api_provider,
-            client_type="openai",
-            error=wrapped_error,
-            internal_request=serialize_image_embedding_request_snapshot(request),
-            model_info=model_info,
-            operation=provider_request["operation"],
-            provider_request=provider_request,
-            trace_context=request.trace_context,
+        try:
+            parsed = parse_native_embedding_response(protocol, raw_response, media_label="图片")
+        except Exception as exc:
+            raise RespParseException(raw_response, f"图片嵌入响应解析失败: {exc}") from exc
+
+        response = APIResponse(
+            embedding=parsed.embedding,
+            raw_data=raw_response,
+            request_protocol_hash=build_native_image_embedding_fingerprint(
+                native_request,
+                model_info.model_identifier,
+            ),
         )
-        attach_request_snapshot(wrapped_error, snapshot_path)
-        raise wrapped_error
+        return self._attach_usage_record(response, model_info, parsed.usage)
 
     async def _send_embedding_post(
         self,
         *,
-        request: EmbeddingRequest,
         endpoint_or_url: str,
         body: Dict[str, Any],
         options: RequestOptions,
-        operation: str,
-        snapshot_provider_request: Dict[str, Any],
         parser: Callable[[Any], Tuple[List[float], UsageTuple | None]],
     ) -> Tuple[APIResponse, UsageTuple | None]:
-        """发送原生或自定义文本嵌入 POST 请求并统一处理解析与失败快照。"""
+        """发送原生或自定义文本嵌入 POST 请求并统一转换传输与解析异常。"""
 
-        model_info = request.model_info
         raw_response: Any = None
         try:
             raw_response = await self.client.post(
@@ -2104,66 +1816,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             )
             embedding, usage_record = parser(raw_response)
         except APIConnectionError as exc:
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_embedding_request_snapshot(request),
-                model_info=model_info,
-                operation=operation,
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            wrapped_error = NetworkConnectionError(str(exc))
-            attach_request_snapshot(wrapped_error, snapshot_path)
-            raise wrapped_error from exc
+            raise NetworkConnectionError(str(exc)) from exc
         except APIStatusError as exc:
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_embedding_request_snapshot(request),
-                model_info=model_info,
-                operation=operation,
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
-            attach_request_snapshot(wrapped_error, snapshot_path)
-            raise wrapped_error from exc
+            raise RespNotOkException(exc.status_code, _build_api_status_message(exc)) from exc
         except ValueError as exc:
-            parse_error = RespParseException(raw_response, str(exc))
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=parse_error,
-                internal_request=serialize_embedding_request_snapshot(request),
-                model_info=model_info,
-                operation=operation,
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            attach_request_snapshot(parse_error, snapshot_path)
-            raise parse_error from exc
-        except Exception as exc:
-            if has_request_snapshot(exc):
-                raise
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_embedding_request_snapshot(request),
-                model_info=model_info,
-                operation=operation,
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            attach_request_snapshot(exc, snapshot_path)
-            raise
+            raise RespParseException(raw_response, str(exc)) from exc
 
         return APIResponse(embedding=embedding, raw_data=raw_response), usage_record
 
@@ -2173,7 +1830,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         protocol: str,
         extra_params: Dict[str, Any],
     ) -> Tuple[APIResponse, UsageTuple | None]:
-        """使用已注册的原生多模态嵌入协议执行文本嵌入请求。"""
+        """使用内置的原生多模态嵌入协议执行文本嵌入请求。"""
 
         model_info = request.model_info
         native_request = build_native_text_embedding_request(
@@ -2183,20 +1840,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             text=request.embedding_input,
             extra_params=extra_params,
         )
-        operation = f"{native_request.protocol}_text_embedding"
-        snapshot_provider_request = {
-            "base_url": self.api_provider.base_url,
-            "endpoint": urlparse(native_request.endpoint_url).path,
-            "method": "POST",
-            "operation": operation,
-            "request_kwargs": {
-                "extra_headers": native_request.extra_headers or None,
-                "extra_query": native_request.extra_query or None,
-                "input": request.embedding_input,
-                "model": model_info.model_identifier,
-                "payload": native_request.payload,
-            },
-        }
         options: RequestOptions = {}
         request_headers = self._build_request_headers(native_request.extra_headers)
         if request_headers:
@@ -2209,12 +1852,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             return parsed.embedding, parsed.usage
 
         return await self._send_embedding_post(
-            request=request,
             endpoint_or_url=native_request.endpoint_url,
             body=native_request.payload,
             options=options,
-            operation=operation,
-            snapshot_provider_request=snapshot_provider_request,
             parser=_parse_response,
         )
 
@@ -2258,7 +1898,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             merged_extra.update(rendered_body)
 
         request_overrides = split_openai_request_overrides(merged_extra)
-        sdk_extra_body, snapshot_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
+        sdk_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
         body: Dict[str, Any] = {
             "model": model_info.model_identifier,
             "input": rendered_input,
@@ -2268,22 +1908,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 continue
             body[key] = value
 
-        operation = "embeddings.create.custom"
-        snapshot_provider_request = {
-            "base_url": self.api_provider.base_url,
-            "endpoint": endpoint,
-            "method": "POST",
-            "operation": operation,
-            "organization": self.api_provider.organization,
-            "project": self.api_provider.project,
-            "request_kwargs": {
-                "extra_body": snapshot_extra_body,
-                "extra_headers": request_overrides.extra_headers or None,
-                "extra_query": request_overrides.extra_query or None,
-                "input": rendered_input,
-                "model": model_info.model_identifier,
-            },
-        }
         options: RequestOptions = {}
         request_headers = self._build_request_headers(request_overrides.extra_headers)
         if request_headers:
@@ -2303,12 +1927,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             return embedding, usage
 
         return await self._send_embedding_post(
-            request=request,
             endpoint_or_url=endpoint,
             body=body,
             options=options,
-            operation=operation,
-            snapshot_provider_request=snapshot_provider_request,
             parser=_parse_response,
         )
 
@@ -2369,26 +1990,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         if native_protocol is not None:
             return await self._execute_native_text_embedding_request(request, native_protocol, extra_params)
 
-        snapshot_provider_request = {
-            "base_url": self.api_provider.base_url,
-            "endpoint": "/embeddings",
-            "method": "POST",
-            "operation": "embeddings.create",
-            "organization": self.api_provider.organization,
-            "project": self.api_provider.project,
-            "request_kwargs": {},
-        }
-
         try:
             request_overrides = split_openai_request_overrides(extra_params)
-            sdk_extra_body, snapshot_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
-            snapshot_provider_request["request_kwargs"] = {
-                "extra_body": snapshot_extra_body,
-                "extra_headers": request_overrides.extra_headers or None,
-                "extra_query": request_overrides.extra_query or None,
-                "input": embedding_input,
-                "model": model_info.model_identifier,
-            }
+            sdk_extra_body = _prepare_embedding_extra_body(request_overrides.extra_body)
             raw_response = await self.client.embeddings.create(
                 model=model_info.model_identifier,
                 input=embedding_input,
@@ -2397,70 +2001,15 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 extra_body=sdk_extra_body or None,
             )
         except APIConnectionError as exc:
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_embedding_request_snapshot(request),
-                model_info=model_info,
-                operation="embeddings.create",
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            wrapped_error = NetworkConnectionError(str(exc))
-            attach_request_snapshot(wrapped_error, snapshot_path)
-            raise wrapped_error from exc
+            raise NetworkConnectionError(str(exc)) from exc
         except APIStatusError as exc:
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_embedding_request_snapshot(request),
-                model_info=model_info,
-                operation="embeddings.create",
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
-            attach_request_snapshot(wrapped_error, snapshot_path)
-            raise wrapped_error from exc
-        except Exception as exc:
-            if has_request_snapshot(exc):
-                raise
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_embedding_request_snapshot(request),
-                model_info=model_info,
-                operation="embeddings.create",
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            attach_request_snapshot(exc, snapshot_path)
-            raise
+            raise RespNotOkException(exc.status_code, _build_api_status_message(exc)) from exc
 
         usage_record = _extract_usage_record(getattr(raw_response, "usage", None))
         if request.trace_context is not None and usage_record is not None:
             request.trace_context.reported_usage = usage_record
         if not raw_response.data:
-            exc = RespParseException(raw_response, "嵌入响应解析失败，缺少 embeddings 数据。")
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_embedding_request_snapshot(request),
-                model_info=model_info,
-                operation="embeddings.create",
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            attach_request_snapshot(exc, snapshot_path)
-            raise exc
+            raise RespParseException(raw_response, "嵌入响应解析失败，缺少 embeddings 数据。")
         return APIResponse(embedding=raw_response.data[0].embedding), usage_record
 
     async def synthesize_speech(
@@ -2515,28 +2064,11 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             model_identifier=model_info.model_identifier,
             extra_params=request.extra_params,
         )
-        operation = asr_spec.operation
-        snapshot_provider_request = {
-            "base_url": self.api_provider.base_url,
-            "endpoint": asr_spec.endpoint,
-            "method": "POST",
-            "operation": operation,
-            "organization": self.api_provider.organization,
-            "project": self.api_provider.project,
-            "request_kwargs": {},
-        }
 
         try:
             request_overrides = split_openai_request_overrides(asr_spec.remaining_extra_params)
             audio_bytes = await asyncio.to_thread(base64.b64decode, audio_base64)
             request_headers = self._build_request_headers(request_overrides.extra_headers)
-            snapshot_kwargs: Dict[str, Any] = {
-                "audio_base64": audio_base64,
-                "extra_body": request_overrides.extra_body or None,
-                "extra_headers": request_overrides.extra_headers or None,
-                "extra_query": request_overrides.extra_query or None,
-            }
-            snapshot_provider_request["request_kwargs"] = snapshot_kwargs
             if asr_spec.prepare_audio is not None:
                 audio_file: Any = await asyncio.to_thread(
                     asr_spec.prepare_audio, audio_bytes, model_info.model_type
@@ -2545,9 +2077,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             else:
                 file_name = transcription_filename(audio_bytes) if model_info.model_type == "asr" else "audio.wav"
                 audio_file = (file_name, audio_bytes)
-            snapshot_kwargs["file_name"] = file_name
-            if asr_spec.send_model:
-                snapshot_kwargs["model"] = model_info.model_identifier
 
             if asr_spec.request_format == "chat_completions_input_audio":
                 prepared_bytes = audio_file[1]
@@ -2621,67 +2150,12 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             if request.trace_context is not None and usage_record is not None:
                 request.trace_context.reported_usage = usage_record
         except APIConnectionError as exc:
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_audio_request_snapshot(request),
-                model_info=model_info,
-                operation=operation,
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            wrapped_error = NetworkConnectionError(str(exc))
-            attach_request_snapshot(wrapped_error, snapshot_path)
-            raise wrapped_error from exc
+            raise NetworkConnectionError(str(exc)) from exc
         except APIStatusError as exc:
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_audio_request_snapshot(request),
-                model_info=model_info,
-                operation=operation,
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
-            attach_request_snapshot(wrapped_error, snapshot_path)
-            raise wrapped_error from exc
-        except Exception as exc:
-            if has_request_snapshot(exc):
-                raise
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_audio_request_snapshot(request),
-                model_info=model_info,
-                operation=operation,
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            attach_request_snapshot(exc, snapshot_path)
-            raise
+            raise RespNotOkException(exc.status_code, _build_api_status_message(exc)) from exc
 
         if not isinstance(transcription_text, str):
-            exc = RespParseException(raw_response, "音频转写响应解析失败，缺少文本内容。")
-            snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_audio_request_snapshot(request),
-                model_info=model_info,
-                operation=operation,
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
-            )
-            attach_request_snapshot(exc, snapshot_path)
-            raise exc
+            raise RespParseException(raw_response, "音频转写响应解析失败，缺少文本内容。")
         return _build_portable_api_response(
             content=transcription_text,
             reasoning_content=None,

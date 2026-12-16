@@ -129,7 +129,10 @@ async def test_gateway_reports_busy_via_back_pressure(monkeypatch):
     )
     monkeypatch.setattr(supervisor, "_resolve_message_gateway_entry", lambda *_: gateway)
     monkeypatch.setattr(supervisor, "_evaluate_inbound_adapter_policy", lambda *_: {})
-    supervisor._message_gateway = Mock(build_session_message=Mock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(
+        "src.plugin_runtime.host.supervisor.PluginMessageUtils._build_session_message_from_dict",
+        Mock(return_value=SimpleNamespace()),
+    )
     monkeypatch.setattr(supervisor, "_attach_inbound_route_metadata", lambda *_: None)
     request = Envelope(
         request_id=1,
@@ -227,7 +230,6 @@ async def test_executed_command_is_not_replayed_after_storage_error(monkeypatch)
     command = SimpleNamespace(name="test", plugin_name="plugin", permission="all")
     monkeypatch.setattr(bot.component_query_service, "find_command_by_text", lambda _: (execute, {}, command))
     monkeypatch.setattr(bot.component_query_service, "get_plugin_config", lambda _: {})
-    monkeypatch.setattr(bot.global_announcement_manager, "get_disabled_chat_commands", lambda _: [])
     monkeypatch.setattr(bot, "is_command_target_allowed", lambda _: True)
     monkeypatch.setattr(bot, "get_command_text", lambda _: "/test")
     monkeypatch.setattr(bot, "is_command_disabled", lambda _: False)

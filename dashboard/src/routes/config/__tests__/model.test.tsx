@@ -31,11 +31,6 @@ vi.mock('@tanstack/react-router', () => ({
     select: (state: { location: { searchStr: string } }) => string
   }) => select({ location: { searchStr: routeState.searchStr } }),
 }))
-vi.mock('@/lib/restart-context', () => ({
-  RestartProvider: ({ children }: { children: React.ReactNode }) => children,
-  useRestart: () => ({ isRestarting: false, triggerRestart: vi.fn() }),
-}))
-vi.mock('@/components/restart-overlay', () => ({ RestartOverlay: () => null }))
 vi.mock('../model/components/TaskUsageStats', () => ({ TaskUsageStats: () => null }))
 
 // 仅 stub useModelTour（页面只取 startTour/isRunning），保留 useModelAutoSave/useModelFetcher 真实
@@ -262,18 +257,6 @@ function setScrollMetrics(
   })
 }
 
-function installPointerCaptureStub() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => undefined
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => undefined
-  }
-}
-
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
   let reject!: (reason?: unknown) => void
@@ -362,7 +345,6 @@ beforeEach(() => {
   window.matchMedia = matchMediaStub((query) => query.includes('min-width: 768px'))
   window.history.replaceState(null, '', '/config/model')
   localStorage.removeItem('maibot-model-task-guide-dismissed')
-  installPointerCaptureStub()
   vi.mocked(configApi.fetchModelClientTypes).mockResolvedValue([])
   useLoadedModelConfig(makeMockModelConfig())
   vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(baseSchema().schema as never)

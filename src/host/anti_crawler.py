@@ -4,7 +4,7 @@
 """
 
 from collections import OrderedDict, deque
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import ipaddress
 import re
@@ -18,7 +18,7 @@ from src.common.logger import get_logger
 logger = get_logger("host.anti_crawler")
 
 # 常见爬虫 User-Agent 列表（使用更精确的关键词，避免误报）
-CRAWLER_USER_AGENTS = {
+CRAWLER_USER_AGENTS = frozenset({
     # 搜索引擎爬虫（精确匹配）
     "googlebot",
     "bingbot",
@@ -47,10 +47,10 @@ CRAWLER_USER_AGENTS = {
     # - "python-requests" (正常库)
     # - "httpx" (正常库)
     # - "aiohttp" (正常库)
-}
+})
 
 # 资产测绘工具 User-Agent 标识
-ASSET_SCANNER_USER_AGENTS = {
+ASSET_SCANNER_USER_AGENTS = frozenset({
     # 知名资产测绘平台
     "shodan",
     "censys",
@@ -91,18 +91,18 @@ ASSET_SCANNER_USER_AGENTS = {
     "amass",
     "sublist3r",
     "theharvester",
-}
+})
 
 # 资产测绘工具常用的HTTP头标识
 ASSET_SCANNER_HEADERS = {
     # 常见的扫描工具自定义头
-    "x-scan": {"shodan", "censys", "zoomeye", "fofa"},
-    "x-scanner": {"nmap", "masscan", "zmap"},
-    "x-probe": {"masscan", "zmap"},
+    "x-scan": frozenset({"shodan", "censys", "zoomeye", "fofa"}),
+    "x-scanner": frozenset({"nmap", "masscan", "zmap"}),
+    "x-probe": frozenset({"masscan", "zmap"}),
     # 其他可疑头（移除反向代理标准头）
-    "x-originating-ip": set(),
-    "x-remote-ip": set(),
-    "x-remote-addr": set(),
+    "x-originating-ip": frozenset(),
+    "x-remote-ip": frozenset(),
+    "x-remote-addr": frozenset(),
     # 注意：移除了以下反向代理标准头以避免误报：
     # - "x-forwarded-proto" (反向代理标准头)
     # - "x-real-ip" (反向代理标准头，已在 get_client_ip 中使用)
@@ -110,14 +110,33 @@ ASSET_SCANNER_HEADERS = {
 
 # 仅检查特定HTTP头中的可疑模式（收紧匹配范围）
 # 只检查这些特定头，不检查所有头
-SCANNER_SPECIFIC_HEADERS = {
+SCANNER_SPECIFIC_HEADERS = frozenset({
     "x-scan",
     "x-scanner",
     "x-probe",
     "x-originating-ip",
     "x-remote-ip",
     "x-remote-addr",
-}
+})
+
+# 静态资源白名单（.json 已移除，避免 API 路径绕过防护）
+_STATIC_EXTENSIONS = frozenset({
+    ".css",
+    ".js",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+})
+_STATIC_EXTENSIONS_TUPLE = tuple(_STATIC_EXTENSIONS)
+_STATIC_PREFIXES = frozenset({"/static/", "/assets/", "/dist/"})
+_STATIC_PREFIXES_TUPLE = tuple(_STATIC_PREFIXES)
 
 # 防爬虫模式配置
 # false: 禁用
@@ -293,6 +312,34 @@ def _get_mode_config(mode: str) -> Dict:
         }
 
 
+def _match_ip_rules(ip: str, rules: Iterable[Any]) -> bool:
+    """检查 IP 是否命中精确地址、CIDR 网段或通配符正则规则。"""
+    if ip == "unknown":
+        return False
+
+    try:
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(ip)
+    except (ValueError, AttributeError):
+        ip_obj = None
+
+    for entry in rules:
+        if isinstance(entry, str):
+            try:
+                if re.match(entry, ip):
+                    return True
+            except re.error:
+                continue
+        elif ip_obj is not None:
+            if isinstance(entry, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+                if ip_obj in entry:
+                    return True
+            elif isinstance(entry, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+                if ip_obj == entry:
+                    return True
+
+    return False
+
+
 class ClientIPResolver:
     """按可信代理配置解析客户端 IP。"""
 
@@ -301,45 +348,10 @@ class ClientIPResolver:
         self.trust_xff = trust_xff
 
     def _is_trusted_proxy(self, ip: str) -> bool:
-        """
-        检查IP是否在信任的代理列表中
-
-        Args:
-            ip: IP地址字符串
-
-        Returns:
-            如果是信任的代理则返回 True
-        """
-        if not self.trusted_proxies or ip == "unknown":
+        """检查 IP 是否在信任的代理列表中。"""
+        if not self.trusted_proxies:
             return False
-
-        # 检查代理列表中的每个条目
-        for trusted_entry in self.trusted_proxies:
-            # 通配符模式（字符串，正则表达式）
-            if isinstance(trusted_entry, str):
-                try:
-                    if re.match(trusted_entry, ip):
-                        return True
-                except re.error:
-                    continue
-            # CIDR格式（网络对象）
-            elif isinstance(trusted_entry, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
-                try:
-                    client_ip_obj = ipaddress.ip_address(ip)
-                    if client_ip_obj in trusted_entry:
-                        return True
-                except (ValueError, AttributeError):
-                    continue
-            # 精确IP（地址对象）
-            elif isinstance(trusted_entry, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
-                try:
-                    client_ip_obj = ipaddress.ip_address(ip)
-                    if client_ip_obj == trusted_entry:
-                        return True
-                except (ValueError, AttributeError):
-                    continue
-
-        return False
+        return _match_ip_rules(ip, self.trusted_proxies)
 
     def get_client_ip(self, request: Request) -> str:
         """
@@ -439,11 +451,8 @@ class AntiCrawlerMiddleware:
 
         # 按最近访问排序；满载时从头部淘汰，避免每次扫描全表找最旧时间戳。
         self.request_times: OrderedDict[str, deque] = OrderedDict()
-        # 上次清理时间
-        self.last_cleanup = time.time()
-        # 将关键词列表转换为集合以提高查找性能
-        self.crawler_keywords_set = set(CRAWLER_USER_AGENTS)
-        self.scanner_keywords_set = set(ASSET_SCANNER_USER_AGENTS)
+        self.crawler_keywords_set = CRAWLER_USER_AGENTS
+        self.scanner_keywords_set = ASSET_SCANNER_USER_AGENTS
 
     def _is_crawler_user_agent(self, user_agent: Optional[str]) -> bool:
         """
@@ -463,100 +472,46 @@ class AntiCrawlerMiddleware:
 
         user_agent_lower = user_agent.lower()
 
-        # 使用集合查找提高性能（检查是否包含爬虫关键词）
-        for crawler_keyword in self.crawler_keywords_set:
-            if crawler_keyword in user_agent_lower:
-                return True
-
-        return False
-
-    def _is_asset_scanner_header(self, request: Request) -> bool:
-        """
-        检测是否为资产测绘工具的HTTP头（只检查特定头，收紧匹配）
-
-        Args:
-            request: 请求对象
-
-        Returns:
-            如果检测到资产测绘工具头则返回 True
-        """
-        # 只检查特定的扫描工具头，不检查所有头
-        for header_name, header_value in request.headers.items():
-            header_name_lower = header_name.lower()
-            header_value_lower = header_value.lower() if header_value else ""
-
-            # 检查已知的扫描工具头
-            if header_name_lower in ASSET_SCANNER_HEADERS:
-                # 如果该头有特定的工具集合，检查值是否匹配
-                expected_tools = ASSET_SCANNER_HEADERS[header_name_lower]
-                if expected_tools:
-                    for tool in expected_tools:
-                        if tool in header_value_lower:
-                            return True
-                else:
-                    # 如果没有特定工具集合，只要存在该头就视为可疑
-                    if header_value_lower:
-                        return True
-
-            # 只检查特定头中的可疑模式（收紧匹配）
-            if header_name_lower in SCANNER_SPECIFIC_HEADERS:
-                # 检查头值中是否包含已知扫描工具名称
-                for tool in self.scanner_keywords_set:
-                    if tool in header_value_lower:
-                        return True
-
-        return False
+        return any(crawler_keyword in user_agent_lower for crawler_keyword in self.crawler_keywords_set)
 
     def _detect_asset_scanner(self, request: Request) -> Tuple[bool, Optional[str]]:
-        """
-        检测资产测绘工具
-
-        Args:
-            request: 请求对象
-
-        Returns:
-            (是否检测到, 检测到的工具名称)
-        """
+        """单次遍历 User-Agent 与特定 HTTP 头检测资产测绘工具。"""
         user_agent = request.headers.get("User-Agent")
 
-        # 检查 User-Agent（使用集合查找提高性能）
         if user_agent:
             user_agent_lower = user_agent.lower()
             for scanner_keyword in self.scanner_keywords_set:
                 if scanner_keyword in user_agent_lower:
                     return True, scanner_keyword
 
-        # 检查HTTP头
-        if self._is_asset_scanner_header(request):
-            # 尝试从User-Agent或头中提取工具名称
-            detected_tool = None
-            if user_agent:
-                user_agent_lower = user_agent.lower()
+        suspicious_header = False
+        for header_name, header_value in request.headers.items():
+            header_name_lower = header_name.lower()
+            if header_name_lower not in ASSET_SCANNER_HEADERS and header_name_lower not in SCANNER_SPECIFIC_HEADERS:
+                continue
+            header_value_lower = (header_value or "").lower()
+
+            expected_tools = ASSET_SCANNER_HEADERS.get(header_name_lower)
+            if expected_tools is not None:
+                if expected_tools:
+                    for tool in expected_tools:
+                        if tool in header_value_lower:
+                            return True, tool
+                elif header_value_lower:
+                    suspicious_header = True
+
+            if header_name_lower in SCANNER_SPECIFIC_HEADERS:
                 for tool in self.scanner_keywords_set:
-                    if tool in user_agent_lower:
-                        detected_tool = tool
-                        break
+                    if tool in header_value_lower:
+                        return True, tool
 
-            # 检查HTTP头中的工具标识（只检查特定头）
-            if not detected_tool:
-                for header_name, header_value in request.headers.items():
-                    header_name_lower = header_name.lower()
-                    if header_name_lower in SCANNER_SPECIFIC_HEADERS:
-                        header_value_lower = (header_value or "").lower()
-                        for tool in self.scanner_keywords_set:
-                            if tool in header_value_lower:
-                                detected_tool = tool
-                                break
-                        if detected_tool:
-                            break
-
-            return True, detected_tool or "unknown_scanner"
-
+        if suspicious_header:
+            return True, "unknown_scanner"
         return False, None
 
     def _check_rate_limit(self, client_ip: str) -> bool:
         """
-        检查请求频率限制
+        检查请求频率限制（调用方需已排除白名单 IP）
 
         Args:
             client_ip: 客户端IP地址
@@ -564,14 +519,8 @@ class AntiCrawlerMiddleware:
         Returns:
             如果超过限制则返回 True（需要阻止）
         """
-        # 检查IP白名单
-        if self._is_ip_allowed(client_ip):
-            return False
-
         current_time = time.time()
         self._drop_expired(current_time)
-        if current_time - self.last_cleanup > 300:
-            self.last_cleanup = current_time
 
         if client_ip in self.request_times:
             self.request_times.move_to_end(client_ip)
@@ -613,59 +562,11 @@ class AntiCrawlerMiddleware:
             self.request_times.popitem(last=False)
             removed += 1
 
-    def _cleanup_old_requests(self, current_time: float) -> None:
-        """清理过期记录，满载时再按头部批次淘汰。"""
-        self._drop_expired(current_time)
-        if self.max_tracked_ips > 0 and len(self.request_times) >= self.max_tracked_ips:
-            self._evict_oldest_batch()
-
-    def _cleanup_oldest_ips(self) -> None:
-        """按最近访问顺序从头部淘汰一批 IP。"""
-        self._evict_oldest_batch()
-
     def _is_ip_allowed(self, ip: str) -> bool:
-        """
-        检查IP是否在白名单中（支持精确IP、CIDR格式和通配符）
-
-        Args:
-            ip: 客户端IP地址
-
-        Returns:
-            如果IP在白名单中则返回 True
-        """
-        if not self.allowed_ips or ip == "unknown":
+        """检查 IP 是否在白名单中（支持精确 IP、CIDR 格式和通配符）。"""
+        if not self.allowed_ips:
             return False
-
-        # 检查白名单中的每个条目
-        for allowed_entry in self.allowed_ips:
-            # 通配符模式（字符串，正则表达式）
-            if isinstance(allowed_entry, str):
-                try:
-                    if re.match(allowed_entry, ip):
-                        return True
-                except re.error:
-                    # 正则表达式错误，跳过
-                    continue
-            # CIDR格式（网络对象）
-            elif isinstance(allowed_entry, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
-                try:
-                    client_ip_obj = ipaddress.ip_address(ip)
-                    if client_ip_obj in allowed_entry:
-                        return True
-                except (ValueError, AttributeError):
-                    # IP格式无效，跳过
-                    continue
-            # 精确IP（地址对象）
-            elif isinstance(allowed_entry, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
-                try:
-                    client_ip_obj = ipaddress.ip_address(ip)
-                    if client_ip_obj == allowed_entry:
-                        return True
-                except (ValueError, AttributeError):
-                    # IP格式无效，跳过
-                    continue
-
-        return False
+        return _match_ip_rules(ip, self.allowed_ips)
 
     async def __call__(self, scope, receive, send):
         """纯 ASGI 入口，避免 BaseHTTPMiddleware 为每个请求再包一层请求体。"""
@@ -674,39 +575,15 @@ class AntiCrawlerMiddleware:
             return
 
         request = Request(scope)
-        if request.url.path == "/robots.txt":
+        path = request.url.path
+        if path == "/robots.txt":
             await self.app(scope, receive, send)
             return
 
-        # 允许访问静态资源（CSS、JS、图片等）
-        # 注意：.json 已移除，避免 API 路径绕过防护
-        # 静态资源只在特定前缀下放行（/static/、/assets/、/dist/）
-        static_extensions = {
-            ".css",
-            ".js",
-            ".png",
-            ".jpg",
-            ".jpeg",
-            ".gif",
-            ".svg",
-            ".ico",
-            ".woff",
-            ".woff2",
-            ".ttf",
-            ".eot",
-        }
-        static_prefixes = {"/static/", "/assets/", "/dist/"}
-
-        # 检查是否是静态资源路径（特定前缀下的静态文件）
-        path = request.url.path
-        is_static_path = any(path.startswith(prefix) for prefix in static_prefixes) and any(
-            path.endswith(ext) for ext in static_extensions
-        )
-
-        # 也允许根路径下的静态文件（如 /favicon.ico）
-        is_root_static = path.count("/") == 1 and any(path.endswith(ext) for ext in static_extensions)
-
-        if is_static_path or is_root_static:
+        # 检查是否是静态资源路径（特定前缀下或根路径下的静态文件）
+        if path.endswith(_STATIC_EXTENSIONS_TUPLE) and (
+            path.startswith(_STATIC_PREFIXES_TUPLE) or path.count("/") == 1
+        ):
             await self.app(scope, receive, send)
             return
 

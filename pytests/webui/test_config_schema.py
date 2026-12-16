@@ -194,10 +194,7 @@ def _schema_field_at_path(schema, field_path):
 
 
 def _iter_config_leaf_paths(config_class, prefix):
-    internal_fields = {"field_docs", "_validate_any", "suppress_any_warning"}
     for field_name, field_info in config_class.model_fields.items():
-        if field_name in internal_fields:
-            continue
         field_path = f"{prefix}.{field_name}" if prefix else field_name
         annotation = field_info.annotation
         origin = get_origin(annotation)

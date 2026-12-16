@@ -2,15 +2,12 @@ from typing import Optional
 
 import hashlib
 
-from rich.traceback import install
 from sqlmodel import col, select
 
 from src.common.data_models.person_info_data_model import MaiPersonInfo
 from src.common.database.database import get_db_session
 from src.common.database.database_model import PersonInfo
 from src.common.logger import get_logger
-
-install(extra_lines=3)
 
 logger = get_logger("person_utils")
 

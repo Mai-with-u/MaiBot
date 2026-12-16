@@ -87,8 +87,6 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { HelpTooltip } from '@/components/ui/help-tooltip'
 import { MobileAddMenu } from '@/components/layout/MobileAddMenu'
 import { MobileHeaderActions } from '@/components/layout/MobileHeaderActions'
-import { RestartOverlay } from '@/components/restart-overlay'
-import { RestartProvider } from '@/lib/restart-context'
 import { ExtraParamsDialog } from '@/components/ui/extra-params-dialog'
 import { ModelTable, ModelCardList } from './model/components'
 import { TaskAssignmentBoard } from './model/components/TaskAssignmentBoard'
@@ -159,7 +157,6 @@ function getInitialModelConfigTab(): ModelConfigTab {
   return 'tasks'
 }
 
-// 主导出组件：包装 RestartProvider
 type ModelKindFilter = 'all' | 'used' | 'visual' | 'embedding'
 
 const MODEL_KIND_FILTERS: Array<{ value: ModelKindFilter; label: string }> = [
@@ -170,15 +167,6 @@ const MODEL_KIND_FILTERS: Array<{ value: ModelKindFilter; label: string }> = [
 ]
 
 export function ModelConfigPage() {
-  return (
-    <RestartProvider>
-      <ModelConfigPageContent />
-    </RestartProvider>
-  )
-}
-
-// 内部实现组件
-function ModelConfigPageContent() {
   const { i18n } = useTranslation()
   const routeSearch = useRouterState({ select: (state) => state.location.searchStr })
   const searchFieldPath = getConfigSearchField(routeSearch)
@@ -317,8 +305,6 @@ function ModelConfigPageContent() {
   }
 
   const [advancedModelSettingsVisible, setAdvancedModelSettingsVisible] = useState(false)
-  const [advancedTaskSettingsVisible, setAdvancedTaskSettingsVisible] = useState(false)
-  const [selectedTaskName, setSelectedTaskName] = useState('replyer')
   // 模型库里每个模型负责哪些工作，和「分工」页互相对应
   const getModelTasks = useCallback(
     (modelName: string) => (taskUsageMap.get(modelName) ?? []).map((task) => taskShortName(task)),
@@ -332,25 +318,6 @@ function ModelConfigPageContent() {
   const [modelNameTouched, setModelNameTouched] = useState(false)
   const [createVersionDialogOpen, setCreateVersionDialogOpen] = useState(false)
   const [manageVersionsDialogOpen, setManageVersionsDialogOpen] = useState(false)
-  const visibleTaskFields = useMemo(
-    () =>
-      taskConfigSchema?.fields
-        .filter(
-          (field) =>
-            field.type === 'object' &&
-            (advancedTaskSettingsVisible ||
-              !field.advanced ||
-              (taskConfig?.[field.name]?.model_list.length ?? 0) > 0)
-        )
-        .sort((a, b) => Number(a.name === 'web_search') - Number(b.name === 'web_search')) ?? [],
-    [advancedTaskSettingsVisible, taskConfig, taskConfigSchema]
-  )
-  const selectedTaskField =
-    visibleTaskFields.find((field) => field.name === selectedTaskName) ?? visibleTaskFields[0]
-
-  if (selectedTaskField && selectedTaskField.name !== selectedTaskName) {
-    setSelectedTaskName(selectedTaskField.name)
-  }
 
   useEffect(() => {
     const searchParams = new URLSearchParams(
@@ -371,28 +338,14 @@ function ModelConfigPageContent() {
       setActiveTab(nextTab)
       if (searchFieldPath) {
         setAdvancedModelSettingsVisible(true)
-        setAdvancedTaskSettingsVisible(true)
       }
       if (searchedTaskName) {
-        setSelectedTaskName(searchedTaskName)
         setTaskDrawerTask(searchedTaskName)
       }
     })
 
     return () => window.cancelAnimationFrame(frameId)
   }, [routeSearch, searchFieldPath])
-
-  const [seenSearchFieldPath, setSeenSearchFieldPath] = useState(searchFieldPath)
-  if (seenSearchFieldPath !== searchFieldPath) {
-    setSeenSearchFieldPath(searchFieldPath)
-    const searchedSchemaTaskName = searchFieldPath.match(/^model_task_config\.([^.]+)/)?.[1]
-    if (
-      searchedSchemaTaskName &&
-      taskConfigSchema?.fields.some((field) => field.name === searchedSchemaTaskName)
-    ) {
-      setSelectedTaskName(searchedSchemaTaskName)
-    }
-  }
 
   useEffect(() => {
     if (loading || !searchFieldPath || scrolledSearchFieldRef.current === searchFieldPath) {
@@ -414,14 +367,7 @@ function ModelConfigPageContent() {
         window.cancelAnimationFrame(nestedFrameId)
       }
     }
-  }, [
-    activeTab,
-    advancedModelSettingsVisible,
-    advancedTaskSettingsVisible,
-    loading,
-    searchFieldPath,
-    selectedTaskName,
-  ])
+  }, [activeTab, advancedModelSettingsVisible, loading, searchFieldPath, taskDrawerTask])
   const [newVersionLabel, setNewVersionLabel] = useState('')
   const [deletingVersionId, setDeletingVersionId] = useState<string | null>(null)
 
@@ -2845,7 +2791,6 @@ function ModelConfigPageContent() {
             <span>批量删除</span>
           </Button>
         </ActionBar>
-        <RestartOverlay />
       </div>
     </div>
   )

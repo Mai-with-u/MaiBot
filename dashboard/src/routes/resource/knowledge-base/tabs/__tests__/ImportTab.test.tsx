@@ -41,15 +41,6 @@ beforeEach(() => {
     claim: { claim_id: 'fact-new' },
     refresh_queued: true,
   })
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
 })
 
 function checkboxNear(text: string) {

@@ -15,22 +15,14 @@ from openai.types.chat.chat_completion_chunk import ChoiceDelta
 
 from src.config.model_configs import APIProvider, ModelInfo, ReasoningParseMode, ToolArgumentParseMode
 from src.llm_models.model_client.base_client import AudioTranscriptionRequest, ResponseRequest
-from src.llm_models.model_client.image_embedding_protocols import (
-    _COMPATIBLE_IMAGE_EMBEDDING_PRESETS,
-    CompatibleImageEmbeddingPreset,
-    register_compatible_image_embedding_preset,
-    resolve_compatible_image_embedding_input,
+from src.llm_models.model_client.image_embedding_protocols import resolve_compatible_image_embedding_input
+from src.llm_models.model_client.openai_client import (
+    OpenaiClient,
+    _OpenAIStreamAccumulator,
+    _default_normal_response_parser,
 )
-from src.llm_models.model_client.openai_client import OpenaiClient, _OpenAIStreamAccumulator
 from src.llm_models.model_client.openai_dialects import (
-    _ASR_PROTOCOLS,
-    _CHAT_DIALECTS,
-    _TTS_PROTOCOLS,
     CHAT_COMPLETIONS_ASR_PROTOCOL,
-    OpenAIAsrProtocolSpec,
-    OpenAITtsProtocolSpec,
-    register_openai_asr_protocol,
-    register_openai_tts_protocol,
     resolve_chat_dialect_options,
     resolve_openai_asr_request,
     resolve_tts_official_base_url,
@@ -226,17 +218,19 @@ async def test_chat_dialect_deepseek_defaults_and_explicit_overrides(
         assert "reasoning_field" not in third
 
 
-def test_chat_dialect_reasoning_field_and_invalid_control_types(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(_CHAT_DIALECTS, "__keep", _CHAT_DIALECTS["deepseek"])
-
+def test_chat_dialect_reasoning_field_and_invalid_control_types() -> None:
     # Groq / OpenRouter 预设优先读取 reasoning 字段
     groq_client = OpenaiClient(APIProvider(name="groq", base_url="https://api.groq.com/openai/v1", api_key="g-key"))
-    req = ResponseRequest(
-        model_info=ModelInfo(name="g", model_type="llm", model_identifier="qwen-qwq", api_provider="groq"),
-        context_items=[],
+    groq_options, _ = resolve_chat_dialect_options(groq_client.chat_dialect, None)
+    parsed_groq, _ = _default_normal_response_parser(
+        _make_chat_response(reasoning_attrs={"reasoning": "来自groq", "reasoning_content": "次选"}),
+        reasoning_parse_mode=groq_client.reasoning_parse_mode,
+        tool_argument_parse_mode=groq_client.tool_argument_parse_mode,
+        reasoning_key=groq_options.reasoning_keys,
+        logical_turn_id="turn-groq",
+        max_tokens=None,
+        trace_context=None,
     )
-    parser = groq_client._build_default_response_parser(req)
-    parsed_groq, _ = parser(_make_chat_response(reasoning_attrs={"reasoning": "来自groq", "reasoning_content": "次选"}))
     assert parsed_groq.reasoning_content == "来自groq"
 
     # 自定义 reasoning_field 优先于默认键（兼容非流式与流式）
@@ -246,15 +240,18 @@ def test_chat_dialect_reasoning_field_and_invalid_control_types(monkeypatch: pyt
         context_items=[],
         extra_params={"reasoning_field": "thought_chain"},
     )
-    custom_parser = custom_client._build_default_response_parser(custom_req)
-    parsed_custom, _ = custom_parser(
-        _make_chat_response(reasoning_attrs={"thought_chain": "专属字段", "reasoning_content": "普通字段"})
+    chat_options, _ = resolve_chat_dialect_options(custom_client.chat_dialect, custom_req.extra_params)
+    parsed_custom, _ = _default_normal_response_parser(
+        _make_chat_response(reasoning_attrs={"thought_chain": "专属字段", "reasoning_content": "普通字段"}),
+        reasoning_parse_mode=custom_client.reasoning_parse_mode,
+        tool_argument_parse_mode=custom_client.tool_argument_parse_mode,
+        reasoning_key=chat_options.reasoning_keys,
+        logical_turn_id="turn-custom",
+        max_tokens=None,
+        trace_context=None,
     )
     assert parsed_custom.reasoning_content == "专属字段"
 
-    stream_handler = custom_client._build_default_stream_response_handler(custom_req)
-    assert callable(stream_handler)
-    chat_options, _ = resolve_chat_dialect_options(custom_client.chat_dialect, custom_req.extra_params)
     accumulator = _OpenAIStreamAccumulator(
         reasoning_parse_mode=ReasoningParseMode.AUTO,
         tool_argument_parse_mode=ToolArgumentParseMode.AUTO,
@@ -302,23 +299,8 @@ async def test_chat_dialect_rejects_invalid_control_options(
 
 
 @pytest.mark.asyncio
-async def test_asr_protocol_registry_and_custom_path_override(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_asr_protocol_builtin_and_custom_path_override(monkeypatch: pytest.MonkeyPatch) -> None:
     wav = _make_wav()
-    monkeypatch.setattr(
-        "src.llm_models.model_client.openai_dialects._ASR_PROTOCOLS",
-        dict(_ASR_PROTOCOLS),
-    )
-
-    register_openai_asr_protocol(
-        OpenAIAsrProtocolSpec(
-            name="acme_asr",
-            endpoint_path="/acme/recognize",
-            operation="acme.asr",
-            send_model=True,
-            matches_model=lambda base, _kind, model_id: "acme.example" in base and model_id == "acme-v1",
-        )
-    )
-
     seen: List[Tuple[str, Dict[str, bytes]]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -339,15 +321,15 @@ async def test_asr_protocol_registry_and_custom_path_override(monkeypatch: pytes
             "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
             lambda **kwargs: http_client,
         )
-        # 1) 自定义注册预设自动匹配
-        acme_client = OpenaiClient(APIProvider(name="acme", api_key="k", base_url="https://acme.example/v1"))
-        acme_model = ModelInfo(name="a", api_provider="acme", model_type="asr", model_identifier="acme-v1")
-        resp1 = await acme_client.get_audio_transcriptions(
-            AudioTranscriptionRequest(acme_model, base64.b64encode(wav).decode())
+        # 1) 内置 deepseek-asr 自动匹配 /v1/tools/asr 且不发送 model
+        ds_client = OpenaiClient(APIProvider(name="ds", api_key="k", base_url="https://api.deepseek.com"))
+        ds_model = ModelInfo(name="ds-asr", api_provider="ds", model_type="asr", model_identifier="deepseek-asr")
+        resp1 = await ds_client.get_audio_transcriptions(
+            AudioTranscriptionRequest(ds_model, base64.b64encode(wav).decode())
         )
         assert resp1.content == "识别成功"
-        assert seen[0][0] == "/v1/acme/recognize"
-        assert "model" in seen[0][1]
+        assert seen[0][0] == "/v1/tools/asr"
+        assert "model" not in seen[0][1]
 
         # 2) asr_protocol="deepseek" 与 audio_transcription_path 组合覆盖路径（仍使用 deepseek 预处理与不传 model）
         relay_client = OpenAIResponsesClient(
@@ -390,15 +372,10 @@ async def test_asr_protocol_registry_and_custom_path_override(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
-async def test_tts_supports_standard_openai_declarative_template_and_registry(
+async def test_tts_supports_standard_openai_and_declarative_template(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wav = _make_wav()
-    monkeypatch.setattr(
-        "src.llm_models.model_client.openai_dialects._TTS_PROTOCOLS",
-        dict(_TTS_PROTOCOLS),
-    )
-
     captured: List[Tuple[str, Dict[str, Any], str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -451,57 +428,27 @@ async def test_tts_supports_standard_openai_declarative_template_and_registry(
         }
         assert captured[-1][2] == "audio/mpeg"
 
-        # 3) 注册自定义 TTS 协议预设并生效
-        register_openai_tts_protocol(
-            OpenAITtsProtocolSpec(
-                name="acme_tts",
-                endpoint_path="/acme/tts",
-                build_body=lambda model, text, voice, extra: {**extra, "m": model, "t": text, "v": voice},
-                official_base_url="https://tts.acme.example/v1",
-                matches_model=lambda _base, model: model == "acme-tts-1",
-            )
-        )
-        assert resolve_tts_official_base_url("acme-tts-1") == "https://tts.acme.example/v1"
+        # 3) 内置官方试听地址解析与未知协议报错
         assert resolve_tts_official_base_url("deepseek-tts") == "https://api.deepseek.com"
         assert resolve_tts_official_base_url("step-tts-mini") == "https://api.stepfun.com/v1"
         assert resolve_tts_official_base_url("tts-1") is None
-
-        audio_reg = await client.synthesize_speech("acme-tts-1", "注册协议", "v1")
-        assert audio_reg.data == wav
-        assert captured[-1][0] == "/v1/acme/tts"
-        assert captured[-1][1] == {"m": "acme-tts-1", "t": "注册协议", "v": "v1"}
 
         with pytest.raises(ValueError, match="未知的 TTS 协议"):
             await client.synthesize_speech("tts-1", "hi", "alloy", extra_params={"tts_protocol": "unknown"})
 
 
 # ============================================================================
-# 嵌入兼容预设注册表测试
+# 嵌入兼容预设测试
 # ============================================================================
 
 
-def test_compatible_image_embedding_preset_registry_returns_isolated_copy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "src.llm_models.model_client.image_embedding_protocols._COMPATIBLE_IMAGE_EMBEDDING_PRESETS",
-        dict(_COMPATIBLE_IMAGE_EMBEDDING_PRESETS),
-    )
-    assert resolve_compatible_image_embedding_input("https://api.siliconflow.cn/v1") == {"image": "{data_uri}"}
-
-    register_compatible_image_embedding_preset(
-        CompatibleImageEmbeddingPreset(
-            name="custom_compat",
-            matches_base_url=lambda host, path: host == "embed.acme.test" and path == "/v1",
-            input_template={"nested": {"img": "{base64}"}},
-        )
-    )
-    first = resolve_compatible_image_embedding_input("https://embed.acme.test/v1")
-    assert first == {"nested": {"img": "{base64}"}}
+def test_compatible_image_embedding_preset_returns_isolated_copy() -> None:
+    first = resolve_compatible_image_embedding_input("https://api.siliconflow.cn/v1")
+    assert first == {"image": "{data_uri}"}
     assert first is not None
-    first["nested"]["img"] = "mutated"
-    second = resolve_compatible_image_embedding_input("https://embed.acme.test/v1")
-    assert second == {"nested": {"img": "{base64}"}}
+    first["image"] = "mutated"
+    second = resolve_compatible_image_embedding_input("https://api.siliconflow.cn/v1")
+    assert second == {"image": "{data_uri}"}
 
 
 def test_resolve_openai_asr_request_matches_mimo_and_preserves_chat_completions_format() -> None:

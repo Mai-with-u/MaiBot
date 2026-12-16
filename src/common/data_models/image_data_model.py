@@ -5,19 +5,14 @@ from typing import List, Optional
 import asyncio
 import hashlib
 import io
-import traceback
 
 from PIL import Image as PILImage
-from rich.traceback import install
 
 from src.common.database.database_model import Images, ImageType
 from src.common.logger import get_logger
 from src.common.utils.image_path import resolve_stored_image_path, serialize_stored_image_path
 
 from . import BaseDatabaseDataModel
-
-
-install(extra_lines=3)
 
 logger = get_logger("emoji")
 
@@ -126,43 +121,31 @@ class BaseImageDataModel(BaseDatabaseDataModel[Images]):
             logger.error(f"[获取图片格式] 读取图片格式时发生错误: {exc}")
             raise exc
 
-    async def calculate_hash_format(self) -> bool:
-        """
-        计算图片哈希和实际格式，并在需要时修正扩展名。
+    async def calculate_hash_format(self) -> None:
+        """计算图片哈希和实际格式，并在需要时修正扩展名；读取或识别失败直接抛错。"""
+        logger.debug(f"[初始化] 计算 {self.file_name} 的哈希值...")
+        if self.image_bytes is None:
+            logger.debug(f"[初始化] 正在读取文件: {self.full_path}")
+            image_bytes = await asyncio.to_thread(self.read_image_bytes, self.full_path)
+        else:
+            image_bytes = self.image_bytes
 
-        Returns:
-            成功返回 `True`，失败返回 `False`。
-        """
-        try:
-            logger.debug(f"[初始化] 计算 {self.file_name} 的哈希值...")
-            if self.image_bytes is None:
-                logger.debug(f"[初始化] 正在读取文件: {self.full_path}")
-                image_bytes = await asyncio.to_thread(self.read_image_bytes, self.full_path)
+        # 磁盘读出的字节只用于计算哈希和格式，不留在对象上。
+        self.file_hash = hashlib.sha256(image_bytes).hexdigest()
+        logger.debug(f"[初始化] {self.file_name} 计算哈希值成功: {self.file_hash}")
+
+        logger.debug(f"[初始化] 读取 {self.file_name} 的图片格式...")
+        self.image_format = await asyncio.to_thread(self.get_image_format, image_bytes)
+        logger.debug(f"[初始化] {self.file_name} 读取图片格式成功: {self.image_format}")
+
+        file_ext = self.file_name.split(".")[-1].lower()
+        if file_ext != self.image_format:
+            log_message = f"[初始化] {self.file_name} 文件扩展名与实际格式不符: ext`{file_ext}`!=`{self.image_format}`"
+            if file_ext == "tmp":
+                logger.debug(log_message)
             else:
-                image_bytes = self.image_bytes
-
-            # 磁盘读出的字节只用于计算哈希和格式，不留在对象上。
-            self.file_hash = hashlib.sha256(image_bytes).hexdigest()
-            logger.debug(f"[初始化] {self.file_name} 计算哈希值成功: {self.file_hash}")
-
-            logger.debug(f"[初始化] 读取 {self.file_name} 的图片格式...")
-            self.image_format = await asyncio.to_thread(self.get_image_format, image_bytes)
-            logger.debug(f"[初始化] {self.file_name} 读取图片格式成功: {self.image_format}")
-
-            file_ext = self.file_name.split(".")[-1].lower()
-            if file_ext != self.image_format:
-                log_message = f"[初始化] {self.file_name} 文件扩展名与实际格式不符: ext`{file_ext}`!=`{self.image_format}`"
-                if file_ext == "tmp":
-                    logger.debug(log_message)
-                else:
-                    logger.warning(log_message)
-                self._rename_file_to_match_format()
-
-            return True
-        except Exception as exc:
-            logger.error(f"[初始化] 初始化图片时发生错误: {exc}")
-            logger.error(traceback.format_exc())
-            return False
+                logger.warning(log_message)
+            self._rename_file_to_match_format()
 
 
 class MaiEmoji(BaseImageDataModel):

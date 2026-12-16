@@ -32,16 +32,12 @@ export const THEME_STORAGE_KEYS = {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-type ImportThemeConfigRecord = Record<string, unknown> &
-  Pick<UserThemeConfig, 'selectedPreset' | 'accentColor'>
+type ImportThemeConfigRecord = Record<string, unknown> & Pick<UserThemeConfig, 'accentColor'>
 
 function validateImportTheme(
   config: Record<string, unknown>,
   errors: string[]
 ): config is ImportThemeConfigRecord {
-  if (typeof config.selectedPreset !== 'string') {
-    errors.push('selectedPreset must be a string')
-  }
   if (typeof config.accentColor !== 'string') {
     errors.push('accentColor must be a string')
   }
@@ -249,14 +245,14 @@ export function importThemeJSON(json: string): { success: boolean; errors: strin
     return { success: false, errors }
   }
 
-  saveThemeConfig({
-    selectedPreset: config.selectedPreset,
+  // 宽容忽略旧 JSON 的 selectedPreset；字段归一化统一由 saveThemePartial 执行。
+  saveThemePartial({
     accentColor: config.accentColor,
-    styleTokenOverrides: normalizeStyleTokenOverrides(config.styleTokenOverrides),
-    styleCustomCSS: normalizeStyleCustomCSS(config.styleCustomCSS),
-    styleBackgroundConfig: normalizeStyleBackgroundConfig(config.styleBackgroundConfig),
-    dashboardStyle: normalizeDashboardStyle(config.dashboardStyle),
-    styleConfig: normalizeStyleConfig(config.styleConfig),
+    styleTokenOverrides: (config.styleTokenOverrides ?? {}) as StyleTokenOverrides,
+    styleCustomCSS: (config.styleCustomCSS ?? {}) as StyleCustomCSS,
+    styleBackgroundConfig: (config.styleBackgroundConfig ?? {}) as StyleBackgroundConfigMap,
+    dashboardStyle: (config.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE) as DashboardStyle,
+    styleConfig: (config.styleConfig ?? {}) as DashboardStyleConfig,
   })
 
   return { success: true, errors: [] }

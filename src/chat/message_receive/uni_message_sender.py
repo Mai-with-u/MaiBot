@@ -1,45 +1,21 @@
-from rich.traceback import install
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 import asyncio
+import time
 import traceback
 
 from src.chat.utils.utils import truncate_message
 from src.common.logger import get_logger
 from src.common.message_server.api import get_global_api
+from src.webui.routers.chat import get_webui_chat_broadcaster
 from src.webui.routers.chat.serializers import serialize_message_sequence
 
 from .message import SessionMessage
 
-install(extra_lines=3)
-
 logger = get_logger("sender")
-
-# WebUI 聊天室的消息广播器（延迟导入避免循环依赖）
-_webui_chat_broadcaster: Optional[Tuple[Any, Optional[str], Optional[str]]] = None
 
 # 虚拟群 ID 前缀（与 chat_routes.py 保持一致）
 VIRTUAL_GROUP_ID_PREFIX = "webui_virtual_group_"
-
-
-# TODO: 重构完成后完成webui相关
-def get_webui_chat_broadcaster() -> Tuple[Any, Optional[str], Optional[str]]:
-    """获取 WebUI 聊天室广播器。
-
-    Returns:
-        Tuple[Any, Optional[str], Optional[str]]: ``(chat_manager, platform_name, default_group_id)`` 三元组；
-        若 WebUI 相关模块不可用，则元素会退化为 ``None``。
-    """
-    global _webui_chat_broadcaster
-    if _webui_chat_broadcaster is None:
-        try:
-            from src.webui.routers.chat import INTERNAL_CHAT_PLATFORM, chat_manager
-
-            # 默认不再强制虚拟群聊；WebUI 默认走私聊频道，需要的话由调用者传入虚拟群 ID。
-            _webui_chat_broadcaster = (chat_manager, INTERNAL_CHAT_PLATFORM, None)
-        except ImportError:
-            _webui_chat_broadcaster = (None, None, None)
-    return _webui_chat_broadcaster
 
 
 def is_webui_virtual_group(group_id: str) -> bool:
@@ -75,12 +51,11 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
 
     try:
         # 检查是否是 WebUI 平台的消息，或者是 WebUI 虚拟群的消息
-        chat_manager, webui_platform, default_group_id = get_webui_chat_broadcaster()
+        chat_manager, webui_platform = get_webui_chat_broadcaster()
         is_webui_message = (platform in {"webui", webui_platform}) or is_webui_virtual_group(group_id)
 
         if is_webui_message and chat_manager is not None:
             # WebUI 聊天室消息（包括虚拟身份模式），通过 WebSocket 广播
-            import time
             from src.config.config import global_config
 
             # 解析消息段，获取富文本内容
@@ -105,7 +80,7 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
                 target_user_id = str(raw_target_user_id).strip()
 
             await chat_manager.broadcast_to_group(
-                group_id=group_id or default_group_id or "",
+                group_id=group_id,
                 message={
                     "type": "bot_message",
                     "content": message.processed_plain_text,
@@ -134,10 +109,14 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
             return True
 
         # Fallback 逻辑: 尝试通过 API Server 发送
-        async def send_with_new_api(legacy_exception: Optional[Exception] = None) -> bool:
+        async def send_with_new_api(
+            message_base: Any,
+            legacy_exception: Optional[Exception] = None,
+        ) -> bool:
             """通过 API Server 回退链路发送消息。
 
             Args:
+                message_base: 已完成编码的 ``MessageBase`` 对象，直接复用避免重复转换。
                 legacy_exception: 旧发送链已经抛出的异常；若回退也失败，则重新抛出。
 
             Returns:
@@ -181,9 +160,6 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
                 # 使用 MessageConverter 转换为 API 消息
                 from maim_message import MessageConverter
 
-                # 新架构：通过 to_maim_message() 转换，内部已处理私聊/群聊的 user_info 差异
-                message_base = await message.to_maim_message()
-
                 api_message = MessageConverter.to_api_send(
                     message=message_base,
                     api_key=target_api_key,
@@ -204,8 +180,6 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
                     logger.warning(f"[API Server Fallback] 没有连接发送成功, results={results}")
             except Exception as e:
                 logger.error(f"[API Server Fallback] 发生异常: {e}")
-                import traceback
-
                 logger.debug(traceback.format_exc())
 
             # 如果 Fallback 失败，且存在 legacy 异常，则抛出 legacy 异常
@@ -213,8 +187,8 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
                 raise legacy_exception
             return False
 
+        message_base = await message.to_maim_message()
         try:
-            message_base = await message.to_maim_message()
             send_result = await get_global_api().send_message(message_base)
             if send_result:
                 if show_log:
@@ -222,12 +196,12 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
                 return True
             else:
                 # Legacy API 返回 False (发送失败但未报错)，尝试 Fallback
-                return await send_with_new_api()
+                return await send_with_new_api(message_base)
 
         except Exception as legacy_e:
             # Legacy API 抛出异常，尝试 Fallback
             # 如果 Fallback 也失败，将重新抛出 legacy_e
-            return await send_with_new_api(legacy_exception=legacy_e)
+            return await send_with_new_api(message_base, legacy_exception=legacy_e)
 
     except Exception as e:
         logger.error(f"发送消息   '{message_preview}'   发往平台'{message.platform}' 失败: {str(e)}")

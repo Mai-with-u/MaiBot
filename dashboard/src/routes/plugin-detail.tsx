@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -32,13 +32,14 @@ import {
   GitBranch,
   Info,
 } from 'lucide-react'
+import { usePluginProgress } from '@/hooks/use-plugin-progress'
 import { useToast } from '@/hooks/use-toast'
-import { pluginProgressClient } from '@/lib/plugin-progress-client'
 import { buildLocalPluginInfo } from '@/lib/plugin-info'
 import type { PluginInfo } from '@/types/plugin'
 import {
-  isPluginCompatible,
+  isMarketPluginCompatible,
   isPluginCompatibilityMode,
+  isVersionNewer,
   installPlugin,
   uninstallPlugin,
   updatePlugin,
@@ -95,37 +96,6 @@ export function PluginDetailPage({
   const [selection, setSelection] = useState<{ pluginId?: string; version: string } | null>(null)
   const [operationProgress, setOperationProgress] = useState<PluginLoadProgress | null>(null)
   const [progressConnectionError, setProgressConnectionError] = useState<string | null>(null)
-
-  // 与插件市场共用进度通道，只接收本详情页发起的同一插件、同一种操作。
-  useEffect(() => {
-    let disposed = false
-    let unsubscribe: (() => Promise<void>) | undefined
-    void pluginProgressClient
-      .subscribe((progress) => {
-        if (disposed) return
-        setOperationProgress((current) =>
-          current?.stage === 'loading' &&
-          current.plugin_id === progress.plugin_id &&
-          current.operation === progress.operation
-            ? progress
-            : current
-        )
-      })
-      .then((cleanup) => {
-        if (disposed) void cleanup()
-        else unsubscribe = cleanup
-      })
-      .catch((error: unknown) => {
-        if (!disposed)
-          setProgressConnectionError(
-            error instanceof Error ? error.message : '无法连接插件进度通道'
-          )
-      })
-    return () => {
-      disposed = true
-      void unsubscribe?.()
-    }
-  }, [])
 
   const beginOperation = (target: PluginInfo, operation: 'install' | 'update' | 'uninstall') => {
     const label = { install: '安装', update: '更新', uninstall: '卸载' }[operation]
@@ -219,6 +189,24 @@ export function PluginDetailPage({
     },
   })
   const plugin = pluginQuery.data ?? null
+
+  // 与插件市场共用进度通道，只接收本详情页发起的同一插件、同一种操作。
+  usePluginProgress(
+    (progress) => {
+      setOperationProgress((current) =>
+        current?.stage === 'loading' &&
+        current.plugin_id === progress.plugin_id &&
+        current.operation === progress.operation
+          ? progress
+          : current
+      )
+    },
+    {
+      pluginId: plugin?.id ?? pluginId,
+      operations: ['install', 'update', 'uninstall'],
+      onError: (error) => setProgressConnectionError(error.message || '无法连接插件进度通道'),
+    }
+  )
   const versionSelection = selection?.pluginId === pluginId ? selection : null
   const releaseCatalog = plugin?.releases
   // 最新更新时间取全部发布版本中的最大日期，不随安装版本选择变化。
@@ -315,30 +303,19 @@ export function PluginDetailPage({
     if (releaseCatalog?.mode === 'releases') {
       if (!selectedRelease) return false
       if (versionSelection) return selectedRelease.version !== installedVersion
-      const target = selectedRelease.version.split('.').map(Number)
-      const current = installedVersion.split('.').map(Number)
-      return target.some(
-        (value, index) =>
-          value > current[index] && target.slice(0, index).every((part, i) => part === current[i])
-      )
+      return isVersionNewer(selectedRelease.version, installedVersion)
     }
     return installedVersion !== plugin.manifest.version
   }
 
   // 检查兼容性
-  const checkCompatibility = () => {
-    // 内置版本由主程序维护，市场独立发行版本不能代表其兼容性。
-    if (isBuiltin) return true
-    if (releaseCatalog?.sync_error) return false
-    if (releaseCatalog?.mode === 'releases') return selectedRelease?.compatible ?? false
-    if (releaseCatalog?.branch_compatible !== undefined) return releaseCatalog.branch_compatible
-    if (!plugin || !maimaiVersion) return false
-    return isPluginCompatible(
-      plugin.manifest.host_application.min_version,
-      plugin.manifest.host_application.max_version,
-      maimaiVersion
-    )
-  }
+  const checkCompatibility = () =>
+    plugin
+      ? isMarketPluginCompatible(plugin, maimaiVersion ?? null, {
+          isBuiltin,
+          ...(releaseCatalog?.mode === 'releases' ? { selectedRelease } : {}),
+        })
+      : false
 
   // 安装插件（失败由全局 mutation 错误 toast 呈现）
   const installMutation = useMutation({

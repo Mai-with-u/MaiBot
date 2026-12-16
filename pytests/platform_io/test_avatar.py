@@ -93,13 +93,15 @@ async def test_concurrent_requests_share_refresh_and_keys_are_isolated(service):
 
 
 @pytest.mark.asyncio
-async def test_expired_cache_failure_is_exposed(service):
-    instance, query, download = service
+async def test_expired_cache_failure_is_exposed(service, monkeypatch: pytest.MonkeyPatch):
+    instance, _query, download = service
     await instance.get_avatar("qq", "1")
     metadata_path = next(avatar.AVATAR_CACHE_ROOT.glob("remote/*.json"))
     metadata = json.loads(metadata_path.read_text())
     metadata["expires_at"] = 0
     metadata_path.write_text(json.dumps(metadata))
     download.side_effect = RuntimeError("download failed")
+    cold_instance = avatar.AvatarService()
+    monkeypatch.setattr(cold_instance, "_download", download)
     with pytest.raises(RuntimeError, match="download failed"):
-        await instance.get_avatar("qq", "1")
+        await cold_instance.get_avatar("qq", "1")

@@ -113,8 +113,20 @@ class WebSearchToolProvider:
         invocation: ToolInvocation,
         context: Optional[ToolExecutionContext] = None,
     ) -> ToolExecutionResult:
-        # 当前调用使用一份快照，配置热重载不会在网络请求中途替换服务信息。
-        config = self.get_config().model_copy(deep=True)
+        # 仅快照当前选中服务的配置，避免配置热重载在网络请求中途替换服务信息，也避免深拷贝未选中的服务。
+        raw_config = self.get_config()
+        selected_name = raw_config.fetch if invocation.tool_name == "web_fetch" else raw_config.search
+        selected_service = raw_config.services.get(selected_name) if selected_name else None
+        snapshot_services = (
+            {selected_name: selected_service.model_copy(deep=True)} if selected_service is not None else {}
+        )
+        config = WebRuntimeConfig(
+            enabled=raw_config.enabled,
+            search=raw_config.search,
+            fetch=raw_config.fetch,
+            preview_chars=raw_config.preview_chars,
+            services=snapshot_services,
+        )
         session_id = context.session_id if context is not None and context.session_id else invocation.session_id
         try:
             if not session_id:
@@ -174,7 +186,5 @@ class WebSearchToolProvider:
             return ToolExecutionResult(tool_name=invocation.tool_name, success=False, error_message=str(exc))
 
     async def close(self) -> None:
-        """关闭按事件循环复用的 HTTP 客户端；MCP 连接由进程级共享服务持有。"""
-        from .adapters.http import aclose_shared_clients
-
-        await aclose_shared_clients()
+        """保留关闭接口供调用方兼容；全局 HTTP 客户端与 MCP 连接由进程关闭阶段统一回收。"""
+        return None

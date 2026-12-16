@@ -11,8 +11,6 @@ class FirecrawlAdapter(HTTPAdapter):
         return f"{base if base.endswith('/v2') else base + '/v2'}/{action}"
 
     async def search(self, query: str, max_results: int) -> SearchResult:
-        if len(query) > 500:
-            raise WebSearchError("Firecrawl 的 query 不能超过 500 个字符")
         data = await self.post(
             self.endpoint("search"), {"query": query, "limit": max_results, "sources": ["web"]},
         )

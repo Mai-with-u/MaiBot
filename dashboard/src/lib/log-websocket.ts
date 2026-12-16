@@ -35,7 +35,6 @@ export class LogWebSocketManager {
   private subscriptionRetryTimer: ReturnType<typeof setTimeout> | null = null
   private subscribePromise: Promise<void> | null = null
   private subscriptionActive = false
-  private transportConnected = false
 
   private getMaxCacheSize(): number {
     return getSetting('logCacheSize')
@@ -82,7 +81,6 @@ export class LogWebSocketManager {
     })
 
     unifiedWsClient.onConnectionChange((connected) => {
-      this.transportConnected = connected
       if (!connected) {
         this.cancelSubscriptionRetry()
         this.updateConnectionState()
@@ -144,7 +142,7 @@ export class LogWebSocketManager {
   private scheduleSubscriptionRetry(): void {
     // 连接失败由统一客户端按设置退避。这里只重试在线时未获确认的日志订阅。
     if (
-      !this.transportConnected ||
+      unifiedWsClient.getStatus() !== 'connected' ||
       !this.logCallbacks.size ||
       this.subscriptionRetryTimer !== null
     ) {
@@ -190,7 +188,7 @@ export class LogWebSocketManager {
   }
 
   private updateConnectionState(): void {
-    const connected = this.subscriptionActive && this.transportConnected
+    const connected = this.subscriptionActive && unifiedWsClient.getStatus() === 'connected'
     if (connected === this.isConnected) {
       return
     }
@@ -213,8 +211,7 @@ export class LogWebSocketManager {
       this.cancelSubscriptionRetry()
       this.subscriptionActive = true
     } catch (error) {
-      // subscribe 在 ACK 前登记期望订阅，失败时同步撤销。
-      this.unsubscribe()
+      this.subscriptionActive = false
       this.scheduleSubscriptionRetry()
       throw error
     }
@@ -290,10 +287,6 @@ export class LogWebSocketManager {
     this.replaceLogs([...entries, ...current])
     this.cancelLogNotification()
     this.notifyLogChange()
-  }
-
-  getConnectionStatus(): boolean {
-    return this.isConnected
   }
 }
 

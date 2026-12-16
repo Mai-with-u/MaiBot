@@ -179,10 +179,11 @@ async def test_restore_missing_file_keeps_existing_description(tmp_path: Path, m
     SQLModel.metadata.create_all(engine, tables=[SQLModel.metadata.tables["images"]])
 
     @contextmanager
-    def session_scope() -> Iterator[Session]:
+    def session_scope(auto_commit: bool = True) -> Iterator[Session]:
         with Session(engine) as session:
             yield session
-            session.commit()
+            if auto_commit:
+                session.commit()
 
     monkeypatch.setattr(emoji_module, "get_db_session", session_scope)
     with session_scope() as session:

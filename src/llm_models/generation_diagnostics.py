@@ -21,6 +21,8 @@ SENSITIVE_KEYS = {
     "refresh_token",
     "bearer_token",
     "cookie",
+    "credential",
+    "credentials",
     "password",
     "proxy_authorization",
     "secret",

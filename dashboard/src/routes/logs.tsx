@@ -200,41 +200,9 @@ function isLogLevelFilter(value: string): value is LogLevelFilter {
   return value === 'all' || value in levelPriority
 }
 
-const legacyModuleDisplayNames: Record<string, string> = {
-  '_maibot_plugin_maibot_team_mai_statstic_plugin.client_statistics_service': 'Mai统计客户端服务',
-  '_maibot_plugin_maibot_team_mai_statstic_plugin.plugin_store_service': 'Mai统计存储服务',
-  '<runner>': '插件运行器',
-  async_task_manager: '异步任务管理',
-  chat: '所见',
-  chat_manager: '聊天管理器',
-  chat_utils: '聊天工具',
-  emoji: '表情包',
-  expression_vector_index: '表达向量索引',
-  image: '图片',
-  image_cache_cleanup: '图片缓存清理',
-  local_storage: '本地存储',
-  maisaka_monitor_event_store: '麦麦监控事件',
-  maisaka_runtime: 'MaiSaka',
-  maisaka_turn_scheduler: '读空气',
-  model_utils: '模型工具',
-  person_info: '人物',
-  'plugin.github.sengokucola.statistics-chart-plugin': '统计图表插件',
-  'plugin.local.replyer-regex-guard': '回复正则保护插件',
-  'plugin.maibot-team.mai-statstic-plugin': 'Mai统计插件',
-  'plugin.maibot-team.maibot-helper': '麦麦助手插件',
-  'plugin.maibot-team.snowluma-adapter': 'SnowLuma适配器',
-  'plugin.self_identity_plugin': '自我认知插件',
-  'plugin.sengokucola.deepseek-thinking-marker': 'DeepSeek思考标记插件',
-  'webui.api': 'WebUI接口',
-  'webui.unified_ws': 'WebUI统一连接',
-  'webui.ws_auth': 'WebUI鉴权连接',
-  webui: 'WebUI',
-}
-
 function getModuleDisplayName(log: LogEntry): string {
   const backendDisplayName = log.moduleDisplayName?.trim()
   if (backendDisplayName && backendDisplayName !== log.module) return backendDisplayName
-  if (legacyModuleDisplayNames[log.module]) return legacyModuleDisplayNames[log.module]
   if (log.module.includes('site-packages.watchfiles')) return '文件变更监控'
   if (log.module.startsWith('_maibot_plugin_')) return '插件运行器'
   return backendDisplayName || log.module
@@ -1168,7 +1136,6 @@ export function LogViewerPage({ defaultTab }: LogViewerPageProps) {
   )
   // 手机上三个入口各自展示对应页面，避免上次的桌面页签覆盖入口选择。
   const activeTab = isMobileViewport ? (defaultTab ?? 'terminal') : desktopActiveTab
-  const [reasoningToolbarVisible, setReasoningToolbarVisible] = useState(activeTab === 'reasoning')
   const toolbarContainerId = 'log-terminal-toolbar'
   const statusContainerId = 'log-viewer-status'
 
@@ -1209,8 +1176,7 @@ export function LogViewerPage({ defaultTab }: LogViewerPageProps) {
         <div
           className={cn(
             // 工具栏容器里没有内容时整行收起
-            'flex shrink-0 items-center has-[>:empty]:hidden',
-            activeTab === 'reasoning' && !reasoningToolbarVisible && 'hidden'
+            'flex shrink-0 items-center has-[>:empty]:hidden'
           )}
         >
           <div id={toolbarContainerId} className="flex min-w-0 flex-1" />
@@ -1236,7 +1202,6 @@ export function LogViewerPage({ defaultTab }: LogViewerPageProps) {
               toolbarContainerId={toolbarContainerId}
               statusContainerId={statusContainerId}
               toolbarVisible={activeTab === 'reasoning'}
-              onToolbarContentVisibleChange={setReasoningToolbarVisible}
             />
           </Suspense>
         </TabsContent>

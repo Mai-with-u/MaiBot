@@ -75,7 +75,6 @@ interface MCPServerConfig {
 }
 
 type MCPServerDraft = Partial<Omit<MCPServerConfig, 'authorization'>> & {
-  _uuid: string
   authorization?: Partial<MCPAuthorization>
 }
 type MCPSection = ConfigSectionData & {
@@ -112,47 +111,24 @@ function isRecord(value: unknown): value is ConfigSectionData {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const serverKeyMap = new WeakMap<MCPServerDraft, string>()
+
+function getServerKey(server: MCPServerDraft): string {
+  let key = serverKeyMap.get(server)
+  if (!key) {
+    key = generateId()
+    serverKeyMap.set(server, key)
+  }
+  return key
+}
+
 // TOML 允许省略有默认值的字段。只在展示和校验时补齐，保留原始草稿。
-function serverFields(server: MCPServerDraft) {
+function serverFields(server: MCPServerDraft): MCPServerConfig {
   return {
     ...DEFAULT_MCP_SERVER,
     ...server,
     authorization: { ...DEFAULT_MCP_SERVER.authorization, ...server.authorization },
   }
-}
-
-function readMCPServer(value: unknown, index: number): MCPServerDraft {
-  const path = `mcp.servers[${index}]`
-  if (!isRecord(value)) throw new Error(`${path} 必须是对象`)
-  if (value.authorization !== undefined && !isRecord(value.authorization)) {
-    throw new Error(`${path}.authorization 必须是对象`)
-  }
-  const draft = { ...value, _uuid: generateId() }
-  const server = serverFields(draft)
-  if (!['stdio', 'streamable_http', 'sse'].includes(server.transport)) {
-    throw new Error(`${path}.transport 不支持该传输方式`)
-  }
-  if (!['none', 'bearer'].includes(server.authorization.mode)) {
-    throw new Error(`${path}.authorization.mode 不支持该认证方式`)
-  }
-  if (
-    typeof server.name !== 'string' ||
-    typeof server.enabled !== 'boolean' ||
-    typeof server.command !== 'string' ||
-    typeof server.url !== 'string' ||
-    typeof server.authorization.bearer_token !== 'string' ||
-    typeof server.http_timeout_seconds !== 'number' ||
-    typeof server.read_timeout_seconds !== 'number'
-  ) {
-    throw new Error(`${path} 字段类型错误，请检查 MCP 服务配置`)
-  }
-  if (!Array.isArray(server.args) || server.args.some((arg) => typeof arg !== 'string')) {
-    throw new Error(`${path}.args 必须是字符串数组`)
-  }
-  if (!isRecord(server.env) || !isRecord(server.headers)) {
-    throw new Error(`${path} 的 env 和 headers 必须是对象`)
-  }
-  return draft
 }
 
 const MCP_CONFIG_KEY = ['mcp-settings', 'config'] as const
@@ -163,27 +139,8 @@ async function loadMCPConfig(): Promise<MCPSnapshot> {
   if (!isRecord(mcp) || !revision) {
     throw new Error('缺少 MCP 配置或版本，请重新加载')
   }
-  const { servers = [], client = {} } = mcp
-  if (mcp.enable !== undefined && typeof mcp.enable !== 'boolean') {
-    throw new Error('mcp.enable 必须是布尔值')
-  }
-  if (!Array.isArray(servers)) throw new Error('mcp.servers 必须是数组')
-  if (!isRecord(client)) throw new Error('mcp.client 必须是对象')
-  const { roots = {} } = client
-  if (!isRecord(roots)) throw new Error('mcp.client.roots 必须是对象')
-  const { items = [] } = roots
-  if (!Array.isArray(items)) throw new Error('mcp.client.roots.items 必须是数组')
-  items.forEach((root, index) => {
-    if (
-      !isRecord(root) ||
-      (root.enabled !== undefined && typeof root.enabled !== 'boolean') ||
-      (root.uri !== undefined && typeof root.uri !== 'string') ||
-      (root.name !== undefined && typeof root.name !== 'string')
-    ) {
-      throw new Error(`mcp.client.roots.items[${index}] 格式错误`)
-    }
-  })
-  return { mcp: { ...mcp, servers: servers.map(readMCPServer) }, revision }
+  const servers = Array.isArray(mcp.servers) ? (mcp.servers as MCPServerDraft[]) : []
+  return { mcp: { ...mcp, servers }, revision }
 }
 
 // 分节接口递归合并对象，数组仅在内容变化时整项替换。
@@ -358,11 +315,12 @@ function MCPServersBlockEditor({
   }
 
   const updateServer = (index: number, patch: Partial<MCPServerDraft>) => {
-    clearTest(servers[index]._uuid)
+    const key = getServerKey(servers[index])
+    clearTest(key)
+    const nextServer = { ...servers[index], ...patch }
+    serverKeyMap.set(nextServer, key)
     onChange(
-      servers.map((server, serverIndex) =>
-        serverIndex === index ? { ...server, ...patch } : server
-      )
+      servers.map((server, serverIndex) => (serverIndex === index ? nextServer : server))
     )
   }
 
@@ -375,7 +333,6 @@ function MCPServersBlockEditor({
       ...servers,
       {
         ...DEFAULT_MCP_SERVER,
-        _uuid: generateId(),
         name: `mcp-server-${servers.length + 1}`,
       },
     ])
@@ -383,29 +340,32 @@ function MCPServersBlockEditor({
 
   const duplicateServer = (index: number) => {
     const server = servers[index]
-    const nextServer = {
+    const nextServer: MCPServerDraft = {
       ...server,
-      _uuid: generateId(),
       name: `${server.name || 'mcp-server'}-copy`,
     }
     onChange([...servers.slice(0, index + 1), nextServer, ...servers.slice(index + 1)])
   }
 
   const removeServer = (index: number) => {
-    clearTest(servers[index]._uuid)
+    clearTest(getServerKey(servers[index]))
     onChange(servers.filter((_, serverIndex) => serverIndex !== index))
   }
 
-  const testServer = async ({ _uuid: key, ...payload }: ReturnType<typeof serverFields>) => {
+  const testServer = async (key: string, server: MCPServerConfig) => {
     const pending = { testing: true }
     setTestStates((current) => ({ ...current, [key]: pending }))
     let outcome: TestState
     try {
       // 连接测试直接接收字符串映射，配置分节接口会自行转换数字。
-      for (const field of ['env', 'headers'] as const) {
-        payload[field] = Object.fromEntries(
-          Object.entries(payload[field]).map(([name, value]) => [name, String(value)])
-        )
+      const payload = {
+        ...server,
+        env: Object.fromEntries(
+          Object.entries(server.env).map(([name, value]) => [name, String(value)])
+        ),
+        headers: Object.fromEntries(
+          Object.entries(server.headers).map(([name, value]) => [name, String(value)])
+        ),
       }
       outcome = { testing: false, result: await testMCPConnection(payload) }
     } catch (error) {
@@ -445,7 +405,7 @@ function MCPServersBlockEditor({
         ) : (
           servers.map((draft, index) => {
             const server = serverFields(draft)
-            const key = server._uuid
+            const key = getServerKey(draft)
             const errors = validateMCPServer(server, servers, index)
             const testErrors = server.enabled
               ? errors
@@ -497,7 +457,7 @@ function MCPServersBlockEditor({
                         variant="outline"
                         size="sm"
                         disabled={testState?.testing || testErrors.length > 0}
-                        onClick={() => void testServer(server)}
+                        onClick={() => void testServer(key, server)}
                         title={testErrors[0] || '测试连接并发现工具'}
                       >
                         {testState?.testing ? (
@@ -745,11 +705,13 @@ export function MCPExtensionList({
     refetchIntervalInBackground: false,
   })
   const mcp = config.data?.mcp
-  const servers = mcp?.servers.map(serverFields) ?? []
+  const servers = mcp?.servers ?? []
   const query = searchQuery.trim().toLowerCase()
-  const visible = servers.filter((server) =>
-    `${server.name} MCP ${server.transport}`.toLowerCase().includes(query)
-  )
+  const visible = servers
+    .map((draft) => ({ key: getServerKey(draft), server: serverFields(draft) }))
+    .filter(({ server }) =>
+      `${server.name} MCP ${server.transport}`.toLowerCase().includes(query)
+    )
 
   return (
     <section aria-labelledby="mcp-extension-heading">
@@ -781,7 +743,7 @@ export function MCPExtensionList({
         </p>
       ) : (
         <div className="divide-border/80 divide-y">
-          {visible.map((server) => {
+          {visible.map(({ key, server }) => {
             const runtime = status.data?.servers.find((item) => item.name === server.name)
             const enabled = mcp?.enable !== false && server.enabled
             const statusLabel = !enabled
@@ -802,7 +764,7 @@ export function MCPExtensionList({
                   : 'bg-slate-500'
             return (
               <div
-                key={server._uuid}
+                key={key}
                 data-plugin-list-item="true"
                 role="button"
                 tabIndex={0}
@@ -890,15 +852,7 @@ export function MCPSettingsPage({ onBack }: { onBack?: () => void }) {
   const [draft, setDraft] = useState<MCPDraft>()
   const base = draft?.base ?? config.data
   const mcpConfig = draft?.mcp ?? base?.mcp
-  const changes = useMemo(() => {
-    if (!draft) return {}
-    const patch = changedFields(draft.base.mcp, draft.mcp)
-    if (patch.servers) {
-      // 仅编辑器使用 _uuid 追踪连接测试。
-      patch.servers = draft.mcp.servers.map(({ _uuid, ...server }) => server)
-    }
-    return patch
-  }, [draft])
+  const changes = useMemo(() => (draft ? changedFields(draft.base.mcp, draft.mcp) : {}), [draft])
   const hasUnsavedChanges = Object.keys(changes).length > 0
 
   const saveMutation = useMutation({
