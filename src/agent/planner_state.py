@@ -1,7 +1,6 @@
 """按真实聊天流持久化 ACP 会话身份及已同步内容。"""
 
 from collections import Counter, OrderedDict
-from contextlib import suppress
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from weakref import WeakValueDictionary
 
@@ -11,9 +10,12 @@ import json
 
 from src.common.async_work import run_sync_work
 from src.common.json_storage import read_json, write_json
+from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 from src.llm_models.payload_content.context_item import ContextItem, SystemMessageItem
 from src.llm_models.payload_content.context_snapshot import serialize_context_item_snapshot
+
+logger = get_logger("agent.planner_state")
 
 _MAX_SEEN_KEYS = 4096
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -102,19 +104,16 @@ def select_delta(
     stable_ids = set(history_item_ids)
     keys: List[str] = []
     system_keys: List[str] = []
-    current_system: List[str] = []
     transient_counts: Dict[str, int] = {}
     for item in items:
         is_history = item.meta.item_id in stable_ids
         key = _content_key(item, is_history)
         keys.append(key)
         if isinstance(item, SystemMessageItem):
-            current_system.append(key)
-            # 系统提示持久化时只按内容记录，历史去重仍使用稳定 ID。
-            system_keys.append(_content_key(item, False) if is_history else key)
+            system_keys.append(key)
         if not is_history:
             transient_counts[key] = transient_counts.get(key, 0) + 1
-    system_changed = current_system != list(previous_system)
+    system_changed = system_keys != list(previous_system)
     for item, key in zip(items, keys, strict=True):
         counts[key] += 1
         known = seen if item.meta.item_id in stable_ids or previous_transient is None else previous_transient
@@ -132,8 +131,15 @@ async def reset_planner_session(session_id: str) -> None:
     task = _active.get(str(state.path))
     if task is not None and task is not asyncio.current_task():
         task.cancel()
-        with suppress(asyncio.CancelledError):
+        current = asyncio.current_task()
+        cancelling_before = current.cancelling() if current is not None else 0
+        try:
             await task
+        except asyncio.CancelledError:
+            if current is not None and current.cancelling() > cancelling_before:
+                raise
+        except Exception:
+            logger.warning("重置外接 Planner 会话时在途任务异常结束，继续清理状态文件", exc_info=True)
     async with state.lock:
         # 保留外部历史供人工查看；解除绑定后下一次输入建立新的空会话。
         await run_sync_work(state.path.unlink, missing_ok=True)

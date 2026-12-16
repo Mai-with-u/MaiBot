@@ -1,5 +1,6 @@
 """外接 Agent 的完整执行记录；图片单独保存。"""
 
+from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -13,15 +14,20 @@ import os
 import threading
 
 from src.common.async_work import run_sync_work
+from src.common.atomic_file import write_bytes_atomic
+from src.common.logger import get_logger
 from src.llm_models.payload_content.context_item import ContextItem
 from src.llm_models.payload_content.context_snapshot import (
     deserialize_context_item_snapshot,
     serialize_context_item_snapshot,
 )
 
+logger = get_logger("agent.history")
+
 
 class AgentHistory:
     MAX_IN_MEMORY_RECORDS = 1000
+    MAX_PENDING_STREAMS = 32
     STREAM_FLUSH_DELAY = 0.5
 
     def __init__(self, root: Path) -> None:
@@ -32,8 +38,9 @@ class AgentHistory:
         self._generation: str = uuid4().hex
         self._state_lock = threading.Lock()
         self._write_lock = asyncio.Lock()
-        self._pending: Optional[Tuple[str, Dict[str, Any]]] = None
+        self._pending: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._flush_task: Optional[asyncio.Task[None]] = None
+        self._flush_error: Optional[BaseException] = None
 
     @property
     def generation(self) -> str:
@@ -92,7 +99,7 @@ class AgentHistory:
                     filename = hashlib.sha256(data).hexdigest() + "." + part["image_format"]
                     folder = self.root / "images"
                     folder.mkdir(parents=True, exist_ok=True)
-                    (folder / filename).write_bytes(data)
+                    write_bytes_atomic(folder / filename, data)
                     part["image_file"] = filename
         return snapshots
 
@@ -108,51 +115,96 @@ class AgentHistory:
     async def append(self, record: Dict[str, Any], *, stream_key: Optional[str] = None) -> None:
         # ACP 通知与输入消费可能同时提交；取消必须等落盘完成后才释放提交锁。
         async with self._write_lock:
-            if stream_key is None or (self._pending is not None and self._pending[0] != stream_key):
-                await self._flush_pending_locked()
             if stream_key is None:
+                target_scope = record.get("scope_key")
+                if isinstance(target_scope, str) and target_scope:
+                    keys_to_flush = [
+                        key
+                        for key, pending_rec in list(self._pending.items())
+                        if pending_rec.get("scope_key") == target_scope or not pending_rec.get("scope_key")
+                    ]
+                else:
+                    keys_to_flush = list(self._pending.keys())
+                for key in keys_to_flush:
+                    await self._flush_key_locked(key)
                 await run_sync_work(self._append, record)
                 return
+            if stream_key not in self._pending and len(self._pending) >= self.MAX_PENDING_STREAMS:
+                oldest_key = next(iter(self._pending))
+                await self._flush_key_locked(oldest_key)
             self._buffer_stream(stream_key, record)
             self._ensure_flush_task()
 
     async def flush(self) -> None:
-        task = self._flush_task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            self._flush_task = None
         async with self._write_lock:
+            while self._flush_task is not None:
+                task = self._flush_task
+                self._flush_task = None
+                if not task.done():
+                    task.cancel()
+                current = asyncio.current_task()
+                cancelling_before = current.cancelling() if current is not None else 0
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if current is not None and current.cancelling() > cancelling_before:
+                        raise
+                except BaseException as exc:
+                    if self._flush_error is exc:
+                        self._flush_error = None
+                    raise
+            if self._flush_error is not None:
+                err = self._flush_error
+                self._flush_error = None
+                raise err
             await self._flush_pending_locked()
 
     def _ensure_flush_task(self) -> None:
         if self._flush_task is not None and not self._flush_task.done():
             return
-        self._flush_task = asyncio.create_task(self._flush_after_delay(), name="agent.history.flush")
+        task = asyncio.create_task(self._flush_after_delay(), name="agent.history.flush")
+        self._flush_task = task
+        task.add_done_callback(self._on_flush_task_done)
+
+    def _on_flush_task_done(self, task: asyncio.Task[None]) -> None:
+        if self._flush_task is task:
+            self._flush_task = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self._flush_error = exc
+            logger.error("AgentHistory 后台延迟落盘失败: %s", exc, exc_info=exc)
 
     async def _flush_after_delay(self) -> None:
-        try:
-            await asyncio.sleep(self.STREAM_FLUSH_DELAY)
-        except asyncio.CancelledError:
-            raise
+        await asyncio.sleep(self.STREAM_FLUSH_DELAY)
         async with self._write_lock:
             await self._flush_pending_locked()
 
     async def _flush_pending_locked(self) -> None:
-        if self._pending is None:
+        for key in list(self._pending.keys()):
+            await self._flush_key_locked(key)
+        self._flush_error = None
+
+    async def _flush_key_locked(self, stream_key: str) -> None:
+        record = self._pending.get(stream_key)
+        if record is None:
             return
-        _key, record = self._pending
-        self._pending = None
-        await run_sync_work(self._append, record)
+        try:
+            await run_sync_work(self._append, record)
+        finally:
+            with self._state_lock:
+                already_committed = record["id"] in self._record_ids
+            if already_committed and self._pending.get(stream_key) is record:
+                self._pending.pop(stream_key, None)
 
     def _buffer_stream(self, stream_key: str, record: Dict[str, Any]) -> None:
-        if self._pending is None:
-            self._pending = (stream_key, record)
+        existing = self._pending.get(stream_key)
+        if existing is None:
+            self._pending[stream_key] = record
             return
-        self._merge_record(self._pending[1], record)
+        self._merge_record(existing, record)
+        self._pending.move_to_end(stream_key)
 
     @staticmethod
     def _merge_record(target: Dict[str, Any], incoming: Dict[str, Any]) -> None:

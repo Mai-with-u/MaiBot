@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, Iterator, List
 
 from sqlalchemy import Table, create_engine, inspect as sa_inspect
@@ -293,3 +294,124 @@ def test_focus_checkpoint_writes_image_refs_and_reads_legacy_base64(tmp_path):
     part = restored["entries"][0].messages[0].item.parts[0]
     assert isinstance(part, ContextImagePart)
     assert part.image_base64 == tiny_encoded
+
+
+@pytest.mark.asyncio
+async def test_history_pending_ordered_bounded_eviction_and_flush_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P1-02 & AGENT-P2-04: _pending 多流有序有界淘汰、按 scope 选择冲刷、失败保留与 CancelledError 隔离。"""
+    import asyncio
+
+    history = AgentHistory(tmp_path / "hist_p102")
+    history.load()
+    assert AgentHistory.MAX_PENDING_STREAMS == 32
+
+    for idx in range(35):
+        await history.append(
+            {
+                "id": f"rec-{idx}",
+                "time": 1.0 + idx,
+                "kind": "agent",
+                "scope_key": f"scope-{idx}",
+                "items": [{"meta": {"logical_turn_id": f"t-{idx}"}, "role": "assistant", "text": f"msg-{idx}"}],
+            },
+            stream_key=f"stream-{idx}",
+        )
+    assert len(history._pending) <= AgentHistory.MAX_PENDING_STREAMS
+    assert "stream-0" not in history._pending
+    assert any(ev.get("id") == "rec-0" for ev in history.events(0))
+
+    # 非流式消息只冲刷同 scope_key 的流式缓冲
+    await history.append(
+        {
+            "id": "rec-other",
+            "time": 100.0,
+            "kind": "agent",
+            "scope_key": "scope_other",
+            "items": [{"meta": {"logical_turn_id": "t-other"}, "role": "assistant", "text": "keep"}],
+        },
+        stream_key="stream-other",
+    )
+    await history.append(
+        {
+            "id": "rec-same",
+            "time": 101.0,
+            "kind": "agent",
+            "scope_key": "scope_hit",
+            "items": [{"meta": {"logical_turn_id": "t-same"}, "role": "assistant", "text": "flush-me"}],
+        },
+        stream_key="stream-hit",
+    )
+    await history.append(
+        {
+            "id": "rec-nonstream",
+            "time": 102.0,
+            "kind": "status",
+            "scope_key": "scope_hit",
+            "items": [{"meta": {"logical_turn_id": "t-ns"}, "role": "assistant", "text": "done"}],
+        }
+    )
+    assert "stream-hit" not in history._pending
+    assert "stream-other" in history._pending
+
+    # _append 失败时 flush 向上传播异常并保留未提交缓冲，重试后可成功落盘
+    orig_append = history._append
+
+    def _fail_append(_record: Dict[str, object]) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(history, "_append", _fail_append)
+    with pytest.raises(OSError, match="simulated disk full"):
+        await history.flush()
+    assert "stream-other" in history._pending
+
+    monkeypatch.setattr(history, "_append", orig_append)
+    await history.flush()
+    assert history._pending == {}
+    assert any(ev.get("id") == "rec-other" for ev in history.events(0))
+
+    # 若后台 _flush_task 挂起时外部取消 flush()，不得吞掉外层 CancelledError
+    flush_entered = asyncio.Event()
+
+    async def _slow_flush_key(_key: str) -> None:
+        flush_entered.set()
+        await asyncio.sleep(10)
+
+    await history.append(
+        {
+            "id": "rec-cancel",
+            "time": 103.0,
+            "kind": "agent",
+            "scope_key": "scope_c",
+            "items": [{"meta": {"logical_turn_id": "t-c"}, "role": "assistant", "text": "c"}],
+        },
+        stream_key="stream-c",
+    )
+    monkeypatch.setattr(history, "_flush_key_locked", _slow_flush_key)
+    t_cancel = asyncio.create_task(history.flush())
+    await asyncio.wait_for(flush_entered.wait(), timeout=2.0)
+    t_cancel.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel
+
+
+@pytest.mark.asyncio
+async def test_stdio_filter_buffer_32mib_and_oversized_jsonrpc_error() -> None:
+    """AGENT-P2-18: stdout 单行缓冲放宽至 32MiB，超限带 id JSON-RPC 请求返回结构化错误而不卡死。"""
+    assert stdio_filter._MAX_STDOUT_BUFFER == 32 * 1024 * 1024
+
+    err_msg = stdio_filter._build_oversized_error_message(
+        '{"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"x": "' + ("a" * 200),
+        max_chars=stdio_filter._MAX_STDOUT_BUFFER,
+    )
+    assert err_msg is not None
+    dumped = err_msg.message.model_dump()
+    assert dumped["id"] == 42
+    assert dumped["error"]["code"] == -32603
+
+    # 大于旧 1MiB 限制（例如 1.5MiB）的合法单行响应可在 tolerant_stdio_client 通道通过
+    big_text = "x" * (1500 * 1024)
+    line = (json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"data": big_text}}) + "\n").encode("utf-8")
+    assert len(line) > 1024 * 1024
+    assert len(line) < stdio_filter._MAX_STDOUT_BUFFER

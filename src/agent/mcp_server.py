@@ -14,6 +14,7 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 import asyncio
+import os
 import secrets
 import socket
 import uvicorn
@@ -75,6 +76,8 @@ class ToolMCPServer:
         sock = socket.socket()
         self._sock = sock
         try:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", self._bind_port))
         except BaseException:
             await self.close()
@@ -140,19 +143,39 @@ class ToolMCPServer:
         }
 
     async def close(self) -> None:
+        task = self.task
         try:
             if self.server is not None:
                 self.server.should_exit = True
-            if self.task is not None:
+            if task is not None:
                 try:
-                    await asyncio.wait_for(asyncio.shield(self.task), min(self.timeout, 1))
-                except asyncio.TimeoutError:
-                    self.task.cancel()
-                    try:
-                        await self.task
-                    except asyncio.CancelledError:
-                        pass
-                self.task = None
+                    await asyncio.wait_for(asyncio.shield(task), min(self.timeout, 1))
+                except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                    if self.server is not None:
+                        self.server.force_exit = True
+                    task.cancel()
+                    current = asyncio.current_task()
+                    cancelling_before = current.cancelling() if current is not None else 0
+                    outer_cancelled = isinstance(exc, asyncio.CancelledError)
+                    while not task.done():
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            if current is not None and current.cancelling() > cancelling_before:
+                                outer_cancelled = True
+                        except Exception:
+                            break
+                    if current is not None and current.cancelling() > cancelling_before:
+                        outer_cancelled = True
+                    if task.done() and not task.cancelled():
+                        _ = task.exception()
+                    if outer_cancelled:
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        raise asyncio.CancelledError() from exc
+                finally:
+                    if self.task is task:
+                        self.task = None
         finally:
             sock = self._sock
             self._sock = None

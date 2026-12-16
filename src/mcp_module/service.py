@@ -47,12 +47,15 @@ class MCPService:
     def __init__(self) -> None:
         self._manager: Optional[MCPManager] = None
         self._config_signature = ""
+        self._scheduled_reload_signature = ""
         self._reload_lock = asyncio.Lock()
-        self._state_lock = asyncio.Lock()
+        self._init_lock = asyncio.Lock()
         self._active_leases: dict[int, int] = {}
         self._retired_managers: dict[int, MCPManager] = {}
         self._background_reload_tasks: set[asyncio.Task[None]] = set()
+        self._active_reload_task: Optional[asyncio.Task[None]] = None
         self._reload_callback_registered = False
+        self._initialized = False
         self._closed = False
         self._status_lock = threading.Lock()
         self._status_snapshot: dict[str, Any] = {
@@ -119,7 +122,7 @@ class MCPService:
     def register_config_reload_callback(self) -> None:
         """注册主配置热重载回调；重复调用不会重复注册。"""
 
-        if self._reload_callback_registered:
+        if self._closed or self._reload_callback_registered:
             return
 
         from src.config.config import config_manager
@@ -128,9 +131,22 @@ class MCPService:
         config_manager.register_reload_callback(self.on_config_reload, sections=("mcp",))
         self._reload_callback_registered = True
 
+    def unregister_config_reload_callback(self) -> None:
+        """注销主配置热重载回调。"""
+
+        if not self._reload_callback_registered:
+            return
+
+        from src.config.config import config_manager
+
+        config_manager.unregister_reload_callback(self.on_config_reload)
+        self._reload_callback_registered = False
+
     async def on_config_reload(self, changed_scopes: Sequence[str] | None = None) -> None:
         """在 bot 配置变化后按有效配置重建 MCP 连接。"""
 
+        if self._closed:
+            return
         normalized_scopes = {str(scope).strip().lower() for scope in changed_scopes or ("bot",)}
         if "bot" not in normalized_scopes:
             return
@@ -140,12 +156,28 @@ class MCPService:
         self._schedule_reload(config_manager.get_global_config().mcp)
 
     def _schedule_reload(self, mcp_config: "MCPConfig") -> None:
-        """后台执行热重载，避免阻塞配置文件监听器。"""
+        """后台执行热重载，自动去重并取消陈旧的未完成重载任务。"""
 
+        if self._closed:
+            return
+        signature = self._build_config_signature(mcp_config)
+        active_task = self._active_reload_task
+        has_active_reload = active_task is not None and not active_task.done()
+        if has_active_reload and signature == self._scheduled_reload_signature:
+            return
+        if not has_active_reload and self._initialized and signature == self._config_signature:
+            return
+
+        for existing_task in list(self._background_reload_tasks):
+            if not existing_task.done():
+                existing_task.cancel()
+
+        self._scheduled_reload_signature = signature
         reload_task = asyncio.create_task(
             self.reload(mcp_config),
             name="mcp_config_reload",
         )
+        self._active_reload_task = reload_task
         self._background_reload_tasks.add(reload_task)
         reload_task.add_done_callback(self._handle_background_reload_done)
 
@@ -153,6 +185,9 @@ class MCPService:
         """回收后台热重载任务并记录真实异常。"""
 
         self._background_reload_tasks.discard(task)
+        if self._active_reload_task is task:
+            self._active_reload_task = None
+            self._scheduled_reload_signature = ""
         if task.cancelled():
             return
         try:
@@ -161,20 +196,43 @@ class MCPService:
             logger.exception(f"MCP 配置热重载失败: {exc}")
 
     async def ensure_initialized(self, mcp_config: "MCPConfig") -> None:
-        """确保共享服务已按当前配置初始化。"""
+        """确保共享服务已按当前配置初始化，不阻塞于在途后台热重载。"""
 
+        if self._closed:
+            return
         self.register_config_reload_callback()
-        await self.reload(mcp_config)
+        signature = self._build_config_signature(mcp_config)
+        if self._initialized:
+            if signature == self._config_signature:
+                return
+            if self._reload_lock.locked() or any(not task.done() for task in self._background_reload_tasks):
+                if signature != self._scheduled_reload_signature:
+                    self._schedule_reload(mcp_config)
+                return
+            await self.reload(mcp_config)
+            return
+
+        async with self._init_lock:
+            if self._closed or self._initialized:
+                return
+            if self._reload_lock.locked() or any(not task.done() for task in self._background_reload_tasks):
+                if signature != self._scheduled_reload_signature:
+                    self._schedule_reload(mcp_config)
+                return
+            await self.reload(mcp_config)
 
     async def reload(self, mcp_config: "MCPConfig") -> None:
         """构建新一代连接并原子替换旧管理器。"""
 
+        if self._closed:
+            return
         signature = self._build_config_signature(mcp_config)
         async with self._reload_lock:
-            if not self._closed and signature == self._config_signature:
+            if self._closed:
+                return
+            if self._initialized and signature == self._config_signature:
                 return
 
-            self._closed = False
             new_manager: Optional[MCPManager] = None
             if mcp_config.enable and any(server.enabled for server in mcp_config.servers):
                 # 阶段包含线程排队和模块加载；SDK 首次导入另在工作线程单独计时。
@@ -195,11 +253,16 @@ class MCPService:
                         allow_empty=True,
                     )
 
-            async with self._state_lock:
-                old_manager = self._manager
-                self._manager = new_manager
-                self._config_signature = signature
-                close_immediately = self._retire_manager_locked(old_manager)
+            if self._closed:
+                if new_manager is not None:
+                    await new_manager.close()
+                return
+
+            old_manager = self._manager
+            self._manager = new_manager
+            self._config_signature = signature
+            self._initialized = True
+            close_immediately = self._retire_manager_locked(old_manager)
 
             self._update_status_snapshot(new_manager)
             if new_manager is not None:
@@ -229,26 +292,23 @@ class MCPService:
     async def _lease_manager(self) -> AsyncIterator[Optional[MCPManager]]:
         """租用当前管理器，防止热重载关闭仍在执行工具的连接。"""
 
-        manager: Optional[MCPManager]
+        manager = self._manager
         manager_id = 0
-        async with self._state_lock:
-            manager = self._manager
-            if manager is not None:
-                manager_id = id(manager)
-                self._active_leases[manager_id] = self._active_leases.get(manager_id, 0) + 1
+        if manager is not None:
+            manager_id = id(manager)
+            self._active_leases[manager_id] = self._active_leases.get(manager_id, 0) + 1
 
         try:
             yield manager
         finally:
             manager_to_close: Optional[MCPManager] = None
             if manager is not None:
-                async with self._state_lock:
-                    lease_count = self._active_leases.get(manager_id, 0) - 1
-                    if lease_count > 0:
-                        self._active_leases[manager_id] = lease_count
-                    else:
-                        self._active_leases.pop(manager_id, None)
-                        manager_to_close = self._retired_managers.pop(manager_id, None)
+                lease_count = self._active_leases.get(manager_id, 0) - 1
+                if lease_count > 0:
+                    self._active_leases[manager_id] = lease_count
+                else:
+                    self._active_leases.pop(manager_id, None)
+                    manager_to_close = self._retired_managers.pop(manager_id, None)
             if manager_to_close is not None:
                 await manager_to_close.close()
 
@@ -313,22 +373,27 @@ class MCPService:
     async def close(self) -> None:
         """关闭当前及已退休的全部管理器。"""
 
+        self._closed = True
+        self.unregister_config_reload_callback()
+        self._scheduled_reload_signature = ""
+
         pending_reload_tasks = [
             task for task in self._background_reload_tasks if not task.done()
         ]
+        for task in pending_reload_tasks:
+            task.cancel()
         if pending_reload_tasks:
             await asyncio.gather(*pending_reload_tasks, return_exceptions=True)
 
         async with self._reload_lock:
-            async with self._state_lock:
-                current_manager = self._manager
-                self._manager = None
-                managers = list(self._retired_managers.values())
-                self._retired_managers.clear()
-                if current_manager is not None:
-                    managers.append(current_manager)
-                self._config_signature = ""
-                self._closed = True
+            current_manager = self._manager
+            self._manager = None
+            managers = list(self._retired_managers.values())
+            self._retired_managers.clear()
+            if current_manager is not None:
+                managers.append(current_manager)
+            self._config_signature = ""
+            self._initialized = False
 
             if managers:
                 await asyncio.gather(*(manager.close() for manager in managers), return_exceptions=True)

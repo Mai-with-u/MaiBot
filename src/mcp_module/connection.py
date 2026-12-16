@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Callable, Optional, Set, cast
 
+import anyio
 import asyncio
 import httpx
 import logging
@@ -38,6 +39,65 @@ with diagnostic_stage(_sdk_import_stage):
 
 logger = logging.getLogger(__name__)
 MAX_MCP_PAGES = 200
+
+
+class _MonitoredReadStream:
+    """包装底层 read_stream，在非主动关闭断开或 EOF 时立即触发连接生命周期退出。"""
+
+    def __init__(
+        self,
+        inner: Any,
+        on_disconnect: Callable[[str], None],
+    ) -> None:
+        self._inner = inner
+        self._on_disconnect = on_disconnect
+        self._last_stream_error = ""
+
+    async def __aenter__(self) -> "_MonitoredReadStream":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        return await self._inner.__aexit__(exc_type, exc_val, exc_tb)
+
+    def __aiter__(self) -> "_MonitoredReadStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        try:
+            return await self.receive()
+        except anyio.EndOfStream:
+            raise StopAsyncIteration from None
+
+    async def receive(self) -> Any:
+        try:
+            item = await self._inner.receive()
+        except (anyio.EndOfStream, anyio.ClosedResourceError) as exc:
+            detail = self._last_stream_error or (
+                "MCP 服务器连接已断开 (EOF)"
+                if isinstance(exc, anyio.EndOfStream)
+                else "MCP 读取流已关闭"
+            )
+            self._on_disconnect(detail)
+            raise
+        if isinstance(item, Exception):
+            self._last_stream_error = str(item).strip() or item.__class__.__name__
+        return item
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def receive_nowait(self) -> Any:
+        return self._inner.receive_nowait()
+
+    def clone(self) -> "_MonitoredReadStream":
+        return _MonitoredReadStream(self._inner.clone(), self._on_disconnect)
+
+    def statistics(self) -> Any:
+        return self._inner.statistics()
 
 
 def note_mcp_cursor(cursor: Optional[str], seen_cursors: Set[str], page: int, server_name: str) -> Optional[str]:
@@ -96,6 +156,8 @@ class MCPConnection:
         self._lifecycle_task: Optional[asyncio.Task[None]] = None
         self._ready: Optional[asyncio.Future[bool]] = None
         self._close_requested = asyncio.Event()
+        self._transport_closed = asyncio.Event()
+        self._transport_error: str = ""
 
     @property
     def _server_name(self) -> str:
@@ -113,6 +175,13 @@ class MCPConnection:
             return ""
         return self._session_id_getter() or ""
 
+    def _mark_transport_disconnected(self, reason: str) -> None:
+        if self._close_requested.is_set():
+            return
+        if reason and not self._transport_error:
+            self._transport_error = reason
+        self._transport_closed.set()
+
     async def connect(self) -> bool:
         """连接到 MCP 服务器并发现可用工具。
 
@@ -124,6 +193,8 @@ class MCPConnection:
             self.last_error = ""
             self._ready = asyncio.get_running_loop().create_future()
             self._close_requested = asyncio.Event()
+            self._transport_closed = asyncio.Event()
+            self._transport_error = ""
             self._lifecycle_task = asyncio.create_task(self._run_connection(self._ready))
 
         assert self._ready is not None
@@ -138,7 +209,8 @@ class MCPConnection:
         try:
             async with self._exit_stack:
                 read_stream, write_stream = await self._connect_transport()
-                session = await self._create_client_session(read_stream, write_stream)
+                monitored_read_stream = _MonitoredReadStream(read_stream, self._mark_transport_disconnected)
+                session = await self._create_client_session(monitored_read_stream, write_stream)
                 self.session = session
                 initialize_result = await session.initialize()
                 self.server_capabilities = initialize_result.capabilities
@@ -147,7 +219,18 @@ class MCPConnection:
                 self.tools = await self._list_tools() if self.supports_tools() else []
                 ready.set_result(True)
                 try:
-                    await self._close_requested.wait()
+                    close_wait = asyncio.create_task(self._close_requested.wait())
+                    disconnect_wait = asyncio.create_task(self._transport_closed.wait())
+                    try:
+                        await asyncio.wait({close_wait, disconnect_wait}, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for wait_task in (close_wait, disconnect_wait):
+                            if not wait_task.done():
+                                wait_task.cancel()
+                        await asyncio.gather(close_wait, disconnect_wait, return_exceptions=True)
+                    if self._transport_closed.is_set() and not self._close_requested.is_set():
+                        self.last_error = self._transport_error or "MCP 服务器连接已断开"
+                        logger.warning("MCP 服务器 '%s' 连接已断开: %s", self._server_name, self.last_error)
                 finally:
                     self.session = None
         except Exception as exc:
@@ -425,11 +508,23 @@ class MCPConnection:
                 arguments=arguments,
                 read_timeout_seconds=timedelta(seconds=float(self.config.read_timeout_seconds)),
             )
-        except Exception as exc:
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream) as exc:
+            detail = self._transport_error or str(exc).strip() or exc.__class__.__name__
+            self._mark_transport_disconnected(detail)
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=False,
-                error_message=f"MCP 工具 '{tool_name}' 执行失败: {exc}",
+                error_message=f"MCP 工具 '{tool_name}' 执行失败: {detail}",
+                metadata={"server_name": self._server_name},
+            )
+        except Exception as exc:
+            detail = str(exc).strip() or exc.__class__.__name__
+            if self._transport_closed.is_set() and self._transport_error:
+                detail = self._transport_error
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                success=False,
+                error_message=f"MCP 工具 '{tool_name}' 执行失败: {detail}",
                 metadata={"server_name": self._server_name},
             )
 

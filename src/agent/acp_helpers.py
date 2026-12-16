@@ -56,7 +56,12 @@ class ScopeSession:
     cancel_task: Optional[asyncio.Task[bool]] = None
     last_cancel_outcome: Optional[Tuple[str, bool, bool]] = None
     tracked_tool_calls: OrderedDict[str, Dict[str, Any]] = field(default_factory=OrderedDict)
-    controls_version: int = 0
+    modes_version: int = 0
+    config_version: int = 0
+    modes_rpc_seq: int = 0
+    config_rpc_seq: int = 0
+    last_mode_update_wire_seq: int = 0
+    last_config_update_wire_seq: int = 0
     replaying_session_id: Optional[str] = None
 
     def clear_open_binding(self) -> None:
@@ -65,7 +70,12 @@ class ScopeSession:
         self.mcp_server = None
         self.replaying_session_id = None
         self.tracked_tool_calls.clear()
-        self.controls_version = 0
+        self.modes_version = 0
+        self.config_version = 0
+        self.modes_rpc_seq = 0
+        self.config_rpc_seq = 0
+        self.last_mode_update_wire_seq = 0
+        self.last_config_update_wire_seq = 0
 
 
 def _preview_large_value(value: Any, *, char_budget: int, depth: int = 0) -> Any:
@@ -115,8 +125,20 @@ def _bound_tool_output(raw_value: Any, *, max_bytes: int = _MAX_PERSISTED_TOOL_O
     suffix = f"... [truncated {omitted_bytes} bytes]"
     suffix_bytes = len(suffix.encode("utf-8"))
     head_budget = max(0, budget - suffix_bytes)
-    prefix = _truncate_utf8_bytes(serialized, head_budget)
-    return prefix + suffix
+    head = _truncate_utf8_bytes(serialized, head_budget)
+    return head + suffix
+
+
+def _bound_tool_input(raw_value: Any, *, max_bytes: int = _MAX_PERSISTED_TOOL_OUTPUT_BYTES) -> Any:
+    """按 UTF-8 字节预算限制落盘的 tool_call.rawInput；小载荷保持结构化对象，超限转为截断文本。"""
+    if raw_value is None:
+        return {}
+    budget = max(64, max_bytes)
+    preview = _preview_large_value(raw_value, char_budget=budget)
+    serialized = json.dumps(preview, ensure_ascii=False)
+    if len(serialized.encode("utf-8", errors="replace")) <= budget:
+        return preview
+    return _bound_tool_output(raw_value, max_bytes=budget)
 
 
 def extract_block_text(content: Any) -> str:
@@ -145,10 +167,16 @@ def format_permission_detail(tool_call: Dict[str, Any], params: Dict[str, Any]) 
             val = raw_input.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()[:500]
-        serialized = json.dumps(raw_input, ensure_ascii=False)
+        if not raw_input:
+            return ""
+        preview = _preview_large_value(raw_input, char_budget=500)
+        serialized = json.dumps(preview, ensure_ascii=False)
         return serialized[:500] if serialized != "{}" else ""
     if isinstance(raw_input, str) and raw_input.strip():
         return raw_input.strip()[:500]
+    cached_detail = tool_call.get("_detail")
+    if isinstance(cached_detail, str) and cached_detail.strip():
+        return cached_detail.strip()[:500]
     return ""
 
 

@@ -205,9 +205,27 @@ async def _generate_planner_response(
         state.data.get("transient"),
     )
     policy_key = hashlib.sha256(policy.encode()).hexdigest()
+    committed = False
+
+    async def _close_mcp() -> None:
+        try:
+            await mcp.close()
+        except Exception:
+            if not committed:
+                raise
+            logger.warning("外接 Planner 关闭 MCP 服务失败（本轮决策已提交）", exc_info=True)
+
+    async def _close_connection() -> None:
+        try:
+            await connection.close(1)
+        except Exception:
+            if not committed:
+                raise
+            logger.warning("外接 Planner 关闭连接失败（本轮决策已提交）", exc_info=True)
+
     async with AsyncExitStack() as cleanup:
-        cleanup.push_async_callback(mcp.close)
-        cleanup.push_async_callback(connection.close, 1)
+        cleanup.push_async_callback(_close_mcp)
+        cleanup.push_async_callback(_close_connection)
         mount = await mcp.start()
         capabilities = await connection.initialize(config, cwd, "maibot-planner", mcp_port=mcp.port)
         resume_method = resolve_resume_method(capabilities)
@@ -251,7 +269,10 @@ async def _generate_planner_response(
 
         async def close_session() -> None:
             if close_remote and connection.failure is None:
-                await connection.request("session/close", {"sessionId": external_session}, min(config.acp_timeout, 2))
+                try:
+                    await connection.request("session/close", {"sessionId": external_session}, min(config.acp_timeout, 2))
+                except Exception:
+                    logger.warning("外接 Planner 关闭外部会话失败: session=%s", external_session, exc_info=True)
 
         cleanup.push_async_callback(close_session)
         await connection.select_model(config, session, external_session)
@@ -316,6 +337,7 @@ async def _generate_planner_response(
                 seen[key] = seen.get(key, 0) + 1
             state.data.update(seen=seen, policy=policy_key, system=system_keys, transient=transient, pending=None)
             await state.save()
+            committed = True
         except (asyncio.CancelledError, TimeoutError):
             decisions.active = False
             state.data["pending"] = True

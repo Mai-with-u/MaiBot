@@ -35,7 +35,7 @@ def chats() -> List[Dict[str, Any]]:
         }
         for session in sorted(
             chat_manager.sessions.values(),
-            key=lambda item: (item.last_active_timestamp is not None, item.last_active_timestamp),
+            key=lambda item: (item.last_active_timestamp is not None, item.last_active_timestamp or 0.0),
             reverse=True,
         )
     ]

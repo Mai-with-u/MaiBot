@@ -94,7 +94,7 @@ async def test_dynamic_modes_config_options_dedup_and_webui_routes(
     agent = AcpAgent(service)
     await agent.load()
     service.agent = agent
-    sid = await agent.connect("chat_a")
+    _conn, sid = await agent.connect("chat_a")
 
     snap = service.status()
     session_info = next(item for item in snap["sessions"] if item["scope_key"] == "chat_a")
@@ -610,7 +610,7 @@ async def test_session_load_replay_shielding_prevents_mode_bar_rollback(
     ag.capabilities = dict(conn.capabilities)
     ag.backend_state["sessions"] = {"chat_load": {"session_id": "sid-load-1"}}
 
-    sid_loaded = await ag.connect("chat_load")
+    _conn_loaded, sid_loaded = await ag.connect("chat_load")
     assert sid_loaded == "sid-load-1"
     modes = ag.tracker.get_session_modes("chat_load")
     assert modes is not None and modes["current_mode_id"] == "code"
@@ -728,7 +728,7 @@ async def test_session_new_immediate_and_burst_control_updates_apply_in_order(
     ag._remote_cwd = str(svc.workspace)
     ag.capabilities = dict(conn.capabilities)
 
-    sid_burst = await ag.connect("chat_burst")
+    _conn_burst, sid_burst = await ag.connect("chat_burst")
     assert sid_burst == "sid-burst-1"
     modes = ag.tracker.get_session_modes("chat_burst")
     assert modes is not None and modes["current_mode_id"] == "code"
@@ -907,7 +907,7 @@ async def test_late_open_timeout_reaps_sid_and_ignores_stale_control_updates(
     await reaper_task
 
     ag2._get_session("chat_sib").active = False
-    sid_retry = await ag2.connect("chat_late")
+    _conn_retry, sid_retry = await ag2.connect("chat_late")
     assert sid_retry == "sid-late-r"
     assert ag2.tracker.get_session_config_options("chat_late") == []
 
@@ -1927,7 +1927,7 @@ async def test_deprecated_auto_policy_legacy_shared_warning_and_reset_permission
     ag4 = AcpAgent(svc4)
     await ag4.load()
     svc4.agent = ag4
-    assert await ag4.connect("chat_p4") == "sid-no-auto"
+    assert (await ag4.connect("chat_p4"))[1] == "sid-no-auto"
     assert "session/set_mode" not in sent_methods
     assert "session/set_config_option" not in sent_methods
     assert "auto_mode_negotiated" not in ag4._session_record("chat_p4")
@@ -2075,3 +2075,238 @@ async def test_connect_save_failure_rollback_and_cancel_task_wakes_scheduler(
     assert c_res["cancelled"] is True
     assert svc_wake._wake.is_set() is True
     await ag_wake.close()
+
+
+@pytest.mark.asyncio
+async def test_run_batch_stale_connection_rolls_back_and_skips_cancel_on_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P1-01: connect() 返回 (connection, session_id)；旧连接 prompt 异常时若连接已替换，回滚但不取消新连接。"""
+    cfg = AgentConfig(enabled=True, session_scope="per_chat")
+    svc = _make_service(tmp_path / "p101", monkeypatch, cfg)
+    created: List[_GovernanceFakeACPConnection] = []
+    prompt_entered = asyncio.Event()
+    release_prompt = asyncio.Event()
+
+    class _ReplacingPromptConn(_GovernanceFakeACPConnection):
+        def __init__(self, update: Callable[[Dict[str, Any]], Awaitable[None]], idx: int) -> None:
+            super().__init__(update)
+            self.idx = idx
+            self.recorded_calls: List[str] = []
+
+        async def notify(self, method: str, params: Dict[str, Any]) -> None:
+            self.recorded_calls.append(method)
+            await super().notify(method, params)
+
+        async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
+            self.recorded_calls.append(method)
+            if method == "session/prompt" and self.idx == 0:
+                prompt_entered.set()
+                await asyncio.wait_for(release_prompt.wait(), timeout=2.0)
+                raise RuntimeError("old conn died")
+            return await super().request(method, params, timeout)
+
+    def factory(update: Callable[[Dict[str, Any]], Awaitable[None]]) -> _ReplacingPromptConn:
+        conn = _ReplacingPromptConn(update, len(created))
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", factory)
+    monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
+
+    ag = AcpAgent(svc)
+    await ag.load()
+    svc.agent = ag
+    conn1, sid1 = await ag.connect("chat_s1")
+    assert conn1 is created[0]
+
+    await ag.enqueue("do work", reply_to="chat_s1")
+    picked = ag.select_next_runnable_batch(busy_scopes=set())
+    assert picked is not None
+    run_task = asyncio.create_task(ag.run_batch(picked[0], picked[1]))
+    await asyncio.wait_for(prompt_entered.wait(), timeout=2.0)
+
+    conn2 = _ReplacingPromptConn(ag._update, 1)
+    conn2.alive = True
+    ag.connection = cast(Any, conn2)
+    conn1.failure = RuntimeError("replaced")
+    release_prompt.set()
+
+    with pytest.raises(RuntimeError, match="old conn died"):
+        await run_task
+
+    snap = ag.tracker.snapshot(
+        inbox=ag.inbox, scope_resolver=ag.scope_key_for, chat_name_resolver=svc.resolve_chat_name
+    )
+    assert ag.pending_turns == {}
+    assert snap["active_tasks"] == []
+    assert snap["total_queued_count"] == 0
+    assert "session/cancel" not in conn2.recorded_calls
+    assert sid1 not in ag._unclosed_remote_sessions
+    ag.connection = None
+    await ag.close()
+
+
+@pytest.mark.asyncio
+async def test_modes_and_config_versions_are_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P2-02: config_option_update 不得阻止同会话在途 set_session_mode 写入，且 clear_open_binding 清零双版本。"""
+    cfg = AgentConfig(enabled=True, session_scope="per_chat")
+    svc = _make_service(tmp_path / "p202", monkeypatch, cfg)
+    mode_entered = asyncio.Event()
+    release_mode = asyncio.Event()
+
+    class _CrossChannelConn(_GovernanceFakeACPConnection):
+        async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
+            if method == "session/set_mode":
+                mode_entered.set()
+                await asyncio.wait_for(release_mode.wait(), timeout=2.0)
+                return {
+                    "modes": {
+                        "currentModeId": str(params["modeId"]),
+                        "availableModes": [{"id": "code", "name": "Code"}, {"id": "plan", "name": "Plan"}],
+                    }
+                }
+            return await super().request(method, params, timeout)
+
+    monkeypatch.setattr("src.agent.acp_agent.ACPConnection", lambda update: _CrossChannelConn(update))
+    monkeypatch.setattr("src.agent.acp_agent.ToolMCPServer", _FakeMCPServer)
+
+    ag = AcpAgent(svc)
+    await ag.load()
+    svc.agent = ag
+    _conn, sid = await ag.connect("chat_ind")
+
+    switch_task = asyncio.create_task(ag.set_session_mode("chat_ind", "plan"))
+    await asyncio.wait_for(mode_entered.wait(), timeout=2.0)
+    await ag._update(
+        {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "thought_level",
+                        "name": "思考",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [{"value": "low", "name": "低"}, {"value": "high", "name": "高"}],
+                    }
+                ],
+            },
+        }
+    )
+    release_mode.set()
+    result = await switch_task
+    assert result["mode_id"] == "plan"
+    modes = ag.tracker.get_session_modes("chat_ind")
+    assert modes is not None and modes["current_mode_id"] == "plan"
+    assert ag.tracker.get_session_config_options("chat_ind")[0]["current_value"] == "high"
+
+    session = ag._get_session("chat_ind")
+    session.clear_open_binding()
+    assert session.modes_version == 0
+    assert session.config_version == 0
+    assert session.modes_rpc_seq == 0
+    assert session.config_rpc_seq == 0
+    await ag.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_service_stop_waits_for_lifecycle_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P2-06: AgentService.stop() 通过 _lifecycle_lock 与 reload() 串行化并清空 _task。"""
+    svc = _make_service(tmp_path / "p206", monkeypatch, AgentConfig(enabled=True, session_scope="per_chat"))
+    svc._task = asyncio.create_task(asyncio.sleep(10))
+
+    async with svc._lifecycle_lock:
+        stop_task = asyncio.create_task(svc.stop())
+        await asyncio.sleep(0.02)
+        assert stop_task.done() is False
+
+    await asyncio.wait_for(stop_task, timeout=2.0)
+    assert svc._task is None
+
+
+def test_agent_messaging_chats_sorts_with_multiple_none_timestamps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AGENT-P3-02: chats() 在多个会话 last_active_timestamp=None 时可稳定排序而不报 TypeError。"""
+    sessions = {
+        "s_none_1": SimpleNamespace(
+            session_id="s_none_1",
+            platform="qq",
+            last_active_timestamp=None,
+            is_group_session=False,
+            group_id=None,
+            user_id="u1",
+        ),
+        "s_active": SimpleNamespace(
+            session_id="s_active",
+            platform="qq",
+            last_active_timestamp=123.0,
+            is_group_session=False,
+            group_id=None,
+            user_id="u2",
+        ),
+        "s_none_2": SimpleNamespace(
+            session_id="s_none_2",
+            platform="qq",
+            last_active_timestamp=None,
+            is_group_session=False,
+            group_id=None,
+            user_id="u3",
+        ),
+    }
+    monkeypatch.setattr(agent_messaging.chat_manager, "sessions", sessions)
+    monkeypatch.setattr(agent_messaging.chat_manager, "get_session_name", lambda sid: f"chat:{sid}")
+
+    result = agent_messaging.chats()
+    assert result[0]["session_id"] == "s_active"
+    assert {item["session_id"] for item in result[1:]} == {"s_none_1", "s_none_2"}
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_provider_status_does_not_leak_payload_error_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P3-03: AgentToolProvider.invoke 成功执行 agent_status 时不得把 payload.error 当作工具调用失败。"""
+    svc = _make_service(tmp_path / "p303", monkeypatch, AgentConfig(enabled=True, session_scope="per_chat"))
+    ag = AcpAgent(svc)
+    await ag.load()
+    svc.agent = ag
+    monkeypatch.setattr(svc, "status", lambda **_kw: {"running": False, "error": "previous crash"})
+    provider = AgentToolProvider(svc)
+    ctx = ToolExecutionContext(session_id="chat_ok", stream_id="chat_ok", is_group_chat=False)
+
+    result = await provider.invoke(ToolInvocation(tool_name="agent_status", arguments={}), context=ctx)
+    assert result.success is True
+    assert result.error_message == ""
+    assert "previous crash" in result.content
+
+
+@pytest.mark.asyncio
+async def test_acp_record_skips_to_thread_pack_without_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P2-03: record() 在无图片条目时直接同步构建历史记录，不再额外调度 asyncio.to_thread(history.pack)。"""
+    from src.llm_models.payload_content.context_item import ContextItemBuilder
+
+    svc = _make_service(tmp_path / "p203", monkeypatch, AgentConfig(enabled=True, session_scope="per_chat"))
+    ag = AcpAgent(svc)
+    await ag.load()
+    svc.agent = ag
+
+    to_thread_targets: List[Any] = []
+    orig_to_thread = asyncio.to_thread
+
+    async def _spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_targets.append(func)
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr("src.agent.acp_agent.asyncio.to_thread", _spy_to_thread)
+    item = ContextItemBuilder().set_role("user").add_text_content("plain text").build()
+    record = await ag.record("chat_turn", [item], scope_key="chat_p203", chat_id="chat_p203")
+    assert record["kind"] == "chat_turn"
+    assert ag.history.pack not in to_thread_targets
+    await ag.close()

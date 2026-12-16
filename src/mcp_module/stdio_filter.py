@@ -21,8 +21,10 @@ SDK 升级若调整这些符号，此处会在首次连接时立刻报错暴露�
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import TextIO
+from typing import Optional, TextIO
+import json
 import logging
+import re
 import sys
 
 from anyio.streams.text import TextReceiveStream
@@ -43,7 +45,33 @@ from mcp.shared.message import SessionMessage
 logger = logging.getLogger(__name__)
 
 _MAX_GARBAGE_PREVIEW = 200
-_MAX_STDOUT_BUFFER = 1024 * 1024
+_MAX_STDOUT_BUFFER = 32 * 1024 * 1024
+_JSONRPC_ID_RE = re.compile(r'"id"\s*:\s*("(?:\\.|[^"\\])*"|-?\d+)')
+
+
+def _build_oversized_error_message(raw_prefix: str, max_chars: int) -> Optional[SessionMessage]:
+    """当超限 stdout 帧可识别 JSON-RPC 请求 id 时构造错误响应，防止调用方长阻塞等待超时。"""
+    stripped = raw_prefix.lstrip()
+    if not stripped.startswith("{"):
+        return None
+    match = _JSONRPC_ID_RE.search(stripped[:4096])
+    if match is None:
+        return None
+    try:
+        request_id = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(request_id, (str, int)) or isinstance(request_id, bool):
+        return None
+    err = types.JSONRPCError(
+        jsonrpc="2.0",
+        id=request_id,
+        error=types.ErrorData(
+            code=types.INTERNAL_ERROR,
+            message=f"MCP stdio server response exceeded {max_chars} character frame limit",
+        ),
+    )
+    return SessionMessage(types.JSONRPCMessage(err))
 
 
 @asynccontextmanager
@@ -115,8 +143,11 @@ async def tolerant_stdio_client(
                             "Dropped oversized MCP stdio line without newline from '%s'",
                             server.command,
                         )
+                        err_msg = _build_oversized_error_message(buffer[:4096], _MAX_STDOUT_BUFFER)
                         buffer = ""
                         discarding = True
+                        if err_msg is not None:
+                            await read_stream_writer.send(err_msg)
                         continue
                     lines = buffer.split("\n")
                     buffer = lines.pop()
@@ -125,9 +156,22 @@ async def tolerant_stdio_client(
                             "Dropped oversized MCP stdio line without newline from '%s'",
                             server.command,
                         )
+                        err_msg = _build_oversized_error_message(buffer[:4096], _MAX_STDOUT_BUFFER)
                         buffer = ""
                         discarding = True
+                        if err_msg is not None:
+                            await read_stream_writer.send(err_msg)
                     for line in lines:
+                        if len(line) > _MAX_STDOUT_BUFFER:
+                            logger.warning(
+                                "Dropped oversized MCP stdio line from '%s' (%d chars)",
+                                server.command,
+                                len(line),
+                            )
+                            err_msg = _build_oversized_error_message(line[:4096], _MAX_STDOUT_BUFFER)
+                            if err_msg is not None:
+                                await read_stream_writer.send(err_msg)
+                            continue
                         stripped = line.strip()
                         if not stripped:
                             continue
@@ -152,8 +196,9 @@ async def tolerant_stdio_client(
                 if not closing:
                     raise EOFError("MCP stdio server closed stdout")
         except (UnicodeError, anyio.BrokenResourceError, EOFError):
-            logger.exception("MCP stdio server '%s' stdout reading failed", server.command)
-            raise
+            if not closing:
+                logger.exception("MCP stdio server '%s' stdout reading failed", server.command)
+                raise
         except anyio.ClosedResourceError:
             await anyio.lowlevel.checkpoint()
 
@@ -171,6 +216,9 @@ async def tolerant_stdio_client(
                             errors=server.encoding_error_handler,
                         )
                     )
+        except anyio.BrokenResourceError:
+            if not closing:
+                raise
         except anyio.ClosedResourceError:
             await anyio.lowlevel.checkpoint()
 

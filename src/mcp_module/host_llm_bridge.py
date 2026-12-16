@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from mcp import types as mcp_types
+
 import json
 import uuid
 
@@ -27,14 +29,6 @@ from .models import build_tool_content_items
 
 if TYPE_CHECKING:
     from src.llm_models.model_client.base_client import BaseClient
-
-try:
-    from mcp import types as mcp_types
-
-    MCP_TYPES_AVAILABLE = True
-except ImportError:
-    mcp_types = None  # type: ignore[assignment]
-    MCP_TYPES_AVAILABLE = False
 
 logger = get_logger("mcp_host_llm_bridge")
 
@@ -66,7 +60,11 @@ class MCPHostLLMBridge:
             sampling_callback=self.handle_sampling_request,
         )
 
-    async def handle_sampling_request(self, context: Any, params: Any) -> Any:
+    async def handle_sampling_request(
+        self,
+        context: Any,
+        params: mcp_types.CreateMessageRequestParams,
+    ) -> mcp_types.CreateMessageResult | mcp_types.CreateMessageResultWithTools | mcp_types.ErrorData:
         """处理服务端发起的 MCP Sampling 请求。
 
         Args:
@@ -74,23 +72,21 @@ class MCPHostLLMBridge:
             params: `sampling/createMessage` 请求参数。
 
         Returns:
-            Any: MCP `CreateMessageResult`、`CreateMessageResultWithTools` 或 `ErrorData`。
+            CreateMessageResult | CreateMessageResultWithTools | ErrorData: MCP Sampling 响应结果或错误对象。
         """
 
         del context
-        if not MCP_TYPES_AVAILABLE or mcp_types is None:
-            raise RuntimeError("当前环境未安装可用的 MCP types 模块")
 
         try:
             tool_choice_mode = self._get_tool_choice_mode(params)
             tool_definitions = self._build_tool_definitions(
-                raw_tools=getattr(params, "tools", None),
+                raw_tools=params.tools,
                 tool_choice_mode=tool_choice_mode,
             )
             context_factory = self._build_context_factory(
-                raw_messages=list(getattr(params, "messages", []) or []),
+                raw_messages=list(params.messages),
                 system_prompt=self._build_system_prompt(
-                    raw_system_prompt=str(getattr(params, "systemPrompt", "") or ""),
+                    raw_system_prompt=params.systemPrompt or "",
                     tool_choice_mode=tool_choice_mode,
                     tool_definitions=tool_definitions,
                 ),
@@ -99,8 +95,8 @@ class MCPHostLLMBridge:
             generation_result = await self._sampling_client.generate_response_with_context(
                 context_factory=context_factory,
                 options=LLMGenerationOptions(
-                    temperature=self._coerce_float(getattr(params, "temperature", None)),
-                    max_tokens=int(getattr(params, "maxTokens", 1024) or 1024),
+                    temperature=float(params.temperature) if params.temperature is not None else None,
+                    max_tokens=params.maxTokens,
                     tool_options=tool_definitions,
                 ),
             )
@@ -124,24 +120,7 @@ class MCPHostLLMBridge:
             )
 
     @staticmethod
-    def _coerce_float(raw_value: Any) -> float | None:
-        """将任意原始值转换为浮点数。
-
-        Args:
-            raw_value: 原始输入值。
-
-        Returns:
-            float | None: 转换后的浮点数；无法转换时返回 ``None``。
-        """
-
-        if raw_value is None:
-            return None
-        if isinstance(raw_value, int | float):
-            return float(raw_value)
-        return None
-
-    @staticmethod
-    def _get_tool_choice_mode(params: Any) -> str:
+    def _get_tool_choice_mode(params: mcp_types.CreateMessageRequestParams) -> str:
         """读取 Sampling 请求中的工具选择模式。
 
         Args:
@@ -151,8 +130,8 @@ class MCPHostLLMBridge:
             str: `auto`、`required` 或 `none`；缺省时返回 `auto`。
         """
 
-        tool_choice = getattr(params, "toolChoice", None)
-        mode = str(getattr(tool_choice, "mode", "") or "").strip().lower()
+        tool_choice = params.toolChoice
+        mode = (tool_choice.mode or "").strip().lower() if tool_choice is not None else ""
         if mode in {"required", "none"}:
             return mode
         return "auto"
@@ -183,7 +162,7 @@ class MCPHostLLMBridge:
 
     def _build_context_factory(
         self,
-        raw_messages: list[Any],
+        raw_messages: list[mcp_types.SamplingMessage],
         system_prompt: str,
     ) -> Any:
         """构建 MCP Sampling 使用的消息工厂。
@@ -227,7 +206,7 @@ class MCPHostLLMBridge:
 
     def _convert_sampling_message(
         self,
-        raw_message: Any,
+        raw_message: mcp_types.SamplingMessage,
         client: "BaseClient",
         logical_turn_by_call_id: dict[str, str],
     ) -> list[ContextItem]:
@@ -241,8 +220,8 @@ class MCPHostLLMBridge:
             list[ContextItem]: 转换后的内部 Items。
         """
 
-        role = str(getattr(raw_message, "role", "") or "").strip().lower()
-        content_blocks = self._get_content_blocks(getattr(raw_message, "content", None))
+        role = raw_message.role.strip().lower()
+        content_blocks = self._get_content_blocks(raw_message.content)
 
         if role == "assistant":
             items = self._build_assistant_items(content_blocks, client)
@@ -289,13 +268,12 @@ class MCPHostLLMBridge:
         has_visible_content = False
 
         for content_block in content_blocks:
-            content_type = self._get_content_type(content_block)
-            if content_type == "tool_use":
+            if isinstance(content_block, mcp_types.ToolUseContent):
                 tool_calls.append(
                     ToolCall(
-                        call_id=str(getattr(content_block, "id", "") or ""),
-                        func_name=str(getattr(content_block, "name", "") or ""),
-                        args=self._normalize_tool_call_arguments(getattr(content_block, "input", None)),
+                        call_id=content_block.id,
+                        func_name=content_block.name,
+                        args=dict(content_block.input),
                     )
                 )
                 continue
@@ -370,8 +348,7 @@ class MCPHostLLMBridge:
             has_user_content = False
 
         for content_block in content_blocks:
-            content_type = self._get_content_type(content_block)
-            if content_type == "tool_result":
+            if isinstance(content_block, mcp_types.ToolResultContent):
                 flush_user_message()
                 messages.append(self._build_tool_result_item(content_block, logical_turn_by_call_id))
                 continue
@@ -387,19 +364,6 @@ class MCPHostLLMBridge:
 
         flush_user_message()
         return messages
-
-    @staticmethod
-    def _get_content_type(content_block: Any) -> str:
-        """读取 MCP 内容块类型。
-
-        Args:
-            content_block: MCP 内容块对象。
-
-        Returns:
-            str: 规范化后的内容块类型。
-        """
-
-        return str(getattr(content_block, "type", "text") or "text").strip().lower()
 
     def _append_sampling_content_to_builder(
         self,
@@ -418,17 +382,16 @@ class MCPHostLLMBridge:
             bool: 是否成功追加了可见内容。
         """
 
-        content_type = self._get_content_type(content_block)
-        if content_type == "text":
-            text_content = str(getattr(content_block, "text", "") or "")
+        if isinstance(content_block, mcp_types.TextContent):
+            text_content = content_block.text
             if text_content.strip():
                 item_builder.add_text_content(text_content)
                 return True
             return False
 
-        if content_type == "image":
-            image_data = str(getattr(content_block, "data", "") or "")
-            image_mime_type = str(getattr(content_block, "mimeType", "") or "")
+        if isinstance(content_block, mcp_types.ImageContent):
+            image_data = content_block.data
+            image_mime_type = content_block.mimeType
             image_format = self._normalize_image_format(image_mime_type)
             if image_data and image_format:
                 item_builder.add_image_content(
@@ -443,8 +406,8 @@ class MCPHostLLMBridge:
             )
             return True
 
-        if content_type == "audio":
-            audio_mime_type = str(getattr(content_block, "mimeType", "") or "")
+        if isinstance(content_block, mcp_types.AudioContent):
+            audio_mime_type = content_block.mimeType
             item_builder.add_text_content(f"[音频内容：mime_type={audio_mime_type or 'unknown'}]")
             return True
 
@@ -474,7 +437,7 @@ class MCPHostLLMBridge:
 
     def _build_tool_result_item(
         self,
-        content_block: Any,
+        content_block: mcp_types.ToolResultContent,
         logical_turn_by_call_id: dict[str, str],
     ) -> ContextItem:
         """将 MCP `tool_result` 内容块转换为 FunctionCallOutputItem。
@@ -487,7 +450,7 @@ class MCPHostLLMBridge:
         """
 
         item_builder = ContextItemBuilder().set_role(RoleType.Tool)
-        tool_call_id = str(getattr(content_block, "toolUseId", "") or "tool_result")
+        tool_call_id = content_block.toolUseId or "tool_result"
         item_builder.set_tool_call_id(tool_call_id)
         item_builder.set_meta(
             ContextItemMeta.create(logical_turn_id=logical_turn_by_call_id.get(tool_call_id))
@@ -496,7 +459,7 @@ class MCPHostLLMBridge:
         item_builder.add_text_content(summary_text or "工具执行完成。")
         return item_builder.build()
 
-    def _summarize_tool_result_content(self, content_block: Any) -> str:
+    def _summarize_tool_result_content(self, content_block: mcp_types.ToolResultContent) -> str:
         """汇总 MCP `tool_result` 内容块中的结果文本。
 
         Args:
@@ -506,11 +469,10 @@ class MCPHostLLMBridge:
             str: 适合发送给主程序模型的工具结果摘要文本。
         """
 
-        raw_contents = list(getattr(content_block, "content", []) or [])
-        content_items = build_tool_content_items(raw_contents)
+        content_items = build_tool_content_items(list(content_block.content))
         parts = [item.build_history_text().strip() for item in content_items if item.build_history_text().strip()]
 
-        structured_content = getattr(content_block, "structuredContent", None)
+        structured_content = content_block.structuredContent
         if structured_content is not None:
             try:
                 parts.append(json.dumps(structured_content, ensure_ascii=False))
@@ -518,32 +480,15 @@ class MCPHostLLMBridge:
                 parts.append(str(structured_content))
 
         summary_text = "\n".join(part for part in parts if part).strip()
-        if bool(getattr(content_block, "isError", False)) and summary_text:
+        if bool(content_block.isError) and summary_text:
             return f"工具执行失败：\n{summary_text}"
-        if bool(getattr(content_block, "isError", False)):
+        if bool(content_block.isError):
             return "工具执行失败。"
         return summary_text
 
-    @staticmethod
-    def _normalize_tool_call_arguments(raw_arguments: Any) -> dict[str, Any]:
-        """将原始工具调用参数规范化为字典。
-
-        Args:
-            raw_arguments: 原始工具参数。
-
-        Returns:
-            dict[str, Any]: 规范化后的参数字典。
-        """
-
-        if isinstance(raw_arguments, dict):
-            return dict(raw_arguments)
-        if raw_arguments is None:
-            return {}
-        return {"value": raw_arguments}
-
     def _build_tool_definitions(
         self,
-        raw_tools: Any,
+        raw_tools: list[mcp_types.Tool] | None,
         tool_choice_mode: str,
     ) -> list[ToolDefinitionInput] | None:
         """将 MCP Sampling 工具定义转换为主程序内部工具定义。
@@ -556,25 +501,20 @@ class MCPHostLLMBridge:
             list[ToolDefinitionInput] | None: 可传给主程序模型层的工具定义列表。
         """
 
-        if tool_choice_mode == "none":
-            return None
-        if not isinstance(raw_tools, list) or not raw_tools:
+        if tool_choice_mode == "none" or not raw_tools:
             return None
 
         tool_definitions: list[ToolDefinitionInput] = []
         for raw_tool in raw_tools:
-            tool_name = str(getattr(raw_tool, "name", "") or "").strip()
+            tool_name = raw_tool.name.strip()
             if not tool_name:
                 continue
 
-            parameters_schema = (
-                dict(getattr(raw_tool, "inputSchema", {}) or {}) if getattr(raw_tool, "inputSchema", None) else {}
-            )
-            if "$schema" in parameters_schema:
-                parameters_schema.pop("$schema")
+            parameters_schema = dict(raw_tool.inputSchema)
+            parameters_schema.pop("$schema", None)
 
-            title = str(getattr(raw_tool, "title", "") or "").strip()
-            description = str(getattr(raw_tool, "description", "") or "").strip()
+            title = (raw_tool.title or "").strip()
+            description = (raw_tool.description or "").strip()
             tool_description = description or title or f"工具 {tool_name}"
 
             tool_definitions.append(
@@ -591,7 +531,7 @@ class MCPHostLLMBridge:
         self,
         generation_result: LLMResponseResult,
         tools_enabled: bool,
-    ) -> Any:
+    ) -> mcp_types.CreateMessageResult | mcp_types.CreateMessageResultWithTools:
         """将主程序模型响应转换为 MCP Sampling 结果。
 
         Args:
@@ -599,11 +539,8 @@ class MCPHostLLMBridge:
             tools_enabled: 当前是否允许模型使用工具。
 
         Returns:
-            Any: MCP `CreateMessageResult` 或 `CreateMessageResultWithTools`。
+            CreateMessageResult | CreateMessageResultWithTools: MCP Sampling 响应结果。
         """
-
-        if not MCP_TYPES_AVAILABLE or mcp_types is None:
-            raise RuntimeError("当前环境未安装可用的 MCP types 模块")
 
         text_content = str(generation_result.response or "")
         tool_calls = list(generation_result.tool_calls or [])

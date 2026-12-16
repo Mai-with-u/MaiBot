@@ -305,3 +305,51 @@ async def test_source_images_skips_empty_binary_hash(
     assert to_display_message_id("msg_mem_1") in available
     assert img_with_hash.binary_hash in available
     assert "" not in available
+
+
+def test_relay_image_prune_atomic_write_and_binary_search_jpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P3-06: 中转图片配额清理跳过 .tmp 与 protected、原子落盘且 JPEG 压缩采用二分搜索。"""
+    folder = tmp_path / "relay"
+    folder.mkdir(parents=True, exist_ok=True)
+    oldest = folder / "a_old.jpg"
+    middle = folder / "b_mid.jpg"
+    newest = folder / "c_new.jpg"
+    protected = folder / "d_protected.jpg"
+    tmp_file = folder / ".d_tmp.jpg.tmp"
+
+    for idx, (path, payload) in enumerate(
+        [(oldest, b"a" * 80), (middle, b"b" * 80), (newest, b"c" * 80), (protected, b"p" * 80), (tmp_file, b"t" * 80)],
+        start=1,
+    ):
+        path.write_bytes(payload)
+        os.utime(path, (1000 + idx, 1000 + idx))
+
+    agent_images._prune_relay_images(folder, max_bytes=200, max_files=2, protected=protected)
+    assert not oldest.exists()
+    assert not middle.exists()
+    assert protected.exists()
+    assert tmp_file.exists()
+    assert newest.exists()
+
+    # 构造平滑复杂图测试 _fit_outbound_image_bytes 二分搜索（编码次数远少于线性枚举）
+    img = Image.new("RGB", (600, 600))
+    pixels = [(x * 7 % 256, y * 11 % 256, (x ^ y) * 5 % 256) for y in range(600) for x in range(600)]
+    img.putdata(pixels)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    raw_png = buf.getvalue()
+
+    save_calls = 0
+    orig_save = Image.Image.save
+
+    def _spy_save(self: Image.Image, *args: Any, **kwargs: Any) -> Any:
+        nonlocal save_calls
+        save_calls += 1
+        return orig_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", _spy_save)
+    fitted = agent_images._fit_outbound_image_bytes(raw_png, max_bytes=60_000)
+    assert len(fitted) <= 60_000
+    assert save_calls <= 10

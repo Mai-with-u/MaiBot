@@ -28,12 +28,12 @@ from src.llm_models.payload_content.context_item import (
     ContextTextPart,
     FunctionCallOutputItem,
     ProviderActivityItem,
-    ReasoningItem,
     ReasoningRepresentation,
     RoleType,
     SystemMessageItem,
     UserMessageItem,
 )
+from src.llm_models.payload_content.context_snapshot import serialize_context_item_snapshot
 
 from .acp import (
     ACPConnection,
@@ -49,6 +49,7 @@ from .acp_helpers import (
     AgentCapacityDeferredError,
     AgentTurnError,
     ScopeSession,
+    _bound_tool_input,
     _bound_tool_output,
     _resolve_record_scope,
     await_prompt_with_watchdogs,
@@ -68,6 +69,7 @@ logger = get_logger("agent.acp")
 
 _LEGACY_PENDING_KEY = "__legacy__"
 _ACP_METHOD_NOT_FOUND_CODE = -32601
+_REAL_ACP_CONNECTION_CLS = ACPConnection
 
 __all__ = [
     "ACP_PROMPT_ACTIVITY_UPDATES",
@@ -462,11 +464,64 @@ class AcpAgent:
         scope_key: str = "",
         chat_id: str = "",
     ) -> Dict[str, Any]:
+        has_images = any(
+            isinstance(part, ContextImagePart)
+            for item in items
+            if isinstance(item, (SystemMessageItem, UserMessageItem, AssistantMessageItem))
+            for part in item.parts
+        )
+        packed_items = (
+            await asyncio.to_thread(self.history.pack, items)
+            if has_images
+            else [serialize_context_item_snapshot(item) for item in items]
+        )
         payload: Dict[str, Any] = {
             "id": uuid4().hex,
             "time": datetime.now().astimezone().isoformat(),
             "kind": kind,
-            "items": await asyncio.to_thread(self.history.pack, items),
+            "items": packed_items,
+        }
+        if scope_key:
+            payload["scope_key"] = scope_key
+        if chat_id:
+            payload["chat_id"] = chat_id
+        return payload
+
+    @staticmethod
+    def _build_inline_text_record(
+        text_value: str,
+        *,
+        is_thought: bool,
+        logical_turn_id: str,
+        scope_key: str,
+        chat_id: str,
+    ) -> Dict[str, Any]:
+        """纯文本流式分片直接构造轻量历史快照，避免每帧触发线程调度抖动。"""
+        now = datetime.now().astimezone()
+        meta = {
+            "item_id": uuid4().hex,
+            "logical_turn_id": logical_turn_id,
+            "timestamp": now.isoformat(),
+        }
+        if is_thought:
+            snapshot: Dict[str, Any] = {
+                "item_type": "ReasoningItem",
+                "meta": meta,
+                "representation": ReasoningRepresentation.RAW_TEXT.value,
+                "summary_parts": [],
+                "text_parts": [text_value],
+            }
+        else:
+            snapshot = {
+                "item_type": "AssistantMessageItem",
+                "meta": meta,
+                "parts": [{"type": "text", "text": text_value}],
+            }
+        payload: Dict[str, Any] = {
+            "id": uuid4().hex,
+            "time": now.isoformat(),
+            "kind": "step",
+            "items": [snapshot],
         }
         if scope_key:
             payload["scope_key"] = scope_key
@@ -509,37 +564,41 @@ class AcpAgent:
         *,
         fallback_mode_id: Optional[str] = None,
         fallback_scalar_config: Optional[Tuple[str, Union[str, bool]]] = None,
+        apply_modes: bool = True,
+        apply_config: bool = True,
     ) -> None:
         if isinstance(payload, dict):
-            top_mode = (
-                payload["currentModeId"].strip()
-                if isinstance(payload.get("currentModeId"), str) and payload["currentModeId"].strip()
-                else None
-            )
-            if isinstance(payload.get("modes"), dict):
-                effective_modes = deepcopy(payload["modes"])
-                if not str(effective_modes.get("currentModeId") or "").strip() and top_mode:
-                    effective_modes["currentModeId"] = top_mode
-                self.tracker.set_session_modes(scope_key, effective_modes)
-            elif top_mode is not None:
-                self.tracker.update_current_mode(scope_key, top_mode)
-            elif fallback_mode_id is not None:
-                self.tracker.update_current_mode(scope_key, fallback_mode_id)
+            if apply_modes:
+                top_mode = (
+                    payload["currentModeId"].strip()
+                    if isinstance(payload.get("currentModeId"), str) and payload["currentModeId"].strip()
+                    else None
+                )
+                if isinstance(payload.get("modes"), dict):
+                    effective_modes = deepcopy(payload["modes"])
+                    if not str(effective_modes.get("currentModeId") or "").strip() and top_mode:
+                        effective_modes["currentModeId"] = top_mode
+                    self.tracker.set_session_modes(scope_key, effective_modes)
+                elif top_mode is not None:
+                    self.tracker.update_current_mode(scope_key, top_mode)
+                elif fallback_mode_id is not None:
+                    self.tracker.update_current_mode(scope_key, fallback_mode_id)
 
-            if isinstance(payload.get("configOptions"), list):
-                self.tracker.set_session_config_options(scope_key, payload["configOptions"])
-            elif fallback_scalar_config is not None:
-                cfg_id, default_val = fallback_scalar_config
-                if "currentValue" in payload or "value" in payload:
-                    raw_val = payload.get("currentValue") if "currentValue" in payload else payload.get("value")
-                    eff_val: Union[str, bool] = raw_val if isinstance(raw_val, (str, bool)) else default_val
-                else:
-                    eff_val = default_val
-                self.tracker.apply_scalar_config_option(scope_key, cfg_id, eff_val)
+            if apply_config:
+                if isinstance(payload.get("configOptions"), list):
+                    self.tracker.set_session_config_options(scope_key, payload["configOptions"])
+                elif fallback_scalar_config is not None:
+                    cfg_id, default_val = fallback_scalar_config
+                    if "currentValue" in payload or "value" in payload:
+                        raw_val = payload.get("currentValue") if "currentValue" in payload else payload.get("value")
+                        eff_val: Union[str, bool] = raw_val if isinstance(raw_val, (str, bool)) else default_val
+                    else:
+                        eff_val = default_val
+                    self.tracker.apply_scalar_config_option(scope_key, cfg_id, eff_val)
         else:
-            if fallback_mode_id is not None:
+            if apply_modes and fallback_mode_id is not None:
                 self.tracker.update_current_mode(scope_key, fallback_mode_id)
-            if fallback_scalar_config is not None:
+            if apply_config and fallback_scalar_config is not None:
                 cfg_id, default_val = fallback_scalar_config
                 self.tracker.apply_scalar_config_option(scope_key, cfg_id, default_val)
 
@@ -550,17 +609,36 @@ class AcpAgent:
         session_id = session.session_id if session is not None else None
         if connection is None or connection.failure is not None or session is None or not session_id:
             raise ValueError("目标聊天尚未建立活动的外部 ACP 会话。")
-        session.controls_version += 1
-        req_version = session.controls_version
+        session.modes_version += 1
+        session.modes_rpc_seq += 1
+        req_modes_version = session.modes_version
+        req_modes_rpc_seq = session.modes_rpc_seq
+        captured_config_version = session.config_version
+        captured_config_rpc_seq = session.config_rpc_seq
         resp = await connection.request(
             "session/set_mode",
             {"sessionId": session_id, "modeId": mode_id},
             self.config.acp_timeout,
         )
+        resp_wire_seq = (
+            connection.consume_response_wire_seq() if isinstance(connection, _REAL_ACP_CONNECTION_CLS) else 0
+        )
         if self.connection is not connection or self._open_session_id(scope_key) != session_id:
             raise ValueError("目标 ACP 会话在切换期间已变更或重置，请刷新后重试。")
-        if session.controls_version == req_version:
-            self._apply_control_payload(scope_key, resp, fallback_mode_id=mode_id)
+        modes_fresh = session.modes_rpc_seq == req_modes_rpc_seq and (
+            session.modes_version == req_modes_version or resp_wire_seq > session.last_mode_update_wire_seq
+        )
+        config_fresh = session.config_rpc_seq == captured_config_rpc_seq and (
+            session.config_version == captured_config_version or resp_wire_seq > session.last_config_update_wire_seq
+        )
+        if modes_fresh or config_fresh:
+            self._apply_control_payload(
+                scope_key,
+                resp,
+                fallback_mode_id=mode_id,
+                apply_modes=modes_fresh,
+                apply_config=config_fresh,
+            )
 
         live_modes = self.tracker.get_session_modes(scope_key)
         actual_mode = (
@@ -597,13 +675,32 @@ class AcpAgent:
         }
         if isinstance(value, bool):
             payload["type"] = "boolean"
-        session.controls_version += 1
-        req_version = session.controls_version
+        session.config_version += 1
+        session.config_rpc_seq += 1
+        req_config_version = session.config_version
+        req_config_rpc_seq = session.config_rpc_seq
+        captured_modes_version = session.modes_version
+        captured_modes_rpc_seq = session.modes_rpc_seq
         resp = await connection.request("session/set_config_option", payload, self.config.acp_timeout)
+        resp_wire_seq = (
+            connection.consume_response_wire_seq() if isinstance(connection, _REAL_ACP_CONNECTION_CLS) else 0
+        )
         if self.connection is not connection or self._open_session_id(scope_key) != session_id:
             raise ValueError("目标 ACP 会话在切换期间已变更或重置，请刷新后重试。")
-        if session.controls_version == req_version:
-            self._apply_control_payload(scope_key, resp, fallback_scalar_config=(config_id, value))
+        config_fresh = session.config_rpc_seq == req_config_rpc_seq and (
+            session.config_version == req_config_version or resp_wire_seq > session.last_config_update_wire_seq
+        )
+        modes_fresh = session.modes_rpc_seq == captured_modes_rpc_seq and (
+            session.modes_version == captured_modes_version or resp_wire_seq > session.last_mode_update_wire_seq
+        )
+        if config_fresh or modes_fresh:
+            self._apply_control_payload(
+                scope_key,
+                resp,
+                fallback_scalar_config=(config_id, value),
+                apply_modes=modes_fresh,
+                apply_config=config_fresh,
+            )
 
         updated_options = self.tracker.get_session_config_options(scope_key)
         actual_value: Union[str, bool] = value
@@ -942,7 +1039,7 @@ class AcpAgent:
             self._unclosed_remote_sessions.add(session_id)
         await self._try_close_remote_session(connection, session_id, context_label=f"uncommitted:{resolved_scope}")
 
-    async def connect(self, scope_key: Optional[str] = None) -> str:
+    async def connect(self, scope_key: Optional[str] = None) -> Tuple[ACPConnection, str]:
         resolved_scope = scope_key if scope_key is not None else self.scope_key_for("")
         while True:
             entry_pre = self._session_record(resolved_scope)
@@ -955,15 +1052,18 @@ class AcpAgent:
             if connected is not None:
                 return connected
 
-    async def _connect_locked(self, resolved_scope: str) -> Optional[str]:
+    async def _connect_locked(self, resolved_scope: str) -> Optional[Tuple[ACPConnection, str]]:
         async with self._connect_lock:
             await self._ensure_transport_locked()
 
             existing_sid = self._open_session_id(resolved_scope)
             if existing_sid:
+                existing_conn = self.connection
+                if existing_conn is None or existing_conn.failure is not None:
+                    raise RuntimeError("ACP 连接未就绪")
                 self._sessions.move_to_end(resolved_scope)
                 self._connected_session_id = existing_sid
-                return existing_sid
+                return existing_conn, existing_sid
 
             entry_chk = self._session_record(resolved_scope)
             chk_sid = entry_chk.get("session_id")
@@ -1036,7 +1136,12 @@ class AcpAgent:
                 prev_tracked_sid = self.tracker.bound_session_id(resolved_scope)
                 prev_modes = self.tracker.get_session_modes(resolved_scope)
                 prev_config_options = self.tracker.get_session_config_options(resolved_scope)
-                prev_controls_version = scope_session.controls_version
+                prev_modes_version = scope_session.modes_version
+                prev_config_version = scope_session.config_version
+                prev_modes_rpc_seq = scope_session.modes_rpc_seq
+                prev_config_rpc_seq = scope_session.config_rpc_seq
+                prev_mode_wire_seq = scope_session.last_mode_update_wire_seq
+                prev_config_wire_seq = scope_session.last_config_update_wire_seq
                 open_aborted = False
                 prebound_sid: Optional[str] = None
 
@@ -1052,7 +1157,10 @@ class AcpAgent:
                     self._abandoned_sessions.discard(sid_candidate)
                     self._connected_session_id = sid_candidate
                     self._bind_open_session(resolved_scope, sid_candidate)
-                    scope_session.controls_version += 1
+                    scope_session.modes_version += 1
+                    scope_session.config_version += 1
+                    scope_session.modes_rpc_seq += 1
+                    scope_session.config_rpc_seq += 1
                     self.tracker.bind_session(
                         resolved_scope,
                         sid_candidate,
@@ -1063,7 +1171,12 @@ class AcpAgent:
                 def _rollback_memory_binding(target_sid: str) -> None:
                     if scope_session.session_id == target_sid:
                         scope_session.clear_open_binding()
-                    scope_session.controls_version = prev_controls_version
+                    scope_session.modes_version = prev_modes_version
+                    scope_session.config_version = prev_config_version
+                    scope_session.modes_rpc_seq = prev_modes_rpc_seq
+                    scope_session.config_rpc_seq = prev_config_rpc_seq
+                    scope_session.last_mode_update_wire_seq = prev_mode_wire_seq
+                    scope_session.last_config_update_wire_seq = prev_config_wire_seq
                     self._connected_session_id = prev_connected_sid
                     entry.clear()
                     entry.update(prev_entry_snapshot)
@@ -1160,6 +1273,8 @@ class AcpAgent:
                         if isinstance(model_result, dict):
                             self._apply_control_payload(resolved_scope, model_result)
 
+                    if self.connection is not connection or connection.failure is not None:
+                        raise RuntimeError("ACP 连接在建连提交期间已失效或变更")
                     if resolve_resume_method(self.capabilities) is not None:
                         entry["session_id"] = connected_session_id
                         if resolved_scope == SHARED_SCOPE_KEY:
@@ -1188,7 +1303,9 @@ class AcpAgent:
                         connection, resolved_scope, connected_session_id, was_saved=bool(saved_sid)
                     )
                     raise
-                return connected_session_id
+                if self.connection is not connection or connection.failure is not None:
+                    raise RuntimeError("ACP 连接在建连提交后已失效或变更")
+                return connection, connected_session_id
             except BaseException:
                 if not self._open_session_items() and not any(s != resolved_scope for s in self._active_scope_keys()):
                     await self._recycle_transport_locked()
@@ -1440,35 +1557,31 @@ class AcpAgent:
                 self._pulse_prompt_activity(scope_key)
                 if is_thought:
                     self.tracker.note_thought(scope_key, text_value)
-                meta_item = ContextItemMeta.create(logical_turn_id=str(update.get("messageId", session_id)))
-                # 流式片段必须原样保存；完整响应的归一化会吞掉片段间的空格和换行。
-                items: List[ContextItem] = [
-                    ReasoningItem(
-                        meta=meta_item,
-                        text_parts=(text_value,),
-                        representation=ReasoningRepresentation.RAW_TEXT,
-                    )
-                    if is_thought
-                    else AssistantMessageItem(meta=meta_item, parts=(ContextTextPart(text_value),))
-                ]
-            elif isinstance(content, dict) and content.get("type") == "image":
+                logical_turn_id = str(update.get("messageId", session_id))
+                # 流式片段必须原样保存；纯文本分片直接构造轻量快照，避免线程调度抖动。
+                record = self._build_inline_text_record(
+                    text_value,
+                    is_thought=is_thought,
+                    logical_turn_id=logical_turn_id,
+                    scope_key=scope_key,
+                    chat_id=chat_id,
+                )
+                stream_kind = "agent_thought_chunk" if is_thought else "agent_message_chunk"
+                message_key = f"{scope_key}:{stream_kind}:{update.get('messageId') or session_id}"
+                await self.history.append(record, stream_key=message_key)
+                return
+            if isinstance(content, dict) and content.get("type") == "image":
                 self.tracker.note_activity(scope_key)
                 self._pulse_prompt_activity(scope_key)
-                items = [
+                items: List[ContextItem] = [
                     ContextItemBuilder()
                     .set_role(RoleType.Assistant)
                     .add_image_content(content["mimeType"].split("/")[-1], content["data"])
                     .build()
                 ]
-            else:
-                return
-            record = await self.record("step", items, scope_key=scope_key, chat_id=chat_id)
-            if text_value:
-                stream_kind = "agent_thought_chunk" if is_thought else "agent_message_chunk"
-                message_key = f"{scope_key}:{stream_kind}:{update.get('messageId') or session_id}"
-                await self.history.append(record, stream_key=message_key)
-            else:
+                record = await self.record("step", items, scope_key=scope_key, chat_id=chat_id)
                 await self.history.append(record)
+            return
         elif kind in {"tool_call", "tool_call_update"}:
             self._pulse_prompt_activity(scope_key)
             merged_tool = self._permissions.record_tool_call(session_id, update)
@@ -1487,7 +1600,7 @@ class AcpAgent:
             record = await self.record("step", [item], scope_key=scope_key, chat_id=chat_id)
             raw = record["items"][0]
             if kind == "tool_call":
-                raw["tool_call"] = {"func_name": title, "args": update.get("rawInput", {})}
+                raw["tool_call"] = {"func_name": title, "args": _bound_tool_input(update.get("rawInput", {}))}
             else:
                 raw.update(
                     tool_name=title,
@@ -1525,8 +1638,24 @@ class AcpAgent:
         elif kind == "usage_update":
             self.tracker.note_usage(scope_key, update)
         elif kind == "current_mode_update" and isinstance(update.get("currentModeId"), str):
+            session.modes_version += 1
+            update_wire_seq = (
+                self.connection.current_update_wire_seq
+                if isinstance(self.connection, _REAL_ACP_CONNECTION_CLS)
+                else 0
+            )
+            if update_wire_seq > session.last_mode_update_wire_seq:
+                session.last_mode_update_wire_seq = update_wire_seq
             self.tracker.update_current_mode(scope_key, update["currentModeId"])
         elif kind == "config_option_update" and isinstance(update.get("configOptions"), list):
+            session.config_version += 1
+            update_wire_seq = (
+                self.connection.current_update_wire_seq
+                if isinstance(self.connection, _REAL_ACP_CONNECTION_CLS)
+                else 0
+            )
+            if update_wire_seq > session.last_config_update_wire_seq:
+                session.last_config_update_wire_seq = update_wire_seq
             self.tracker.set_session_config_options(scope_key, update["configOptions"])
         elif kind in ACP_PROMPT_ACTIVITY_UPDATES:
             self.tracker.note_activity(scope_key)
@@ -1543,21 +1672,41 @@ class AcpAgent:
         prompt: asyncio.Task[Any],
         *,
         turn_token: Optional[str] = None,
+        connection: Optional[ACPConnection] = None,
     ) -> bool:
         session = self._sessions.get(scope_key)
         if session is not None and turn_token is not None and session.turn_token == turn_token:
             session.cancelling = True
         self._cancel_scope_permissions(scope_key)
-        connection = self.connection
-        if connection is None:
+        target_connection = connection if connection is not None else self.connection
+        if target_connection is None:
             self._detach_abandoned_session(scope_key, session_id)
             self._record_turn_cancel_result(scope_key, turn_token, False, session_detached=True)
+            await self.save()
+            return False
+        if self.connection is not target_connection:
+            # 绑定连接已被兄弟回合或回收流程替换，绝不向新连接误发老 SID 的 cancel 或污染新连接占用统计。
+            if session is not None and session.session_id == session_id:
+                session.clear_open_binding()
+                self.tracker.clear_session_controls(scope_key)
+                self.tracker.bind_session(scope_key, None)
+            self._record_turn_cancel_result(scope_key, turn_token, False, session_detached=True)
+            return False
+        if target_connection.failure is not None:
+            self._record_turn_cancel_result(scope_key, turn_token, False, session_detached=True)
+            self._detach_abandoned_session(scope_key, session_id)
+            async with self._connect_lock:
+                other_active = any(s != scope_key for s in self._active_scope_keys())
+                if self.connection is target_connection and (not other_active or self.service._closing):
+                    resumable = resolve_resume_method(self.capabilities) is not None
+                    self._unbind_idle_open_sessions_for_recycle(resumable=resumable)
+                    await self._recycle_transport_locked()
             await self.save()
             return False
         grace = min(self.config.acp_timeout, 2) if self.service._closing else self.config.acp_timeout
         try:
             cancel_send_timeout = min(max(grace, 0.2), 2.0)
-            await connection.notify("session/cancel", {"sessionId": session_id}, timeout=cancel_send_timeout)
+            await target_connection.notify("session/cancel", {"sessionId": session_id}, timeout=cancel_send_timeout)
             prompt_result = await asyncio.wait_for(asyncio.shield(prompt), grace)
             # 依据 ACP v1，仅当对端明确返回 stopReason == 'cancelled' 时计作取消已确认。
             acknowledged = isinstance(prompt_result, dict) and prompt_result.get("stopReason") == "cancelled"
@@ -1568,14 +1717,15 @@ class AcpAgent:
             return False
         except (asyncio.TimeoutError, ConnectionError, RuntimeError):
             self._record_turn_cancel_result(scope_key, turn_token, False, session_detached=True)
-            self._detach_abandoned_session(scope_key, session_id)
-            async with self._connect_lock:
-                other_active = any(s != scope_key for s in self._active_scope_keys())
-                if self.connection is connection and (not other_active or self.service._closing):
-                    resumable = resolve_resume_method(self.capabilities) is not None
-                    self._unbind_idle_open_sessions_for_recycle(resumable=resumable)
-                    await self._recycle_transport_locked()
-            await self.save()
+            if self.connection is target_connection:
+                self._detach_abandoned_session(scope_key, session_id)
+                async with self._connect_lock:
+                    other_active = any(s != scope_key for s in self._active_scope_keys())
+                    if self.connection is target_connection and (not other_active or self.service._closing):
+                        resumable = resolve_resume_method(self.capabilities) is not None
+                        self._unbind_idle_open_sessions_for_recycle(resumable=resumable)
+                        await self._recycle_transport_locked()
+                await self.save()
             logger.warning(
                 "ACP 会话未在 %.1fs 内确认取消，已摘除会话绑定且保持全局队列可用: scope=%s session=%s",
                 grace,
@@ -1591,15 +1741,20 @@ class AcpAgent:
         prompt: asyncio.Task[Any],
         *,
         turn_token: Optional[str] = None,
+        connection: Optional[ACPConnection] = None,
     ) -> bool:
         """同一回合的看门狗与手动取消共用单次清理协程与同一份确认结果，避免二次取消打断清理。"""
         if not turn_token:
-            return await self._run_cancel_prompt(scope_key, session_id, prompt, turn_token=None)
+            return await self._run_cancel_prompt(
+                scope_key, session_id, prompt, turn_token=None, connection=connection
+            )
         session = self._get_session(scope_key)
         cancel_task = session.cancel_task
         if cancel_task is None:
             cancel_task = asyncio.create_task(
-                self._run_cancel_prompt(scope_key, session_id, prompt, turn_token=turn_token),
+                self._run_cancel_prompt(
+                    scope_key, session_id, prompt, turn_token=turn_token, connection=connection
+                ),
                 name=f"agent.acp.cancel.{scope_key[:12]}",
             )
             session.cancel_task = cancel_task
@@ -1696,7 +1851,7 @@ class AcpAgent:
             if not batch:
                 return
             origin = str(batch[0].get("reply_to", ""))
-            session_id = await self.connect(scope_key)
+            connection, session_id = await self.connect(scope_key)
             entry = self._session_record(scope_key)
             policy = await asyncio.to_thread(self.service.policy)
             policy_key = hashlib.sha256(policy.encode()).hexdigest()
@@ -1738,6 +1893,13 @@ class AcpAgent:
                         elif isinstance(part, ContextTextPart):
                             prompt.append({"type": "text", "text": part.text})
 
+                if (
+                    self.connection is not connection
+                    or connection.failure is not None
+                    or self._open_session_id(scope_key) != session_id
+                ):
+                    raise RuntimeError("ACP 连接或会话在准备发送前已变更或失效")
+
                 task_ids = [record["id"] for record in batch]
                 claimed_ids = set(task_ids)
                 self.inbox = [rec for rec in self.inbox if rec["id"] not in claimed_ids]
@@ -1755,21 +1917,29 @@ class AcpAgent:
                         record["chat_id"] = origin
                     await self.history.append(record)
 
-                connection = self.connection
-                if connection is None:
-                    raise RuntimeError("ACP 连接未就绪")
-            except asyncio.CancelledError:
-                self.backend_state["stop_reason"] = "cancelled"
+                if (
+                    self.connection is not connection
+                    or connection.failure is not None
+                    or self._open_session_id(scope_key) != session_id
+                ):
+                    raise RuntimeError("ACP 连接或会话在发送 prompt 前已变更或失效")
+            except BaseException as exc:
+                is_cancelled = isinstance(exc, asyncio.CancelledError)
+                stop_reason = "cancelled" if is_cancelled else "error"
+                status = "cancelled" if is_cancelled else "failed"
+                error_text = "任务已取消" if is_cancelled else str(exc)
+                self.backend_state["stop_reason"] = stop_reason
                 self.pending_turns.pop(scope_key, None)
+                scope_session.active_task_ids.clear()
                 self.tracker.mark_finished(
                     scope_key,
                     task_ids,
-                    status="cancelled",
-                    stop_reason="cancelled",
-                    error="任务已取消",
+                    status=status,
+                    stop_reason=stop_reason,
+                    error=error_text,
                 )
                 finished_recorded = True
-                await self.save()
+                await self._save_rollback_best_effort(retries=1)
                 raise
 
             turn_timeout = self.config.acp_turn_timeout
@@ -1793,7 +1963,9 @@ class AcpAgent:
                 )
                 if timeout_reason is not None:
                     try:
-                        await self._cancel_prompt(scope_key, session_id, task, turn_token=resolved_token)
+                        await self._cancel_prompt(
+                            scope_key, session_id, task, turn_token=resolved_token, connection=connection
+                        )
                     except Exception:
                         logger.warning(
                             "ACP 超时后取消未确认: scope=%s reason=%s", scope_key, timeout_reason, exc_info=True
@@ -1834,7 +2006,9 @@ class AcpAgent:
                 await self.save()
                 raise AgentTurnError(str(exc), batch, scope_key=scope_key) from exc
             except asyncio.CancelledError:
-                await self._cancel_prompt(scope_key, session_id, task, turn_token=resolved_token)
+                await self._cancel_prompt(
+                    scope_key, session_id, task, turn_token=resolved_token, connection=connection
+                )
                 _ack, detached = self.read_turn_cancel_outcome(resolved_token)
                 if not detached:
                     entry["policy"] = policy_key
@@ -1879,7 +2053,11 @@ class AcpAgent:
             finished_recorded = True
         except BaseException as exc:
             if task_ids and not finished_recorded:
-                self.tracker.mark_finished(scope_key, task_ids, status="failed", error=str(exc))
+                self.backend_state["stop_reason"] = "error"
+                self.pending_turns.pop(scope_key, None)
+                scope_session.active_task_ids.clear()
+                self.tracker.mark_finished(scope_key, task_ids, status="failed", stop_reason="error", error=str(exc))
+                await self._save_rollback_best_effort(retries=1)
             raise
         finally:
             scope_session.active = False
@@ -1984,6 +2162,7 @@ class AcpAgent:
 
             async with AsyncExitStack() as cleanup:
                 cleanup.push_async_callback(self.save)
+                cleanup.push_async_callback(self._permissions.close)
                 if mcp is not None:
                     cleanup.push_async_callback(_close_mcp_owned)
                 if connection is not None:

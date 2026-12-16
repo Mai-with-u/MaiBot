@@ -1,13 +1,15 @@
 """Agent 双向附图：聊天图片和工作目录内的图片。"""
 
 from io import BytesIO
-from typing import TYPE_CHECKING, Dict, List, Sequence, Tuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageOps
 
 import asyncio
 import re
 
+from src.common.atomic_file import write_bytes_atomic
 from src.common.data_models.message_component_data_model import ImageComponent
 
 if TYPE_CHECKING:
@@ -18,6 +20,44 @@ if TYPE_CHECKING:
 # 仅在出站图片超过该阈值时自动降采样转 JPEG，常规尺寸图片保持原始字节保真。
 OUTBOUND_ACP_MAX_IMAGE_BYTES = 2_100_000
 OUTBOUND_JPEG_MAX_DIMENSION = 65500
+RELAY_IMAGES_MAX_BYTES = 256 * 1024 * 1024
+RELAY_IMAGES_MAX_FILES = 500
+
+
+def _prune_relay_images(
+    folder: Path,
+    *,
+    max_bytes: int = RELAY_IMAGES_MAX_BYTES,
+    max_files: int = RELAY_IMAGES_MAX_FILES,
+    protected: Optional[Path] = None,
+) -> None:
+    """按 mtime 淘汰超额的 relay_images 缓存文件，保留刚刚写入的受保护文件。"""
+    entries: List[Tuple[float, int, Path]] = []
+    total_bytes = 0
+    for item in folder.iterdir():
+        if item.name.startswith(".") and item.name.endswith(".tmp"):
+            continue
+        try:
+            stat = item.stat()
+        except OSError:
+            continue
+        if not item.is_file():
+            continue
+        entries.append((stat.st_mtime, stat.st_size, item))
+        total_bytes += stat.st_size
+
+    total_files = len(entries)
+    if total_bytes <= max_bytes and total_files <= max_files:
+        return
+    entries.sort(key=lambda entry: entry[0])
+    for _mtime, size, candidate in entries:
+        if total_bytes <= max_bytes and total_files <= max_files:
+            break
+        if protected is not None and candidate == protected:
+            continue
+        candidate.unlink(missing_ok=True)
+        total_bytes -= size
+        total_files -= 1
 
 
 def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_IMAGE_BYTES) -> bytes:
@@ -49,7 +89,13 @@ def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_
 
     best = data
     scales = (1.0, 0.85, 0.72, 0.6, 0.5, 0.4, 0.32, 0.25, 0.18, 0.12, 0.08, 0.05)
-    qualities = (88, 82, 75, 68, 60, 50)
+    min_quality, max_quality = 50, 88
+
+    def _encode_jpeg(image: Image.Image, quality: int) -> bytes:
+        buf = BytesIO()
+        image.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+
     for scale in scales:
         if scale < 1.0:
             target_w = max(1, int(base_w * scale))
@@ -57,14 +103,30 @@ def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_
             candidate_img = rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
         else:
             candidate_img = rgb
-        for quality in qualities:
-            buf = BytesIO()
-            candidate_img.save(buf, format="JPEG", quality=quality, optimize=True)
-            candidate = buf.getvalue()
-            if len(candidate) < len(best):
-                best = candidate
-            if len(candidate) <= max_bytes:
-                return candidate
+
+        high_bytes = _encode_jpeg(candidate_img, max_quality)
+        if len(high_bytes) < len(best):
+            best = high_bytes
+        if len(high_bytes) <= max_bytes:
+            return high_bytes
+
+        low_bytes = _encode_jpeg(candidate_img, min_quality)
+        if len(low_bytes) < len(best):
+            best = low_bytes
+        if len(low_bytes) > max_bytes:
+            continue
+
+        best_fit = low_bytes
+        lo, hi = min_quality + 1, max_quality - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            mid_bytes = _encode_jpeg(candidate_img, mid)
+            if len(mid_bytes) <= max_bytes:
+                best_fit = mid_bytes
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best_fit
 
     raise ValueError(f"图片压缩后仍超过单图大小上限（{len(best)} > {max_bytes} 字节）")
 
@@ -102,7 +164,8 @@ async def resolve_images(
         folder = workspace / "relay_images"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{image.binary_hash}.{suffix}"
-        path.write_bytes(data)
+        write_bytes_atomic(path, data)
+        _prune_relay_images(folder, protected=path)
         image.content = f"[传话图片 hash={image.binary_hash}，附件文件={path}]"
         return image, {"hash": image.binary_hash, "path": str(path)}
 

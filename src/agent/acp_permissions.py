@@ -1,6 +1,5 @@
 """ACP 在途工具调用补全、权限审批请求处理、写锁守卫与 WebUI 审批应答。"""
 
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
@@ -40,9 +39,10 @@ class AcpPermissionController:
         self.waiters: Dict[
             str, Tuple[str, asyncio.Future[Tuple[PermissionDecision, str]], List[Dict[str, Any]]]
         ] = {}
+        self._notify_tasks: Set[asyncio.Task[None]] = set()
 
     def record_tool_call(self, session_id: str, update: Dict[str, Any]) -> Dict[str, Any]:
-        """按会话缓存最近在途 toolCall 以便补全权限请求与增量 tool_call_update。"""
+        """按会话缓存最近在途 toolCall 的轻量策略特征，不滞留原始大载荷。"""
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str) or not tool_call_id:
             return dict(update)
@@ -52,9 +52,11 @@ class AcpPermissionController:
         bucket = session.tracked_tool_calls
         existing = bucket.get(tool_call_id)
         merged: Dict[str, Any] = dict(existing) if existing is not None else {"toolCallId": tool_call_id}
-        for key in ("kind", "title", "name", "status", "locations", "content", "rawInput"):
+        for key in ("kind", "title", "name", "toolName", "status"):
             val = update.get(key)
-            if val is not None:
+            if isinstance(val, str):
+                merged[key] = val[:500] if key == "title" else val
+            elif val is not None:
                 merged[key] = val
         prev_paths: Optional[ChangedPaths] = merged.get("_changed_paths")
         update_paths = extract_changed_paths(update)
@@ -71,6 +73,10 @@ class AcpPermissionController:
         merged["_has_exec"] = (
             bool(merged.get("_has_exec")) or explicit_non_mutation or has_exec_evidence(update, None)
         )
+        if update.get("rawInput") is not None:
+            detail_preview = format_permission_detail(update, {})
+            if detail_preview:
+                merged["_detail"] = detail_preview
         bucket[tool_call_id] = merged
         bucket.move_to_end(tool_call_id)
         while len(bucket) > _MAX_TRACKED_TOOL_CALLS:
@@ -91,7 +97,7 @@ class AcpPermissionController:
         prior_write_exec = False
         prior_exec = False
         if isinstance(tracked, dict):
-            for key in ("kind", "title", "name", "locations", "content", "rawInput"):
+            for key in ("kind", "title", "name", "toolName", "_detail"):
                 if enriched.get(key) is None and tracked.get(key) is not None:
                     enriched[key] = tracked[key]
             tracked_paths = tracked.get("_changed_paths")
@@ -254,16 +260,28 @@ class AcpPermissionController:
         cwd = agent._remote_cwd or str(agent.service.workspace)
         policy_mode = agent.service.config.acp_permission_policy
 
+        req_write_exec = has_write_or_exec_evidence(enriched_call, subject_dict, changed_paths)
+        req_exec = has_exec_evidence(enriched_call, subject_dict)
+        policy_tool_call = {
+            "kind": enriched_call.get("kind"),
+            "title": enriched_call.get("title"),
+            "name": enriched_call.get("name"),
+        }
+        policy_subject = (
+            {"type": subject_dict.get("type")}
+            if isinstance(subject_dict, dict) and subject_dict.get("type") is not None
+            else None
+        )
         disposition, within_ws = await asyncio.to_thread(
             policy_mod.evaluate_permission_policy,
             policy_mode,
-            deepcopy(enriched_call),
-            subject=deepcopy(subject_dict) if subject_dict is not None else None,
+            policy_tool_call,
+            subject=policy_subject,
             changed_paths=list(changed_paths) if isinstance(changed_paths, list) else changed_paths,
             cwd=cwd,
             remote_workspace=bool(agent.config.acp_remote_cwd),
-            has_prior_write_exec=prior_write_exec,
-            has_prior_exec=prior_exec,
+            has_prior_write_exec=prior_write_exec or req_write_exec,
+            has_prior_exec=prior_exec or req_exec,
         )
         if self._is_stale(session_id, scope_key, captured_turn_token):
             return {"outcome": {"outcome": "cancelled"}}
@@ -320,10 +338,12 @@ class AcpPermissionController:
                 except Exception:
                     logger.debug("发送 IM 待审批提示失败: chat=%s", target_chat, exc_info=True)
 
-            asyncio.create_task(
+            notify_task = asyncio.create_task(
                 _notify_im_approval_pending(reply_chat_id, title, request_id, scope_key, captured_turn_token),
                 name=f"agent.acp.notify_approval.{request_id[:8]}",
             )
+            self._notify_tasks.add(notify_task)
+            notify_task.add_done_callback(self._on_notify_task_done)
 
         try:
             decision, chosen_option_id = await waiter
@@ -413,3 +433,22 @@ class AcpPermissionController:
             if session is not None:
                 session.pending_permission_ids.clear()
             agent._pulse_prompt_activity(req_scope)
+
+    def _on_notify_task_done(self, task: asyncio.Task[None]) -> None:
+        self._notify_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("IM 审批通知后台任务异常: %s", exc, exc_info=exc)
+
+    async def close(self) -> None:
+        """取消挂起审批并等待托管中的 IM 审批通知后台任务收尾。"""
+        self.cancel_all()
+        tasks = list(self._notify_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._notify_tasks.clear()

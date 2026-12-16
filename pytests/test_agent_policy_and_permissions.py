@@ -623,11 +623,11 @@ async def test_recycled_session_permissions_not_blocked_by_previous_abandon(
     await agent.load()
     service.agent = agent
 
-    sid_a = await agent.connect("chat_a")
-    sid_b = await agent.connect("chat_b")
+    _conn_a, sid_a = await agent.connect("chat_a")
+    _conn_b, sid_b = await agent.connect("chat_b")
     assert sid_b != sid_a
     assert len(conns) == 2
-    sid_a_reopened = await agent.connect("chat_a")
+    _conn_a_reopened, sid_a_reopened = await agent.connect("chat_a")
     assert sid_a_reopened == sid_a
     assert len(conns) == 3
 
@@ -655,7 +655,7 @@ async def test_pre_prompt_cancel_does_not_poison_next_turn_permissions(
     agent = AcpAgent(service)
     await agent.load()
     service.agent = agent
-    sid = await agent.connect("chat_p")
+    _conn, sid = await agent.connect("chat_p")
     ctx_entered = asyncio.Event()
 
     async def slow_context() -> str:
@@ -924,3 +924,110 @@ async def test_windows_process_job_handles_64bit_ptrs_and_spawn_failure_cleanup(
     with pytest.raises(PermissionError, match="simulated spawn failure"):
         await conn.start("fake-agent.exe", [], str(tmp_path), {})
     assert closed_jobs == [True]
+
+
+@pytest.mark.asyncio
+async def test_permission_controller_and_history_bound_raw_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P2-01: tracked_tool_calls 仅存提取特征且 _detail 与落盘 rawInput 均受限幅。"""
+    from src.agent.acp_helpers import _MAX_PERSISTED_TOOL_OUTPUT_BYTES, _bound_tool_input, format_permission_detail
+
+    service = _make_service(tmp_path / "p201", monkeypatch, AgentConfig(enabled=True, session_scope="per_chat"))
+    agent = AcpAgent(service)
+    await agent.load()
+    service.agent = agent
+    agent._bind_open_session("chat_p201", "sid-p201")
+
+    huge_text = "x" * 20000
+    huge_raw_input = {"command": "pytest", "blob": "y" * (_MAX_PERSISTED_TOOL_OUTPUT_BYTES + 4096)}
+    edit_entry = agent._permissions.record_tool_call(
+        "sid-p201",
+        {
+            "toolCallId": "tc-edit",
+            "kind": "edit",
+            "title": "edit file",
+            "locations": [{"path": "a/b.py"}],
+            "content": [{"type": "content", "content": {"type": "text", "text": huge_text}}],
+            "rawInput": {"file_path": "a/b.py", "blob": "y" * (_MAX_PERSISTED_TOOL_OUTPUT_BYTES + 4096)},
+        },
+    )
+    assert edit_entry["_changed_paths"] == ["a/b.py"]
+    assert edit_entry["_has_write_or_exec"] is True
+    assert "rawInput" not in edit_entry
+    assert "content" not in edit_entry
+    assert "locations" not in edit_entry
+    assert len(edit_entry["_detail"]) < 1000
+
+    exec_entry = agent._permissions.record_tool_call(
+        "sid-p201",
+        {
+            "toolCallId": "tc-big",
+            "kind": "execute",
+            "title": "run big",
+            "rawInput": huge_raw_input,
+        },
+    )
+    assert exec_entry["_has_exec"] is True
+    assert exec_entry["_has_write_or_exec"] is True
+    assert "rawInput" not in exec_entry
+    assert len(exec_entry["_detail"]) < 1000
+
+    detail = format_permission_detail({"rawInput": huge_raw_input}, {})
+    assert len(detail) < 1000
+
+    bounded = _bound_tool_input(huge_raw_input)
+    assert len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")) <= _MAX_PERSISTED_TOOL_OUTPUT_BYTES + 256
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_permission_notify_tasks_tracked_and_cancelled_on_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P3-01: 权限请求触发的 IM 通知任务纳入 _notify_tasks，close() 时统一取消并清理。"""
+    from src.agent import messaging as agent_messaging
+
+    service = _make_service(
+        tmp_path / "p301",
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat", acp_permission_policy="approval_required"),
+    )
+    agent = AcpAgent(service)
+    await agent.load()
+    service.agent = agent
+    agent._bind_open_session("chat_n", "sid-n")
+    agent.register_scope_turn("chat_n", "tok-n")
+    agent.pending_turns["chat_n"] = {"chat_id": "chat_n", "count": 1, "tasks": []}
+
+    notify_started = asyncio.Event()
+    notify_cancelled = asyncio.Event()
+
+    async def _slow_notify(*_args: Any, **_kwargs: Any) -> None:
+        notify_started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            notify_cancelled.set()
+            raise
+
+    monkeypatch.setattr(agent_messaging, "report_approval_pending", _slow_notify)
+    req_task = asyncio.create_task(
+        agent._handle_permission_request(
+            {
+                "sessionId": "sid-n",
+                "toolCall": {"toolCallId": "tc-notify", "kind": "execute", "title": "deploy"},
+                "options": [{"optionId": "o-once", "kind": "allow_once", "name": "Allow once"}],
+            }
+        )
+    )
+    await asyncio.wait_for(notify_started.wait(), timeout=2.0)
+    assert len(agent._permissions._notify_tasks) == 1
+
+    await agent._permissions.close()
+    assert notify_cancelled.is_set() is True
+    assert agent._permissions._notify_tasks == set()
+
+    agent._permissions.cancel_all()
+    assert await req_task == {"outcome": {"outcome": "cancelled"}}
+    await agent.close()

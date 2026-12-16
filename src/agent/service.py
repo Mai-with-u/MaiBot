@@ -140,7 +140,7 @@ class AgentService:
             settings = self.config.model_dump()
             if self.agent is not None and self._pending_close_agent is None and self._settings == settings:
                 return
-            await self.stop()
+            await self._stop_locked()
             if not self.config.enabled:
                 return
             state = await asyncio.to_thread(self._load_runtime_state)
@@ -199,6 +199,10 @@ class AgentService:
                 self._cleanup_finished_turn(agent, scope_key, active.task, active.token)
 
     async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
         self._closing = True
         self._wake.set()
         active_agent = self.agent
@@ -219,7 +223,8 @@ class AgentService:
                     cleanup.push_async_callback(self.persist)
                 if agent_to_close is not None:
                     cleanup.push_async_callback(_close_tracked_agent)
-                cleanup.push_async_callback(_cancel_task, self._task)
+                if self._task is not None:
+                    cleanup.push_async_callback(_cancel_task, self._task)
                 await self._cancel_all_turns()
         finally:
             self.agent = None

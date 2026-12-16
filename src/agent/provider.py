@@ -193,10 +193,9 @@ class AgentToolProvider:
                 raise ValueError(f"未知 Agent 工具：{name}")
             return ToolExecutionResult(
                 tool_name=name,
-                success=result.get("success", True),
+                success=True,
                 content=await asyncio.to_thread(json.dumps, result, ensure_ascii=False),
                 structured_content=result,
-                error_message=result.get("error", ""),
             )
         except (OSError, RuntimeError, ValueError, KeyError, PermissionError):
             return ToolExecutionResult(

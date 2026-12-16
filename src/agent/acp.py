@@ -4,6 +4,7 @@ from collections import deque
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from weakref import WeakKeyDictionary
 
 import asyncio
 import contextlib
@@ -579,6 +580,10 @@ class ACPConnection:
         self._server_tasks: Set[asyncio.Task[None]] = set()
         self._errors = deque(maxlen=20)
         self._pending: Dict[int, asyncio.Future[Any]] = {}
+        self._pending_request_tasks: Dict[int, asyncio.Task[Any]] = {}
+        self._task_response_wire_seq: WeakKeyDictionary[asyncio.Task[Any], int] = WeakKeyDictionary()
+        self._wire_seq: int = 0
+        self.current_update_wire_seq: int = 0
         self._sequence = 0
         self._write_lock = asyncio.Lock()
         self.failure: Optional[Exception] = None
@@ -860,11 +865,22 @@ class ACPConnection:
         finally:
             self._write_lock.release()
 
+    def consume_response_wire_seq(self) -> int:
+        """读取并清除当前任务最近一次完成的请求在线序编号。"""
+        task = asyncio.current_task()
+        if task is None:
+            return 0
+        return self._task_response_wire_seq.pop(task, 0)
+
     async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         self._sequence += 1
         request_id = self._sequence
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        caller_task = asyncio.current_task()
+        if caller_task is not None:
+            self._task_response_wire_seq.pop(caller_task, None)
+            self._pending_request_tasks[request_id] = caller_task
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if timeout is not None else None
         try:
@@ -885,6 +901,7 @@ class ACPConnection:
             return await asyncio.wait_for(future, remaining)
         finally:
             self._pending.pop(request_id, None)
+            self._pending_request_tasks.pop(request_id, None)
             if future.done() and not future.cancelled():
                 _ = future.exception()
 
@@ -967,7 +984,12 @@ class ACPConnection:
                     raise ValueError("ACP stdout 必须仅包含 JSON-RPC 2.0 消息")
                 if "method" in message:
                     if message["method"] == "session/update":
-                        await self.update(message["params"])
+                        self._wire_seq += 1
+                        self.current_update_wire_seq = self._wire_seq
+                        try:
+                            await self.update(message["params"])
+                        finally:
+                            self.current_update_wire_seq = 0
                     elif "id" in message:
                         # 收到权限请求当下即同步捕获回合令牌守卫与投递失败回调，杜绝 create_task 调度间隙回合已切换。
                         captured_guard: Optional[Callable[[Dict[str, Any]], bool]] = None
@@ -992,6 +1014,10 @@ class ACPConnection:
                         req_task.add_done_callback(self._server_tasks.discard)
                 elif message.get("id") in self._pending:
                     req_id = message["id"]
+                    self._wire_seq += 1
+                    caller_task = self._pending_request_tasks.pop(req_id, None)
+                    if caller_task is not None:
+                        self._task_response_wire_seq[caller_task] = self._wire_seq
                     future = self._pending[req_id]
                     if not future.done():
                         if "error" in message:

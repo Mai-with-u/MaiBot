@@ -198,7 +198,7 @@ class MCPManager:
             )
         return {
             "initialized": True,
-            "server_count": len(self._connections),
+            "server_count": self.server_count,
             "tool_count": self.tool_count,
             "servers": servers,
         }
@@ -301,7 +301,7 @@ class MCPManager:
     def server_count(self) -> int:
         """返回已连接 MCP 服务器数量。"""
 
-        return len(self._connections)
+        return sum(1 for connection in self._connections.values() if connection.session is not None)
 
     @property
     def tool_count(self) -> int:

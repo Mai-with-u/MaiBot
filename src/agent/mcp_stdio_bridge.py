@@ -5,8 +5,8 @@
 请求强制绕过系统/环境变量代理直连本机回环，并通过线程池并发转发避免多工具调用队头阻塞。
 """
 
-from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Sequence, Set
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Sequence
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -125,8 +125,6 @@ def run_bridge(
     out_stream = stdout_buffer if stdout_buffer is not None else sys.stdout.buffer
     workers = max(1, max_workers)
     write_lock = threading.Lock()
-    inflight_lock = threading.Lock()
-    inflight: Set[Future[None]] = set()
     slots = threading.BoundedSemaphore(workers * _QUEUE_MULTIPLIER)
 
     def _write_payloads(responses: Sequence[bytes]) -> None:
@@ -172,18 +170,10 @@ def run_bridge(
                 continue
             slots.acquire()
             try:
-                fut = pool.submit(dispatch_one, raw_line)
+                pool.submit(dispatch_one, raw_line)
             except Exception:
                 slots.release()
                 raise
-            with inflight_lock:
-                inflight.add(fut)
-
-            def _cleanup(done: Future[None]) -> None:
-                with inflight_lock:
-                    inflight.discard(done)
-
-            fut.add_done_callback(_cleanup)
     finally:
         # stdin 到达 EOF 后取消尚未开始执行的排队任务，仅等待已在途请求结束。
         pool.shutdown(wait=True, cancel_futures=True)

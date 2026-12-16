@@ -750,3 +750,153 @@ async def test_planner_supports_session_load_and_fallback_and_replay_suppression
     _FakePlannerConn.scenario = "unsupported"
     with pytest.raises(ValueError, match="session/resume 或 session/load"):
         await planner_mod.generate_planner_response(cfg, "chat-unsupported", [user_item], ())
+
+
+@pytest.mark.asyncio
+async def test_tool_mcp_server_close_cancels_task_on_cancel_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AGENT-P1-03 & AGENT-P2-05: ToolMCPServer.close() 在超时或被取消时设 force_exit 并等待 server.task 退出，非 Windows 设 SO_REUSEADDR。"""
+    import socket
+
+    bound_reuseaddr: List[int] = []
+    if os.name != "nt":
+        orig_socket = socket.socket
+
+        class _SpySocket:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self._sock = orig_socket(*args, **kwargs)
+
+            def setsockopt(self, level: int, optname: int, value: int) -> None:
+                if level == socket.SOL_SOCKET and optname == socket.SO_REUSEADDR:
+                    bound_reuseaddr.append(value)
+                self._sock.setsockopt(level, optname, value)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._sock, name)
+
+        monkeypatch.setattr("src.agent.mcp_server.socket.socket", _SpySocket)
+
+    mcp = ToolMCPServer([], "sess-mcp-close", timeout=0.05)
+    mount = await mcp.start()
+    assert mount["url"].startswith("http://127.0.0.1:")
+    if os.name != "nt":
+        assert 1 in bound_reuseaddr
+    await mcp.close()
+
+    # 模拟 close() 在等待 graceful stop 时被外层取消，应置 force_exit 并完成取消 server.task 后再重抛 CancelledError
+    mcp2 = ToolMCPServer([], "sess-mcp-cancel", timeout=0.05)
+    task_finished = asyncio.Event()
+
+    async def _stub_serve() -> None:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            task_finished.set()
+            raise
+
+    fake_server = type("_FakeUvicornServer", (), {"should_exit": False, "force_exit": False})()
+    mcp2.server = fake_server  # type: ignore[assignment]
+    mcp2.task = asyncio.create_task(_stub_serve())
+
+    close_task = asyncio.create_task(mcp2.close())
+    await asyncio.sleep(0.01)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    assert fake_server.force_exit is True
+    assert task_finished.is_set() is True
+    assert mcp2.task is None
+
+
+@pytest.mark.asyncio
+async def test_planner_returns_committed_response_on_cleanup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P2-07: state.save() 提交后若 session/close 或 connection.close 抛出异常，仍返回已生成的响应文本。"""
+    monkeypatch.setattr(planner, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(planner_state, "get_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(planner, "load_prompt", lambda name: name)
+    monkeypatch.setattr(planner, "ToolMCPServer", _FakeMCPServer)
+
+    class _FailingCleanupConn(_GovernanceFakeACPConnection):
+        async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
+            if method == "session/close":
+                raise RuntimeError("session close boom")
+            return await super().request(method, params, timeout)
+
+        async def close(self, timeout: float) -> None:
+            raise RuntimeError("conn close boom")
+
+    async def prompt_handler(
+        conn: _GovernanceFakeACPConnection, sid: str, _prompt: List[Dict[str, Any]], _cancel: asyncio.Event
+    ) -> Dict[str, Any]:
+        await conn.update(
+            {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "已提交答案"}},
+            }
+        )
+        return {"stopReason": "end_turn"}
+
+    monkeypatch.setattr(
+        planner,
+        "ACPConnection",
+        lambda update: _FailingCleanupConn(
+            update,
+            capabilities={"mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}, "close": {}}},
+            prompt_handler=prompt_handler,
+        ),
+    )
+    cfg = AgentConfig(enabled=True, acp_timeout=1.0, acp_turn_timeout=5.0, acp_idle_timeout=5.0)
+    items = [ContextItemBuilder().set_role("user").add_text_content("hello").build()]
+    result = await planner.generate_planner_response(cfg, "chat-cleanup-err", items, ())
+    assert result.response == "已提交答案"
+
+
+@pytest.mark.asyncio
+async def test_reset_planner_session_tolerates_task_error_and_select_delta_tracks_system_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AGENT-P2-08 & AGENT-P3-04: reset_planner_session 在途任务抛异常仍 unlink 状态文件，且 select_delta 正确跟踪系统消息键。"""
+    monkeypatch.setattr(planner_state, "get_instance_root", lambda: tmp_path)
+    state = planner_state.PlannerState("chat-reset-err")
+    await state.save()
+    assert state.path.exists()
+
+    async def _failing_on_cancel() -> None:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError as err:
+            raise RuntimeError("cleanup boom") from err
+
+    bad_task: asyncio.Task[None] = asyncio.create_task(_failing_on_cancel())
+    planner_state._active[str(state.path)] = bad_task
+    await asyncio.sleep(0.01)
+
+    await planner_state.reset_planner_session("chat-reset-err")
+    assert not state.path.exists()
+
+    sys_1 = ContextItemBuilder().set_role("system").add_text_content("rule-a").build()
+    sys_2 = ContextItemBuilder().set_role("system").add_text_content("rule-b").build()
+    user_1 = ContextItemBuilder().set_role("user").add_text_content("hi").build()
+    first_delta, seen, prev_sys, prev_transient = planner_state.select_delta([sys_1, sys_2, user_1], {})
+    assert len(first_delta) == 3
+
+    second_delta, _, _, _ = planner_state.select_delta(
+        [sys_1, sys_2, user_1], seen, previous_system=prev_sys, previous_transient=prev_transient
+    )
+    assert second_delta == []
+
+
+def test_mcp_stdio_bridge_clean_eof_without_dead_inflight() -> None:
+    """AGENT-P3-05: mcp_stdio_bridge 在 stdin EOF 时干净退出，不保留死 inflight 状态追踪。"""
+    import io
+    from src.agent import mcp_stdio_bridge
+
+    rc = mcp_stdio_bridge.run_bridge(
+        url="http://127.0.0.1:9999/mcp",
+        stdin_buffer=io.BytesIO(b""),
+        stdout_buffer=io.BytesIO(),
+    )
+    assert rc == 0

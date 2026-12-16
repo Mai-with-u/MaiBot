@@ -766,7 +766,7 @@ async def test_session_load_replays_silently_without_duplicating_history(
     agent._remote_cwd = str(service.workspace)
     agent.capabilities = {"loadSession": True}
 
-    sid = await agent.connect("chat_load")
+    _conn_load, sid = await agent.connect("chat_load")
     assert sid == "sess-load-1"
     assert opened_methods == ["load"]
     assert agent.history.events(0) == []
@@ -1307,7 +1307,7 @@ async def test_session_load_timeout_drops_late_replay_and_resume_fallback(
         "sessionCapabilities": {"resume": {}, "close": {}},
     }
     agent.backend_state["sessions"]["chat_fb"] = {"session_id": "sid-fallback"}
-    sid = await agent.connect("chat_fb")
+    _conn_fb, sid = await agent.connect("chat_fb")
     assert sid == "sid-fallback"
     assert ("resume", "sid-fallback") in conns[0].calls
     assert ("load", "sid-fallback") in conns[0].calls
@@ -1717,7 +1717,7 @@ async def test_cancelled_reset_retains_unclosed_remote_session_and_reserves_capa
     await agent.load()
     service.agent = agent
 
-    sid_a = await agent.connect("chat_a")
+    _conn_a, sid_a = await agent.connect("chat_a")
     reset_task = asyncio.create_task(agent.reset_scope("chat_a"))
     await asyncio.wait_for(reset_close_started.wait(), timeout=2.0)
     reset_task.cancel()
@@ -1785,7 +1785,7 @@ async def test_interrupted_transport_recycle_preserves_ownership_until_close_fin
     agent = AcpAgent(service)
     await agent.load()
     service.agent = agent
-    sid_a = await agent.connect("chat_a")
+    _conn_a, sid_a = await agent.connect("chat_a")
     old_conn = agent.connection
     assert old_conn is not None
 
@@ -1968,7 +1968,7 @@ async def test_cancelled_session_new_reaps_late_sid_and_model_retry_clears_unclo
     await agent.load()
     service.agent = agent
 
-    sid_a = await agent.connect("chat_a")
+    _conn_a, sid_a = await agent.connect("chat_a")
     agent._get_session("chat_a").active = True
     open_b_task = asyncio.create_task(agent.connect("chat_b"))
     await asyncio.wait_for(open_b_entered.wait(), timeout=2.0)
@@ -1994,7 +1994,7 @@ async def test_cancelled_session_new_reaps_late_sid_and_model_retry_clears_unclo
         await agent.connect("chat_retry")
     assert "saved-sid-retry" in agent._unclosed_remote_sessions
     assert "saved-sid-retry" not in agent._abandoned_sessions
-    rebound_sid = await agent.connect("chat_retry")
+    _conn_rebound, rebound_sid = await agent.connect("chat_retry")
     assert rebound_sid == "saved-sid-retry"
     assert agent._open_session_id("chat_retry") == "saved-sid-retry"
     assert "saved-sid-retry" not in agent._unclosed_remote_sessions
@@ -2180,7 +2180,7 @@ async def test_late_reap_close_serializes_before_next_connect_rebind(
     await asyncio.sleep(0.03)
     assert "resume-2-start" not in events_order
     release_close.set()
-    sid_final = await asyncio.wait_for(t_second, timeout=2.0)
+    _conn_final, sid_final = await asyncio.wait_for(t_second, timeout=2.0)
     assert sid_final == "sid-serial"
     assert events_order.index("close-done") < events_order.index("resume-2-start")
     assert agent._open_session_id("chat_ser") == "sid-serial"
@@ -2318,7 +2318,7 @@ async def test_late_close_timeout_abandons_sid_until_transport_recycles(
     assert len(created_conns) == 1
 
     agent._get_session("chat_sib").active = False
-    recovered = await agent.connect("chat_tc")
+    _conn_recovered, recovered = await agent.connect("chat_tc")
     assert recovered == "sid-close-to"
     assert len(created_conns) == 2
     assert "sid-close-to" not in agent._abandoned_sessions
@@ -2356,7 +2356,7 @@ async def test_cancelled_lru_eviction_abandons_idle_sid_and_recycles_on_reconnec
     agent = AcpAgent(service)
     await agent.load()
     service.agent = agent
-    sid_idle = await agent.connect("chat_idle")
+    _conn_idle, sid_idle = await agent.connect("chat_idle")
     agent._get_session("chat_other_active").active = True
     evict_task = asyncio.create_task(agent.connect("chat_new"))
     await asyncio.wait_for(evict_close_started.wait(), timeout=2.0)
@@ -2367,7 +2367,7 @@ async def test_cancelled_lru_eviction_abandons_idle_sid_and_recycles_on_reconnec
     assert sid_idle in agent._abandoned_sessions
     assert sid_idle in agent._unclosed_remote_sessions
     agent._get_session("chat_other_active").active = False
-    reopened = await agent.connect("chat_idle")
+    _conn_reopened, reopened = await agent.connect("chat_idle")
     assert reopened == sid_idle
     assert len(conns) == 2
     await agent.close()
