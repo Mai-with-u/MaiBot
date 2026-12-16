@@ -260,6 +260,81 @@ const publishedSessionTimelines = new Map<string, TimelineEntry[]>()
 const publishedSubagentTasks = new Map<string, SubagentTaskInfo[]>()
 let subagentTasksHookSnapshot: SubagentTaskInfo[] = emptySubagentTasks
 
+/** 仅对最近打开/活跃的 N 个会话保留详单与索引，避免后台群消息长时无界膨胀。 */
+const MAX_DETAIL_SESSIONS = 3
+const openedDetailSessions: string[] = []
+const backgroundDetailSessions: string[] = []
+
+function removeFromOrder(order: string[], sessionId: string) {
+  const index = order.indexOf(sessionId)
+  if (index >= 0) order.splice(index, 1)
+}
+
+function evictSessionDetail(sessionId: string) {
+  const timeline = timelinesBySession.get(sessionId)
+  if (timeline) {
+    for (const entry of timeline) {
+      forgetTimelineEntry(entry)
+    }
+    timelinesBySession.delete(sessionId)
+  }
+  publishedSessionTimelines.delete(sessionId)
+  dirtySessionTimelines.delete(sessionId)
+
+  subagentLogs.delete(sessionId)
+  cachedSubagentTasks.delete(sessionId)
+  publishedSubagentTasks.delete(sessionId)
+  dirtySubagentSessions.delete(sessionId)
+
+  historyStates.delete(sessionId)
+  staleBoundaries.delete(sessionId)
+
+  for (const [key, event] of orphanMessageUpdates) {
+    if (event.data.session_id === sessionId) {
+      orphanMessageUpdates.delete(key)
+    }
+  }
+}
+
+function evictOverflowDetailSessions(limit: number) {
+  while (openedDetailSessions.length + backgroundDetailSessions.length > limit) {
+    const evicted =
+      backgroundDetailSessions.length > 0
+        ? backgroundDetailSessions.shift()
+        : openedDetailSessions.shift()
+    if (!evicted) break
+    evictSessionDetail(evicted)
+  }
+}
+
+function ensureDetailSession(sessionId: string, opened: boolean): boolean {
+  if (opened) {
+    removeFromOrder(backgroundDetailSessions, sessionId)
+    removeFromOrder(openedDetailSessions, sessionId)
+    openedDetailSessions.push(sessionId)
+    evictOverflowDetailSessions(MAX_DETAIL_SESSIONS)
+    return true
+  }
+
+  if (openedDetailSessions.includes(sessionId)) {
+    return true
+  }
+
+  if (backgroundDetailSessions.includes(sessionId)) {
+    removeFromOrder(backgroundDetailSessions, sessionId)
+    backgroundDetailSessions.push(sessionId)
+    return true
+  }
+
+  if (openedDetailSessions.length >= MAX_DETAIL_SESSIONS) {
+    return false
+  }
+
+  evictOverflowDetailSessions(MAX_DETAIL_SESSIONS - 1)
+  backgroundDetailSessions.push(sessionId)
+  return true
+}
+
 function filterInPlace<T>(items: T[], keep: (item: T) => boolean) {
   let writeIndex = 0
   for (const item of items) {
@@ -615,6 +690,22 @@ function updateStageStatus(event: MaisakaMonitorEvent) {
   }
 }
 
+function updateLatestMessageSummary(
+  sessionId: string,
+  messageId: string,
+  content: string,
+  replyTo: MessageUpdatedEvent['reply_to'],
+  media: MessageUpdatedEvent['media']
+) {
+  const latest = cachedLatestMessages.get(sessionId)
+  if (latest && 'message_id' in latest.data && latest.data.message_id === messageId) {
+    writeLatestMessage(sessionId, {
+      ...latest,
+      data: { ...latest.data, content, reply_to: replyTo, media } as TimelineEntry['data'],
+    })
+  }
+}
+
 function updateTimelineMessageContent(
   event: Extract<MaisakaMonitorEvent, { type: 'message.updated' }>,
   sessionId: string
@@ -643,13 +734,7 @@ function updateTimelineMessageContent(
       }
     }
     // 历史裁剪不清除侧栏摘要；迟到的识图结果仍须更新该群保留的最新消息。
-    const latest = cachedLatestMessages.get(sessionId)
-    if (latest && 'message_id' in latest.data && latest.data.message_id === messageId) {
-      writeLatestMessage(sessionId, {
-        ...latest,
-        data: { ...latest.data, content, reply_to: replyTo, media } as TimelineEntry['data'],
-      })
-    }
+    updateLatestMessageSummary(sessionId, messageId, content, replyTo, media)
     return false
   }
 
@@ -782,6 +867,14 @@ function applySubagentLogEvent(event: MaisakaMonitorEvent, sessionId: string) {
   applySubagentEvent(event, sessionId)
 }
 
+function rebuildSubagentTasks(sessionId: string) {
+  cachedSubagentTasks.delete(sessionId)
+  dirtySubagentSessions.add(sessionId)
+  const log = subagentLogs.get(sessionId)
+  if (!log) return
+  for (const item of log) applySubagentLogEvent(item, sessionId)
+}
+
 /**
  * 记录一条子代理相关事件并更新任务状态。
  * 实时事件按序追加；翻页或补发带来的更早事件插入日志后整体重建，保证任务与轮次顺序正确。
@@ -801,14 +894,18 @@ function recordSubagentEvent(event: MaisakaMonitorEvent, sessionId: string) {
     applySubagentLogEvent(event, sessionId)
     return
   }
-  const insertAt = log.findIndex((item) => idOf(item) >= eventId)
-  if (idOf(log[insertAt]) === eventId) return
-  log.splice(insertAt, 0, event)
+  let low = 0
+  let high = log.length
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (idOf(log[mid]) < eventId) low = mid + 1
+    else high = mid
+  }
+  if (low < log.length && idOf(log[low]) === eventId) return
+  log.splice(low, 0, event)
   if (log.length > MAX_SUBAGENT_LOG_EVENTS) log.splice(0, log.length - MAX_SUBAGENT_LOG_EVENTS)
   subagentLogs.set(sessionId, log)
-  cachedSubagentTasks.delete(sessionId)
-  dirtySubagentSessions.add(sessionId)
-  for (const item of log) applySubagentLogEvent(item, sessionId)
+  rebuildSubagentTasks(sessionId)
 }
 
 /** 会话重新启动说明上一个进程里的子代理已经不在了，把还显示为运行中的任务标记为已终止。 */
@@ -924,7 +1021,9 @@ function applyMonitorEvent(event: SessionMonitorEvent) {
   }
 
   if (isSubagentEvent(event)) {
-    recordSubagentEvent(event, sessionId)
+    if (ensureDetailSession(sessionId, cachedSelectedSession === sessionId)) {
+      recordSubagentEvent(event, sessionId)
+    }
     updateSessionInfo(event.type, event.data, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
 
     notifyStoreListeners()
@@ -932,9 +1031,48 @@ function applyMonitorEvent(event: SessionMonitorEvent) {
   }
 
   if (event.type === 'message.updated') {
-    updateTimelineMessageContent(event, sessionId)
+    if (ensureDetailSession(sessionId, cachedSelectedSession === sessionId)) {
+      updateTimelineMessageContent(event, sessionId)
+    } else {
+      const data: MessageUpdatedEvent = event.data
+      const messageId = typeof data.message_id === 'string' ? data.message_id : ''
+      if (messageId) {
+        updateLatestMessageSummary(
+          sessionId,
+          messageId,
+          typeof data.content === 'string' ? data.content : '',
+          data.reply_to,
+          Array.isArray(data.media) ? data.media : []
+        )
+      }
+    }
     updateSessionInfo(event.type, event.data, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
 
+    notifyStoreListeners()
+    return
+  }
+
+  const shouldAutoSelect = cachedSelectedSession === null
+  const storeDetail = ensureDetailSession(
+    sessionId,
+    shouldAutoSelect || cachedSelectedSession === sessionId
+  )
+  if (!storeDetail) {
+    if (event.type === 'message.ingested' || event.type === 'message.sent') {
+      const entry: TimelineEntry = {
+        id: eventId ? `evt_${eventId}` : `evt_${++entryCounter}_${Date.now()}`,
+        eventId: eventId ?? undefined,
+        type: event.type,
+        data: event.data,
+        timestamp,
+        sessionId,
+      }
+      const latest = cachedLatestMessages.get(sessionId)
+      if (!latest || latest.id === entry.id || compareTimelineEntries(latest, entry) < 0) {
+        writeLatestMessage(sessionId, entry)
+      }
+    }
+    updateSessionInfo(event.type, event.data, sessionId, timestamp, shouldCountEvent(sessionId, eventId))
     notifyStoreListeners()
     return
   }
@@ -1079,22 +1217,66 @@ function applySessionsSnapshot(snapshot: SessionsSnapshotEvent) {
     for (const info of cachedSessions.values()) {
       if (!latest || info.lastActivity > latest.lastActivity) latest = info
     }
-    if (latest) cachedSelectedSession = latest.sessionId
+    if (latest) {
+      cachedSelectedSession = latest.sessionId
+      ensureDetailSession(latest.sessionId, true)
+    }
   }
 }
 
 /** 首页历史之前的子代理事件只用于重建子代理面板，不进入时间线。 */
 function applySubagentHistory(history: SubagentHistoryEvent) {
   if (!history.session_id || !Array.isArray(history.events)) return
+  const sessionId = history.session_id
+  if (!ensureDetailSession(sessionId, cachedSelectedSession === sessionId)) return
+
+  const idOf = (item: MaisakaMonitorEvent) => getMonitorEventId(item.data) ?? 0
+  const log = subagentLogs.get(sessionId) ?? []
+  const existingIds = new Set<number>()
+  for (const existing of log) {
+    const existingId = getMonitorEventId(existing.data)
+    if (existingId !== null) existingIds.add(existingId)
+  }
+
+  let hasIndexedInsertion = false
+  let needsSort = false
+  let lastId = log.length > 0 ? idOf(log[log.length - 1]) : -Infinity
+  const unindexedEvents: MaisakaMonitorEvent[] = []
+
   for (const item of history.events) {
     const eventId = getMonitorEventId(item.data)
     if (eventId !== null && eventId <= clearedThroughEventId) continue
-    recordSubagentEvent(
-      { type: item.event, data: item.data } as unknown as MaisakaMonitorEvent,
-      history.session_id
-    )
+    const event = { type: item.event, data: item.data } as unknown as MaisakaMonitorEvent
+    if (eventId === null) {
+      unindexedEvents.push(event)
+      continue
+    }
+    if (existingIds.has(eventId)) continue
+    existingIds.add(eventId)
+    if (eventId < lastId) needsSort = true
+    else lastId = eventId
+    log.push(event)
+    hasIndexedInsertion = true
   }
-  notifyStoreListeners()
+
+  if (hasIndexedInsertion) {
+    if (needsSort) {
+      log.sort((a, b) => idOf(a) - idOf(b))
+    }
+    if (log.length > MAX_SUBAGENT_LOG_EVENTS) {
+      log.splice(0, log.length - MAX_SUBAGENT_LOG_EVENTS)
+    }
+    subagentLogs.set(sessionId, log)
+    rebuildSubagentTasks(sessionId)
+  }
+
+  for (const event of unindexedEvents) {
+    applySubagentLogEvent(event, sessionId)
+  }
+
+  if (hasIndexedInsertion || unindexedEvents.length > 0) {
+    notifyStoreListeners()
+  }
 }
 
 function getHistoryState(sessionId: string) {
@@ -1301,8 +1483,9 @@ export function removeDeletedChatFromMonitor(sessionId: string) {
         'source_session_id' in data &&
         data.source_session_id === sessionId))
 
-  removeTimelineEntries(sessionId, () => true)
-  timelinesBySession.delete(sessionId)
+  removeFromOrder(openedDetailSessions, sessionId)
+  removeFromOrder(backgroundDetailSessions, sessionId)
+  evictSessionDetail(sessionId)
   for (const id of timelinesBySession.keys()) {
     if (id.startsWith('focus:')) removeTimelineEntries(id, (entry) => belongsToChat(entry.data))
   }
@@ -1321,12 +1504,8 @@ export function removeDeletedChatFromMonitor(sessionId: string) {
   llmNotices = new Map(llmNotices)
   llmNotices.delete(sessionId)
   llmNoticesDirty = true
-  cachedSubagentTasks.delete(sessionId)
   dirtySubagentSessions.add(sessionId)
-  subagentLogs.delete(sessionId)
   countedEventIds.delete(sessionId)
-  historyStates.delete(sessionId)
-  staleBoundaries.delete(sessionId)
   for (const [key, event] of orphanMessageUpdates) {
     if (belongsToChat(event.data)) orphanMessageUpdates.delete(key)
   }
@@ -1336,6 +1515,8 @@ export function removeDeletedChatFromMonitor(sessionId: string) {
 }
 
 function clearTimeline() {
+  openedDetailSessions.length = 0
+  backgroundDetailSessions.length = 0
   timelinesBySession.clear()
   entriesById.clear()
   messageEntryIds.clear()
@@ -1370,7 +1551,10 @@ function setSelectedSession(sessionId: string | null) {
   if (cachedSelectedSession === sessionId) return
   cachedSelectedSession = sessionId
   selectedSessionDirty = true
-  if (sessionId !== null) loadSessionHistory(sessionId, 'latest')
+  if (sessionId !== null) {
+    ensureDetailSession(sessionId, true)
+    loadSessionHistory(sessionId, 'latest')
+  }
   notifyStoreListeners()
 }
 

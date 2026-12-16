@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -44,6 +44,14 @@ const labels: Record<SharingCapability, string> = {
 const palette = ['#39845A', '#397FAE', '#B97132', '#9863A5', '#B45C6E', '#438E91']
 
 const allChatsRule: SharingRule = { platform: '*', item_id: '*', rule_type: 'all' }
+const EMPTY_GROUPS: SharingGroup[] = []
+const GRAPH_COLUMNS = ['相通组', '成员 / 动态范围']
+const LAYER_OPTIONS: Array<{ value: SharingCapability; label: string }> = (
+  Object.keys(labels) as SharingCapability[]
+).map((key) => ({
+  value: key,
+  label: `${labels[key]}层`,
+}))
 function coversAllChats(rule: SharingRule) {
   return rule.platform === '*' && rule.item_id === '*' && rule.rule_type === 'all'
 }
@@ -333,79 +341,126 @@ export function SharedGroupsSettings({
     jargon: true,
     memory: true,
   })
-  const groups = query.data?.data ?? []
-  const chatsById = new Map(chats.data?.map((chat) => [chat.session_id, chat]))
-  const nodes: RelationshipNode[] = []
-  const edges: RelationshipEdge[] = []
-  const memberNodes = new Map<string, RelationshipNode>()
-  const memberGroupNames = new Map<string, string[]>()
-  for (const group of groups) {
-    const active =
-      group.enabled &&
-      (Object.keys(labels) as SharingCapability[]).some(
-        (key) => layers[key] && group.capabilities[key]
-      )
-    const opacity = active ? 1 : 0.2
-    const isGlobal = group.rules.some(coversAllChats)
-    nodes.push({
-      id: group.id,
-      label: group.name,
-      isGlobal,
-      description: group.enabled
-        ? (Object.keys(labels) as SharingCapability[])
-            .filter((key) => group.capabilities[key])
-            .map((key) => labels[key])
-            .join(' · ') || '未开启共享内容'
-        : '已停用',
-      colors: [group.color],
-      column: 0,
-      opacity,
-    })
-    if (isGlobal) continue
-    for (const id of group.resolved_ids) {
-      const chat = chatsById.get(id)
-      const nodeId = `member:${id}`
-      const existing = memberNodes.get(nodeId)
-      const owners = [...(memberGroupNames.get(nodeId) ?? []), group.name]
-      memberGroupNames.set(nodeId, owners)
-      memberNodes.set(nodeId, {
-        id: nodeId,
-        label: chat ? formatChatDisplayName(chat.display_name, chat.account_id) : '未找到聊天流',
-        description: owners.length > 1 ? `共同成员 · ${owners.join('、')}` : undefined,
-        colors: [...new Set([...(existing?.colors ?? []), group.color])],
-        column: 1,
-        opacity: Math.max(existing?.opacity ?? 0, opacity),
-      })
-      edges.push({ from: group.id, to: nodeId, color: group.color, opacity })
-    }
-    group.rules.forEach((rule, index) => {
-      const resolved = group.resolved_ids.some((id) => {
-        const chat = chatsById.get(id)
-        return (
-          chat &&
-          (rule.platform === '*' || rule.platform === chat.platform) &&
-          (rule.item_id === '*' || rule.item_id === chat.target_id) &&
-          (rule.rule_type === 'all' || rule.rule_type === chat.chat_type)
+  const groups = query.data?.data ?? EMPTY_GROUPS
+  const chatsById = useMemo(
+    () => new Map(chats.data?.map((chat) => [chat.session_id, chat])),
+    [chats.data]
+  )
+  const { nodes, edges } = useMemo(() => {
+    const nextNodes: RelationshipNode[] = []
+    const nextEdges: RelationshipEdge[] = []
+    const memberNodes = new Map<string, RelationshipNode>()
+    const memberGroupNames = new Map<string, string[]>()
+    for (const group of groups) {
+      const active =
+        group.enabled &&
+        (Object.keys(labels) as SharingCapability[]).some(
+          (key) => layers[key] && group.capabilities[key]
         )
-      })
-      if (resolved) return
-      const id = `rule:${group.id}:${index}`
-      nodes.push({
-        id,
-        label: rule.item_id === '*' ? '动态匹配全部目标' : `目标 ${rule.item_id}`,
-        description: `${rule.platform} · ${rule.rule_type === 'all' ? '全部聊天' : rule.rule_type === 'group' ? '群聊' : '私聊'}`,
-        column: 1,
+      const opacity = active ? 1 : 0.2
+      const isGlobal = group.rules.some(coversAllChats)
+      nextNodes.push({
+        id: group.id,
+        label: group.name,
+        isGlobal,
+        description: group.enabled
+          ? (Object.keys(labels) as SharingCapability[])
+              .filter((key) => group.capabilities[key])
+              .map((key) => labels[key])
+              .join(' · ') || '未开启共享内容'
+          : '已停用',
         colors: [group.color],
+        column: 0,
         opacity,
       })
-      edges.push({ from: group.id, to: id, color: group.color, opacity })
-    })
-  }
-  nodes.push(...memberNodes.values())
-  const refresh = () => {
+      if (isGlobal) continue
+      for (const id of group.resolved_ids) {
+        const chat = chatsById.get(id)
+        const nodeId = `member:${id}`
+        const existing = memberNodes.get(nodeId)
+        const owners = [...(memberGroupNames.get(nodeId) ?? []), group.name]
+        memberGroupNames.set(nodeId, owners)
+        memberNodes.set(nodeId, {
+          id: nodeId,
+          label: chat ? formatChatDisplayName(chat.display_name, chat.account_id) : '未找到聊天流',
+          description: owners.length > 1 ? `共同成员 · ${owners.join('、')}` : undefined,
+          colors: [...new Set([...(existing?.colors ?? []), group.color])],
+          column: 1,
+          opacity: Math.max(existing?.opacity ?? 0, opacity),
+        })
+        nextEdges.push({ from: group.id, to: nodeId, color: group.color, opacity })
+      }
+      group.rules.forEach((rule, index) => {
+        const resolved = group.resolved_ids.some((id) => {
+          const chat = chatsById.get(id)
+          return (
+            chat &&
+            (rule.platform === '*' || rule.platform === chat.platform) &&
+            (rule.item_id === '*' || rule.item_id === chat.target_id) &&
+            (rule.rule_type === 'all' || rule.rule_type === chat.chat_type)
+          )
+        })
+        if (resolved) return
+        const id = `rule:${group.id}:${index}`
+        nextNodes.push({
+          id,
+          label: rule.item_id === '*' ? '动态匹配全部目标' : `目标 ${rule.item_id}`,
+          description: `${rule.platform} · ${rule.rule_type === 'all' ? '全部聊天' : rule.rule_type === 'group' ? '群聊' : '私聊'}`,
+          column: 1,
+          colors: [group.color],
+          opacity,
+        })
+        nextEdges.push({ from: group.id, to: id, color: group.color, opacity })
+      })
+    }
+    nextNodes.push(...memberNodes.values())
+    return { nodes: nextNodes, edges: nextEdges }
+  }, [chatsById, groups, layers])
+  const groupIds = useMemo(() => new Set(groups.map((group) => group.id)), [groups])
+  const selectedLayers = useMemo(
+    () => new Set((Object.keys(labels) as SharingCapability[]).filter((key) => layers[key])),
+    [layers]
+  )
+  const handleToggleLayer = useCallback(
+    (key: SharingCapability) => setLayers((prev) => ({ ...prev, [key]: !prev[key] })),
+    []
+  )
+  const handleNewGroup = useCallback(() => setEditing('new'), [])
+  const handleCloseEditor = useCallback(() => setEditing(null), [])
+  const handleSelect = useCallback(
+    (id: string) => {
+      setSelected(id)
+      if (groupIds.has(id)) setEditing(id)
+    },
+    [groupIds]
+  )
+  const toolbarActions = useMemo(
+    () => (
+      <>
+        <MultiSelectChips<SharingCapability>
+          mode="chips"
+          size="xs"
+          ariaLabel="关系图层"
+          selected={selectedLayers}
+          onToggle={handleToggleLayer}
+          options={LAYER_OPTIONS}
+        />
+        <Button onClick={handleNewGroup}>
+          <Plus className="h-4 w-4" />
+          新建相通组
+        </Button>
+      </>
+    ),
+    [handleNewGroup, handleToggleLayer, selectedLayers]
+  )
+  const refresh = useCallback(() => {
     for (const key of ['sharing-groups', 'expression', 'jargon', 'memory'])
       void queryClient.invalidateQueries({ queryKey: [key] })
-  }
+  }, [queryClient])
+  const editingGroup = useMemo(
+    () => (editing && editing !== 'new' ? groups.find((group) => group.id === editing) : undefined),
+    [editing, groups]
+  )
   return (
     <div
       className={fullHeight ? 'flex min-h-0 flex-1 flex-col' : 'flex h-[70vh] min-h-80 flex-col'}
@@ -431,65 +486,35 @@ export function SharedGroupsSettings({
         ) : (
           <RelationshipGraph
             layout="overview"
-            toolbarActions={
-              <>
-                <MultiSelectChips<SharingCapability>
-                  mode="chips"
-                  size="xs"
-                  ariaLabel="关系图层"
-                  selected={
-                    new Set(
-                      (Object.keys(labels) as SharingCapability[]).filter((key) => layers[key])
-                    )
-                  }
-                  onToggle={(key) => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
-                  options={(Object.keys(labels) as SharingCapability[]).map((key) => ({
-                    value: key,
-                    label: `${labels[key]}层`,
-                  }))}
-                />
-                <Button onClick={() => setEditing('new')}>
-                  <Plus className="h-4 w-4" />
-                  新建相通组
-                </Button>
-              </>
-            }
+            toolbarActions={toolbarActions}
             nodes={nodes}
             edges={edges}
-            columns={['相通组', '成员 / 动态范围']}
+            columns={GRAPH_COLUMNS}
             selectedId={selected}
-            onSelect={(id) => {
-              setSelected(id)
-              if (groups.some((group) => group.id === id)) setEditing(id)
-            }}
+            onSelect={handleSelect}
           />
         )}
-        {editing &&
-          chats.data &&
-          (editing === 'new' || groups.some((group) => group.id === editing)) && (
-            <GroupEditor
-              key={editing}
-              group={groups.find((group) => group.id === editing)}
-              color={palette[groups.length % palette.length]}
-              chatsById={chatsById}
-              chatError={chats.error}
-              onClose={() => setEditing(null)}
-              onSaved={refresh}
-            />
-          )}
-        {editing &&
-          editing !== 'new' &&
-          query.isSuccess &&
-          !groups.some((group) => group.id === editing) && (
-            <Dialog open onOpenChange={() => setEditing(null)}>
-              <DialogContent>
-                <DialogHeader>
-                  <DialogTitle>相通组不存在</DialogTitle>
-                  <DialogDescription>该组可能已被删除，请从图中重新选择。</DialogDescription>
-                </DialogHeader>
-              </DialogContent>
-            </Dialog>
-          )}
+        {editing && chats.data && (editing === 'new' || editingGroup !== undefined) && (
+          <GroupEditor
+            key={editing}
+            group={editingGroup}
+            color={palette[groups.length % palette.length]}
+            chatsById={chatsById}
+            chatError={chats.error}
+            onClose={handleCloseEditor}
+            onSaved={refresh}
+          />
+        )}
+        {editing && editing !== 'new' && query.isSuccess && editingGroup === undefined && (
+          <Dialog open onOpenChange={handleCloseEditor}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>相通组不存在</DialogTitle>
+                <DialogDescription>该组可能已被删除，请从图中重新选择。</DialogDescription>
+              </DialogHeader>
+            </DialogContent>
+          </Dialog>
+        )}
       </div>
     </div>
   )

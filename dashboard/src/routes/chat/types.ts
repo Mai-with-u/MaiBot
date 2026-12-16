@@ -9,22 +9,6 @@ export interface SavedVirtualTab {
   createdAt: number
 }
 
-// 平台信息类型
-export interface PlatformInfo {
-  platform: string
-  count: number
-}
-
-// 用户信息类型（从后端获取的人物信息）
-export interface PersonInfo {
-  person_id: string
-  user_id: string
-  person_name: string
-  nickname: string | null
-  platform: string
-  is_known: boolean
-}
-
 // 虚拟身份配置
 export interface VirtualIdentityConfig {
   platform: string

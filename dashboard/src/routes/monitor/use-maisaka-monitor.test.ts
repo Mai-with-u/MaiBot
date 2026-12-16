@@ -1660,6 +1660,175 @@ describe('历史分页', () => {
   })
 })
 
+describe('详单 LRU 淘汰与子代理历史批重建', () => {
+  const flushHistory = () => act(async () => {})
+
+  it('超过最近打开的 3 个会话后淘汰最早详单与 historyStates，但保留全局概览', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    for (const [index, sessionId] of ['s1', 's2', 's3', 's4'].entries()) {
+      act(() => view.result.current.setSelectedSession(sessionId))
+      emitMonitorEvent(
+        'message.ingested',
+        makeMessageData({
+          event_id: 500 + index,
+          session_id: sessionId,
+          session_name: `群-${sessionId}`,
+          group_id: `group-${sessionId}`,
+          message_id: `msg-${sessionId}`,
+          content: `消息-${sessionId}`,
+          timestamp: 100 + index,
+        })
+      )
+      emitMonitorEvent(
+        'subagent.started',
+        {
+          event_id: 600 + index,
+          session_id: sessionId,
+          task_id: `task-${sessionId}`,
+          call_id: `call-${sessionId}`,
+          description: `子代理-${sessionId}`,
+          granted_tools: [],
+          max_rounds: 3,
+          timestamp: 150 + index,
+        }
+      )
+    }
+    await flushHistory()
+
+    // s1 已被淘汰：overview 保留，再切回 s1 时详单已清空并重新触发 loadHistory
+    expect(view.result.current.sessions.get('s1')?.eventCount).toBe(2)
+    expect(view.result.current.latestMessages.get('s1')?.data).toMatchObject({ content: '消息-s1' })
+    const callsBefore = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's1').length
+    act(() => view.result.current.setSelectedSession('s1'))
+    expect(view.result.current.timeline).toEqual([])
+    expect(view.result.current.subagentTasks).toEqual([])
+    const callsAfter = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's1').length
+    expect(callsAfter).toBe(callsBefore + 1)
+  })
+
+  it('已有 3 个打开会话时，未打开的后台会话只更新概览而不累积详单与子代理日志', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    for (const [index, sessionId] of ['s1', 's2', 's3'].entries()) {
+      act(() => view.result.current.setSelectedSession(sessionId))
+      emitMonitorEvent(
+        'message.ingested',
+        makeMessageData({
+          event_id: 700 + index,
+          session_id: sessionId,
+          session_name: `群-${sessionId}`,
+          group_id: `group-${sessionId}`,
+          message_id: `msg-${sessionId}`,
+          content: `消息-${sessionId}`,
+          timestamp: 200 + index,
+        })
+      )
+    }
+
+    for (let i = 0; i < 6; i += 1) {
+      const bgId = `bg-${i}`
+      emitMonitorEvent(
+        'message.ingested',
+        makeMessageData({
+          event_id: 800 + i * 2,
+          session_id: bgId,
+          session_name: `后台群-${i}`,
+          group_id: `group-bg-${i}`,
+          message_id: `msg-${bgId}`,
+          content: `后台消息-${i}`,
+          timestamp: 300 + i,
+        })
+      )
+      emitMonitorEvent('subagent.started', {
+        event_id: 801 + i * 2,
+        session_id: bgId,
+        task_id: `task-${bgId}`,
+        call_id: `call-${bgId}`,
+        description: '后台子代理',
+        granted_tools: [],
+        max_rounds: 3,
+        timestamp: 310 + i,
+      })
+    }
+
+    expect(view.result.current.sessions.get('bg-0')?.eventCount).toBe(2)
+    expect(view.result.current.latestMessages.get('bg-0')?.data).toMatchObject({
+      content: '后台消息-0',
+    })
+
+    // s1 仍受保护保留详单，bg-0 未占详单内存
+    act(() => view.result.current.setSelectedSession('s1'))
+    expect(view.result.current.timeline).toHaveLength(1)
+    act(() => view.result.current.setSelectedSession('bg-0'))
+    expect(view.result.current.timeline).toEqual([])
+    expect(view.result.current.subagentTasks).toEqual([])
+  })
+
+  it('高 event_id 实时事件后批量到达大量历史 subagent.history 时单次重建并保持顺序', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 1 }))
+    emitMonitorEvent('subagent.finished', {
+      event_id: 1000,
+      session_id: 'session-a',
+      task_id: 'subagent-batch',
+      status: 'completed',
+      conclusion: '完成',
+      error_message: '',
+      tool_usage: { docs_search: 250 },
+      duration_ms: 5000,
+      timestamp: 500,
+    })
+
+    const olderEvents = [
+      {
+        event: 'subagent.started',
+        data: {
+          event_id: 10,
+          session_id: 'session-a',
+          task_id: 'subagent-batch',
+          call_id: 'call-batch',
+          description: '批量任务',
+          granted_tools: ['docs_search'],
+          max_rounds: 300,
+          timestamp: 100,
+        },
+      },
+      ...Array.from({ length: 250 }, (_, index) => ({
+        event: 'subagent.round',
+        data: {
+          event_id: 20 + index,
+          session_id: 'session-a',
+          task_id: 'subagent-batch',
+          round_index: index + 1,
+          content: `第 ${index + 1} 轮`,
+          tool_calls: [],
+          timestamp: 101 + index,
+        },
+      })),
+    ]
+
+    emitMonitorEvent('subagent.history', {
+      session_id: 'session-a',
+      events: olderEvents,
+    })
+
+    expect(view.result.current.subagentTasks).toHaveLength(1)
+    expect(view.result.current.subagentTasks[0]).toMatchObject({
+      taskId: 'subagent-batch',
+      status: 'completed',
+      conclusion: '完成',
+    })
+    expect(view.result.current.subagentTasks[0].rounds).toHaveLength(250)
+    expect(view.result.current.subagentTasks[0].rounds[0].roundIndex).toBe(1)
+    expect(view.result.current.subagentTasks[0].rounds[249].roundIndex).toBe(250)
+  })
+})
+
 describe('StageStatusLabel', () => {
   it('倒计时归零后立刻停止定时器', () => {
     vi.useFakeTimers()

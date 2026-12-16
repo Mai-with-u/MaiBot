@@ -604,4 +604,90 @@ describe('MessageList', () => {
 
     expect(cancelSpy).toHaveBeenCalledWith(91)
   })
+
+  it('虚拟行卸载时调用 measureElement(null)，且未卸载行在重渲染时不重复测量', () => {
+    const messages = createMessages(20)
+    const view = render(
+      <MessageList
+        botDisplayName="MaiBot"
+        isLoadingHistory={false}
+        language="zh-CN"
+        messages={messages}
+        userName="测试用户"
+      />
+    )
+
+    expect(virtualizerMocks.measureElement).toHaveBeenCalledTimes(5)
+    virtualizerMocks.measureElement.mockClear()
+
+    // 同批虚拟行仅重新渲染，稳定 ref 回调不应再次触发 measureElement
+    view.rerender(
+      <MessageList
+        botDisplayName="MaiBot"
+        isLoadingHistory={false}
+        language="zh-CN"
+        messages={[...messages]}
+        userName="测试用户"
+      />
+    )
+    expect(virtualizerMocks.measureElement).not.toHaveBeenCalled()
+
+    // 滚动离开前 5 条，被回收行触发 measureElement(null)
+    virtualizerMocks.visibleStart = 10
+    view.rerender(
+      <MessageList
+        botDisplayName="MaiBot"
+        isLoadingHistory={false}
+        language="zh-CN"
+        messages={[...messages]}
+        userName="测试用户"
+      />
+    )
+    expect(virtualizerMocks.measureElement).toHaveBeenCalledWith(null)
+  })
+
+  it('从空态切入非空态时保持 ScrollArea 视口节点与 scroll 监听绑定', () => {
+    const view = render(
+      <MessageList
+        botDisplayName="MaiBot"
+        isLoadingHistory={false}
+        language="zh-CN"
+        messages={[]}
+        userName="测试用户"
+      />
+    )
+
+    const viewport = view.getByTestId('chat-viewport')
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 100 },
+      scrollHeight: { configurable: true, value: 1000 },
+      scrollTop: { configurable: true, value: 100, writable: true },
+    })
+
+    view.rerender(
+      <MessageList
+        botDisplayName="MaiBot"
+        isLoadingHistory={false}
+        language="zh-CN"
+        messages={createMessages(20)}
+        userName="测试用户"
+      />
+    )
+    expect(view.getByTestId('chat-viewport')).toBe(viewport)
+
+    // 用户上划离开底部后，新消息不得触发自动拉回底部
+    fireEvent.scroll(viewport)
+    scrollToMock.mockClear()
+
+    view.rerender(
+      <MessageList
+        botDisplayName="MaiBot"
+        isLoadingHistory={false}
+        language="zh-CN"
+        messages={createMessages(21)}
+        userName="测试用户"
+      />
+    )
+    expect(scrollToMock).not.toHaveBeenCalled()
+  })
 })
