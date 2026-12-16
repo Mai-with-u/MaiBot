@@ -15,6 +15,7 @@
         "title": "基础",
         "sections": [
           "plugin",
+          "storage",
           "embedding"
         ],
         "order": 1
@@ -90,6 +91,50 @@
           "order": 1,
           "hint": "默认关闭以简化首次配置；开启前请先配置可用的 embedding 模型。关闭后 A_Memorix 不会参与长期记忆写入、检索与运维。",
           "choices": null
+        }
+      }
+    },
+    "storage": {
+      "name": "storage",
+      "title": "图快照",
+      "description": "重启后生效。",
+      "icon": null,
+      "collapsed": false,
+      "order": 2,
+      "fields": {
+        "graph_snapshot_retention": {
+          "name": "graph_snapshot_retention",
+          "type": "integer",
+          "default": 2,
+          "description": "包含当前快照，保存成功后清理旧快照。",
+          "label": "图快照保留数",
+          "ui_type": "number",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 1,
+          "hint": "包含当前快照，保存成功后清理旧快照。",
+          "min": 1,
+          "step": 1,
+          "choices": null,
+          "advanced": true
+        },
+        "graph_snapshot_tmp_max_age_hours": {
+          "name": "graph_snapshot_tmp_max_age_hours",
+          "type": "integer",
+          "default": 24,
+          "description": "启动或保存时清理超过期限的旧版临时快照。",
+          "label": "临时图快照过期小时数",
+          "ui_type": "number",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 2,
+          "hint": "启动或保存时清理超过期限的旧版临时快照。",
+          "min": 1,
+          "step": 1,
+          "choices": null,
+          "advanced": true
         }
       }
     },

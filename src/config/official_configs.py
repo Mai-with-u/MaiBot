@@ -1902,6 +1902,18 @@ class AMemorixStorageConfig(ConfigBase):
     )
     """数据目录"""
 
+    graph_snapshot_retention: int = Field(
+        default=2, ge=1,
+        json_schema_extra={"label": {"zh_CN": "图快照保留数", "en_US": "Graph snapshots to retain", "ja_JP": "グラフの保存世代数"}},
+    )
+    """包含当前快照在内的正式图快照总数，重启生效。"""
+
+    graph_snapshot_tmp_max_age_hours: int = Field(
+        default=24, ge=1,
+        json_schema_extra={"label": {"zh_CN": "临时图快照过期小时数", "en_US": "Temporary snapshot age in hours", "ja_JP": "一時スナップショットの有効時間"}},
+    )
+    """旧版临时图快照连续未更新达到该小时数后，在启动或保存时回收。"""
+
 
 class AMemorixImageMemoryConfig(ConfigBase):
     """A_Memorix 图片资产、向量任务和相似召回配置。"""

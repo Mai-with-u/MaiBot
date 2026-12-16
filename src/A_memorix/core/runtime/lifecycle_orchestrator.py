@@ -263,6 +263,8 @@ async def initialize_storage_async(plugin: Any) -> None:
     plugin.graph_store = GraphStore(
         matrix_format=matrix_format,
         data_dir=data_dir / "graph",
+        snapshot_retention=int(plugin.get_config("storage.graph_snapshot_retention", 2)),
+        snapshot_tmp_max_age_hours=int(plugin.get_config("storage.graph_snapshot_tmp_max_age_hours", 24)),
     )
     logger.debug("图存储初始化完成")
 

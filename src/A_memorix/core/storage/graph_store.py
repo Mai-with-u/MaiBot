@@ -5,14 +5,19 @@
 """
 
 from collections import defaultdict
+from copy import deepcopy
 from enum import Enum
+from functools import wraps
 from pathlib import Path
-from typing import Optional, Union, Tuple, List, Dict, Set, Any
+from threading import Lock, RLock
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 import asyncio
 import contextlib
 import json
+import re
 import shutil
 import sqlite3
+import time
 import uuid
 
 import numpy as np
@@ -78,6 +83,15 @@ class GraphModificationMode(Enum):
     READ_ONLY = "read_only"  # 只读模式 (适合计算, CSR/CSC)
 
 
+def _with_graph_state_lock(method: Callable) -> Callable:
+    @wraps(method)
+    def locked(self: "GraphStore", *args: Any, **kwargs: Any) -> Any:
+        with self._state_lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class GraphStore:
     """
     图存储类
@@ -98,6 +112,9 @@ class GraphStore:
         self,
         matrix_format: Union[str, SparseMatrixFormat] = "csr",
         data_dir: Optional[Union[str, Path]] = None,
+        *,
+        snapshot_retention: int = 2,
+        snapshot_tmp_max_age_hours: int = 24,
     ):
         """
         初始化图存储
@@ -113,6 +130,10 @@ class GraphStore:
             self.matrix_format = matrix_format.value
         else:
             self.matrix_format = str(matrix_format).lower()
+        if snapshot_retention < 1 or snapshot_tmp_max_age_hours < 1:
+            raise ValueError("图快照保留数和临时快照过期小时数必须为正数")
+        self.snapshot_retention = snapshot_retention
+        self.snapshot_tmp_max_age_hours = snapshot_tmp_max_age_hours
         self.data_dir = Path(data_dir) if data_dir else None
 
         # 节点管理
@@ -146,6 +167,8 @@ class GraphStore:
         self._edge_hash_map: Dict[Tuple[int, int], Set[str]] = defaultdict(set)
         # V5: 简单的异步锁 (实际上 asyncio 环境下单线程主循环可能不需要，但为了安全保留)
         self._lock = asyncio.Lock()
+        self._state_lock = RLock()
+        self._save_lock = Lock()
 
         logger.debug(f"图存储初始化: format={matrix_format}")
 
@@ -158,7 +181,7 @@ class GraphStore:
             for (src_idx, dst_idx), hashes in self._edge_hash_map.items()
         }
 
-    def _save_edge_hash_map(self, data_dir: Path) -> bool:
+    def _save_edge_hash_map(self, data_dir: Path, edge_hash_map: Dict[str, List[str]]) -> bool:
         db_path = self._edge_map_db_path(data_dir)
         if not db_path.exists():
             return False
@@ -166,20 +189,17 @@ class GraphStore:
         try:
             ensure_graph_edge_map_table(conn)
             conn.execute("DELETE FROM graph_edge_relation_map")
-            rows = [
-                (int(src_idx), int(dst_idx), str(relation_hash))
-                for (src_idx, dst_idx), hashes in self._edge_hash_map.items()
-                for relation_hash in hashes
-                if str(relation_hash or "").strip()
-            ]
-            if rows:
-                conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO graph_edge_relation_map (src_idx, dst_idx, relation_hash)
-                    VALUES (?, ?, ?)
-                    """,
-                    rows,
-                )
+
+            def rows() -> Iterator[Tuple[int, int, str]]:
+                for key, hashes in edge_hash_map.items():
+                    src_idx, dst_idx = map(int, key.split(",", 1))
+                    for relation_hash in hashes:
+                        yield src_idx, dst_idx, relation_hash
+
+            conn.executemany(
+                "INSERT OR IGNORE INTO graph_edge_relation_map (src_idx, dst_idx, relation_hash) VALUES (?, ?, ?)",
+                rows(),
+            )
             conn.commit()
             return True
         except Exception:
@@ -210,6 +230,7 @@ class GraphStore:
         self,
         data_dir: Path,
         metadata: Dict[str, Any],
+        adjacency: Optional[Union[csr_matrix, csc_matrix]],
     ) -> str:
         """写入不可变图快照，返回尚未激活的 generation。"""
         snapshots_root = data_dir / "graph_snapshots"
@@ -222,12 +243,11 @@ class GraphStore:
         snapshot_metadata = {
             **metadata,
             "snapshot_generation": generation,
-            "has_adjacency": self._adjacency is not None,
-            "edge_hash_map": self._serialize_edge_hash_map(),
+            "has_adjacency": adjacency is not None,
         }
-        if self._adjacency is not None:
+        if adjacency is not None:
             with (snapshot_dir / "graph_adjacency.npz").open("wb") as handle:
-                save_npz(handle, self._adjacency)
+                save_npz(handle, adjacency)
         _write_json_object(snapshot_dir / "graph_metadata.json", snapshot_metadata)
         return generation
 
@@ -238,21 +258,49 @@ class GraphStore:
             {"generation": generation, "schema_version": 1},
         )
 
-    @staticmethod
-    def _cleanup_old_snapshots(data_dir: Path, active_generation: str) -> None:
-        snapshots_root = data_dir / "graph_snapshots"
-        if not snapshots_root.exists():
+    def cleanup_stale_snapshot_temps(self) -> None:
+        """由持有运行时写锁的启动流程调用，只回收旧版中断的临时快照。"""
+        if self.data_dir is None:
             return
-        generations = sorted(
-            (path for path in snapshots_root.iterdir() if path.is_dir() and not path.name.startswith(".")),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        keep = {active_generation}
-        keep.update(path.name for path in generations[:2])
-        for path in generations:
-            if path.name not in keep:
+        with self._save_lock:
+            try:
+                self._cleanup_old_snapshots(self.data_dir, "")
+            except OSError as exc:
+                logger.warning(f"清理历史临时图快照失败: {exc}")
+
+    def _cleanup_old_snapshots(self, data_dir: Path, active_generation: str) -> None:
+        root = data_dir / "graph_snapshots"
+        if root.is_symlink() or root.is_junction() or not root.is_dir():
+            return
+        cutoff = time.time() - self.snapshot_tmp_max_age_hours * 3600
+        generations: List[Tuple[float, Path]] = []
+        expired: List[Path] = []
+        for path in root.iterdir():
+            try:
+                if path.is_symlink() or path.is_junction() or not path.is_dir():
+                    continue
+                if re.fullmatch(r"\.graph-[0-9a-f]{32}\.tmp", path.name):
+                    if path.stat().st_mtime <= cutoff and all(
+                        child.is_file() and not child.is_symlink() and child.stat().st_mtime <= cutoff
+                        for child in path.iterdir()
+                    ):
+                        expired.append(path)
+                elif active_generation and path.name != active_generation and re.fullmatch(r"graph-[0-9a-f]{32}", path.name):
+                    generations.append((path.stat().st_mtime, path))
+            except OSError as exc:
+                logger.warning(f"无法检查图快照 {path}: {exc}")
+
+        # 当前快照始终占一个保留名额，时间戳相同也不会挤掉当前指针。
+        generations.sort(reverse=True)
+        obsolete = [path for _, path in generations[self.snapshot_retention - 1:]]
+        for path in expired + obsolete:
+            try:
+                if path.is_symlink() or path.is_junction() or path.resolve().parent != root.resolve():
+                    continue
                 shutil.rmtree(path)
+                logger.debug(f"已回收图快照 {path.name}")
+            except OSError as exc:
+                logger.warning(f"清理图快照失败 {path}: {exc}")
 
     @staticmethod
     def _resolve_snapshot_paths(data_dir: Path) -> Tuple[Path, Path, bool]:
@@ -302,20 +350,21 @@ class GraphStore:
         进入时切换到 LIL 格式以优化随机/增量更新
         退出时恢复到 CSR/CSC 格式以优化存储和计算
         """
-        outermost = self._batch_update_depth == 0
-        original_mode = self._modification_mode
-        if outermost:
-            self._switch_mode(GraphModificationMode.INCREMENTAL)
-        self._batch_update_depth += 1
-        try:
-            yield
-        finally:
-            self._batch_update_depth -= 1
+        with self._state_lock:
+            outermost = self._batch_update_depth == 0
+            original_mode = self._modification_mode
             if outermost:
-                try:
-                    self._switch_mode(original_mode)
-                finally:
-                    self._commit_batch_revisions()
+                self._switch_mode(GraphModificationMode.INCREMENTAL)
+            self._batch_update_depth += 1
+            try:
+                yield
+            finally:
+                self._batch_update_depth -= 1
+                if outermost:
+                    try:
+                        self._switch_mode(original_mode)
+                    finally:
+                        self._commit_batch_revisions()
 
     def _switch_mode(self, new_mode: GraphModificationMode):
         """切换修改模式并转换矩阵格式"""
@@ -348,6 +397,7 @@ class GraphStore:
 
         self._modification_mode = new_mode
 
+    @_with_graph_state_lock
     def add_nodes(
         self,
         nodes: List[str],
@@ -394,6 +444,7 @@ class GraphStore:
         logger.debug(f"添加 {added} 个节点")
         return added
 
+    @_with_graph_state_lock
     def add_edges(
         self,
         edges: List[Tuple[str, str]],
@@ -558,6 +609,7 @@ class GraphStore:
             logger.debug(f"添加 {len(edges)} 条边")
         return len(edges)
 
+    @_with_graph_state_lock
     def update_edge_weight(
         self,
         source: str,
@@ -606,6 +658,7 @@ class GraphStore:
         logger.debug(f"更新权重 {source}->{target}: {current_weight:.2f} -> {new_weight:.2f}")
         return new_weight
 
+    @_with_graph_state_lock
     def delete_nodes(self, nodes: List[str]) -> int:
         """
         删除节点（及相关的边）
@@ -690,6 +743,7 @@ class GraphStore:
         """兼容性别名：删除节点"""
         return self.delete_nodes(nodes)
 
+    @_with_graph_state_lock
     def delete_edges(
         self,
         edges: List[Tuple[str, str]],
@@ -960,6 +1014,7 @@ class GraphStore:
             out.append((idx_to_node[s_idx], idx_to_node[t_idx], set(hashes)))
         return out
 
+    @_with_graph_state_lock
     def deactivate_edges(self, edges: List[Tuple[str, str]]) -> int:
         """
         冻结边 (将权重设为0.0，使其在计算意义上消失，但保留在Map中)
@@ -1254,6 +1309,7 @@ class GraphStore:
     # V5 记忆系统方法（图存储层）
     # =========================================================================
 
+    @_with_graph_state_lock
     def decay(self, factor: float, min_active_weight: float = 0.0) -> None:
         """
         全图衰减 (Atomic Decay)
@@ -1279,6 +1335,7 @@ class GraphStore:
         if graph_changed:
             self._record_graph_change()
 
+    @_with_graph_state_lock
     def prune_relation_hashes(self, operations: List[Tuple[str, str, str]]) -> None:
         """
         修剪特定关系哈希 (从 _edge_hash_map 移除; 如果边变空则从矩阵移除)
@@ -1390,6 +1447,7 @@ class GraphStore:
         else:
             return list(isolated_nodes_set)
 
+    @_with_graph_state_lock
     def clear(self) -> None:
         """清空所有数据"""
         had_nodes = bool(self._nodes)
@@ -1424,36 +1482,45 @@ class GraphStore:
             raise ValueError("未指定数据目录")
 
         data_dir = Path(data_dir)
+        with self._save_lock:
+            self._save_snapshot(data_dir)
+
+    def _save_snapshot(self, data_dir: Path) -> None:
         data_dir.mkdir(parents=True, exist_ok=True)
 
-        metadata = {
-            "nodes": self._nodes,
-            "node_to_idx": self._node_to_idx,
-            "node_attrs": self._node_attrs,
-            "matrix_format": self.matrix_format,
-            "total_nodes_added": self._total_nodes_added,
-            "total_edges_added": self._total_edges_added,
-            "total_nodes_deleted": self._total_nodes_deleted,
-            "total_edges_deleted": self._total_edges_deleted,
-            "schema_version": 1,
-        }
+        with self._state_lock:
+            empty_attrs: Dict[str, Any] = {}
+            metadata = {
+                "nodes": self._nodes.copy(),
+                "node_to_idx": self._node_to_idx.copy(),
+                "node_attrs": {k: deepcopy(v) if v else empty_attrs for k, v in self._node_attrs.items()},
+                "matrix_format": self.matrix_format,
+                "total_nodes_added": self._total_nodes_added,
+                "total_edges_added": self._total_edges_added,
+                "total_nodes_deleted": self._total_nodes_deleted,
+                "total_edges_deleted": self._total_edges_deleted,
+                "schema_version": 1,
+                "edge_hash_map": self._serialize_edge_hash_map(),
+            }
+            adjacency = self._adjacency.copy() if self._adjacency is not None else None
 
         # 快照目录先完整落盘，兼容文件与 SQLite 镜像写完后再原子切换指针。
-        generation = self._prepare_snapshot(data_dir, metadata)
+        generation = self._prepare_snapshot(data_dir, metadata, adjacency)
 
         # 保存兼容邻接矩阵镜像
         matrix_path = data_dir / "graph_adjacency.npz"
-        if self._adjacency is not None:
-            with atomic_write(matrix_path, "wb") as f:
-                save_npz(f, self._adjacency)
+        if adjacency is not None:
+            saved_matrix = data_dir / "graph_snapshots" / generation / matrix_path.name
+            with saved_matrix.open("rb") as source, atomic_write(matrix_path, "wb") as dest:
+                shutil.copyfileobj(source, dest)
             logger.debug(f"保存邻接矩阵: {matrix_path}")
         elif matrix_path.exists():
             matrix_path.unlink()
             logger.debug(f"删除陈旧邻接矩阵: {matrix_path}")
 
         # 保存兼容元数据与 SQLite 边映射镜像
-        if not self._save_edge_hash_map(data_dir):
-            metadata["edge_hash_map"] = self._serialize_edge_hash_map()
+        if self._save_edge_hash_map(data_dir, metadata["edge_hash_map"]):
+            del metadata["edge_hash_map"]
 
         metadata_path = data_dir / "graph_metadata.json"
         _write_json_object(metadata_path, metadata)
@@ -1480,7 +1547,10 @@ class GraphStore:
         if data_dir is None:
             raise ValueError("未指定数据目录")
 
-        data_dir = Path(data_dir)
+        with self._save_lock, self._state_lock:
+            self._load_snapshot(Path(data_dir))
+
+    def _load_snapshot(self, data_dir: Path) -> None:
         if not data_dir.exists():
             raise FileNotFoundError(f"数据目录不存在: {data_dir}")
 
@@ -1531,7 +1601,10 @@ class GraphStore:
 
         # 加载邻接矩阵
         if matrix_path.exists():
-            self._adjacency = load_npz(str(matrix_path))
+            # 显式管理句柄，损坏 ZIP 在 NumPy 构造阶段抛错时也能关闭文件。
+            # Windows 上未关闭的句柄会阻止隔离整个损坏图目录。
+            with matrix_path.open("rb") as handle:
+                self._adjacency = load_npz(handle)
 
             # 确保格式正确
             if self.matrix_format == "csc" and isinstance(self._adjacency, csr_matrix):
@@ -1691,7 +1764,7 @@ class GraphStore:
         """检查磁盘上是否存在现有数据"""
         if self.data_dir is None:
             return False
-        return (self.data_dir / "graph_metadata.json").exists()
+        return (self.data_dir / "graph_snapshot.json").exists() or (self.data_dir / "graph_metadata.json").exists()
 
     def __repr__(self) -> str:
         return (
@@ -1699,6 +1772,7 @@ class GraphStore:
             f"density={self.density:.4f}, format={self.matrix_format})"
         )
 
+    @_with_graph_state_lock
     def rebuild_edge_hash_map(self, triples: List[Tuple[str, str, str, str]]) -> int:
         """
         从元数据重建 V5 边哈希映射 (Migration Tool)

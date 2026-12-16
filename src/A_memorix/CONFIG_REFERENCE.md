@@ -148,6 +148,8 @@ default_sample_size = 24
 ### `storage`
 
 - `storage.data_dir` (当前配置模板默认 `data/a-memorix`)
+- `storage.graph_snapshot_retention` 默认 2，最小 1。保存成功后保留指定数量的正式图快照，包含当前快照。
+- `storage.graph_snapshot_tmp_max_age_hours` 默认 24，最小 1。启动和保存时回收超过期限的旧版 `.graph-<32位小写十六进制>.tmp` 目录。目录及内部文件都必须已过期，链接和其他目录不会被回收。两项设置重启后生效。
 : 数据目录。相对路径按 MaiBot 仓库根目录解析。
 
 补充说明：
