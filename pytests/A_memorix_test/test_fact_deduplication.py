@@ -14,7 +14,7 @@ from src.A_memorix.core.embedding import EmbeddingAPIAdapter
 from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.ingest_service import MemoryIngestService
 from src.A_memorix.core.storage import GraphStore, VectorStore
-from src.A_memorix.core.storage.metadata_store import MetadataStore
+from src.A_memorix.core.storage.metadata_store import SCHEMA_VERSION, MetadataStore
 from src.A_memorix.core.utils.fact_deduplication import FactDeduplicator, fact_scope_lock, observation_id
 from src.A_memorix.core.utils.summary_importer import SummaryImporter
 from src.services import llm_service
@@ -202,7 +202,8 @@ async def test_retracted_fact_is_not_revived(store, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_remove_one_source_preserves_other_and_last_source_retracts(store):
+async def test_remove_one_source_preserves_other_and_last_source_retracts(store, monkeypatch):
+    monkeypatch.setattr(store, "verified_facts", lambda row, pid: [row["content"]])
     paragraph, claim_id = await seed(store)
     dedup = FactDeduplicator(store)
     plan = await dedup.plan(
@@ -240,7 +241,8 @@ async def test_source_withdrawal_invalidates_materialized_episode_until_rebuild(
 
 
 @pytest.mark.asyncio
-async def test_public_hits_omit_internal_decisions_and_possible_duplicates(store):
+async def test_public_hits_omit_internal_decisions_and_possible_duplicates(store, monkeypatch):
+    monkeypatch.setattr(store, "verified_facts", lambda row, pid: [row["content"]])
     from src.A_memorix.core.runtime.services.search_hit_processing_service import MemorySearchHitProcessingService
 
     paragraph, _ = await seed(store)
@@ -422,6 +424,7 @@ async def test_scope_lock_serializes_independent_coordinators(store):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_stage", ["vector", "persist"])
 async def test_person_receipt_resumes_without_rejudging_or_duplicating_evidence(store, monkeypatch, failure_stage):
+    monkeypatch.setattr("src.A_memorix.core.storage.person_verification.inspect_source", lambda *args: ("verified", "proof"))
     failed = False
     writes = []
 
@@ -434,6 +437,7 @@ async def test_person_receipt_resumes_without_rejudging_or_duplicating_evidence(
     kernel = SimpleNamespace(
         metadata_store=store,
         embedding_manager=None,
+        vector_store=None,
         _paragraph_store=lambda: None,
         initialize=AsyncMock(),
         _is_chat_filtered=lambda **kwargs: False,
@@ -517,7 +521,7 @@ def test_schema_28_upgrade_retains_completed_checkpoint_without_backfill(tmp_pat
     monkeypatch.setattr(store, "backfill_person_fact_claims", lambda: pytest.fail("不得批量回填历史事实"))
     store.connect()
     try:
-        assert store.get_schema_version() == 31
+        assert store.get_schema_version() == SCHEMA_VERSION
         checkpoint = store.get_summary_checkpoint("old-window")
         assert checkpoint is not None
         assert checkpoint["phase"] == "complete"
@@ -527,7 +531,8 @@ def test_schema_28_upgrade_retains_completed_checkpoint_without_backfill(tmp_pat
 
 
 @pytest.mark.parametrize("budget", [180, 220])
-def test_profile_projection_preserves_budget_after_removing_retracted_facts(store, budget):
+def test_profile_projection_preserves_budget_after_removing_retracted_facts(store, budget, monkeypatch):
+    monkeypatch.setattr(store, "verified_facts", lambda row, pid: row["metadata"]["dedup_fact_texts"])
     from src.A_memorix.core.utils.person_profile_service import PersonProfileService
 
     old = "失效的旧偏好。" * 80

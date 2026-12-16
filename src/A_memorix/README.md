@@ -22,7 +22,7 @@ A_Memorix 是 MaiBot 内置的长期记忆子系统。
 
 - 旧 `components/commands/*`、`components/tools/*` 与 `server.py` 已移除。
 - 统一入口为宿主侧 host service + [`core/runtime/sdk_memory_kernel.py`](core/runtime/sdk_memory_kernel.py)。
-- 元数据 schema 为 `v26`，支持外部引用、知识包安装登记、图片记忆、空摘要触发进度与运维操作记录。
+- 元数据 schema 为 `v34`，支持外部引用、知识包安装登记、图片记忆、空摘要触发进度与运维操作记录。
 
 如果你还在使用旧版 slash 命令（如 `/query`、`/memory`、`/visualize`），需要按本文的 Tool 接口迁移。
 
@@ -114,6 +114,8 @@ A_Memorix 是 MaiBot 内置的长期记忆子系统。
 ```
 
 ## 快速开始
+
+本分支对应 MaiBot 的 `src/A_memorix`。除特别说明外，以下命令在 MaiBot 仓库根目录执行。事实去重使用宿主的提示词加载器，中文、英文和日文模板分别位于 `prompts/<语言>/main/memory/a_memorix_fact_deduplication.prompt`。
 
 ### 1. 安装依赖
 
@@ -207,7 +209,6 @@ MAIBOT_UI_REUSE_SERVICES=1 bash scripts/verify_a_memorix_webui.sh
 | `convert_lpmm.py` | 转换 LPMM 数据 |
 | `migrate_chat_history.py` | 迁移 chat_history |
 | `migrate_maibot_memory.py` | 迁移 MaiBot 历史记忆 |
-| `migrate_person_memory_points.py` | 迁移 person memory points |
 | `backfill_temporal_metadata.py` | 回填时间元数据 |
 | `audit_vector_consistency.py` | 审计向量一致性 |
 | `backfill_relation_vectors.py` | 回填关系向量 |

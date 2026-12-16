@@ -2426,6 +2426,7 @@ async def test_background_start_uses_kernel_patched_task_registration(
         "vector_index_training",
         "memory_maintenance",
         "storage_cleanup",
+        "person_fact_verification",
         "person_profile_refresh",
         "person_profile_refresh_queue",
         "feedback_correction",

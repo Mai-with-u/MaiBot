@@ -33,7 +33,7 @@ def install(monkeypatch) -> None:
         "src.llm_models.model_client.base_client": {"EmbeddingRequest": UnusedHost, "client_registry": UnusedHost()},
         "src.common.data_models.llm_service_data_models": {"LLMServiceResult": UnusedHost},
         "src.common.database.database": {"get_db_session": forbidden, "SHUTDOWN_TEST_STUB": True},
-        "src.common.database.database_model": {"PersonInfo": UnusedHost},
+        "src.common.database.database_model": {"Individual": UnusedHost, "PersonInfo": UnusedHost},
         "src.config.config": {"config_manager": UnusedHost(), "global_config": UnusedHost()},
         "src.common.logger": {"get_logger": logging.getLogger},
     }

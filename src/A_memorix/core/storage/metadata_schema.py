@@ -16,7 +16,7 @@ from .knowledge_types import (
 
 logger = get_logger("A_Memorix.MetadataSchema")
 
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 34
 RUNTIME_AUTO_MIGRATION_MIN_SCHEMA_VERSION = 9
 
 
@@ -76,6 +76,9 @@ class MetadataSchemaMixin:
                           WHERE state IN ('insufficient','conflict')""")
         cursor.execute("""CREATE TABLE IF NOT EXISTS person_writeback_candidates(
                           id TEXT PRIMARY KEY, person_id TEXT NOT NULL, payload TEXT NOT NULL, retry_at INTEGER NOT NULL)""")
+        candidate_columns = {row[1] for row in cursor.execute("PRAGMA table_info(person_writeback_candidates)")}
+        if "attempts" not in candidate_columns:
+            cursor.execute("ALTER TABLE person_writeback_candidates ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_writeback_retry ON person_writeback_candidates(retry_at)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_writeback_person ON person_writeback_candidates(person_id)")
         cursor.execute("""CREATE TABLE IF NOT EXISTS observed_group_cursor(
@@ -173,10 +176,11 @@ class MetadataSchemaMixin:
         logger.info(
             f"检测到 metadata schema 需要运行时自动迁移: current={current_version}, target={SCHEMA_VERSION}",
         )
-        if current_version in (31, 32):
-            # 人物归属升级只更新核验表，不扫描宿主历史消息。
+        if current_version in (31, 32, 33):
+            # 同时修复旧版快速升级漏掉的知识包出处列。
             with self.transaction(immediate=True) as conn:
                 self._ensure_person_identity_tables(conn.cursor())
+                self._ensure_knowledge_package_tables(conn.cursor())
                 conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES (?, ?)",
                              (SCHEMA_VERSION, datetime.now().timestamp()))
             return
@@ -1199,11 +1203,15 @@ class MetadataSchemaMixin:
                 installation_id TEXT NOT NULL,
                 doc_id TEXT NOT NULL,
                 paragraph_hash TEXT NOT NULL,
+                document_metadata_json TEXT,
                 PRIMARY KEY (installation_id, doc_id),
                 FOREIGN KEY (installation_id) REFERENCES knowledge_packages(installation_id) ON DELETE CASCADE,
                 FOREIGN KEY (paragraph_hash) REFERENCES paragraphs(hash) ON DELETE CASCADE
             )
         """)
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(knowledge_package_paragraphs)")}
+        if "document_metadata_json" not in columns:
+            cursor.execute("ALTER TABLE knowledge_package_paragraphs ADD COLUMN document_metadata_json TEXT")
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_knowledge_package_paragraphs_hash
             ON knowledge_package_paragraphs(paragraph_hash, installation_id)
