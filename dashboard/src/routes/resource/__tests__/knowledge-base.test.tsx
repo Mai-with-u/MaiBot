@@ -25,6 +25,10 @@ afterEach(() => {
   cleanup()
 })
 
+vi.mock('../knowledge-base/hooks/useMemoryTours', () => ({
+  useMemoryTours: () => ({ startOverviewTour: vi.fn() }),
+}))
+
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => navigateMock,
 }))

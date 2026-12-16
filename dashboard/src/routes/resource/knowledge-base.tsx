@@ -63,6 +63,7 @@ import { useMemoryCorrection } from './knowledge-base/hooks/useMemoryCorrection'
 import { useMemoryDelete } from './knowledge-base/hooks/useMemoryDelete'
 import { useMemoryFeedback } from './knowledge-base/hooks/useMemoryFeedback'
 import { useMemoryProfileConsole } from './knowledge-base/hooks/useMemoryProfileConsole'
+import { useMemoryTours } from './knowledge-base/hooks/useMemoryTours'
 import { useMemoryRuntimeConfig } from './knowledge-base/hooks/useMemoryRuntimeConfig'
 import { useMemoryTuning } from './knowledge-base/hooks/useMemoryTuning'
 import { CorrectionTab } from './knowledge-base/tabs/CorrectionTab'
@@ -664,6 +665,16 @@ export function KnowledgeBasePage() {
     []
   )
 
+  const { startOverviewTour } = useMemoryTours({
+    switchMemoryTab,
+    setInspectionMode,
+    closeTransientUi: () => {
+      setRuntimeStatusDialogOpen(false)
+      memoryProfile.setDetailOpen(false)
+      memoryFeedback.setFeedbackRollbackDialogOpen(false)
+    },
+  })
+
   // 记录详情与审计时间线都通过它定位人物；自增序号保证「重复定位同一人」也能生效
   const locateProfile = useCallback((personId: string) => {
     setProfileInitialPersonId(personId)
@@ -1009,6 +1020,7 @@ export function KnowledgeBasePage() {
         )}
       >
         <div
+          data-tour="memory-console"
           className={cn(
             'memory-console-density mx-auto flex w-full max-w-[1800px] flex-col gap-4 px-4 py-2 xl:px-5',
             isFixedMemoryPage && 'pb-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden'
@@ -1329,6 +1341,7 @@ export function KnowledgeBasePage() {
                       'h-8 w-8',
                       activeTab !== 'images' && !runtimeConfig?.vector_rebuild_required && 'ml-auto'
                     )}
+                    data-tour="memory-runtime-status"
                     aria-label="更多操作"
                     title="更多操作"
                   >
@@ -1349,6 +1362,9 @@ export function KnowledgeBasePage() {
                   >
                     <Database className="h-4 w-4" />
                     打开图谱
+                  </DropdownMenuItem>
+                  <DropdownMenuItem className="cursor-pointer" onSelect={startOverviewTour}>
+                    记忆功能引导
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -1388,6 +1404,7 @@ export function KnowledgeBasePage() {
                 {shouldRenderMemoryTab('profiles') && (
                   <TabsContent
                     value="profiles"
+                    data-tour="memory-tab-profiles"
                     className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
                   >
                     <ProfileSearchPanel
@@ -1406,6 +1423,7 @@ export function KnowledgeBasePage() {
             {shouldRenderMemoryTab('graph') && (
               <TabsContent
                 value="graph"
+                data-tour="memory-tab-graph"
                 className="border-border/60 bg-background h-[calc(100vh-132px)] min-h-[820px] overflow-hidden rounded-2xl border shadow-sm"
               >
                 <KnowledgeGraphPage
@@ -1449,13 +1467,13 @@ export function KnowledgeBasePage() {
                   }}
                   className="space-y-4"
                 >
-                  <TabsList className="grid h-auto w-full grid-cols-3 gap-2 lg:grid-cols-6">
+                  <TabsList data-tour="memory-inspection-modes" className="grid h-auto w-full grid-cols-3 gap-2 lg:grid-cols-6">
                     <TabsTrigger value="correction">内容修正</TabsTrigger>
                     <TabsTrigger value="maintenance">状态维护</TabsTrigger>
                     <TabsTrigger value="tuning">检索调优</TabsTrigger>
-                    <TabsTrigger value="episodes">情景记忆</TabsTrigger>
+                    <TabsTrigger data-tour="memory-tab-episodes" value="episodes">情景记忆</TabsTrigger>
                     <TabsTrigger value="profiles">画像维护</TabsTrigger>
-                    <TabsTrigger value="feedback">纠错历史</TabsTrigger>
+                    <TabsTrigger data-tour="memory-tab-feedback" value="feedback">纠错历史</TabsTrigger>
                   </TabsList>
                   <CorrectionTab correction={memoryCorrection} />
                   <TabsContent value="maintenance" className="space-y-4">
