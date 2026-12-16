@@ -14,8 +14,9 @@ from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.config.config import global_config
 from src.llm_models.model_client.base_client import ResponseRequest
-from src.llm_models.request_snapshot import serialize_tool_options_snapshot
 from src.llm_models.payload_content.context_item import ContextItem, ContextItemBuilder, RoleType
+from src.llm_models.request_privacy import request_snapshots_suppressed
+from src.llm_models.request_snapshot import serialize_tool_options_snapshot
 from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
 from src.services.llm_service import LLMServiceClient
 
@@ -153,7 +154,7 @@ def save_compaction_prompt_preview(
 ) -> None:
     """保存压缩输入与输出，沿用终端显示和 WebUI 记录各自的开关。"""
 
-    if not global_config.debug.save_maisaka_reasoning:
+    if not global_config.debug.save_maisaka_reasoning or request_snapshots_suppressed():
         return
     PromptCLIVisualizer.build_prompt_preview_access(
         list(request_messages),
@@ -267,8 +268,8 @@ async def build_context_summary(
     )
     try:
         rendered = await _generate_compaction_summary(request, session_id)
-    except Exception:
-        logger.warning("上下文压缩首次失败，追加禁止工具调用的摘要指令后重试一次", exc_info=True)
+    except ValueError:
+        logger.warning("上下文压缩首次输出未满足摘要契约，追加禁止工具调用的摘要指令后重试一次", exc_info=True)
         # 不回放失败响应中的工具调用，避免产生没有执行结果的上下文。
         request.context_items.append(
             ContextItemBuilder().set_role(RoleType.User).add_text_content(COMPACTION_RETRY_INSTRUCTION).build()

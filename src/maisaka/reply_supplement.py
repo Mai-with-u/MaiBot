@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union, cast
 
-from jsonschema import validate
+from jsonschema import ValidationError as JsonSchemaValidationError, validate
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import asyncio
@@ -309,8 +309,8 @@ async def generate_reply_supplement(
     """补充生成失败时携带错误重试一次；如果失败原因是发起工具调用，重试时移除工具定义。"""
     try:
         return await _generate_reply_supplement_once(snapshot, guidance, session_id, is_group)
-    except Exception as exc:
-        logger.warning(f"回复补充器生成失败，将重生成一次: session={session_id}", exc_info=True)
+    except (ValueError, JsonSchemaValidationError) as exc:
+        logger.warning(f"回复补充器输出未满足契约，将重生成一次: session={session_id}", exc_info=True)
         retry_error = f"{type(exc).__name__}: {exc}"
         strip_tools = isinstance(exc, _SupplementToolCallError)
     return await _generate_reply_supplement_once(

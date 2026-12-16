@@ -22,7 +22,7 @@ import anyio
 import pytest
 
 from src.agent.history import AgentHistory
-from src.common.data_models.message_component_data_model import ImageComponent, MessageSequence
+from src.common.data_models.message_component_data_model import EmojiComponent, ImageComponent, MessageSequence
 from src.files.config import FilesConfig
 from src.files.http import download_transfer
 from src.files.models import FileAsset, FileBinding, FileParse
@@ -415,3 +415,48 @@ async def test_stdio_filter_buffer_32mib_and_oversized_jsonrpc_error() -> None:
     line = (json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"data": big_text}}) + "\n").encode("utf-8")
     assert len(line) > 1024 * 1024
     assert len(line) < stdio_filter._MAX_STDOUT_BUFFER
+
+
+def test_focus_checkpoint_skips_pil_transcode_and_skips_noop_purge(tmp_path, monkeypatch):
+    from src.maisaka.context import messages as context_messages
+
+    image = _png(64, 64)
+    emoji = _png(32, 32)
+    monkeypatch.setattr(
+        context_messages,
+        "_guess_image_format",
+        lambda *_args, **_kwargs: pytest.fail("checkpoint save must not decode image bytes"),
+    )
+    monkeypatch.setattr(
+        context_messages,
+        "_encode_image_for_context",
+        lambda *_args, **_kwargs: pytest.fail("checkpoint save must not transcode image bytes"),
+    )
+    comp_img = ImageComponent(binary_hash="", content="diagram", binary_data=image)
+    comp_emoji = EmojiComponent(binary_hash="", content="[笑]", binary_data=emoji)
+    message = ContentContextMessage(
+        raw_message=MessageSequence([comp_img, comp_emoji]),
+        visible_text="diagram [笑]",
+        timestamp=datetime(2026, 12, 6, 0, 0, 0),
+        source_kind="user",
+    )
+    store = FocusCheckpointStore("scope-fast", tmp_path)
+    store.save([FocusContextEntry([message], {"session-keep"}, 1)], _checkpoint_state())
+    archived = store.path.read_text(encoding="utf-8")
+    assert hashlib.sha256(image).hexdigest() in archived
+    assert hashlib.sha256(emoji).hexdigest() in archived
+
+    write_calls = 0
+    original_write = FocusCheckpointStore._write
+
+    def counted_write(self, payload):
+        nonlocal write_calls
+        write_calls += 1
+        original_write(self, payload)
+
+    monkeypatch.setattr(FocusCheckpointStore, "_write", counted_write)
+    FocusCheckpointStore.purge_session("unrelated-session", set(), root=tmp_path)
+    assert write_calls == 0
+
+    FocusCheckpointStore.purge_session("session-keep", set(), root=tmp_path)
+    assert write_calls == 1

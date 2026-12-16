@@ -174,17 +174,23 @@ class FocusToolRouter:
             return is_builtin_tool_in_action_stage(spec) and get_builtin_tool_visibility(spec) == "visible"
         return spec.metadata.get("visibility") == "visible"
 
-    def definitions(self) -> List[ToolDefinitionInput]:
+    def _visible_routes(self) -> List[FocusToolRoute]:
         load_all = global_config.capabilities.load_all_tools
         discovered_names = set()
         if not load_all and global_config.capabilities.tool_search_inject_top_level:
             for runtime in self.group.members.values():
                 discovered_names.update(runtime.discovered_tool_names)
         return [
-            route.spec.to_llm_definition()
+            route
             for route in self.routes.values()
             if load_all or self.is_default_visible(route.spec) or route.spec.name in discovered_names
         ]
+
+    def definitions(self) -> List[ToolDefinitionInput]:
+        return [route.spec.to_llm_definition() for route in self._visible_routes()]
+
+    def provider_types(self) -> List[str]:
+        return [route.spec.provider_type for route in self._visible_routes()]
 
     def deferred_notice(self) -> str:
         if global_config.capabilities.load_all_tools:
