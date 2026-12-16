@@ -27,7 +27,7 @@ import { VirtualList } from '@/components/ui/virtual-list'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import {
   CheckCircle2,
   XCircle,
@@ -323,7 +323,6 @@ export function ExpressionReviewer({
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const [processingIds, setProcessingIds] = useState<Set<number>>(new Set())
   const [chatNameMap, setChatNameMap] = useState<Map<string, string>>(new Map())
-  const { toast } = useToast()
 
   // 加载统计数据
   const loadStats = useCallback(async () => {
@@ -363,7 +362,7 @@ export function ExpressionReviewer({
         setLoading(false)
       }
     }
-  }, [page, pageSize, filterType, search, toast])
+  }, [page, pageSize, filterType, search])
 
   // 加载聚天名称映射
   const loadChatNames = useCallback(async () => {
@@ -447,7 +446,7 @@ export function ExpressionReviewer({
         }
       }
     },
-    [quickFilterType, toast]
+    [quickFilterType]
   )
 
   // 快速审核模式 - 切换筛选时重置

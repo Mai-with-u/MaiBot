@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 
 import { EnsureImageGallery, useImageGallery, type GalleryImage } from '@/components/image-gallery'
 import { VoicePlayer } from '@/components/VoicePlayer'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import { cn } from '@/lib/utils'
 import { scopeBotResourcePath } from '@/host/state'
 
@@ -200,7 +200,6 @@ export function RenderMessageContent({ message }: { message: ChatMessage }) {
 // 回复消息块：点击可跳转到原始消息；如原消息不可见则提示错误。
 function ReplySegmentBlock({ data }: { data: ReplySegmentData }) {
   const { t } = useTranslation()
-  const { toast } = useToast()
   const chatScroll = useChatScroll()
 
   const senderName =

@@ -1,82 +1,29 @@
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
 import json
-import os
 import re
-import shutil
-import stat
 
 from src.common.logger import get_logger
-from src.common.paths import resolve_plugin_config_path
 from src.common.paths import PACKAGE_ROOT
 from src.plugin_runtime.runner.manifest_validator import is_reserved_plugin_directory
+from src.webui.services import plugin_config_service as _plugin_service
 
 logger = get_logger("webui.plugin_routes")
 
 
 def validate_safe_path(user_path: str, base_path: Path) -> Path:
-    base_resolved = base_path.resolve()
-    if any(pattern in user_path for pattern in ["..", "\x00"]):
-        logger.warning(f"检测到可疑路径: {user_path}")
-        raise HTTPException(status_code=400, detail="路径包含非法字符")
-
-    if user_path.startswith("/") or user_path.startswith("\\") or (len(user_path) > 1 and user_path[1] == ":"):
-        logger.warning(f"检测到绝对路径: {user_path}")
-        raise HTTPException(status_code=400, detail="不允许使用绝对路径")
-
-    target_path = (base_path / user_path).resolve()
-    try:
-        target_path.relative_to(base_resolved)
-    except ValueError as e:
-        logger.warning(f"路径遍历攻击检测: {user_path} -> {target_path}")
-        raise HTTPException(status_code=400, detail="路径超出允许范围") from e
-
-    return target_path
+    return _plugin_service.validate_safe_path(user_path, base_path, log=logger)
 
 
 def _resolve_safe_plugin_directory(plugin_path: Path, plugins_dir: Path, strict: bool) -> Optional[Path]:
-    try:
-        if plugin_path.is_symlink():
-            raise HTTPException(status_code=400, detail="插件目录不能是符号链接")
-
-        resolved_plugins_dir = plugins_dir.resolve()
-        resolved_plugin_path = plugin_path.resolve()
-        resolved_plugin_path.relative_to(resolved_plugins_dir)
-
-        return resolved_plugin_path if resolved_plugin_path.is_dir() else None
-    except HTTPException:
-        if strict:
-            raise
-        logger.warning(f"已跳过不安全的插件目录: {plugin_path}")
-        return None
-    except (OSError, RuntimeError, ValueError):
-        if strict:
-            raise HTTPException(status_code=400, detail="插件目录超出允许范围") from None
-        logger.warning(f"已跳过越界的插件目录: {plugin_path}")
-        return None
+    return _plugin_service.resolve_safe_plugin_directory(plugin_path, plugins_dir, strict, log=logger)
 
 
 def resolve_plugin_file_path(plugin_path: Path, relative_path: str, allow_missing: bool = True) -> Path:
-    plugin_root = plugin_path.resolve()
-    target_path = plugin_root / relative_path
-
-    if target_path.exists() and target_path.is_symlink():
-        raise HTTPException(status_code=400, detail=f"插件文件不能是符号链接: {relative_path}")
-
-    try:
-        resolved_target_path = target_path.resolve()
-        resolved_target_path.relative_to(plugin_root)
-    except (OSError, RuntimeError, ValueError) as e:
-        raise HTTPException(status_code=400, detail=f"插件文件超出允许范围: {relative_path}") from e
-
-    if not allow_missing and not resolved_target_path.exists():
-        raise HTTPException(status_code=404, detail=f"插件文件不存在: {relative_path}")
-
-    return resolved_target_path
+    return _plugin_service.resolve_plugin_file_path(plugin_path, relative_path, allow_missing=allow_missing)
 
 
 def validate_plugin_id(plugin_id: str) -> str:
@@ -110,60 +57,19 @@ def parse_version(version_str: str) -> Tuple[int, int, int]:
 
 
 def deep_merge(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
-    for key, value in src.items():
-        if key in dst and isinstance(dst[key], dict) and isinstance(value, dict):
-            deep_merge(dst[key], value)
-        else:
-            dst[key] = value
+    _plugin_service.deep_merge(dst, src)
 
 
 def normalize_dotted_keys(obj: Dict[str, Any]) -> Dict[str, Any]:
-    result: Dict[str, Any] = {}
-    dotted_items: List[Tuple[str, Any]] = []
-
-    for key, value in obj.items():
-        if "." in key:
-            dotted_items.append((key, value))
-        else:
-            result[key] = normalize_dotted_keys(value) if isinstance(value, dict) else value
-
-    for dotted_key, value in dotted_items:
-        normalized_value = normalize_dotted_keys(value) if isinstance(value, dict) else value
-        parts = dotted_key.split(".")
-        if "" in parts:
-            logger.warning(f"键路径包含空段: '{dotted_key}'")
-            parts = [part for part in parts if part]
-        if not parts:
-            logger.warning(f"忽略空键路径: '{dotted_key}'")
-            continue
-
-        current = result
-        for index, part in enumerate(parts[:-1]):
-            if part in current and not isinstance(current[part], dict):
-                path_ctx = ".".join(parts[: index + 1])
-                logger.warning(f"键冲突：{part} 已存在且非字典，覆盖为字典以展开 {dotted_key} (路径 {path_ctx})")
-                current[part] = {}
-            current = current.setdefault(part, {})
-
-        last_part = parts[-1]
-        if last_part in current and isinstance(current[last_part], dict) and isinstance(normalized_value, dict):
-            deep_merge(current[last_part], normalized_value)
-        else:
-            current[last_part] = normalized_value
-
-    return result
+    return _plugin_service.normalize_dotted_keys(obj, log=logger)
 
 
 def get_plugins_dir() -> Path:
-    plugins_dir = Path("plugins").resolve()
-    plugins_dir.mkdir(exist_ok=True)
-    return plugins_dir
+    return _plugin_service.get_plugins_dir()
+
 
 def get_plugin_config_path(plugin_id: str, plugin_path: Path) -> Path:
-    config_path = resolve_plugin_config_path(plugin_path)
-    if config_path != plugin_path / "config.toml":
-        return config_path
-    return resolve_plugin_file_path(plugin_path, "config.toml")
+    return _plugin_service.get_plugin_config_path(plugin_id, plugin_path)
 
 
 def get_plugin_candidate_paths(plugin_id: str) -> Tuple[Path, Path]:
@@ -205,29 +111,7 @@ def parse_repository_url(repository_url: str) -> Tuple[str, str, str]:
 
 
 def load_manifest_json(manifest_path: Path) -> Optional[Dict[str, Any]]:
-    if not manifest_path.exists():
-        return None
-
-    if manifest_path.is_symlink():
-        logger.warning(f"已拒绝读取符号链接 manifest: {manifest_path}")
-        return None
-
-    try:
-        manifest_path.resolve().relative_to(manifest_path.parent.resolve())
-    except (OSError, RuntimeError, ValueError):
-        logger.warning(f"已拒绝读取越界 manifest: {manifest_path}")
-        return None
-
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as file_obj:
-            manifest = json.load(file_obj)
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        logger.warning(f"读取插件 manifest 失败: {manifest_path}", exc_info=True)
-        return None
-    if not isinstance(manifest, dict):
-        logger.warning(f"插件 manifest 顶层必须是 JSON 对象: {manifest_path}")
-        return None
-    return manifest
+    return _plugin_service.load_manifest_json(manifest_path, log=logger, json_load=json.load)
 
 
 def iter_plugin_directories() -> List[Path]:
@@ -247,56 +131,18 @@ def iter_plugin_directories() -> List[Path]:
 
 
 def find_plugin_path_by_id(plugin_id: str, *, require_unique: bool = False) -> Optional[Path]:
-    exact_matches: List[Path] = []
-    casefold_matches: List[Path] = []
-    normalized_plugin_id = plugin_id.casefold()
-
-    for plugin_path in iter_plugin_directories():
-        manifest_path = resolve_plugin_file_path(plugin_path, "_manifest.json")
-        manifest = load_manifest_json(manifest_path)
-        if manifest is None:
-            continue
-
-        manifest_id = str(manifest.get("id") or "").strip()
-        if manifest_id == plugin_id:
-            if not require_unique:
-                return plugin_path
-            exact_matches.append(plugin_path)
-        elif manifest_id.casefold() == normalized_plugin_id:
-            casefold_matches.append(plugin_path)
-
-    matches = exact_matches or casefold_matches
-    if not matches:
-        return None
-    if require_unique and len(matches) > 1:
-        directories = "、".join(sorted(path.name for path in matches))
-        raise HTTPException(status_code=409, detail=f"插件 ID 重复，无法确定 {plugin_id} 的操作目录，冲突目录为 {directories}")
-    if not exact_matches:
-        logger.warning(f"插件 ID 大小写不一致，已按大小写不敏感匹配: {plugin_id} -> {matches[0]}")
-    return matches[0]
+    return _plugin_service.find_plugin_path_by_id(
+        plugin_id,
+        require_unique=require_unique,
+        plugin_directories=iter_plugin_directories(),
+        load_manifest_fn=load_manifest_json,
+        log=logger,
+    )
 
 
 def backup_file(file_path: Path, action: str, move_file: bool = False) -> Optional[Path]:
-    if not file_path.exists():
-        return None
-
-    backup_name = f"{file_path.name}.{action}.{datetime.now().strftime('%Y%m%d%H%M%S')}"
-    backup_dir = file_path.parent / "config_back"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = backup_dir / backup_name
-    if move_file:
-        shutil.move(file_path, backup_path)
-    else:
-        shutil.copy(file_path, backup_path)
-    return backup_path
+    return _plugin_service.backup_file(file_path, action, move_file=move_file)
 
 
 def remove_tree(path: Path) -> None:
-    if path.is_symlink():
-        raise ValueError(f"拒绝删除符号链接路径: {path}")
-
-    def remove_readonly(func: Any, target_path: str, _: Any) -> None:
-        os.chmod(target_path, stat.S_IWRITE)
-        func(target_path)
-
-    shutil.rmtree(path, onerror=remove_readonly)
+    _plugin_service.remove_tree(path)

@@ -18,7 +18,7 @@ import { useHideMobileTabBar } from '@/components/layout/mobile-nav-context'
 import { useMediaQuery } from '@/hooks/use-media-query'
 import { useFeatureFlags } from '@/hooks/use-feature-flags'
 import { takeQuickChatMessage } from '@/lib/quick-chat'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import { Button } from '@/components/ui/button'
 import { uploadWebuiUserAvatar } from '@/lib/avatar-url'
 import { chatWsClient } from '@/lib/chat-ws-client'
@@ -503,7 +503,6 @@ export function ChatPage() {
   const processedMessagesMapRef = useRef<Map<string, Set<string>>>(new Map())
   const sessionUnsubscribeMapRef = useRef<Map<string, () => void>>(new Map())
   const tabsRef = useRef<ChatTab[]>([])
-  const { toast } = useToast()
 
   useEffect(() => {
     tabsRef.current = tabs
@@ -785,7 +784,7 @@ export function ChatPage() {
           break
       }
     },
-    [addMessageToTab, clearTrialTimeout, startTrialTimeout, t, toast, updateTab]
+    [addMessageToTab, clearTrialTimeout, startTrialTimeout, t, updateTab]
   )
 
   const ensureSessionListener = useCallback(
@@ -837,7 +836,7 @@ export function ChatPage() {
         })
       }
     },
-    [ensureSessionListener, t, toast, updateTab, userId, userName]
+    [ensureSessionListener, t, updateTab, userId, userName]
   )
 
   // 用于追踪组件是否已卸载
@@ -1081,7 +1080,7 @@ export function ChatPage() {
         })
       }
     },
-    [activeTabId, draftImages.length, t, toast, updateTab]
+    [activeTabId, draftImages.length, t, updateTab]
   )
 
   // 处理输入框左侧设置中的昵称变更
@@ -1131,7 +1130,7 @@ export function ChatPage() {
         setIsUploadingUserAvatar(false)
       }
     },
-    [t, toast, userId]
+    [t, userId]
   )
 
   // 关闭标签页

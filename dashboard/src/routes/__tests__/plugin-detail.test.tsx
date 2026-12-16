@@ -56,9 +56,13 @@ vi.mock('@/lib/plugin-api', async (importOriginal) => {
     updatePlugin: vi.fn(),
   }
 })
-vi.mock('@/lib/plugin-progress-client', () => ({
-  pluginProgressClient: { subscribe: vi.fn(async () => async () => undefined) },
-}))
+vi.mock('@/lib/plugin-progress-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-progress-client')>()
+  return {
+    ...actual,
+    pluginProgressClient: { subscribe: vi.fn(async () => async () => undefined) },
+  }
+})
 vi.mock('@/lib/plugin-stats', () => ({ recordPluginDownload: vi.fn() }))
 // 展示型子组件打桩：只透出关键内容，避免引入 markdown 渲染与统计请求链路
 vi.mock('@/components/markdown-renderer', () => ({

@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from fastapi import APIRouter, HTTPException, Request
 from pathlib import Path
 from threading import Lock
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
 
 import asyncio
 import shutil
@@ -13,6 +13,7 @@ from src.plugin_market import service as market_service
 from src.plugin_market.errors import MarketError
 from src.plugin_market.releases import PluginRelease, PluginReleaseEntry
 from src.webui.services.git_mirror_service import clone_repository, finish_plugin_update, pull_repository
+from src.webui.services.plugin_config_service import collect_installed_plugins, get_installed_plugins_payload
 
 from .progress import update_progress
 from .release_install import (
@@ -575,10 +576,7 @@ async def _update_from_branch(
 
 @router.get("/installed")
 async def get_installed_plugins() -> Dict[str, Any]:
-    from src.plugin_runtime.integration import get_plugin_runtime_manager
-
-    snapshot = await run_on_main_loop(get_plugin_runtime_manager().get_plugin_state_snapshot())
-    return _collect_installed_plugins(snapshot)
+    return await get_installed_plugins_payload()
 
 
 @router.get("/usage")
@@ -592,43 +590,4 @@ async def get_plugin_usage() -> Dict[str, Dict[str, float]]:
     return {"usage_seconds": await run_on_main_loop(read_usage())}
 
 
-def _collect_installed_plugins(snapshot: Dict[str, Any]) -> Dict[str, Any]:
-    """将静态索引与运行状态快照合并；不读取文件或重新校验插件。"""
-    plugins: List[Dict[str, Any]] = []
-    seen_ids: Set[str] = set()
-    usage_seconds = snapshot["usage_seconds"]
-    for entry in snapshot["plugins"]:
-        plugin_id = entry.plugin_id
-        if plugin_id in seen_ids:
-            continue
-        seen_ids.add(plugin_id)
-        load_status = snapshot["statuses"].get(plugin_id, "not_loaded" if snapshot["running"] else "stopped")
-        load_error = snapshot["failure_reasons"].get(plugin_id, "")
-        if entry.metadata_error:
-            load_status = "failed"
-            load_error = entry.metadata_error
-        # 扫描阶段的兼容性/依赖检查失败不代表禁用插件启动失败；
-        # 仅保留实际运行或正在启停的状态，避免掩盖尚未完成的禁用操作。
-        if (
-            entry.enabled is False and not entry.metadata_error
-            and load_status not in {"success", "loading", "timed_out", "stopping"}
-        ):
-            load_status = "disabled"
-        plugin = {
-            "id": plugin_id,
-            "manifest": entry.manifest,
-            "builtin": entry.builtin,
-            "path": str(entry.path),
-            "enabled": entry.enabled,
-            "disabled": entry.enabled is False,
-            "loaded": load_status == "success",
-            "load_status": load_status,
-            "status_badges": snapshot.get("status_badges", {}).get(plugin_id, []) if load_status == "success" else [],
-            "load_error": load_error if load_status in {"failed", "timed_out"} else "",
-            "circuit_status": snapshot["circuit_statuses"].get(plugin_id),
-            "release": entry.release,
-        }
-        if usage_seconds is not None:
-            plugin["usage_seconds"] = usage_seconds.get(plugin_id, 0.0)
-        plugins.append(plugin)
-    return {"success": True, "plugins": plugins, "total": len(plugins)}
+_collect_installed_plugins = collect_installed_plugins

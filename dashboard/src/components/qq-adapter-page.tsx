@@ -173,14 +173,17 @@ function UserDirectory({ mapping }: { mapping: boolean }) {
 
   const users = useQuery({
     queryKey: ['qq-user-directory', runtime.selected_bot_id, debouncedSearch, page, pageSize, mapping],
-    queryFn: () =>
-      getPersonList({
-        platform: 'qq',
-        search: debouncedSearch,
-        page,
-        page_size: pageSize,
-        exclude_numeric_user_ids: !mapping,
-      }),
+    queryFn: ({ signal }) =>
+      getPersonList(
+        {
+          platform: 'qq',
+          search: debouncedSearch,
+          page,
+          page_size: pageSize,
+          exclude_numeric_user_ids: !mapping,
+        },
+        signal
+      ),
     refetchInterval: 30000,
     refetchIntervalInBackground: false,
   })

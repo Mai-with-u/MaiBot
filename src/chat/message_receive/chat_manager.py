@@ -505,11 +505,12 @@ class ChatManager:
                 return session.group_name
             if session.context and session.context.message and session.context.message.message_info.group_info:
                 return session.context.message.message_info.group_info.group_name
-        elif session.user_nickname:
-            return f"{session.user_nickname}的私聊"
+        elif private_name := (session.user_cardname or session.user_nickname):
+            return f"{private_name}的私聊"
         elif session.context and session.context.message and session.context.message.message_info.user_info:
-            nickname = session.context.message.message_info.user_info.user_nickname
-            return f"{nickname}的私聊"
+            user_info = session.context.message.message_info.user_info
+            if private_name := (user_info.user_cardname or user_info.user_nickname):
+                return f"{private_name}的私聊"
         return None
 
     def get_named_session_options(
