@@ -1987,7 +1987,11 @@ export function PluginConfigPage() {
     futureRetroPluginSummaryLabel,
   } = usePluginList()
 
-  const { reviewPrompts, markReviewed } = usePluginReviewPrompts(plugins, marketPluginsById)
+  const { reviewPrompts, markReviewed } = usePluginReviewPrompts(
+    plugins,
+    marketPluginsById,
+    !adapterManagement && !editingMCP && !selectedPlugin
+  )
   const [reviewingPlugin, setReviewingPlugin] = useState<{
     id: string
     name: string

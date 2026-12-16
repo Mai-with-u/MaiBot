@@ -713,14 +713,19 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     expect(screen.getByText('输入 8 Token')).toBeInTheDocument()
   })
 
-  it('动作过滤与搜索会重置到第一页并带入查询参数', async () => {
+  it('动作过滤与搜索均防抖后重置到第一页并带入查询参数', async () => {
     renderPage()
     await enterStage(userEvent.setup(), 'planner')
     await screen.findByText('晚饭计划')
 
+    const callsBeforeAction = vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.length
     fireEvent.change(screen.getByPlaceholderText('动作过滤'), {
       target: { value: '午饭' },
     })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(
+      vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.slice(callsBeforeAction)
+    ).toHaveLength(0)
     await waitFor(() => {
       expect(lastFilesQuery()).toMatchObject({ action: '午饭', search: '', page: 1 })
     })
@@ -786,7 +791,7 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     expect(await screen.findByText('加载推理过程失败')).toBeInTheDocument()
   })
 
-  it('后端 selected_session 会覆盖自动会话并触发二次拉取', async () => {
+  it('后端 selected_session 回写选中会话但不自激二次拉取，手动刷新才带上已解析会话', async () => {
     const user = userEvent.setup()
     vi.mocked(reasoningApi.listReasoningPromptFiles).mockImplementation(async (params) =>
       makeListResponse({
@@ -796,7 +801,14 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     )
     renderPage()
     await enterStage(user, 'planner')
+    await screen.findByText('晚饭计划')
+
+    expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
+    expect(lastFilesQuery()).toMatchObject({ session: 'auto' })
+
+    await user.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
+      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(2)
       expect(lastFilesQuery()).toMatchObject({ session: 'sess-1' })
     })
   })
@@ -1230,7 +1242,7 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     expect(screen.queryByText('编辑重放 Items')).not.toBeInTheDocument()
   })
 
-  it('LLM 异常记录展示状态、摘要与无效时间原文', async () => {
+  it('LLM 异常记录展示状态（含 completed 语义色）、摘要与单份时间线', async () => {
     const user = userEvent.setup()
     renderPage()
     await user.click(await screen.findByRole('button', { name: /分组/ }))
@@ -1244,6 +1256,20 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     expect(screen.getByText('reply')).toBeInTheDocument()
     expect(screen.getByText('not-a-date')).toBeInTheDocument()
     expect(screen.getAllByText('gpt-error').length).toBeGreaterThan(0)
+    expect(screen.getAllByRole('region', { name: 'Generation Attempt 时间线' })).toHaveLength(1)
+
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockResolvedValueOnce(
+      makeFileContent(
+        '/data/llm_error/completed.json',
+        JSON.stringify({
+          ...llmErrorPayload,
+          metadata: { ...llmErrorPayload.metadata, status: 'completed' },
+        })
+      )
+    )
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    const completedBadge = await screen.findByText('请求成功')
+    expect(completedBadge.className).toContain('emerald')
   })
 
   it('黑话含义推断多 JSON 会合并推断阶段，空阶段名回退 stage_N', async () => {
@@ -1280,12 +1306,13 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
 })
 
 describe('ReasoningProcessPage 深链与嵌入', () => {
-  it('stage/session/stem 深链自动进入浏览并选中记录', async () => {
+  it('stage/session/stem 深链自动进入浏览并选中记录，且不自激二次拉取', async () => {
+    const user = userEvent.setup()
     setLocationSearch('stage=planner&session=sess-1&stem=stem-dinner')
     renderPage()
 
     await waitFor(() => {
-      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalled()
+      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
     })
     expect(vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls[0][0]).toMatchObject({
       stage: 'planner',
@@ -1293,6 +1320,9 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
       targetStem: 'stem-dinner',
     })
     expect((await screen.findAllByText(/规划器\/测试群\/晚饭计划/)).length).toBeGreaterThan(0)
+    expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
       expect(lastFilesQuery()).toMatchObject({ targetStem: '' })
     })

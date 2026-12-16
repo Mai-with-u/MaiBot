@@ -281,6 +281,33 @@ describe('ReplayItemEditorColumn', () => {
     expect(screen.getByRole('textbox')).toHaveValue('系统')
   })
 
+  it('正文输入不逐键序列化通知父级，切 JSON 或失焦时才写回', async () => {
+    const user = userEvent.setup()
+    const updateItem = vi.fn()
+    render(
+      <ReplayItemEditorColumn
+        selectedTitle="性能测试"
+        items={[makeReplayItem()]}
+        updateItem={updateItem}
+        addItem={vi.fn()}
+        deleteItem={vi.fn()}
+        onClose={vi.fn()}
+      />
+    )
+
+    const textarea = screen.getByDisplayValue('你好')
+    fireEvent.change(textarea, { target: { value: '你好1' } })
+    fireEvent.change(textarea, { target: { value: '你好12' } })
+    expect(updateItem).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'JSON 编辑' }))
+    expect(updateItem).toHaveBeenCalledTimes(1)
+    expect(updateItem).toHaveBeenCalledWith(
+      'item-1',
+      expect.objectContaining({ jsonText: expect.stringContaining('"text": "你好12"') })
+    )
+  })
+
   it('没有可读正文时直接展示 JSON 编辑器，删除 Item 后回到空态', async () => {
     const user = userEvent.setup()
     render(
@@ -650,5 +677,29 @@ describe('ReasoningReplayPanel', () => {
       structuredPrompt: makePrompt({ metadata: {} }),
     })
     expect(screen.getByText('加载模型中...')).toBeInTheDocument()
+  })
+
+  it('卸载后中断批量重放循环，不再发起后续请求或弹完成提示', async () => {
+    const user = userEvent.setup()
+    const first = deferred<ReasoningReplayResponse>()
+    vi.mocked(replayReasoningPrompt).mockClear()
+    vi.mocked(replayReasoningPrompt).mockReturnValueOnce(first.promise)
+    toastMock.mockClear()
+
+    const { unmount } = renderPanel()
+    await waitUntilReplayEnabled()
+    fireEvent.change(screen.getByLabelText('次数'), { target: { value: '3' } })
+    await user.click(screen.getByRole('button', { name: '执行重放' }))
+    await waitFor(() => {
+      expect(replayReasoningPrompt).toHaveBeenCalledTimes(1)
+    })
+
+    unmount()
+    first.resolve(makeReplayResponse())
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(replayReasoningPrompt).toHaveBeenCalledTimes(1)
+    expect(toastMock).not.toHaveBeenCalled()
   })
 })

@@ -13,6 +13,7 @@ import {
   type DataImportOptions,
   type DataTransferJob,
 } from '@/lib/data-transfer-api'
+import { ApiError } from '@/lib/http'
 
 export interface DataTransferViewModel {
   exportOptions: DataExportOptions
@@ -39,6 +40,23 @@ export interface DataTransferViewModel {
   reportFileError: (message: string) => void
 }
 
+const POLL_INTERVAL_MS = 1200
+const MAX_POLL_RETRIES = 5
+const MAX_POLL_BACKOFF_MS = 10_000
+
+function isPermanentPollingError(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.status === 404 || error.status === 401 || error.status === 403)
+  )
+}
+
+function getPollingErrorMessage(error: unknown): string {
+  return error instanceof Error && error.message.trim()
+    ? error.message
+    : '无法读取数据迁移任务状态'
+}
+
 export function isTransferJobRunning(
   job: DataTransferJob | null
 ): job is DataTransferJob & { status: 'pending' | 'running' } {
@@ -49,7 +67,8 @@ export function isTransferJobRunning(
 function useTransferJobPolling(
   job: DataTransferJob | null,
   onUpdate: (job: DataTransferJob) => void,
-  onError: (error: unknown) => void
+  onError: (message: string) => void,
+  onTerminalFailure: (jobId: string, message: string) => void
 ) {
   const jobId = job?.job_id
   const running = isTransferJobRunning(job)
@@ -57,25 +76,44 @@ function useTransferJobPolling(
     if (!jobId || !running) return
     let cancelled = false
     let timerId: number
+    let consecutiveFailures = 0
+    let lastToastMessage: string | null = null
+
     const poll = async () => {
       let continuePolling = true
+      let nextDelay = POLL_INTERVAL_MS
       try {
         const latest = await getDataTransferJob(jobId)
         if (cancelled) return
+        consecutiveFailures = 0
+        lastToastMessage = null
         onUpdate(latest)
         continuePolling = isTransferJobRunning(latest)
       } catch (error) {
         if (cancelled) return
-        onError(error)
+        const message = getPollingErrorMessage(error)
+        if (message !== lastToastMessage) {
+          lastToastMessage = message
+          onError(message)
+        }
+        consecutiveFailures += 1
+        if (isPermanentPollingError(error) || consecutiveFailures >= MAX_POLL_RETRIES) {
+          continuePolling = false
+          onTerminalFailure(jobId, message)
+        } else {
+          nextDelay = Math.min(MAX_POLL_BACKOFF_MS, POLL_INTERVAL_MS * 2 ** consecutiveFailures)
+        }
       }
-      if (!cancelled && continuePolling) timerId = window.setTimeout(() => void poll(), 1200)
+      if (!cancelled && continuePolling) {
+        timerId = window.setTimeout(() => void poll(), nextDelay)
+      }
     }
-    timerId = window.setTimeout(() => void poll(), 1200)
+    timerId = window.setTimeout(() => void poll(), POLL_INTERVAL_MS)
     return () => {
       cancelled = true
       window.clearTimeout(timerId)
     }
-  }, [jobId, running, onUpdate, onError])
+  }, [jobId, running, onUpdate, onError, onTerminalFailure])
 }
 
 export function useDataTransfer(): DataTransferViewModel {
@@ -160,18 +198,43 @@ export function useDataTransfer(): DataTransferViewModel {
     },
     [reportJobFailure]
   )
+  const failExportJob = useCallback((jobId: string, errorMessage: string) => {
+    setExportCancelling(false)
+    setExportJob((current) => {
+      if (!current || current.job_id !== jobId || !isTransferJobRunning(current)) {
+        return current
+      }
+      return {
+        ...current,
+        status: 'failed',
+        error: errorMessage,
+      }
+    })
+  }, [])
+  const failImportJob = useCallback((jobId: string, errorMessage: string) => {
+    setImportJob((current) => {
+      if (!current || current.job_id !== jobId || !isTransferJobRunning(current)) {
+        return current
+      }
+      return {
+        ...current,
+        status: 'failed',
+        error: errorMessage,
+      }
+    })
+  }, [])
   const reportPollingError = useCallback(
-    (error: unknown) => {
+    (message: string) => {
       toast({
         title: '任务进度刷新失败',
-        description: error instanceof Error ? error.message : '无法读取数据迁移任务状态',
+        description: message,
         variant: 'destructive',
       })
     },
     [toast]
   )
-  useTransferJobPolling(exportJob, updateExportJob, reportPollingError)
-  useTransferJobPolling(importJob, updateImportJob, reportPollingError)
+  useTransferJobPolling(exportJob, updateExportJob, reportPollingError, failExportJob)
+  useTransferJobPolling(importJob, updateImportJob, reportPollingError, failImportJob)
 
   const createExport = async () => {
     if (exportCreating || isTransferJobRunning(exportJob)) return

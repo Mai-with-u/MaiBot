@@ -1,5 +1,5 @@
 import { ChevronRight } from 'lucide-react'
-import { useMemo, useState, type ReactNode } from 'react'
+import { memo, useCallback, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { MotionCollapse } from '@/components/motion'
@@ -259,8 +259,23 @@ function DetailTable({
   }, [period.chats, state.query])
 
   const maxCost = useMemo(() => Math.max(0, ...allRows.map((row) => row.total_cost)), [allRows])
+  const rowIndexByRef = useMemo(
+    () => new Map(allRows.map((row, index) => [row, index])),
+    [allRows]
+  )
   const totalCost = allRows.reduce((sum, row) => sum + row.total_cost, 0)
-  const columns = COLUMNS.filter((column) => column.group === null || groups.has(column.group))
+  const columns = useMemo(
+    () => COLUMNS.filter((column) => column.group === null || groups.has(column.group)),
+    [groups]
+  )
+  const handleToggleRow = useCallback((key: string) => {
+    setExpanded((current) => {
+      const next = new Set(current)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [])
 
   const sortBy = (key: SortKey) =>
     setState((current) => ({
@@ -358,21 +373,15 @@ function DetailTable({
                   return (
                     <DetailRow
                       key={key}
+                      rowKey={key}
                       row={row}
-                      index={allRows.indexOf(row)}
+                      index={rowIndexByRef.get(row) ?? -1}
                       columns={columns}
                       open={open}
                       maxCost={maxCost}
                       totalCost={totalCost}
                       locale={locale}
-                      onToggle={() =>
-                        setExpanded((current) => {
-                          const next = new Set(current)
-                          if (next.has(key)) next.delete(key)
-                          else next.add(key)
-                          return next
-                        })
-                      }
+                      onToggle={handleToggleRow}
                     />
                   )
                 })}
@@ -449,7 +458,8 @@ function MiniBar({ ratio, alert = false }: { ratio: number; alert?: boolean }) {
   )
 }
 
-function DetailRow({
+const DetailRow = memo(function DetailRow({
+  rowKey,
   row,
   index,
   columns,
@@ -459,6 +469,7 @@ function DetailRow({
   locale,
   onToggle,
 }: {
+  rowKey: string
   row: DetailedStatisticsBreakdown
   index: number
   columns: Column[]
@@ -466,7 +477,7 @@ function DetailRow({
   maxCost: number
   totalCost: number
   locale: string
-  onToggle: () => void
+  onToggle: (key: string) => void
 }) {
   const { t } = useTranslation()
   const rate = failureRate(row)
@@ -578,7 +589,7 @@ function DetailRow({
 
   return (
     <>
-      <TableRow className="cursor-pointer" aria-expanded={open} onClick={onToggle}>
+      <TableRow className="cursor-pointer" aria-expanded={open} onClick={() => onToggle(rowKey)}>
         {columns.map((column) => (
           <TableCell
             key={column.key}
@@ -593,53 +604,52 @@ function DetailRow({
           </TableCell>
         ))}
       </TableRow>
-      <tr
-        aria-hidden={!open}
-        className={open ? 'border-border/60 bg-muted/20 border-b' : 'border-0'}
-      >
-        <td colSpan={columns.length} className="p-0">
-          <MotionCollapse open={open}>
-            <div className="px-4 py-3">
-              <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
-                {[
-                  [t('statisticsPage.table.inputTokens'), formatNumber(row.input_tokens, locale)],
-                  [t('statisticsPage.table.outputTokens'), formatNumber(row.output_tokens, locale)],
-                  [
-                    t('statisticsPage.table.cacheHitTokens'),
-                    formatNumber(row.cache_hit_tokens, locale),
-                  ],
-                  [
-                    t('statisticsPage.table.cacheMissTokens'),
-                    formatNumber(row.cache_miss_tokens, locale),
-                  ],
-                  [
-                    t('statisticsPage.table.tokensPerCall'),
-                    row.avg_tokens_per_call === null
-                      ? 'N/A'
-                      : formatNumber(row.avg_tokens_per_call, locale),
-                  ],
-                  [
-                    t('statisticsPage.detail.attemptsFailures'),
-                    row.attempt_count === null
-                      ? 'N/A'
-                      : `${formatNumber(row.failure_count ?? 0, locale)} / ${formatNumber(row.attempt_count, locale)}`,
-                  ],
-                ].map(([label, value]) => (
-                  <div key={label}>
-                    <dt className="text-muted-foreground">{label}</dt>
-                    <dd className="mt-0.5 text-sm font-medium whitespace-nowrap tabular-nums">
-                      {value}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          </MotionCollapse>
-        </td>
-      </tr>
+      {open && (
+        <tr className="border-border/60 bg-muted/20 border-b">
+          <td colSpan={columns.length} className="p-0">
+            <MotionCollapse open>
+              <div className="px-4 py-3">
+                <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
+                  {[
+                    [t('statisticsPage.table.inputTokens'), formatNumber(row.input_tokens, locale)],
+                    [t('statisticsPage.table.outputTokens'), formatNumber(row.output_tokens, locale)],
+                    [
+                      t('statisticsPage.table.cacheHitTokens'),
+                      formatNumber(row.cache_hit_tokens, locale),
+                    ],
+                    [
+                      t('statisticsPage.table.cacheMissTokens'),
+                      formatNumber(row.cache_miss_tokens, locale),
+                    ],
+                    [
+                      t('statisticsPage.table.tokensPerCall'),
+                      row.avg_tokens_per_call === null
+                        ? 'N/A'
+                        : formatNumber(row.avg_tokens_per_call, locale),
+                    ],
+                    [
+                      t('statisticsPage.detail.attemptsFailures'),
+                      row.attempt_count === null
+                        ? 'N/A'
+                        : `${formatNumber(row.failure_count ?? 0, locale)} / ${formatNumber(row.attempt_count, locale)}`,
+                    ],
+                  ].map(([label, value]) => (
+                    <div key={label}>
+                      <dt className="text-muted-foreground">{label}</dt>
+                      <dd className="mt-0.5 text-sm font-medium whitespace-nowrap tabular-nums">
+                        {value}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            </MotionCollapse>
+          </td>
+        </tr>
+      )}
     </>
   )
-}
+})
 
 function ChatRows({ chats, locale }: { chats: DetailedStatisticsPeriod['chats']; locale: string }) {
   const { t } = useTranslation()

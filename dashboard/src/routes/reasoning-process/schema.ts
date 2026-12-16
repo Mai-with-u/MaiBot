@@ -585,3 +585,43 @@ export function parseStructuredPrompt(content: string): StructuredPromptPayload 
   if (!payload) throw new Error('推理过程 JSON 必须是对象')
   return payload
 }
+
+export function formatDurationMs(durationMs: number | null): string {
+  if (durationMs === null || !Number.isFinite(durationMs)) return ''
+  if (durationMs < 1000) return `${durationMs.toFixed(durationMs >= 100 ? 0 : 1)} ms`
+  return `${(durationMs / 1000).toFixed(2)} s`
+}
+
+export function formatSnapshotTime(value?: string): string {
+  if (!value) return ''
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN')
+}
+
+const LLM_REQUEST_STATUS_LABELS: Record<string, string> = {
+  failed: '本次失败',
+  final_failed: '最终失败',
+  retrying: '等待重试',
+  switching_model: '切换模型',
+  succeeded: '请求成功',
+  completed: '请求成功',
+  succeeded_after_retry: '重试后成功',
+}
+
+export function isLlmRequestSuccessStatus(status?: string): boolean {
+  return status === 'succeeded' || status === 'completed' || status === 'succeeded_after_retry'
+}
+
+export function formatLlmRequestStatus(status?: string): string {
+  return LLM_REQUEST_STATUS_LABELS[status ?? ''] ?? status ?? '状态未知'
+}
+
+export function getLlmRequestStatusStyle(status?: string): string {
+  if (isLlmRequestSuccessStatus(status)) {
+    return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+  }
+  if (status === 'retrying' || status === 'switching_model') {
+    return 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+  }
+  return 'border-destructive/30 bg-destructive/10 text-destructive'
+}
