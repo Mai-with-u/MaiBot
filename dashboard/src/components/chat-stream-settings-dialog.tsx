@@ -36,7 +36,7 @@ import { Slider } from '@/components/ui/slider'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import { formatChatDisplayName, getChatTypeText } from '@/lib/chat-display'
 import {
   CHAT_ADAPTER_STATUS_QUERY_KEY,
@@ -98,7 +98,6 @@ function ConfigStatusRow({
   status: ChatLearningStatus
 }) {
   const queryClient = useQueryClient()
-  const { toast } = useToast()
   const updateMutation = useMutation({
     mutationFn: (payload: { learn: boolean; use: boolean }) =>
       updateChatStreamLearning(detail.session_id, kind, payload),
@@ -230,7 +229,6 @@ function TalkFrequencyRuleEditor({
   closeDraft: () => void
 }) {
   const queryClient = useQueryClient()
-  const { toast } = useToast()
   const [draft, setDraft] = useState<TalkFrequencyDraft>()
   const { time, value, enabled } = draft ?? rule ?? { time: '00:00-23:59', value: 1, enabled: true }
   const update = (patch: Partial<TalkFrequencyDraft>) =>
@@ -463,7 +461,6 @@ function TalkFrequencyEditor({ detail }: { detail: ChatStreamDetail }) {
 
 function PrivateReplyPauseSection({ detail }: { detail: ChatStreamDetail }) {
   const queryClient = useQueryClient()
-  const { toast } = useToast()
   const settings = detail.private_reply
   const mutation = useMutation({
     mutationFn: (paused: boolean | null) =>
@@ -592,7 +589,6 @@ function PromptRuleEditor({
   prompt: ChatPromptRule
 }) {
   const queryClient = useQueryClient()
-  const { toast } = useToast()
   const [draft, setDraft] = useState(prompt.prompt)
   const saveMutation = useMutation({
     mutationFn: () =>
@@ -680,7 +676,6 @@ function PromptRuleEditor({
 
 function NewPromptEditor({ detail }: { detail: ChatStreamDetail }) {
   const queryClient = useQueryClient()
-  const { toast } = useToast()
   const [draft, setDraft] = useState('')
   const saveMutation = useMutation({
     mutationFn: () => upsertChatStreamPrompt(detail.session_id, { prompt: draft }),
@@ -846,7 +841,6 @@ function hasAdapterBlockOverride(adapter: ChatAdapterStatus): boolean {
 function ChatAdapterSection({ detail }: { detail: ChatStreamDetail }) {
   const adapters = detail.adapters ?? []
   const queryClient = useQueryClient()
-  const { toast } = useToast()
   const defaultsQuery = useQuery({
     queryKey: ['adapter-policy-defaults'],
     queryFn: getAdapterPolicyDefaults,
@@ -1065,7 +1059,6 @@ function DeleteChatStreamDialog({
   onClose: () => void
 }) {
   const queryClient = useQueryClient()
-  const { toast } = useToast()
   const [confirmText, setConfirmText] = useState('')
   const deleteMutation = useMutation({
     mutationFn: () => deleteChatStream(chat.session_id),

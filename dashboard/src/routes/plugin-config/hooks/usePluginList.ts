@@ -215,17 +215,25 @@ export function usePluginList() {
 
   useEffect(() => {
     const subscriptionId = ++runtimeSubscriptionRef.current
+    const subscriberToken = Symbol(`usePluginList:${subscriptionId}`)
     let cancelled = false
+    let subscribed = false
     const removeListener = unifiedWsClient.addEventListener((message) => {
       if (message.domain === 'plugin_runtime' && message.topic === 'main') {
         void refreshPlugins(true)
       }
     })
     void unifiedWsClient
-      .subscribe('plugin_runtime', 'main')
+      .subscribe('plugin_runtime', 'main', undefined, subscriberToken)
       .then(() => {
-        if (cancelled && runtimeSubscriptionRef.current === subscriptionId) {
-          void unifiedWsClient.unsubscribe('plugin_runtime', 'main')
+        subscribed = true
+        if (cancelled) {
+          subscribed = false
+          void unifiedWsClient
+            .unsubscribe('plugin_runtime', 'main', subscriberToken)
+            .catch((error) => {
+              console.error('退订插件运行状态失败:', error)
+            })
         }
       })
       .catch((error) => console.error('订阅插件运行状态失败:', error))
@@ -235,9 +243,14 @@ export function usePluginList() {
       refreshPendingRef.current = false
       refreshRequestRef.current = null
       removeListener()
-      void unifiedWsClient.unsubscribe('plugin_runtime', 'main').catch((error) => {
-        console.error('退订插件运行状态失败:', error)
-      })
+      if (subscribed) {
+        subscribed = false
+        void unifiedWsClient
+          .unsubscribe('plugin_runtime', 'main', subscriberToken)
+          .catch((error) => {
+            console.error('退订插件运行状态失败:', error)
+          })
+      }
     }
     // refreshPlugins 使用本次页面的筛选设置；重连由统一客户端重新订阅并获取快照。
     // eslint-disable-next-line react-hooks/exhaustive-deps

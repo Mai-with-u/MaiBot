@@ -1,9 +1,10 @@
 """WebUI 聊天运行时服务。"""
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel
+from sqlalchemy import and_, or_
 from sqlmodel import col, delete, select
 import asyncio
 import base64
@@ -19,14 +20,16 @@ from src.common.database.database import get_db_session
 from src.common.database.database_model import ChatSession, Messages, PersonInfo
 from src.common.logger import get_logger
 from src.common.message_repository import find_messages
+from src.common.utils.image_path import StoredImagePathError
 from src.config.config import global_config
 from src.core.internal_chat import INTERNAL_CHAT_BOT_ID, INTERNAL_CHAT_PLATFORM, INTERNAL_CHAT_USER_ID
 from src.core.local_operator import PLUGIN_RELAY_CONFIG_KEY
 from src.services.internal_chat_profile import get_internal_chat_user_name, set_internal_chat_user_name
 
-from .serializers import serialize_message_sequence
+from .serializers import serialize_message_sequence, serialize_message_sequences
 
 logger = get_logger("webui.chat")
+_ISOLATED_SERIALIZE_ERRORS = (StoredImagePathError, ValueError, KeyError, TypeError, OSError)
 
 # 虚拟群聊的默认平台；普通聊天室独立使用 internal，不关联旧 webui 私聊。
 WEBUI_CHAT_PLATFORM = "webui"
@@ -69,7 +72,13 @@ class AmbiguousVirtualGroup(ValueError):
 class ChatHistoryManager:
     """聊天历史管理器。"""
 
-    def _message_to_dict(self, msg: SessionMessage, group_id: Optional[str] = None) -> Dict[str, Any]:
+    def _message_to_dict(
+        self,
+        msg: SessionMessage,
+        group_id: Optional[str] = None,
+        *,
+        pre_serialized_segments: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         """将内部消息对象转换为前端可消费的字典。
 
         Args:
@@ -86,13 +95,15 @@ class ChatHistoryManager:
 
         # 将存库中的 raw_message 序列化为前端可识别的富文本消息段，
         # 避免“刚刚收到的机器人回复是富文本，刷新后变成纯文本”的体验不一致。
-        segments: List[Dict[str, Any]] = []
-        try:
-            raw_message = msg.raw_message
-            if raw_message is not None and raw_message.components:
-                segments = serialize_message_sequence(raw_message)
-        except Exception as exc:  # 仅记录警告，退化为纯文本
-            logger.debug(f"序列化历史消息段失败，退化为纯文本: {exc}")
+        if pre_serialized_segments is not None:
+            segments = pre_serialized_segments
+        elif msg.raw_message is not None and msg.raw_message.components:
+            try:
+                segments = serialize_message_sequence(msg.raw_message)
+            except _ISOLATED_SERIALIZE_ERRORS as exc:
+                logger.warning(f"序列化历史消息段失败，降级为纯文本: message_id={msg.message_id}, error={exc}")
+                segments = []
+        else:
             segments = []
 
         is_rich = bool(segments) and not (
@@ -111,11 +122,113 @@ class ChatHistoryManager:
             "segments": segments if is_rich else None,
         }
 
+    @staticmethod
+    def _reply_missing_fields(data: Dict[str, Any]) -> Tuple[bool, bool]:
+        has_content = bool(str(data.get("target_message_content") or "").strip())
+        has_sender = any(
+            str(data.get(key) or "").strip()
+            for key in (
+                "target_message_sender_id",
+                "target_message_sender_nickname",
+                "target_message_sender_cardname",
+            )
+        )
+        return has_content, has_sender
+
+    def _prefetch_missing_reply_targets(
+        self,
+        items_with_messages: Sequence[Tuple[SessionMessage, Dict[str, Any]]],
+        message_index: Dict[str, SessionMessage],
+    ) -> Dict[Tuple[Optional[str], str], SessionMessage]:
+        """单次 IN 批量预取历史窗口外被引用的消息，消除逐条回查。"""
+
+        missing_by_session: Dict[Optional[str], Set[str]] = {}
+        for msg, item in items_with_messages:
+            segments = item.get("segments")
+            if not segments:
+                continue
+            normalized_session_id = str(msg.session_id or "").strip() or None
+            for segment in segments:
+                if not isinstance(segment, dict) or segment.get("type") != "reply":
+                    continue
+                data = segment.get("data")
+                if not isinstance(data, dict):
+                    continue
+                target_message_id = str(data.get("target_message_id") or "").strip()
+                if not target_message_id:
+                    continue
+                has_content, has_sender = self._reply_missing_fields(data)
+                if has_content and has_sender:
+                    continue
+                if target_message_id in message_index:
+                    continue
+                missing_by_session.setdefault(normalized_session_id, set()).add(target_message_id)
+
+        if not missing_by_session:
+            return {}
+
+        prefetched: Dict[Tuple[Optional[str], str], SessionMessage] = {}
+        unscoped_ids = missing_by_session.get(None, set())
+        scoped_items = [(sid, ids) for sid, ids in missing_by_session.items() if sid is not None]
+        total_ids = len(unscoped_ids) + sum(len(ids) for _, ids in scoped_items)
+
+        statements: List[Any] = []
+        if total_ids <= 450:
+            clauses = [
+                and_(col(Messages.session_id) == sid, col(Messages.message_id).in_(sorted(ids)))
+                for sid, ids in scoped_items
+                if ids
+            ]
+            if unscoped_ids:
+                clauses.append(col(Messages.message_id).in_(sorted(unscoped_ids)))
+            statements.append(
+                (
+                    None,
+                    select(Messages)
+                    .where(Messages.message_id != "notice", or_(*clauses))
+                    .order_by(col(Messages.timestamp).desc(), col(Messages.id).desc()),
+                )
+            )
+        else:
+            for sid, ids in missing_by_session.items():
+                id_list = sorted(ids)
+                for start in range(0, len(id_list), 450):
+                    chunk = id_list[start : start + 450]
+                    statement = select(Messages).where(
+                        Messages.message_id != "notice",
+                        col(Messages.message_id).in_(chunk),
+                    )
+                    if sid is not None:
+                        statement = statement.where(col(Messages.session_id) == sid)
+                    statements.append((sid, statement.order_by(col(Messages.timestamp).desc(), col(Messages.id).desc())))
+
+        with get_db_session(auto_commit=False) as db_session:
+            for expected_sid, statement in statements:
+                for row in db_session.exec(statement).all():
+                    try:
+                        target_msg = SessionMessage.from_db_instance(row)
+                    except _ISOLATED_SERIALIZE_ERRORS as exc:
+                        logger.warning(
+                            f"反序列化 reply 目标消息失败，已跳过损坏行: message_id={row.message_id}, error={exc}"
+                        )
+                        continue
+                    if expected_sid is not None:
+                        prefetched.setdefault((expected_sid, row.message_id), target_msg)
+                    else:
+                        row_session_id = str(row.session_id or "").strip() or None
+                        if row_session_id in missing_by_session and row.message_id in missing_by_session[row_session_id]:
+                            prefetched.setdefault((row_session_id, row.message_id), target_msg)
+                        if row.message_id in unscoped_ids:
+                            prefetched.setdefault((None, row.message_id), target_msg)
+        return prefetched
+
     def _enrich_reply_segments(
         self,
         segments: List[Dict[str, Any]],
         message_index: Dict[str, SessionMessage],
         session_id: Optional[str],
+        *,
+        prefetched_targets: Optional[Dict[Tuple[Optional[str], str], SessionMessage]] = None,
     ) -> None:
         """回填历史消息中 reply 段缺失的发送者/原内容字段。
 
@@ -126,51 +239,48 @@ class ChatHistoryManager:
         Args:
             segments: 单条历史消息的消息段列表，原地修改。
             message_index: 当前会话已加载消息的 ``message_id -> SessionMessage`` 索引。
-            session_id: 当前会话 ID，用于按 ID 单查时缩小范围。
+            session_id: 当前会话 ID，用于按 ID 查询时缩小范围。
         """
+        normalized_session_id = str(session_id or "").strip() or None
         for segment in segments:
             if not isinstance(segment, dict) or segment.get("type") != "reply":
                 continue
             data = segment.get("data")
             if not isinstance(data, dict):
                 continue
-            target_message_id = data.get("target_message_id")
+            target_message_id = str(data.get("target_message_id") or "").strip()
             if not target_message_id:
                 continue
 
-            has_content = bool(str(data.get("target_message_content") or "").strip())
-            has_sender = any(
-                str(data.get(key) or "").strip()
-                for key in (
-                    "target_message_sender_id",
-                    "target_message_sender_nickname",
-                    "target_message_sender_cardname",
-                )
-            )
+            has_content, has_sender = self._reply_missing_fields(data)
             if has_content and has_sender:
                 continue
 
-            target_msg = message_index.get(str(target_message_id))
-            if target_msg is None:
-                # 退化为按 ID 单查（仅当不在当前窗口内时才付出 DB 代价）
-                try:
-                    from src.services.message_service import get_message_by_id
+            target_msg = message_index.get(target_message_id)
+            try:
+                if target_msg is None:
+                    if prefetched_targets is not None:
+                        target_msg = prefetched_targets.get((normalized_session_id, target_message_id))
+                    else:
+                        from src.services.message_service import get_message_by_id
 
-                    target_msg = get_message_by_id(str(target_message_id), session_id or None)
-                except Exception as exc:
-                    logger.debug(f"按 ID 回查 reply 目标消息失败: {exc}")
-                    target_msg = None
-            if target_msg is None:
+                        target_msg = get_message_by_id(target_message_id, normalized_session_id)
+                if target_msg is None:
+                    continue
+
+                user_info = target_msg.message_info.user_info
+                if not has_content:
+                    content_text = target_msg.processed_plain_text or ""
+                    data["target_message_content"] = content_text
+                if not has_sender:
+                    data["target_message_sender_id"] = user_info.user_id or ""
+                    data["target_message_sender_nickname"] = user_info.user_nickname or ""
+                    data["target_message_sender_cardname"] = user_info.user_cardname or ""
+            except _ISOLATED_SERIALIZE_ERRORS as exc:
+                logger.warning(
+                    f"回填 reply 目标消息失败，跳过损坏引用段: target_message_id={target_message_id}, error={exc}"
+                )
                 continue
-
-            user_info = target_msg.message_info.user_info
-            if not has_content:
-                content_text = target_msg.processed_plain_text or ""
-                data["target_message_content"] = content_text
-            if not has_sender:
-                data["target_message_sender_id"] = user_info.user_id or ""
-                data["target_message_sender_nickname"] = user_info.user_nickname or ""
-                data["target_message_sender_cardname"] = user_info.user_cardname or ""
 
     def _resolve_session_ids(
         self,
@@ -253,12 +363,25 @@ class ChatHistoryManager:
         # （DB 中通常只存了 target_message_id，target_message_content/sender_* 缺失）。
         message_index = {message.message_id: message for message in messages if message.message_id}
 
+        # 批量预取图片/表情/语音并按 hash 去重，避免历史消息按组件触发 N+1 查询。
+        serialized_batch = serialize_message_sequences([msg.raw_message for msg in messages])
+        items_with_messages: List[Tuple[SessionMessage, Dict[str, Any]]] = []
+        for msg, segments in zip(messages, serialized_batch, strict=True):
+            try:
+                item = self._message_to_dict(msg, group_id, pre_serialized_segments=segments)
+            except _ISOLATED_SERIALIZE_ERRORS as exc:
+                logger.warning(f"转换历史消息失败，跳过损坏消息: message_id={msg.message_id}, error={exc}")
+                continue
+            items_with_messages.append((msg, item))
+        reply_targets = self._prefetch_missing_reply_targets(items_with_messages, message_index)
         result: List[Dict[str, Any]] = []
-        for msg in messages:
-            item = self._message_to_dict(msg, group_id)
+        for msg, item in items_with_messages:
             segments = item.get("segments")
             if segments:
-                self._enrich_reply_segments(segments, message_index, msg.session_id)
+                try:
+                    self._enrich_reply_segments(segments, message_index, msg.session_id, prefetched_targets=reply_targets)
+                except _ISOLATED_SERIALIZE_ERRORS as exc:
+                    logger.warning(f"回填消息引用段失败，降级保留原段: message_id={msg.message_id}, error={exc}")
             result.append(item)
         logger.debug(
             f"从数据库加载了 {len(result)} 条聊天记录 (platform={platform}, group_id={group_id}, user_id={user_id})"

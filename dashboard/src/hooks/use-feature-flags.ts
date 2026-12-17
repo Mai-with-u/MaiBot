@@ -45,7 +45,20 @@ let state = initialState
 let revision = 0
 const listeners = new Set<() => void>()
 
+function sameFeatureFlagState(left: FeatureFlagState, right: FeatureFlagState): boolean {
+  if (left === right) return true
+  if (left.error !== right.error) return false
+  if (left.flags === right.flags) return true
+  if (!left.flags || !right.flags) return false
+  return (
+    left.flags.agent === right.flags.agent &&
+    left.flags.files === right.flags.files &&
+    left.flags.desktopPet === right.flags.desktopPet
+  )
+}
+
 function publish(next: FeatureFlagState) {
+  if (sameFeatureFlagState(state, next)) return
   state = next
   for (const listener of listeners) listener()
 }

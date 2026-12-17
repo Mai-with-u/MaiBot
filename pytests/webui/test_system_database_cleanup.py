@@ -12,19 +12,20 @@ import pytest
 from src.webui.routers import system as system_module
 from src.webui.routes import router as webui_router
 
-OLD_COUNTS = {
+OLDER_THAN_DAYS_OLD_COUNTS = {
     "mai_messages": 2,
     "maisaka_monitor_events": 1,
     "statistics_usage_hourly": 3,
     "model_task_usage": 1,
 }
-RECENT_COUNTS = {
+OLDER_THAN_DAYS_RECENT_COUNTS = {
     "mai_messages": 1,
     "maisaka_monitor_events": 1,
     "statistics_usage_hourly": 1,
     "model_task_usage": 2,
 }
-CLEANUP_TABLES = list(OLD_COUNTS)
+OLDER_THAN_DAYS_TABLES = list(OLDER_THAN_DAYS_OLD_COUNTS)
+ALL_TRACKED_TABLES = list(OLDER_THAN_DAYS_OLD_COUNTS)
 
 
 def _create_cleanup_engine():
@@ -53,7 +54,7 @@ def _create_cleanup_engine():
             "CREATE TABLE model_task_usage ("
             "bucket_time DATETIME NOT NULL, task_name TEXT NOT NULL, PRIMARY KEY (bucket_time, task_name))"
         ))
-        for _index in range(OLD_COUNTS["mai_messages"]):
+        for _index in range(OLDER_THAN_DAYS_OLD_COUNTS["mai_messages"]):
             connection.execute(
                 text("INSERT INTO mai_messages (timestamp) VALUES (:timestamp)"),
                 {"timestamp": old_time},
@@ -77,7 +78,7 @@ def _create_cleanup_engine():
             ),
             {"timestamp": very_old_stamp, "created_at": recent_time},
         )
-        for _index in range(OLD_COUNTS["statistics_usage_hourly"]):
+        for _index in range(OLDER_THAN_DAYS_OLD_COUNTS["statistics_usage_hourly"]):
             connection.execute(
                 text("INSERT INTO statistics_usage_hourly (bucket_time) VALUES (:bucket_time)"),
                 {"bucket_time": old_time},
@@ -107,7 +108,7 @@ def _create_cleanup_engine():
 def _counts(engine) -> dict[str, int]:
     counts: dict[str, int] = {}
     with engine.connect() as connection:
-        for table_name in CLEANUP_TABLES:
+        for table_name in ALL_TRACKED_TABLES:
             counts[table_name] = int(
                 connection.execute(text(f'SELECT COUNT(*) FROM "{table_name}"')).scalar_one()
             )
@@ -157,20 +158,20 @@ def test_preview_older_than_days_counts_only_rows_before_cutoff(cleanup_db):
     response = client.post(
         "/api/webui/system/local-cache/database/cleanup-preview",
         json={
-            "tables": CLEANUP_TABLES,
+            "tables": OLDER_THAN_DAYS_TABLES,
             "database_mode": "older_than_days",
             "older_than_days": 90,
         },
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["per_table"] == OLD_COUNTS
-    assert body["total_records"] == sum(OLD_COUNTS.values())
+    assert body["per_table"] == OLDER_THAN_DAYS_OLD_COUNTS
+    assert body["total_records"] == sum(OLDER_THAN_DAYS_OLD_COUNTS.values())
 
     beyond_existing = client.post(
         "/api/webui/system/local-cache/database/cleanup-preview",
         json={
-            "tables": CLEANUP_TABLES,
+            "tables": OLDER_THAN_DAYS_TABLES,
             "database_mode": "older_than_days",
             "older_than_days": 200,
         },
@@ -187,7 +188,7 @@ def test_cleanup_older_than_days_deletes_only_old_rows_and_reports_per_table(cle
         "/api/webui/system/local-cache/cleanup",
         json={
             "target": "database_logs",
-            "tables": CLEANUP_TABLES,
+            "tables": OLDER_THAN_DAYS_TABLES,
             "database_mode": "older_than_days",
             "older_than_days": 90,
             "vacuum_after_cleanup": False,
@@ -195,9 +196,164 @@ def test_cleanup_older_than_days_deletes_only_old_rows_and_reports_per_table(cle
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["removed_records"] == sum(OLD_COUNTS.values())
-    assert body["removed_by_table"] == OLD_COUNTS
-    assert _counts(engine) == RECENT_COUNTS
+    assert body["removed_records"] == sum(OLDER_THAN_DAYS_OLD_COUNTS.values())
+    assert body["removed_by_table"] == OLDER_THAN_DAYS_OLD_COUNTS
+    assert _counts(engine) == OLDER_THAN_DAYS_RECENT_COUNTS
+
+
+def _create_cursor_cleanup_engine():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    now = datetime.now()
+    old_time = now - timedelta(days=120)
+    recent_time = now - timedelta(days=5)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE mai_messages (id INTEGER PRIMARY KEY, timestamp DATETIME)"))
+        connection.execute(text("CREATE TABLE tool_records (id INTEGER PRIMARY KEY, timestamp DATETIME)"))
+        connection.execute(text("CREATE TABLE llm_usage (id INTEGER PRIMARY KEY, timestamp DATETIME)"))
+        connection.execute(text("CREATE TABLE statistics_usage_hourly (id INTEGER PRIMARY KEY, bucket_time DATETIME)"))
+        connection.execute(
+            text(
+                "CREATE TABLE statistics_aggregation_cursors ("
+                "source_name VARCHAR(100) PRIMARY KEY, "
+                "last_processed_id INTEGER NOT NULL DEFAULT 0, "
+                "updated_at DATETIME NOT NULL)"
+            )
+        )
+        for row_id, ts in ((1, old_time), (5, recent_time), (10, old_time)):
+            connection.execute(
+                text("INSERT INTO mai_messages (id, timestamp) VALUES (:row_id, :timestamp)"),
+                {"row_id": row_id, "timestamp": ts},
+            )
+        for row_id, ts in ((1, old_time), (2, old_time)):
+            connection.execute(
+                text("INSERT INTO tool_records (id, timestamp) VALUES (:row_id, :timestamp)"),
+                {"row_id": row_id, "timestamp": ts},
+            )
+        for row_id, ts in ((1, old_time), (12, recent_time)):
+            connection.execute(
+                text("INSERT INTO llm_usage (id, timestamp) VALUES (:row_id, :timestamp)"),
+                {"row_id": row_id, "timestamp": ts},
+            )
+        connection.execute(
+            text("INSERT INTO statistics_usage_hourly (id, bucket_time) VALUES (1, :bucket_time)"),
+            {"bucket_time": old_time},
+        )
+        connection.execute(
+            text("INSERT INTO statistics_usage_hourly (id, bucket_time) VALUES (2, :bucket_time)"),
+            {"bucket_time": recent_time},
+        )
+        for source_name, last_id in (
+            ("messages", 10),
+            ("tool_records", 2),
+            ("model_usage", 3),
+            ("usage_hourly_v1", 99),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO statistics_aggregation_cursors (source_name, last_processed_id, updated_at) "
+                    "VALUES (:source_name, :last_processed_id, CURRENT_TIMESTAMP)"
+                ),
+                {"source_name": source_name, "last_processed_id": last_id},
+            )
+    return engine
+
+
+def _cursor_map(engine) -> dict[str, int]:
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text("SELECT source_name, last_processed_id FROM statistics_aggregation_cursors")
+        ).all()
+    return {str(name): int(last_id) for name, last_id in rows}
+
+
+def test_cleanup_syncs_and_clamps_statistics_aggregation_cursors(monkeypatch):
+    engine = _create_cursor_cleanup_engine()
+    monkeypatch.setattr(system_module, "engine", engine)
+    monkeypatch.setattr(system_module, "_vacuum_database_response", lambda: None)
+    app = FastAPI()
+    app.include_router(webui_router)
+    client = TestClient(app)
+    try:
+        partial_resp = client.post(
+            "/api/webui/system/local-cache/cleanup",
+            json={
+                "target": "database_logs",
+                "tables": ["mai_messages", "tool_records", "llm_usage"],
+                "database_mode": "older_than_days",
+                "older_than_days": 90,
+                "vacuum_after_cleanup": False,
+            },
+        )
+        assert partial_resp.status_code == 200
+        # mai_messages 剩余 MAX(id)=5 -> 游标从 10 钳制为 5；
+        # tool_records 按天数已全删空 -> 游标归 0；
+        # llm_usage 剩余 MAX(id)=12，原游标 3/99 分别保持 3 与钳制为 12。
+        assert _cursor_map(engine) == {
+            "messages": 5,
+            "tool_records": 0,
+            "model_usage": 3,
+            "usage_hourly_v1": 12,
+        }
+
+        partial_hourly_resp = client.post(
+            "/api/webui/system/local-cache/cleanup",
+            json={
+                "target": "database_logs",
+                "tables": ["statistics_usage_hourly"],
+                "database_mode": "older_than_days",
+                "older_than_days": 90,
+                "vacuum_after_cleanup": False,
+            },
+        )
+        assert partial_hourly_resp.status_code == 200
+        assert partial_hourly_resp.json()["removed_by_table"] == {"statistics_usage_hourly": 1}
+        # 小时统计表按天删旧桶时，绝不回退或删除 usage_hourly_v1 增量游标。
+        assert _cursor_map(engine) == {
+            "messages": 5,
+            "tool_records": 0,
+            "model_usage": 3,
+            "usage_hourly_v1": 12,
+        }
+
+        full_hourly_resp = client.post(
+            "/api/webui/system/local-cache/cleanup",
+            json={
+                "target": "database_logs",
+                "tables": ["statistics_usage_hourly"],
+                "database_mode": "all",
+                "vacuum_after_cleanup": False,
+            },
+        )
+        assert full_hourly_resp.status_code == 200
+        assert _cursor_map(engine) == {
+            "messages": 5,
+            "tool_records": 0,
+            "model_usage": 3,
+            "usage_hourly_v1": 0,
+        }
+
+        full_source_resp = client.post(
+            "/api/webui/system/local-cache/cleanup",
+            json={
+                "target": "database_logs",
+                "tables": ["mai_messages", "llm_usage"],
+                "database_mode": "all",
+                "vacuum_after_cleanup": False,
+            },
+        )
+        assert full_source_resp.status_code == 200
+        assert _cursor_map(engine) == {
+            "messages": 0,
+            "tool_records": 0,
+            "model_usage": 0,
+            "usage_hourly_v1": 0,
+        }
+    finally:
+        engine.dispose()
 
 
 def test_unknown_cleanup_table_returns_http_400(cleanup_db):

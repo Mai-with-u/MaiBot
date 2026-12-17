@@ -46,7 +46,12 @@ describe('maisakaMonitorClient', () => {
 
     expect(wsMocks.addEventListener).toHaveBeenCalledTimes(1)
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
-    expect(wsMocks.subscribe).toHaveBeenCalledWith('maisaka_monitor', 'main', { mode: 'paged' })
+    expect(wsMocks.subscribe).toHaveBeenCalledWith(
+      'maisaka_monitor',
+      'main',
+      { mode: 'paged' },
+      expect.any(Symbol)
+    )
   })
 
   it('只转发 maisaka_monitor 域的事件，并把 event/data 映射为监控事件', async () => {
@@ -188,10 +193,15 @@ describe('maisakaMonitorClient', () => {
   it('退订后停止转发事件并取消底层 maisaka_monitor 订阅', async () => {
     const listener = vi.fn()
     const stopListening = await client.subscribe(listener)
+    const token = wsMocks.subscribe.mock.calls[0][3]
 
     await stopListening()
     expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
-    expect(wsMocks.unsubscribe).toHaveBeenCalledWith('maisaka_monitor', 'main')
+    expect(wsMocks.unsubscribe).toHaveBeenCalledWith('maisaka_monitor', 'main', token)
+
+    // 重复调用同一释放函数应保持幂等
+    await stopListening()
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
 
     capturedWsListener?.({
       op: 'event',
@@ -200,5 +210,44 @@ describe('maisakaMonitorClient', () => {
       data: { session_id: 'session-3', speaker_name: '麦麦', timestamp: 2 },
     })
     expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('多个并发订阅者共存时不互相覆盖，仅最后一个释放者注销底层监听', async () => {
+    const listenerA = vi.fn()
+    const listenerB = vi.fn()
+    const stopA = await client.subscribe(listenerA)
+    const stopB = await client.subscribe(listenerB)
+
+    expect(wsMocks.addEventListener).toHaveBeenCalledTimes(1)
+    expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
+    const tokenA = wsMocks.subscribe.mock.calls[0][3]
+    const tokenB = wsMocks.subscribe.mock.calls[1][3]
+    expect(tokenA).not.toBe(tokenB)
+
+    capturedWsListener?.({
+      op: 'event',
+      domain: 'maisaka_monitor',
+      event: 'message.sent',
+      data: { session_id: 'session-3', speaker_name: '麦麦', timestamp: 3 },
+    })
+    expect(listenerA).toHaveBeenCalledTimes(1)
+    expect(listenerB).toHaveBeenCalledTimes(1)
+
+    await stopA()
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(wsMocks.unsubscribe).toHaveBeenCalledWith('maisaka_monitor', 'main', tokenA)
+
+    capturedWsListener?.({
+      op: 'event',
+      domain: 'maisaka_monitor',
+      event: 'message.sent',
+      data: { session_id: 'session-3', speaker_name: '麦麦', timestamp: 4 },
+    })
+    expect(listenerA).toHaveBeenCalledTimes(1)
+    expect(listenerB).toHaveBeenCalledTimes(2)
+
+    await stopB()
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(2)
+    expect(wsMocks.unsubscribe).toHaveBeenLastCalledWith('maisaka_monitor', 'main', tokenB)
   })
 })

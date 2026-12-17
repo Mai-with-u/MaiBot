@@ -13,7 +13,6 @@ AMEMORIX_BASIC_FIELD_PATHS: set[str] = {
     "a_memorix.filter.chats",
     "a_memorix.filter.enabled",
     "a_memorix.filter.mode",
-    "a_memorix.global_memory_sharing_enabled",
     "a_memorix.image_memory.candidate_limit",
     "a_memorix.image_memory.enabled",
     "a_memorix.image_memory.similarity_threshold",
@@ -24,11 +23,6 @@ AMEMORIX_BASIC_FIELD_PATHS: set[str] = {
     "a_memorix.integration.memory_query_default_limit",
     "a_memorix.person_profile.enabled",
     "a_memorix.plugin.enabled",
-    "a_memorix.shared_memory_groups",
-    "a_memorix.shared_memory_groups[].targets",
-    "a_memorix.shared_memory_groups[].targets[].item_id",
-    "a_memorix.shared_memory_groups[].targets[].platform",
-    "a_memorix.shared_memory_groups[].targets[].rule_type",
 }
 
 AMEMORIX_ADVANCED_FIELD_PATHS: set[str] = {
@@ -225,6 +219,7 @@ AMEMORIX_CLASS_PATH_PREFIX: Dict[str, str] = {
     "AMemorixEpisodeConfig": "a_memorix.episode",
     "AMemorixFilterConfig": "a_memorix.filter",
     "AMemorixFusionRetrievalConfig": "a_memorix.retrieval.fusion",
+    "AMemorixImageMemoryConfig": "a_memorix.image_memory",
     "AMemorixIntegrationConfig": "a_memorix.integration",
     "AMemorixMemoryEvolutionConfig": "a_memorix.memory",
     "AMemorixParagraphVectorBackfillConfig": "a_memorix.embedding.paragraph_vector_backfill",

@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { ZoomableImage } from '@/components/zoomable-image'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import { backendApi } from '@/lib/http'
 import { cn } from '@/lib/utils'
 
@@ -79,7 +79,6 @@ export function ImageGalleryProvider({
   children: ReactNode
 }) {
   const { t } = useTranslation()
-  const { toast } = useToast()
   const [isSaving, setIsSaving] = useState(false)
   const [active, setActive] = useState<GalleryImage | null>(null)
   const contextValue = useMemo<ImageGalleryContextValue>(() => ({ open: setActive }), [])

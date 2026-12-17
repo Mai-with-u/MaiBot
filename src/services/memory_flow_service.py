@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Dict, List, Optional, OrderedDict, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Dict, List, Optional, OrderedDict, Sequence, Tuple
 
 import asyncio
 import hashlib
@@ -19,7 +19,7 @@ from src.common.database.database import ROOT_PATH
 from src.common.message_repository import count_messages, find_messages
 from src.common.data_models.message_component_data_model import TextComponent
 from src.chat.utils.utils import is_bot_self
-from src.config.config import global_config
+from src.config.config import config_manager, global_config
 from src.config.image_memory import is_image_memory_enabled
 from src.person_info.person_info import Person, get_person_id, store_person_memory_from_answer
 from src.services import memory_service as memory_service_module
@@ -746,20 +746,44 @@ class ImageMemoryWritebackService:
         self._worker_task: Optional[asyncio.Task] = None
         self._compensation_task: Optional[asyncio.Task] = None
         self._stopping = False
+        self._start_lock: Optional[asyncio.Lock] = None
+        self._start_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_start_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._start_lock is None or self._start_lock_loop is not loop:
+            self._start_lock = asyncio.Lock()
+            self._start_lock_loop = loop
+        return self._start_lock
+
+    def _is_ready(self) -> bool:
+        return (
+            self._journal is not None
+            and self._worker_task is not None
+            and not self._worker_task.done()
+        )
+
+    async def ensure_started(self) -> None:
+        if not self._enabled() or self._stopping or self._is_ready():
+            return
+        async with self._get_start_lock():
+            if not self._enabled() or self._stopping or self._is_ready():
+                return
+            await self.start()
 
     async def start(self) -> None:
         if self._worker_task is not None and not self._worker_task.done():
             return
         if not self._enabled():
             return
+        self._stopping = False
         if self._journal is None:
             journal = await asyncio.to_thread(ImageWritebackJournal, self._journal_path)
-            if self._worker_task is not None and not self._worker_task.done():
+            if self._stopping or (self._worker_task is not None and not self._worker_task.done()):
                 if journal is not self._journal:
                     await asyncio.to_thread(journal.close)
                 return
             self._journal = journal
-        self._stopping = False
         self._worker_task = asyncio.create_task(self._worker_loop(), name="A_Memorix.image_writeback")
         self._compensation_task = asyncio.create_task(
             self._compensation_loop(),
@@ -791,6 +815,10 @@ class ImageMemoryWritebackService:
             return
         if not any(iter_message_image_components(message.raw_message.components)):
             return
+        if not self._is_ready():
+            await self.ensure_started()
+        if not self._enabled() or self._stopping:
+            return
         if self._journal is None:
             raise RuntimeError("图片写回服务初始化未完成")
         await asyncio.to_thread(self._journal.enqueue, str(message.session_id), str(message.message_id))
@@ -808,6 +836,10 @@ class ImageMemoryWritebackService:
     def retry_failed(self) -> int:
         with ImageWritebackJournal(self._journal_path) as journal:
             return journal.retry_failed()
+
+    async def backfill_message(self, message: Any, *, component_paths: Optional[List[str]] = None) -> bool:
+        """公开的单条历史图片消息回填入口，按组件路径幂等写入。"""
+        return await self._handle_message(message, component_paths=component_paths)
 
     async def backfill_messages(self, messages: List[Any]) -> Dict[str, int]:
         """同步回填一批历史消息；出现外部引用保证重复执行仍然幂等。"""
@@ -1040,6 +1072,15 @@ class MemoryAutomationService:
         self.chat_summary_writeback = ChatSummaryWritebackService()
         self.image_writeback = ImageMemoryWritebackService()
         self._started = False
+        self._reload_callback_registered = False
+
+    async def _on_config_reload(self, changed_scopes: Sequence[str] | None = None) -> None:
+        if not self._started:
+            return
+        normalized = {str(scope or "").strip().lower() for scope in (changed_scopes or [])}
+        if normalized and not normalized.intersection({"bot", "model"}):
+            return
+        await self.image_writeback.ensure_started()
 
     async def start(self) -> None:
         if self._started:
@@ -1047,11 +1088,17 @@ class MemoryAutomationService:
         await self.fact_writeback.start()
         await self.chat_summary_writeback.start()
         await self.image_writeback.start()
+        if not self._reload_callback_registered:
+            config_manager.register_reload_callback(self._on_config_reload)
+            self._reload_callback_registered = True
         self._started = True
 
     async def shutdown(self) -> None:
         if not self._started:
             return
+        if self._reload_callback_registered:
+            config_manager.unregister_reload_callback(self._on_config_reload)
+            self._reload_callback_registered = False
         await self.image_writeback.shutdown()
         await self.chat_summary_writeback.shutdown()
         await self.fact_writeback.shutdown()

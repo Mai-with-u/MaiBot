@@ -1,8 +1,11 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
+import asyncio
 import json
+import threading
 
 import pytest
 
@@ -831,3 +834,108 @@ async def test_person_fact_handle_message_does_not_cache_malformed_non_empty_out
         await service._handle_message(message)
 
     assert len(service._extraction_cache) == 0
+
+
+@pytest.mark.asyncio
+async def test_image_writeback_lazy_starts_under_lock_on_hot_enable_and_reload(monkeypatch, tmp_path):
+    enabled = True
+    monkeypatch.setattr(memory_flow_module, "is_image_memory_enabled", lambda: enabled)
+    service = memory_flow_module.ImageMemoryWritebackService(tmp_path / "hot-enable.sqlite3")
+    monkeypatch.setattr(service, "_worker_loop", lambda: asyncio.sleep(3600))
+    monkeypatch.setattr(service, "_compensation_loop", lambda: asyncio.sleep(3600))
+
+    component = SimpleNamespace(type="image")
+    monkeypatch.setattr(
+        memory_flow_module,
+        "iter_message_image_components",
+        lambda parts: [("0", part) for part in parts],
+    )
+    msg1 = SimpleNamespace(session_id="chat-1", message_id="m1", raw_message=SimpleNamespace(components=[component]))
+    msg2 = SimpleNamespace(session_id="chat-1", message_id="m2", raw_message=SimpleNamespace(components=[component]))
+
+    # 未提前调用 start() 时并发入队，通过 asyncio.Lock 惰性初始化并仅创建一对后台任务
+    await asyncio.gather(service.enqueue(msg1), service.enqueue(msg2))
+    assert service._is_ready()
+    assert service.list_jobs("pending")["total"] == 2
+    await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_memory_automation_config_reload_starts_hot_enabled_image_writeback(monkeypatch):
+    registered: list[object] = []
+    unregistered: list[object] = []
+    monkeypatch.setattr(
+        memory_flow_module.config_manager,
+        "register_reload_callback",
+        lambda cb: registered.append(cb),
+    )
+    monkeypatch.setattr(
+        memory_flow_module.config_manager,
+        "unregister_reload_callback",
+        lambda cb: unregistered.append(cb),
+    )
+
+    automation = memory_flow_module.MemoryAutomationService()
+    monkeypatch.setattr(automation.fact_writeback, "start", AsyncMock())
+    monkeypatch.setattr(automation.fact_writeback, "shutdown", AsyncMock())
+    monkeypatch.setattr(automation.chat_summary_writeback, "start", AsyncMock())
+    monkeypatch.setattr(automation.chat_summary_writeback, "shutdown", AsyncMock())
+    monkeypatch.setattr(automation.image_writeback, "start", AsyncMock())
+    monkeypatch.setattr(automation.image_writeback, "shutdown", AsyncMock())
+    ensure_started = AsyncMock()
+    monkeypatch.setattr(automation.image_writeback, "ensure_started", ensure_started)
+
+    await automation.start()
+    assert registered == [automation._on_config_reload]
+
+    # 仅无关域变更不触发启动，bot/model 变更触发 ensure_started
+    await automation._on_config_reload(["other"])
+    ensure_started.assert_not_awaited()
+    await automation._on_config_reload(["bot"])
+    ensure_started.assert_awaited_once()
+
+    await automation.shutdown()
+    assert unregistered == [automation._on_config_reload]
+
+
+@pytest.mark.asyncio
+async def test_image_writeback_reads_cached_description_in_worker_thread_and_backfills(monkeypatch, tmp_path):
+    from src.chat.image_system.image_manager import image_manager
+
+    monkeypatch.setattr(memory_flow_module, "is_image_memory_enabled", lambda: True)
+    service = memory_flow_module.ImageMemoryWritebackService(tmp_path / "desc.sqlite3")
+    calls: list[dict[str, object]] = []
+
+    async def fake_image_memory(**kwargs):
+        calls.append(kwargs)
+        if kwargs["action"] == "ingest":
+            return {"success": True, "content_hash": "hash-1"}
+        return {"success": True}
+
+    monkeypatch.setattr(memory_flow_module.memory_service, "image_memory", fake_image_memory)
+    main_thread_id = threading.get_ident()
+    lookup_threads: list[int] = []
+
+    def fake_cached_description(binary_hash: str) -> str:
+        assert binary_hash == "hash-1"
+        lookup_threads.append(threading.get_ident())
+        return "一只橘猫"
+
+    monkeypatch.setattr(image_manager, "get_cached_image_description", fake_cached_description)
+    component = SimpleNamespace(binary_data=b"png-bytes", binary_hash="hash-1", content="")
+    monkeypatch.setattr(
+        memory_flow_module,
+        "iter_message_image_components",
+        lambda _parts: [("0", component)],
+    )
+    message = SimpleNamespace(
+        session_id="chat-1",
+        message_id="msg-1",
+        timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        raw_message=SimpleNamespace(components=[]),
+    )
+
+    assert await service.backfill_message(message, component_paths=["0"]) is True
+    assert len(lookup_threads) == 1
+    assert lookup_threads[0] != main_thread_id
+    assert any(call.get("action") == "describe" and call.get("text") == "[图片：一只橘猫]" for call in calls)

@@ -204,12 +204,47 @@ export function JargonManagementPage({
   const selectedVersions = new Set(
     [...selectedIds].flatMap((id) => scopeSelections.get(id) ?? [id])
   )
-  const rememberScopes = (row: Jargon) => {
+  const clearAllSelection = () => {
+    list.clearSelection()
+    setScopeSelections(new Map())
+  }
+  const toggleRowSelection = (id: number) => {
+    if (selectedIds.has(id)) {
+      setScopeSelections((current) => {
+        if (!current.has(id)) return current
+        const next = new Map(current)
+        next.delete(id)
+        return next
+      })
+    } else {
+      const row = jargons.find((item) => item.id === id)
+      if (row) {
+        setScopeSelections((current) => {
+          const next = new Map(current)
+          next.set(row.id, row.scope_ids ?? [row.id])
+          return next
+        })
+      }
+    }
+    list.toggle(id)
+  }
+  const togglePageSelection = () => {
+    const pageIds = jargons.map((row) => row.id)
+    const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id))
     setScopeSelections((current) => {
       const next = new Map(current)
-      next.set(row.id, row.scope_ids ?? [row.id])
+      if (allPageSelected) {
+        for (const id of pageIds) {
+          next.delete(id)
+        }
+      } else {
+        for (const row of jargons) {
+          next.set(row.id, row.scope_ids ?? [row.id])
+        }
+      }
       return next
     })
+    list.toggleAll()
   }
 
   // 删除末页最后一项后同步实际查询页，避免分页显示与返回的数据错位。
@@ -297,6 +332,12 @@ export function JargonManagementPage({
         title: '删除成功',
         description: `已删除黑话: ${jargon.content}`,
       })
+      setScopeSelections((current) => {
+        if (!current.has(jargon.id)) return current
+        const next = new Map(current)
+        next.delete(jargon.id)
+        return next
+      })
       setDeleteConfirmJargon(null)
       invalidateJargon()
     },
@@ -317,7 +358,7 @@ export function JargonManagementPage({
         title: '批量删除成功',
         description: `已删除 ${ids.length} 个黑话`,
       })
-      list.clearSelection()
+      clearAllSelection()
       setIsBatchDeleteDialogOpen(false)
       invalidateJargon()
     },
@@ -338,7 +379,7 @@ export function JargonManagementPage({
         title: '操作成功',
         description: `已将 ${vars.ids.length} 个词条设为${vars.isJargon ? '黑话' : '不是黑话'}`,
       })
-      list.clearSelection()
+      clearAllSelection()
       invalidateJargon()
     },
   })
@@ -708,15 +749,8 @@ export function JargonManagementPage({
               onEdit={handleViewDetail}
               onOpenTerm={openTerm}
               onDelete={(jargon) => setDeleteConfirmJargon(jargon)}
-              onToggleSelect={(id) => {
-                const row = jargons.find((item) => item.id === id)
-                if (row) rememberScopes(row)
-                list.toggle(id)
-              }}
-              onToggleSelectAll={() => {
-                jargons.forEach(rememberScopes)
-                list.toggleAll()
-              }}
+              onToggleSelect={toggleRowSelection}
+              onToggleSelectAll={togglePageSelection}
               onPageChange={list.goToPage}
               onPageSizeChange={list.setPageSize}
             />
@@ -794,7 +828,7 @@ export function JargonManagementPage({
         open={selectedIds.size > 0}
         count={selectedIds.size}
         countLabel="个黑话"
-        onClear={list.clearSelection}
+        onClear={clearAllSelection}
       >
         <Button variant="outline" size="xs" onClick={() => handleBatchSetJargon(true)}>
           <Check className="h-3 w-3" />

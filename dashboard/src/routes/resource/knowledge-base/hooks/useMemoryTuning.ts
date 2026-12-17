@@ -81,6 +81,8 @@ export function useMemoryTuning({
     queryFn: () => getMemoryTuningTasks(20),
     enabled: active,
   })
+  const { refetch: refetchProfile } = profileQuery
+  const { refetch: refetchTasks } = tasksQuery
 
   const tuningProfile = useMemo(
     () => ({
@@ -115,7 +117,7 @@ export function useMemoryTuning({
       if (!result.success) {
         throw new Error(result.error ?? result.message ?? '服务端未能创建调优任务')
       }
-      await tasksQuery.refetch()
+      await refetchTasks()
       toast({ title: '调优任务已创建', description: '新的检索调优任务已经进入队列' })
     } catch (error) {
       toast({
@@ -126,7 +128,7 @@ export function useMemoryTuning({
     } finally {
       setCreatingTuning(false)
     }
-  }, [tasksQuery, toast, tuningIntensity, tuningObjective, tuningSampleSize, tuningTopKEval])
+  }, [refetchTasks, toast, tuningIntensity, tuningObjective, tuningSampleSize, tuningTopKEval])
 
   const applyBestTask = useCallback(
     async (taskId: string) => {
@@ -139,7 +141,7 @@ export function useMemoryTuning({
           throw new Error(result.error ?? result.message ?? '服务端未能应用最佳参数')
         }
         // 应用后刷新 profile + 任务列表，并通知运行时配置重拉
-        await Promise.all([profileQuery.refetch(), tasksQuery.refetch(), onRuntimeChanged?.()])
+        await Promise.all([refetchProfile(), refetchTasks(), onRuntimeChanged?.()])
         toast({
           title: '最佳参数已应用',
           description: result.persisted
@@ -154,26 +156,42 @@ export function useMemoryTuning({
         })
       }
     },
-    [onRuntimeChanged, persistBestProfile, profileQuery, tasksQuery, toast]
+    [onRuntimeChanged, persistBestProfile, refetchProfile, refetchTasks, toast]
   )
 
-  return {
-    tuningObjective,
-    setTuningObjective,
-    tuningIntensity,
-    setTuningIntensity,
-    tuningSampleSize,
-    setTuningSampleSize,
-    tuningTopKEval,
-    setTuningTopKEval,
-    persistBestProfile,
-    setPersistBestProfile,
-    submitTuningTask,
-    creatingTuning,
-    tuningProfile,
-    tuningProfileToml,
-    tuningTasks,
-    applyBestTask,
-    tuningErrorText,
-  }
+  return useMemo(
+    () => ({
+      tuningObjective,
+      setTuningObjective,
+      tuningIntensity,
+      setTuningIntensity,
+      tuningSampleSize,
+      setTuningSampleSize,
+      tuningTopKEval,
+      setTuningTopKEval,
+      persistBestProfile,
+      setPersistBestProfile,
+      submitTuningTask,
+      creatingTuning,
+      tuningProfile,
+      tuningProfileToml,
+      tuningTasks,
+      applyBestTask,
+      tuningErrorText,
+    }),
+    [
+      applyBestTask,
+      creatingTuning,
+      persistBestProfile,
+      submitTuningTask,
+      tuningErrorText,
+      tuningIntensity,
+      tuningObjective,
+      tuningProfile,
+      tuningProfileToml,
+      tuningSampleSize,
+      tuningTasks,
+      tuningTopKEval,
+    ]
+  )
 }

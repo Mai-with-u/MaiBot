@@ -4,11 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getApiBaseUrl, getControlApiBaseUrl, getWsBaseUrl, resolveApiPath } from '@/lib/api-base'
 import { authApi, backendApi } from '@/lib/http/instances'
 
-import { bootstrapHostRuntime, type HostBot, refreshHostBots } from '../api'
+import { bootstrapHostRuntime, type HostBot, refreshHostBots, runBotAction } from '../api'
 import {
   botStatusKey,
   getHostRuntime,
-  runBotAction,
   scopeBotResourcePath,
   setHostRuntime,
   updateHostBots,

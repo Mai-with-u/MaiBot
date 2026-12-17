@@ -1,6 +1,7 @@
 """远端桌宠传输：WebUI 循环拥有网络连接，业务始终在 Bot 主循环执行。"""
 
-from typing import Any, Callable, Coroutine, Dict, Tuple, TypeVar
+from dataclasses import dataclass
+from typing import Any, Callable, Coroutine, Dict, Optional, Tuple, TypeVar
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -183,6 +184,7 @@ class RemotePeer:
             if self._closed:
                 return
             self._closed = True
+            self.skin_assets.clear()
             try:
                 await asyncio.wait_for(self._websocket.close(code=1008, reason=reason[:35]), timeout=5)
             except (RuntimeError, WebSocketDisconnect, OSError, TimeoutError):
@@ -190,6 +192,7 @@ class RemotePeer:
 
     def mark_disconnected(self) -> None:
         self._closed = True
+        self.skin_assets.clear()
 
     def begin_request(self) -> None:
         if self._closed:
@@ -212,11 +215,35 @@ class RemotePeer:
         self._image_requests -= 1
 
 
+def _rebuild_exception(exc_type: type[BaseException], message: str) -> BaseException:
+    try:
+        return exc_type(message)
+    except TypeError:
+        return RuntimeError(message)
+
+
+@dataclass(slots=True)
+class _RecentRequestEntry:
+    digest: str
+    created: float
+    task: Optional[asyncio.Task[Any]] = None
+    ok: bool = False
+    value: Any = None
+    error_type: Optional[type[BaseException]] = None
+    error_message: str = ""
+    timer: Optional[asyncio.TimerHandle] = None
+
+
 class RecentRequests:
     """保留已投递请求的结果，HTTP 断线不取消已开始的业务，也不重复执行。"""
 
     def __init__(self) -> None:
-        self._entries: Dict[Tuple[str, str, str], Tuple[str, float, asyncio.Task[Any]]] = {}
+        self._entries: Dict[Tuple[str, str, str], _RecentRequestEntry] = {}
+
+    def _expire(self, key: Tuple[str, str, str], entry: _RecentRequestEntry) -> None:
+        entry.timer = None
+        if self._entries.get(key) is entry:
+            del self._entries[key]
 
     async def execute(
         self, client_id: str, domain: str, request_id: str, payload: Dict[str, Any],
@@ -225,21 +252,52 @@ class RecentRequests:
         validate_request_id(request_id)
         digest = await asyncio.to_thread(self._digest, payload)
         now = time.monotonic()
-        for key, (_, created, task) in list(self._entries.items()):
-            if task.done() and created + REQUEST_TTL <= now:
-                del self._entries[key]
+        for existing_key, existing_entry in list(self._entries.items()):
+            if existing_entry.task is None and existing_entry.created + REQUEST_TTL <= now:
+                if existing_entry.timer is not None:
+                    existing_entry.timer.cancel()
+                    existing_entry.timer = None
+                del self._entries[existing_key]
         key = (client_id, domain, request_id)
         entry = self._entries.get(key)
         if entry is not None:
-            if entry[0] != digest:
+            if entry.digest != digest:
                 raise ValueError("同一个请求 ID 不能用于不同内容")
-            return await asyncio.shield(entry[2])
+            if entry.task is not None:
+                return await asyncio.shield(entry.task)
+            if entry.ok:
+                return entry.value
+            raise _rebuild_exception(entry.error_type or RuntimeError, entry.error_message)
         if len(self._entries) >= MAX_RECENT_REQUESTS:
             raise RuntimeError("近期桌宠请求过多，请稍后重试")
+        loop = asyncio.get_running_loop()
         task = asyncio.create_task(operation())
-        # HTTP 客户端离线后仍需消费任务异常；下次相同请求会得到原来的失败结果。
-        task.add_done_callback(lambda finished: finished.exception() if not finished.cancelled() else None)
-        self._entries[key] = (digest, now, task)
+        entry = _RecentRequestEntry(digest=digest, created=now, task=task)
+        self._entries[key] = entry
+
+        def finished_callback(finished: asyncio.Task[Any]) -> None:
+            # 完成后立即替换为轻量不可变结果或无回溯异常摘要，释放 Task 栈帧中的大载荷与 peer。
+            entry.task = None
+            if finished.cancelled():
+                if self._entries.get(key) is entry:
+                    del self._entries[key]
+                return
+            exc = finished.exception()
+            if exc is not None:
+                entry.ok = False
+                entry.error_type = type(exc)
+                entry.error_message = str(exc)
+            else:
+                entry.ok = True
+                entry.value = finished.result()
+            remaining = entry.created + REQUEST_TTL - time.monotonic()
+            if remaining <= 0:
+                if self._entries.get(key) is entry:
+                    del self._entries[key]
+            elif not loop.is_closed():
+                entry.timer = loop.call_later(remaining, self._expire, key, entry)
+
+        task.add_done_callback(finished_callback)
         return await asyncio.shield(task)
 
     @staticmethod

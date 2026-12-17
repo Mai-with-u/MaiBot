@@ -7,10 +7,12 @@ const apiState = vi.hoisted(() => ({
   settings: { wsMaxReconnectAttempts: 2, wsReconnectInterval: 1000 } as Record<string, number>,
   wsBaseError: null as Error | null,
   wsBaseUrl: 'ws://test-host',
+  wsBaseDeferred: null as Promise<string> | null,
 }))
 
 vi.mock('@/lib/api-base', () => ({
   getWsBaseUrl: async () => {
+    if (apiState.wsBaseDeferred) return await apiState.wsBaseDeferred
     if (apiState.wsBaseError) throw apiState.wsBaseError
     return apiState.wsBaseUrl
   },
@@ -133,6 +135,7 @@ describe('unifiedWsClient', () => {
     apiState.settings = { wsMaxReconnectAttempts: 2, wsReconnectInterval: 1000 }
     apiState.wsBaseError = null
     apiState.wsBaseUrl = 'ws://test-host'
+    apiState.wsBaseDeferred = null
     vi.stubGlobal('WebSocket', FakeWebSocket)
     // 静音重连/心跳路径上的预期错误日志
     vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -656,10 +659,95 @@ describe('unifiedWsClient', () => {
     socket.serverMessage({ op: 'response', id: payload.id, ok: true, data: { released: true } })
     await expect(unsubscribePromise).resolves.toEqual({ released: true })
 
-    socket.readyState = FakeWebSocket.CONNECTING
-    await expect(client.call({ domain: 'chat', method: 'noop' })).rejects.toThrow(
-      '统一 WebSocket 尚未连接'
-    )
+    const pendingCall = client.call({ domain: 'chat', method: 'noop' })
+    socket.readyState = FakeWebSocket.CLOSING
+    await expect(pendingCall).rejects.toThrow('统一 WebSocket 尚未连接')
+  })
+
+  it('连接处于 CLOSING 且未触发 close 时，再次 connect 会重建连接而非短路复用旧 Promise', async () => {
+    const { client, socket } = await connectAndOpen()
+    socket.readyState = FakeWebSocket.CLOSING
+
+    const reconnectPromise = client.connect()
+    await flushMicrotasks()
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    FakeWebSocket.instances[1]?.serverOpen()
+    await reconnectPromise
+    expect(client.getStatus()).toBe('connected')
+  })
+
+  it('在异步解析 WebSocket 地址窗口调用 disconnect 后，不会新建连接或安排重连', async () => {
+    let resolveUrl!: (url: string) => void
+    apiState.wsBaseDeferred = new Promise<string>((resolve) => {
+      resolveUrl = resolve
+    })
+    const client = await loadClient()
+    const connectPromise = client.connect()
+    client.disconnect()
+    resolveUrl('ws://test-host')
+
+    await expect(connectPromise).rejects.toThrow('统一 WebSocket 已手动断开')
+    expect(FakeWebSocket.instances).toHaveLength(0)
+    expect(client.getStatus()).toBe('idle')
+
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(FakeWebSocket.instances).toHaveLength(0)
+  })
+
+  it('sendRequest 在 socket.send 同步抛错时清理定时器与挂起请求', async () => {
+    const { client, socket } = await connectAndOpen()
+    socket.send = () => {
+      throw new Error('发送失败')
+    }
+
+    await expect(client.call({ domain: 'chat', method: 'broken.send' })).rejects.toThrow('发送失败')
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(client.getStatus()).toBe('connected')
+  })
+
+  it('subscribe 与 unsubscribe 对同一 topic 维护独立订阅者令牌，新订阅重发 snapshot 且最后一个退出才退订', async () => {
+    const { client, socket } = await connectAndOpen()
+    const token1 = Symbol('sub-1')
+    const token2 = Symbol('sub-2')
+
+    const sub1 = client.subscribe('plugin_runtime', 'main', undefined, token1)
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(1)
+    const subPayload1 = socket.lastSent()
+    expect(subPayload1).toMatchObject({ op: 'subscribe', domain: 'plugin_runtime', topic: 'main' })
+    socket.serverMessage({ op: 'response', id: subPayload1.id, ok: true, data: { ok: 1 } })
+    await expect(sub1).resolves.toEqual({ ok: 1 })
+
+    // 第二个订阅者加入时必须重发 subscribe，确保后端重新下发初始 snapshot
+    const sub2 = client.subscribe('plugin_runtime', 'main', undefined, token2)
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(2)
+    const subPayload2 = socket.lastSent()
+    expect(subPayload2).toMatchObject({ op: 'subscribe', domain: 'plugin_runtime', topic: 'main' })
+    socket.serverMessage({ op: 'response', id: subPayload2.id, ok: true, data: { ok: 2 } })
+    await expect(sub2).resolves.toEqual({ ok: 2 })
+
+    // token1 重复退订具有幂等性，不会扣减 token2 的订阅
+    await expect(client.unsubscribe('plugin_runtime', 'main', token1)).resolves.toBeNull()
+    await expect(client.unsubscribe('plugin_runtime', 'main', token1)).resolves.toBeNull()
+    expect(socket.sent).toHaveLength(2)
+
+    // 未带 token 的兼容退订也不能误杀已注册的 token2
+    await expect(client.unsubscribe('plugin_runtime', 'main')).resolves.toBeNull()
+    expect(socket.sent).toHaveLength(2)
+
+    // 最后一个订阅者 token2 退出才发送 unsubscribe
+    const unsubPromise = client.unsubscribe('plugin_runtime', 'main', token2)
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(3)
+    const unsubPayload = socket.lastSent()
+    expect(unsubPayload).toMatchObject({
+      op: 'unsubscribe',
+      domain: 'plugin_runtime',
+      topic: 'main',
+    })
+    socket.serverMessage({ op: 'response', id: unsubPayload.id, ok: true, data: { released: true } })
+    await expect(unsubPromise).resolves.toEqual({ released: true })
   })
 
   it('过期 socket 的 open/message/error/close 不会改写当前连接', async () => {

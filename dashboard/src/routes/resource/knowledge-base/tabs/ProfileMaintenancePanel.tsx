@@ -9,6 +9,8 @@
  * 这些动作都依赖「当前定位人物」，因此与 ProfileSearchPanel 共享同一份
  * useMemoryProfileConsole 状态：在记忆查询里选中的人物会直接带到本面板。
  */
+import { memo } from 'react'
+
 import { Check, Loader2, Plus, RefreshCw, RotateCcw, Save, Trash2 } from 'lucide-react'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -36,7 +38,9 @@ export interface ProfileMaintenancePanelProps {
   profile: UseMemoryProfileConsoleResult
 }
 
-export function ProfileMaintenancePanel({ profile }: ProfileMaintenancePanelProps) {
+export const ProfileMaintenancePanel = memo(function ProfileMaintenancePanel({
+  profile,
+}: ProfileMaintenancePanelProps) {
   const {
     activePersonId,
     selectedPersonId,
@@ -332,4 +336,4 @@ export function ProfileMaintenancePanel({ profile }: ProfileMaintenancePanelProp
       </Card>
     </div>
   )
-}
+})

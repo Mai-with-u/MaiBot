@@ -1,13 +1,13 @@
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, Response
+import httpx
 import mimetypes
 
-from src.common.http_client import get_shared_ssl_context
+from src.common.http_client import get_shared_ssl_context_async
 
 from .support import find_plugin_path_by_id, load_manifest_json, resolve_plugin_file_path
 
@@ -15,16 +15,13 @@ router = APIRouter()
 
 _LOCAL_ICON_SUFFIXES = {".jpg", ".jpeg", ".png", ".svg", ".webp"}
 _MAX_ICON_BYTES = 512 * 1024
-
-
-class _NoIconRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+_ALLOWED_REMOTE_ICON_MEDIA_TYPES = {"image/png", "image/jpeg", "image/webp", "image/svg+xml"}
 
 
 @router.get("/market-icon")
-def get_market_icon(
-    url: str = Query(max_length=2048)) -> Response:
+async def get_market_icon(
+    url: str = Query(max_length=2048),
+) -> Response:
     """CNB Raw 禁止浏览器跨站嵌图，经同源端点读取固定市场仓库的图标。"""
     parsed = urlsplit(url)
     if (
@@ -34,22 +31,40 @@ def get_market_icon(
         raise HTTPException(status_code=400, detail="只能读取 CNB 插件市场仓库图标")
 
     try:
-        opener = build_opener(_NoIconRedirect(), HTTPSHandler(context=get_shared_ssl_context()))
-        request = Request(url, headers={"User-Agent": "MaiBot", "Accept": "image/*"})
-        with opener.open(request, timeout=8) as response:
-            media_type = response.headers.get_content_type()
-            if media_type not in {"image/png", "image/jpeg", "image/webp", "image/svg+xml"}:
-                raise ValueError(f"图标响应类型无效：{media_type}")
-            content = response.read(_MAX_ICON_BYTES + 1)
-            if len(content) > _MAX_ICON_BYTES:
-                raise ValueError("插件图标文件过大")
-    except (OSError, ValueError) as exc:
+        ssl_context = await get_shared_ssl_context_async()
+        async with httpx.AsyncClient(verify=ssl_context, follow_redirects=False, timeout=8.0) as client:
+            async with client.stream(
+                "GET",
+                url,
+                headers={"User-Agent": "MaiBot", "Accept": "image/*"},
+            ) as response:
+                response.raise_for_status()
+                raw_content_type = response.headers.get("content-type", "")
+                media_type = raw_content_type.split(";", 1)[0].strip().lower()
+                if media_type not in _ALLOWED_REMOTE_ICON_MEDIA_TYPES:
+                    raise ValueError(f"图标响应类型无效：{media_type}")
+                content_length = response.headers.get("content-length")
+                if content_length is not None and content_length.isdigit() and int(content_length) > _MAX_ICON_BYTES:
+                    raise ValueError("插件图标文件过大")
+                chunks = []
+                total_bytes = 0
+                async for chunk in response.aiter_bytes():
+                    total_bytes += len(chunk)
+                    if total_bytes > _MAX_ICON_BYTES:
+                        raise ValueError("插件图标文件过大")
+                    chunks.append(chunk)
+                content = b"".join(chunks)
+    except (httpx.HTTPError, OSError, ValueError) as exc:
         raise HTTPException(status_code=502, detail=f"获取 CNB 插件图标失败：{exc}") from exc
-    return Response(content, media_type=media_type, headers={
-        "Cache-Control": "private, max-age=3600",
-        "Content-Security-Policy": "default-src 'none'; sandbox",
-        "X-Content-Type-Options": "nosniff",
-    })
+    return Response(
+        content,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 def _get_local_icon_path(manifest: Dict[str, Any]) -> Optional[str]:

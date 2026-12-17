@@ -13,8 +13,7 @@ from sqlmodel import col, select
 import json
 
 from src.common.database.database_model import ChatSession
-
-GLOBAL_SHARING_RULE: Dict[str, str] = {"platform": "*", "item_id": "*", "rule_type": "all"}
+from src.services.sharing_group_service import GLOBAL_SHARING_RULE
 
 
 def unique_session_ids(session_ids: Iterable[Optional[str]]) -> List[str]:

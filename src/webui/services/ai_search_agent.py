@@ -9,6 +9,7 @@ from src.common.data_models.llm_service_data_models import LLMGenerationOptions,
 from src.common.llm_json import validate_llm_json
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
+from src.common.runtime_loop import run_on_main_loop
 from src.llm_models.payload_content.context_item import (
     ContextItem,
     ContextItemBuilder,
@@ -142,12 +143,28 @@ def _build_evidence_messages(messages: List[ContextItem], harness: HelpHarness) 
     return evidence_messages
 
 
+async def _generate_with_context(
+    model: LLMServiceClient,
+    messages: List[ContextItem],
+    options: LLMGenerationOptions,
+) -> LLMResponseResult:
+    """经主事件循环调用模型，避免 WebUI 循环直驱插件 LLM Provider。"""
+
+    return await run_on_main_loop(
+        model.generate_response_with_context(
+            lambda _client: list(messages),
+            options=options,
+        )
+    )
+
+
 async def _generate_json_answer(model: LLMServiceClient, messages: List[ContextItem]) -> LLMResponseResult:
     """发起一次不带工具、要求返回 JSON 对象的回答请求。"""
 
-    return await model.generate_response_with_context(
-        lambda _client: list(messages),
-        options=LLMGenerationOptions(
+    return await _generate_with_context(
+        model,
+        messages,
+        LLMGenerationOptions(
             response_format=RespFormat(format_type=RespFormatType.JSON_OBJ),
         ),
     )
@@ -187,9 +204,10 @@ async def run_ai_search_agent(
             progress_callback,
             AISearchProgressEvent(stage="planning", round=round_index + 1),
         )
-        generation_result = await model.generate_response_with_context(
-            lambda _client: list(messages),
-            options=LLMGenerationOptions(tool_options=tools),
+        generation_result = await _generate_with_context(
+            model,
+            messages,
+            LLMGenerationOptions(tool_options=tools),
         )
         total_tokens += generation_result.total_tokens
         tool_calls = generation_result.tool_calls

@@ -1,5 +1,5 @@
 import { Card } from '@/components/ui/card'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { Textarea } from '@/components/ui/textarea'
 import { fieldTitleClassName } from '@/components/dynamic-form/fieldStyle'
@@ -60,12 +60,35 @@ export function createJsonFieldHook(options: JsonFieldHookOptions): FieldHookCom
 
     const [editorValue, setEditorValue] = useState(() => JSON.stringify(normalizedValue, null, 2))
     const [errorMessage, setErrorMessage] = useState('')
-    const [seenNormalizedValue, setSeenNormalizedValue] = useState(normalizedValue)
-    if (seenNormalizedValue !== normalizedValue) {
-      setSeenNormalizedValue(normalizedValue)
+    const prevNormalizedValueRef = useRef(normalizedValue)
+    const lastEmittedValueRef = useRef<unknown>(undefined)
+    const lastEmittedJsonRef = useRef<string | null>(null)
+
+    useEffect(() => {
+      if (Object.is(prevNormalizedValueRef.current, normalizedValue)) {
+        return
+      }
+      prevNormalizedValueRef.current = normalizedValue
+
+      if (Object.is(normalizedValue, lastEmittedValueRef.current)) {
+        lastEmittedJsonRef.current = null
+        return
+      }
+
+      if (
+        lastEmittedJsonRef.current !== null &&
+        JSON.stringify(normalizedValue) === lastEmittedJsonRef.current
+      ) {
+        lastEmittedValueRef.current = normalizedValue
+        lastEmittedJsonRef.current = null
+        return
+      }
+
+      lastEmittedValueRef.current = undefined
+      lastEmittedJsonRef.current = null
       setEditorValue(JSON.stringify(normalizedValue, null, 2))
       setErrorMessage('')
-    }
+    }, [normalizedValue])
 
     const label = resolveLabel(schema, fieldPath)
     const rawDescription = resolveDescription(schema)
@@ -91,6 +114,8 @@ export function createJsonFieldHook(options: JsonFieldHookOptions): FieldHookCom
 
             try {
               const parsed = JSON.parse(nextValue)
+              lastEmittedValueRef.current = parsed
+              lastEmittedJsonRef.current = JSON.stringify(parsed)
               setErrorMessage('')
               onChange?.(parsed)
             } catch (error) {

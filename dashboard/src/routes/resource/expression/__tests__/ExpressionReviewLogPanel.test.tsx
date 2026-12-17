@@ -196,4 +196,20 @@ describe('ExpressionReviewLogPanel', () => {
       )
     })
   })
+
+  it('聊天目标列表加载失败时显示错误 toast 并保留日志侧聊天流', async () => {
+    vi.mocked(getExpressionChatTargets).mockRejectedValueOnce(new Error('聊天目标服务异常'))
+    mockLogs([makeEntry({ id: 'log-partial', session_id: 'chat-fallback', chat_name: '回退群' })])
+
+    render(<ExpressionReviewLogPanel />)
+    await waitFor(() => {
+      expect(toastMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: '加载聊天流列表失败',
+          description: '聊天目标服务异常',
+          variant: 'destructive',
+        })
+      )
+    })
+  })
 })

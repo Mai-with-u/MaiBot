@@ -1,7 +1,14 @@
 import { createApiClient } from '@/lib/http/client'
 import { getControlApiBaseUrl } from '@/lib/api-base'
 
-import { getHostRuntime, reportHostListError, setHostRuntime, updateHostBots } from './state'
+import {
+  finishBotAction,
+  getHostRuntime,
+  reportHostListError,
+  setHostRuntime,
+  tryStartBotAction,
+  updateHostBots,
+} from './state'
 import type { HostMode } from './state'
 
 export interface HostBot {
@@ -97,7 +104,7 @@ export interface HostUpdateCheck {
 }
 export interface HostUpdateStatus {
   busy: boolean
-  local: { version: string }
+  local: { version: string; commit?: string | null }
   last_result: {
     success: boolean
     error: string
@@ -105,6 +112,7 @@ export interface HostUpdateStatus {
     started_at: number
     finished_at: number
     to_version: string
+    to_commit?: string
   } | null
 }
 export const getHostUpdate = () =>
@@ -207,6 +215,27 @@ export function controlHostBot(botId: string, action: BotAction): Promise<HostBo
     headers: mutationHeaders,
     signal: AbortSignal.timeout(action === 'stop' ? 100_000 : 1_800_000),
   })
+}
+
+/** 串行保护单个 Bot 的启停/重启操作，并在结束后统一刷新宿主 Bot 列表。 */
+export async function runBotAction(
+  botId: string,
+  action: BotAction,
+  options?: { onRefreshError?: (reason: unknown) => void }
+): Promise<HostBot | null> {
+  if (!tryStartBotAction(botId, action)) return null
+  try {
+    return await controlHostBot(botId, action)
+  } finally {
+    try {
+      await listHostBots()
+    } catch (reason) {
+      reportHostListError(reason)
+      options?.onRefreshError?.(reason)
+    } finally {
+      finishBotAction(botId)
+    }
+  }
 }
 
 export interface PluginRequirement {

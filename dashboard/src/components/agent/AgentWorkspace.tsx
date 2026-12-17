@@ -21,6 +21,7 @@ import {
 import {
   type Dispatch,
   type KeyboardEvent,
+  memo,
   type SetStateAction,
   useCallback,
   useEffect,
@@ -66,15 +67,64 @@ function itemText(item: AgentEvent['items'][number]) {
     .join('\n')
 }
 
-function mergeTextEvents(events: AgentEvent[]): AgentEvent[] {
-  const merged: AgentEvent[] = []
-  for (const event of events) {
-    const item = event.items[0]
-    const previous = merged[merged.length - 1]
-    const previousItem = previous?.items[0]
-    // ACP 的连续文本事件是流式增量，直接拼接；用户输入、工具、会话切换和消息类型切换都会分段。
-    if (
-      event.kind === 'step' &&
+const eventTimeMsCache = new WeakMap<AgentEvent, number>()
+const formattedTimeCache = new Map<string, string>()
+
+function getEventTimeMs(event: AgentEvent): number {
+  const cached = eventTimeMsCache.get(event)
+  if (cached !== undefined) return cached
+  const parsed = Date.parse(event.time)
+  const timeMs = Number.isNaN(parsed) ? 0 : parsed
+  eventTimeMsCache.set(event, timeMs)
+  return timeMs
+}
+
+function formatEventTime(time: string): string {
+  const cached = formattedTimeCache.get(time)
+  if (cached !== undefined) return cached
+  const formatted = new Date(time).toLocaleString()
+  if (formattedTimeCache.size >= 4096) {
+    formattedTimeCache.clear()
+  }
+  formattedTimeCache.set(time, formatted)
+  return formatted
+}
+
+function areValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== typeof b || a === null || b === null) return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!areValuesEqual(a[i], b[i])) return false
+    }
+    return true
+  }
+  if (typeof a === 'object') {
+    const objA = a as Record<string, unknown>
+    const objB = b as Record<string, unknown>
+    const keysA = Object.keys(objA)
+    const keysB = Object.keys(objB)
+    if (keysA.length !== keysB.length) return false
+    for (const key of keysA) {
+      if (
+        !Object.prototype.hasOwnProperty.call(objB, key) ||
+        !areValuesEqual(objA[key], objB[key])
+      ) {
+        return false
+      }
+    }
+    return true
+  }
+  return false
+}
+
+function canMergeTextEvents(previous: AgentEvent | undefined, event: AgentEvent): boolean {
+  const item = event.items[0]
+  const previousItem = previous?.items[0]
+  // ACP 的连续文本事件是流式增量，直接拼接；用户输入、工具、会话切换和消息类型切换都会分段。
+  return Boolean(
+    event.kind === 'step' &&
       event.items.length === 1 &&
       (item.item_type === 'ReasoningItem' || item.item_type === 'AssistantMessageItem') &&
       (item.parts ?? []).every((part) => part.type === 'text') &&
@@ -84,23 +134,111 @@ function mergeTextEvents(events: AgentEvent[]): AgentEvent[] {
       previousItem?.item_type === item.item_type &&
       previousItem.logical_turn_id === item.logical_turn_id &&
       (previousItem.parts ?? []).every((part) => part.type === 'text')
-    ) {
-      merged[merged.length - 1] = {
-        ...previous,
-        items: [
-          {
-            ...previousItem,
-            summary_parts: [],
-            parts: [],
-            text_parts: [itemText(previousItem) + itemText(item)],
-          },
-        ],
-      }
-    } else {
-      merged.push(event)
+  )
+}
+
+function appendMergedTextEvent(merged: AgentEvent[], event: AgentEvent): void {
+  const previous = merged[merged.length - 1]
+  if (canMergeTextEvents(previous, event)) {
+    const previousItem = previous.items[0]
+    const item = event.items[0]
+    merged[merged.length - 1] = {
+      ...previous,
+      items: [
+        {
+          ...previousItem,
+          summary_parts: [],
+          parts: [],
+          text_parts: [itemText(previousItem) + itemText(item)],
+        },
+      ],
     }
+  } else {
+    merged.push(event)
+  }
+}
+
+function mergeTextEvents(events: AgentEvent[]): AgentEvent[] {
+  const merged: AgentEvent[] = []
+  for (const event of events) {
+    appendMergedTextEvent(merged, event)
   }
   return merged
+}
+
+interface CommittedEventState {
+  raw: AgentEvent[]
+  merged: AgentEvent[]
+  ids: Set<string>
+  lastTimeMs: number
+}
+
+const EMPTY_COMMITTED_STATE: CommittedEventState = {
+  raw: [],
+  merged: [],
+  ids: new Set(),
+  lastTimeMs: -Infinity,
+}
+
+function buildCommittedState(rawEvents: AgentEvent[]): CommittedEventState {
+  const raw = rawEvents.length > 2000 ? rawEvents.slice(-2000) : rawEvents
+  if (raw.length === 0) return EMPTY_COMMITTED_STATE
+  const byId = new Map<string, AgentEvent>()
+  for (const event of raw) {
+    getEventTimeMs(event)
+    formatEventTime(event.time)
+    byId.set(event.id, event)
+  }
+  const sorted = [...byId.values()].sort((a, b) => getEventTimeMs(a) - getEventTimeMs(b))
+  return {
+    raw,
+    merged: mergeTextEvents(sorted),
+    ids: new Set(byId.keys()),
+    lastTimeMs: sorted.length ? getEventTimeMs(sorted[sorted.length - 1]) : -Infinity,
+  }
+}
+
+function appendCommittedState(
+  prev: CommittedEventState,
+  incoming: AgentEvent[]
+): CommittedEventState {
+  if (incoming.length === 0) return prev
+  let canAppendIncrementally = prev.raw.length + incoming.length <= 2000
+  const seenIncoming = new Set<string>()
+  let cursorTimeMs = prev.lastTimeMs
+
+  for (const event of incoming) {
+    const timeMs = getEventTimeMs(event)
+    formatEventTime(event.time)
+    if (
+      !canAppendIncrementally ||
+      prev.ids.has(event.id) ||
+      seenIncoming.has(event.id) ||
+      timeMs < cursorTimeMs
+    ) {
+      canAppendIncrementally = false
+    } else {
+      seenIncoming.add(event.id)
+      cursorTimeMs = timeMs
+    }
+  }
+
+  if (!canAppendIncrementally) {
+    return buildCommittedState([...prev.raw, ...incoming])
+  }
+
+  const nextIds = new Set(prev.ids)
+  const nextMerged = prev.merged.slice()
+  for (const event of incoming) {
+    nextIds.add(event.id)
+    appendMergedTextEvent(nextMerged, event)
+  }
+  return {
+    raw: [...prev.raw, ...incoming],
+    merged: nextMerged,
+    ids: nextIds,
+    lastTimeMs: cursorTimeMs,
+  }
 }
 
 function formatElapsed(seconds: number | null): string {
@@ -184,7 +322,11 @@ function PlanStepList({ entries }: { entries: AgentPlanEntry[] }) {
   )
 }
 
-function HistoryItem({ item }: { item: AgentEvent['items'][number] }) {
+const HistoryItem = memo(function HistoryItem({
+  item,
+}: {
+  item: AgentEvent['items'][number]
+}) {
   const { t } = useTranslation()
   if (item.display_kind === 'plan' && item.plan_entries?.length) {
     const completed = item.plan_entries.filter((entry) => entry.status === 'completed').length
@@ -283,7 +425,7 @@ function HistoryItem({ item }: { item: AgentEvent['items'][number] }) {
     )
   }
   return <div className="text-sm leading-7 break-words whitespace-pre-wrap">{text}</div>
-}
+})
 
 function stateLight(state: string, failed: boolean): LightStatus {
   if (failed) return 'error'
@@ -314,7 +456,7 @@ function AgentHistory({
   onSessionScopeChange: (scope: 'per_chat' | 'shared') => void
 }) {
   const { t } = useTranslation()
-  const [events, setEvents] = useState<AgentEvent[]>([])
+  const [committed, setCommitted] = useState<CommittedEventState>(EMPTY_COMMITTED_STATE)
   const [queued, setQueued] = useState<AgentEvent[]>([])
   const [activeTasks, setActiveTasks] = useState<AgentTaskSummary[]>([])
   const [queuedTasks, setQueuedTasks] = useState<AgentTaskSummary[]>([])
@@ -337,14 +479,33 @@ function AgentHistory({
 
   useEffect(() => {
     if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
-  }, [events, queued, pending, effectiveScope])
+  }, [committed, queued, pending, effectiveScope])
 
   useEffect(() => {
     const abort = new AbortController()
     let after = 0
     let generation = ''
-    let timer: ReturnType<typeof setTimeout>
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let inFlight = false
+
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+    }
+
+    const scheduleNext = () => {
+      clearTimer()
+      if (!abort.signal.aborted && !document.hidden) {
+        timer = setTimeout(() => void tick(), 1000)
+      }
+    }
+
     const tick = async () => {
+      if (abort.signal.aborted || document.hidden || inFlight) return
+      inFlight = true
+      clearTimer()
       try {
         const result = await api.events(after, abort.signal, generation || undefined)
         if (!abort.signal.aborted) {
@@ -352,7 +513,11 @@ function AgentHistory({
             generation = result.history_generation
           }
           if (result.history_reset) {
-            setEvents(result.events)
+            setCommitted((current) =>
+              areValuesEqual(current.raw, result.events)
+                ? current
+                : buildCommittedState(result.events)
+            )
             after =
               typeof result.history_next_index === 'number'
                 ? result.history_next_index
@@ -360,24 +525,37 @@ function AgentHistory({
                   ? result.events[result.events.length - 1].index + 1
                   : 0
           } else if (result.events.length) {
-            setEvents((current) => {
-              const merged = [...current, ...result.events]
-              return merged.length > 2000 ? merged.slice(-2000) : merged
-            })
+            setCommitted((current) => appendCommittedState(current, result.events))
             after = result.events[result.events.length - 1].index + 1
-          } else if (typeof result.history_next_index === 'number' && result.history_next_index > after) {
+          } else if (
+            typeof result.history_next_index === 'number' &&
+            result.history_next_index > after
+          ) {
             after = result.history_next_index
           }
-          setQueued(result.queued)
+          setQueued((current) => (areValuesEqual(current, result.queued) ? current : result.queued))
           setState(result.state)
           setPending(result.pending)
           setError(result.error)
           if (result.sessions) onSessionsChange(result.sessions)
-          if (result.active_tasks) setActiveTasks(result.active_tasks)
-          if (result.queued_tasks) setQueuedTasks(result.queued_tasks)
+          if (result.active_tasks) {
+            const nextActiveTasks = result.active_tasks
+            setActiveTasks((current) =>
+              areValuesEqual(current, nextActiveTasks) ? current : nextActiveTasks
+            )
+          }
+          if (result.queued_tasks) {
+            const nextQueuedTasks = result.queued_tasks
+            setQueuedTasks((current) =>
+              areValuesEqual(current, nextQueuedTasks) ? current : nextQueuedTasks
+            )
+          }
           if (result.pending_permissions) {
-            setPendingPermissions(result.pending_permissions)
-            const activeIds = new Set(result.pending_permissions.map((item) => item.request_id))
+            const nextPendingPermissions = result.pending_permissions
+            setPendingPermissions((current) =>
+              areValuesEqual(current, nextPendingPermissions) ? current : nextPendingPermissions
+            )
+            const activeIds = new Set(nextPendingPermissions.map((item) => item.request_id))
             setPermissionErrors((current) => {
               const keys = Object.keys(current)
               if (keys.every((id) => activeIds.has(id))) return current
@@ -410,13 +588,27 @@ function AgentHistory({
       } catch (cause) {
         if (!abort.signal.aborted) setError(String(cause))
       } finally {
-        if (!abort.signal.aborted) timer = setTimeout(() => void tick(), 1000)
+        inFlight = false
+        scheduleNext()
       }
     }
-    void tick()
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimer()
+      } else if (!abort.signal.aborted && !inFlight) {
+        void tick()
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    if (!document.hidden) {
+      void tick()
+    }
     return () => {
       abort.abort()
-      clearTimeout(timer)
+      clearTimer()
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
   }, [api, onSessionsChange, onSessionScopeChange])
 
@@ -471,12 +663,37 @@ function AgentHistory({
   }
 
   const combinedEvents = useMemo(() => {
+    if (queued.length === 0) return committed.merged
     // 同一条消息可能同时出现在队列和历史中，以历史记录为准。
-    const byId = new Map([...queued, ...events].map((event) => [event.id, event] as const))
+    const unmergedQueued = queued.filter((event) => !committed.ids.has(event.id))
+    if (unmergedQueued.length === 0) return committed.merged
+
+    let monotonicAfterCommitted = true
+    let cursorTimeMs = committed.lastTimeMs
+    for (const event of unmergedQueued) {
+      const timeMs = getEventTimeMs(event)
+      if (timeMs < cursorTimeMs) {
+        monotonicAfterCommitted = false
+        break
+      }
+      cursorTimeMs = timeMs
+    }
+
+    if (monotonicAfterCommitted) {
+      const nextMerged = committed.merged.slice()
+      for (const event of unmergedQueued) {
+        appendMergedTextEvent(nextMerged, event)
+      }
+      return nextMerged
+    }
+
+    const byId = new Map<string, AgentEvent>()
+    for (const event of unmergedQueued) byId.set(event.id, event)
+    for (const event of committed.raw) byId.set(event.id, event)
     return mergeTextEvents(
-      [...byId.values()].sort((a, b) => Date.parse(a.time) - Date.parse(b.time))
+      [...byId.values()].sort((a, b) => getEventTimeMs(a) - getEventTimeMs(b))
     )
-  }, [queued, events])
+  }, [committed, queued])
 
   const visible = useMemo(() => {
     if (effectiveScope === ALL_SCOPES) return combinedEvents
@@ -1065,7 +1282,7 @@ function AgentHistory({
                     className="ml-auto flex items-center gap-1 tabular-nums"
                   >
                     <Clock3 aria-hidden="true" className="size-3" />
-                    {new Date(event.time).toLocaleString()}
+                    {formatEventTime(event.time)}
                   </time>
                 </header>
                 <div
@@ -1162,7 +1379,7 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
         setSelectedScope(ALL_SCOPES)
         setReplyToChat(false)
       }
-      setSessions(nextSessions)
+      setSessions((current) => (areValuesEqual(current, nextSessions) ? current : nextSessions))
     },
     [markDraftStaleIfNeeded]
   )

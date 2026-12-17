@@ -1881,4 +1881,41 @@ describe('BotConfigPage 补充覆盖', () => {
     await user.keyboard('{Escape}')
     expect(screen.getByTestId('form-experimental')).toBeInTheDocument()
   })
+
+  it('详细设置仅挂载当前激活标签页，未激活标签延迟到切换时再挂载', async () => {
+    const user = userEvent.setup()
+    await renderBotPage()
+    await user.click(screen.getByRole('tab', { name: '详细设置' }))
+
+    expect(await screen.findByTestId('form-bot')).toBeInTheDocument()
+    expect(screen.queryByTestId('form-personality')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('form-experimental')).not.toBeInTheDocument()
+
+    await selectConfigPage(user, '人格')
+    expect(await screen.findByTestId('form-personality')).toBeInTheDocument()
+    expect(screen.queryByTestId('form-bot')).not.toBeInTheDocument()
+  })
+
+  it('源文件保存后静默刷新配置，不卸载正在编辑的源码编辑器', async () => {
+    const reloadDeferred = createDeferred<ReturnType<typeof baseConfig>>()
+    vi.mocked(configApi.getBotConfigCached)
+      .mockResolvedValueOnce(baseConfig())
+      .mockReturnValueOnce(reloadDeferred.promise)
+
+    const user = userEvent.setup()
+    await renderBotPage()
+    await selectMoreMode(user, '源文件编辑')
+    const editor = await screen.findByLabelText('源码编辑器')
+
+    fireEvent.change(editor, { target: { value: 'a = 42' } })
+    await user.click(await getSaveMenuItem(user))
+    await waitFor(() => expect(configApi.getBotConfigCached).toHaveBeenCalledTimes(2))
+
+    expect(screen.getByLabelText('源码编辑器')).toBe(editor)
+    await act(async () => {
+      reloadDeferred.resolve(baseConfig())
+      await reloadDeferred.promise
+    })
+    expect(screen.getByLabelText('源码编辑器')).toBe(editor)
+  })
 })

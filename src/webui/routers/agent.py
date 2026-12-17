@@ -1,6 +1,6 @@
 """外接 Agent 状态、多会话观测、消息和队列控制。"""
 
-from typing import Any, Dict, List, Literal, Union
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Union
 
 import asyncio
 
@@ -71,6 +71,21 @@ def _decorate_event_chat_names(records: List[Dict[str, Any]]) -> List[Dict[str, 
     return decorated
 
 
+async def _run_with_agent(
+    operation: Callable[[], Awaitable[Dict[str, Any]]],
+    *,
+    missing_detail: str = "Agent 未启动，请先启用 agent.enabled。",
+) -> Dict[str, Any]:
+    """在主事件循环内原子校验 Agent 实例后再执行写操作。"""
+
+    async def _execute() -> Dict[str, Any]:
+        if agent_service.agent is None:
+            raise HTTPException(status_code=409, detail=missing_detail)
+        return await operation()
+
+    return await run_on_main_loop(_execute())
+
+
 @router.get("")
 async def status() -> Dict[str, Any]:
     async def snapshot() -> Dict[str, Any]:
@@ -81,17 +96,15 @@ async def status() -> Dict[str, Any]:
 
 @router.post("/control")
 async def control(request: AgentControl) -> Dict[str, Any]:
-    if agent_service.agent is None:
-        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
-    return await run_on_main_loop(agent_service.control(request.operation))
+    return await _run_with_agent(lambda: agent_service.control(request.operation))
 
 
 @router.post("/cancel")
 async def cancel_task(request: AgentCancelRequest) -> Dict[str, Any]:
-    if agent_service.agent is None:
-        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
     try:
-        return await run_on_main_loop(agent_service.cancel_task(task_id=request.task_id, scope_key=request.scope_key))
+        return await _run_with_agent(
+            lambda: agent_service.cancel_task(task_id=request.task_id, scope_key=request.scope_key)
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -100,10 +113,8 @@ async def cancel_task(request: AgentCancelRequest) -> Dict[str, Any]:
 
 @router.post("/sessions/reset")
 async def reset_session(request: AgentSessionResetRequest) -> Dict[str, Any]:
-    if agent_service.agent is None:
-        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
     try:
-        return await run_on_main_loop(agent_service.reset_session(scope_key=request.scope_key))
+        return await _run_with_agent(lambda: agent_service.reset_session(scope_key=request.scope_key))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -112,11 +123,9 @@ async def reset_session(request: AgentSessionResetRequest) -> Dict[str, Any]:
 
 @router.post("/permissions/respond")
 async def respond_permission(request: AgentPermissionResponseRequest) -> Dict[str, Any]:
-    if agent_service.agent is None:
-        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
     try:
-        return await run_on_main_loop(
-            agent_service.respond_permission(
+        return await _run_with_agent(
+            lambda: agent_service.respond_permission(
                 request_id=request.request_id,
                 decision=request.decision,
                 option_id=request.option_id,
@@ -128,14 +137,11 @@ async def respond_permission(request: AgentPermissionResponseRequest) -> Dict[st
 
 @router.post("/sessions/mode")
 async def set_session_mode(request: AgentSessionModeRequest) -> Dict[str, Any]:
-    if agent_service.agent is None:
-        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
-    if not request.mode_id.strip():
+    mode_id = request.mode_id.strip()
+    if not mode_id:
         raise HTTPException(status_code=422, detail="mode_id 不能为空")
     try:
-        return await run_on_main_loop(
-            agent_service.set_session_mode(scope_key=request.scope_key, mode_id=request.mode_id.strip())
-        )
+        return await _run_with_agent(lambda: agent_service.set_session_mode(scope_key=request.scope_key, mode_id=mode_id))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (asyncio.TimeoutError, ACPWriteTimeoutError) as exc:
@@ -148,15 +154,14 @@ async def set_session_mode(request: AgentSessionModeRequest) -> Dict[str, Any]:
 
 @router.post("/sessions/config")
 async def set_session_config(request: AgentSessionConfigRequest) -> Dict[str, Any]:
-    if agent_service.agent is None:
-        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
-    if not request.config_id.strip():
+    config_id = request.config_id.strip()
+    if not config_id:
         raise HTTPException(status_code=422, detail="config_id 不能为空")
     try:
-        return await run_on_main_loop(
-            agent_service.set_session_config(
+        return await _run_with_agent(
+            lambda: agent_service.set_session_config(
                 scope_key=request.scope_key,
-                config_id=request.config_id.strip(),
+                config_id=config_id,
                 value=request.value,
             )
         )
@@ -253,22 +258,20 @@ async def events(after: int = 0, generation: str = "") -> Dict[str, Any]:
 async def message(request: AgentMessage) -> Dict[str, Any]:
     if not request.text.strip():
         raise HTTPException(status_code=422, detail="消息不能为空")
-    if agent_service.agent is None:
-        raise HTTPException(status_code=409, detail="Agent 未启动")
 
     scope_key = request.scope_key.strip()
-    target_scope = ""
-    reply_to = ""
-    if scope_key and scope_key not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY}:
-        if scope_key not in chat_manager.sessions:
-            raise HTTPException(status_code=400, detail="目标聊天流不存在或尚未加载。")
-        target_scope = scope_key
-        # 仅当用户在 WebUI 显式勾选“回传至原聊天”时才设置 reply_to，避免误向群聊发言。
-        if request.reply_to_chat:
-            reply_to = scope_key
 
     async def enqueue() -> Dict[str, Any]:
         agent = agent_service.require_agent()
+        target_scope = ""
+        reply_to = ""
+        if scope_key and scope_key not in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY}:
+            if scope_key not in chat_manager.sessions:
+                raise HTTPException(status_code=400, detail="目标聊天流不存在或尚未加载。")
+            target_scope = scope_key
+            # 仅当用户在 WebUI 显式勾选“回传至原聊天”时才设置 reply_to，避免误向群聊发言。
+            if request.reply_to_chat:
+                reply_to = scope_key
         resolved_scope = (
             target_scope if (target_scope and agent.uses_per_chat_sessions) else agent.scope_key_for(reply_to)
         )
@@ -291,4 +294,4 @@ async def message(request: AgentMessage) -> Dict[str, Any]:
             "reply_to_chat": bool(reply_to),
         }
 
-    return await run_on_main_loop(enqueue())
+    return await _run_with_agent(enqueue, missing_detail="Agent 未启动")

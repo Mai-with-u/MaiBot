@@ -4,8 +4,10 @@ import { describe, expect, it } from 'vitest'
 import type { ReasoningReplayResponse } from '@/lib/reasoning-process-api'
 
 import {
+  applyReplayTextParts,
   createBlankReplayItem,
   createEditableReplayItems,
+  flushReplayTextOverrides,
   formatReplayTokenSummary,
   getReplayBodyParts,
   normalizeReplayModelOptions,
@@ -309,5 +311,46 @@ describe('normalizeReplayResult', () => {
     expect(attempt.status).toBe('failed')
     expect(attempt.error?.message).toBe('boom')
     expect(attempt.error?.status_code).toBe(500)
+  })
+})
+
+describe('applyReplayTextParts & flushReplayTextOverrides', () => {
+  it('空覆盖直接返回原 JSON 与原数组引用', () => {
+    const raw = JSON.stringify({
+      item_type: 'UserMessageItem',
+      meta: { item_id: 'i1', logical_turn_id: null, timestamp: '2026-08-06T00:00:00.000Z' },
+      parts: [{ type: 'text', text: '原始' }],
+    })
+    expect(applyReplayTextParts(raw, {})).toBe(raw)
+
+    const items = [{ id: 'i1-0', itemType: 'UserMessageItem', jsonText: raw }]
+    expect(flushReplayTextOverrides(items, new Map())).toBe(items)
+  })
+
+  it('只反序列化有待提交文本修改的 Item 并保留其他 Item 引用', () => {
+    const rawA = JSON.stringify({
+      item_type: 'UserMessageItem',
+      meta: { item_id: 'a', logical_turn_id: null, timestamp: '2026-08-06T00:00:00.000Z' },
+      parts: [
+        { type: 'text', text: '第一段' },
+        { type: 'text', text: '第二段' },
+      ],
+    })
+    const rawB = JSON.stringify({
+      item_type: 'UserMessageItem',
+      meta: { item_id: 'b', logical_turn_id: null, timestamp: '2026-08-06T00:00:00.000Z' },
+      parts: [{ type: 'text', text: '保持不变' }],
+    })
+    const itemA = { id: 'a-0', itemType: 'UserMessageItem', jsonText: rawA }
+    const itemB = { id: 'b-1', itemType: 'UserMessageItem', jsonText: rawB }
+
+    const flushed = flushReplayTextOverrides(
+      [itemA, itemB],
+      new Map([['a-0', { 0: '改写第一段', 1: '改写第二段' }]])
+    )
+
+    expect(flushed[1]).toBe(itemB)
+    const parsedA = JSON.parse(flushed[0].jsonText) as { parts: Array<{ text: string }> }
+    expect(parsedA.parts.map((part) => part.text)).toEqual(['改写第一段', '改写第二段'])
   })
 })

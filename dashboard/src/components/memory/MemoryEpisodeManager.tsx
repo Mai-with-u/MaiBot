@@ -162,21 +162,21 @@ export function MemoryEpisodeManager({
 }: MemoryEpisodeManagerProps) {
   const { toast } = useToast()
   const [query, setQuery] = useState('')
-  const [source, setSource] = useState('')
+  const [source, setSource] = useState(initialSource)
   const [platform, setPlatform] = useState('')
   const [userId, setUserId] = useState('')
   const [personId, setPersonId] = useState('')
   const [showAdvancedPersonId, setShowAdvancedPersonId] = useState(false)
   const [showRawEpisodePayload, setShowRawEpisodePayload] = useState(false)
-  const [timeStart, setTimeStart] = useState('')
-  const [timeEnd, setTimeEnd] = useState('')
+  const [timeStart, setTimeStart] = useState(() => formatTimestampInput(initialTimeStart))
+  const [timeEnd, setTimeEnd] = useState(() => formatTimestampInput(initialTimeEnd))
   const [limit, setLimit] = useState('20')
   const [items, setItems] = useState<MemoryEpisodeItemPayload[]>([])
   const [status, setStatus] = useState<MemoryEpisodeStatusPayload | null>(null)
   const [migrationBackfill, setMigrationBackfill] =
     useState<MemoryEpisodeMigrationBackfillPayload | null>(null)
   const [discardDialogOpen, setDiscardDialogOpen] = useState(false)
-  const [selectedId, setSelectedId] = useState('')
+  const [selectedId, setSelectedId] = useState(initialEpisodeId)
   const [detail, setDetail] = useState<MemoryEpisodeDetailPayload | null>(null)
   const [loading, setLoading] = useState(false)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -186,14 +186,26 @@ export function MemoryEpisodeManager({
   const [rebuildAll, setRebuildAll] = useState(false)
   const [pendingLimit, setPendingLimit] = useState('20')
   const [pendingMaxRetry, setPendingMaxRetry] = useState('3')
+  const mountedRef = useRef(true)
   const initialLoadedRef = useRef(false)
-  const initialTargetKeyRef = useRef('')
+  const initialTargetKeyRef = useRef(
+    [initialEpisodeId, initialSource, initialTimeStart, initialTimeEnd].join('|')
+  )
   const pendingInitialTargetRef = useRef<{
     source: string
     timeStart: string
     timeEnd: string
   } | null>(null)
+  const listRequestIdRef = useRef(0)
+  const statusRequestIdRef = useRef(0)
   const detailRequestIdRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const selectedEpisode = useMemo(
     () => detail?.episode ?? items.find((item) => getEpisodeId(item) === selectedId),
@@ -206,10 +218,12 @@ export function MemoryEpisodeManager({
   const failedItems = Array.isArray(status?.failed) ? status.failed : []
 
   const loadStatus = useCallback(async () => {
+    const requestId = ++statusRequestIdRef.current
     const [statusResult, migrationResult] = await Promise.allSettled([
       getMemoryEpisodeStatus(parsePositiveInt(limit) ?? 20),
       getMemoryEpisodeMigrationBackfill(),
     ])
+    if (!mountedRef.current || statusRequestIdRef.current !== requestId) return
     if (statusResult.status === 'fulfilled' && statusResult.value.success) {
       setStatus(statusResult.value)
     } else {
@@ -250,6 +264,7 @@ export function MemoryEpisodeManager({
   }, [limit, toast])
 
   const loadEpisodes = useCallback(async () => {
+    const requestId = ++listRequestIdRef.current
     setLoading(true)
     try {
       const directPersonId = showAdvancedPersonId ? personId.trim() : ''
@@ -266,19 +281,23 @@ export function MemoryEpisodeManager({
         }),
         loadStatus(),
       ])
+      if (!mountedRef.current || listRequestIdRef.current !== requestId) return
       const nextItems = listPayload.items ?? []
       setItems(nextItems)
       if (nextItems.length > 0) {
         setSelectedId((current) => current || getEpisodeId(nextItems[0]))
       }
     } catch (error) {
+      if (!mountedRef.current || listRequestIdRef.current !== requestId) return
       toast({
         title: '加载情节记忆失败',
         description: error instanceof Error ? error.message : String(error),
         variant: 'destructive',
       })
     } finally {
-      setLoading(false)
+      if (mountedRef.current && listRequestIdRef.current === requestId) {
+        setLoading(false)
+      }
     }
   }, [
     limit,
@@ -306,11 +325,11 @@ export function MemoryEpisodeManager({
       setDetailLoading(true)
       try {
         const payload = await getMemoryEpisode(episodeId)
-        if (detailRequestIdRef.current === requestId) {
+        if (mountedRef.current && detailRequestIdRef.current === requestId) {
           setDetail(payload)
         }
       } catch (error) {
-        if (detailRequestIdRef.current === requestId) {
+        if (mountedRef.current && detailRequestIdRef.current === requestId) {
           toast({
             title: '加载 Episode 详情失败',
             description: error instanceof Error ? error.message : String(error),
@@ -318,7 +337,7 @@ export function MemoryEpisodeManager({
           })
         }
       } finally {
-        if (detailRequestIdRef.current === requestId) {
+        if (mountedRef.current && detailRequestIdRef.current === requestId) {
           setDetailLoading(false)
         }
       }

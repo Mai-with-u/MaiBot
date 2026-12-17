@@ -19,7 +19,7 @@ vi.mock('@/lib/chat-ws-client', () => ({
     sendMessage: send,
   },
 }))
-vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast }) }))
+vi.mock('@/hooks/use-toast', () => ({ toast, useToast: () => ({ toast }) }))
 vi.mock('@/hooks/use-feature-flags', () => ({
   useFeatureFlags: () => ({ flags: { files: true } }),
 }))

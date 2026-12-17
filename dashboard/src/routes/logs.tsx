@@ -95,6 +95,24 @@ const LINE_SPACING_MIN = 0
 const COLUMN_WIDTH_EXTRA_MAX = 96
 const COLUMN_WIDTH_EXTRA_MIN = 0
 const LOG_VIEWER_ACTIVE_TAB_KEY = 'log-viewer-active-tab'
+const EMPTY_HIDDEN_MODULES = new Set<string>()
+
+interface ModuleOption {
+  id: string
+  displayName: string
+}
+
+interface CachedLogEntryMetadata {
+  timestampText: string
+  timestampMs: number
+  moduleDisplayName: string
+  lowerMessage: string
+  lowerModule: string
+  lowerDisplayName: string
+  moduleStyle: { color: string; fontWeight?: number } | undefined
+}
+
+const logEntryMetadataCache = new WeakMap<LogEntry, CachedLogEntryMetadata>()
 
 const fontSizeConfig: Record<FontSize, { label: string; rowHeight: number; class: string }> = {
   xs: { label: '小', rowHeight: 28, class: 'text-xs' },
@@ -208,6 +226,44 @@ function getModuleDisplayName(log: LogEntry): string {
   return backendDisplayName || log.module
 }
 
+function getCachedLogMetadata(log: LogEntry): CachedLogEntryMetadata {
+  const cached = logEntryMetadataCache.get(log)
+  if (cached) return cached
+
+  const moduleDisplayName = getModuleDisplayName(log)
+  const next: CachedLogEntryMetadata = {
+    timestampText: formatLogTimestamp(log.timestamp),
+    timestampMs: new Date(log.timestamp).getTime(),
+    moduleDisplayName,
+    lowerMessage: log.message.toLowerCase(),
+    lowerModule: log.module.toLowerCase(),
+    lowerDisplayName: moduleDisplayName.toLowerCase(),
+    moduleStyle: getModuleTextStyle(log),
+  }
+  logEntryMetadataCache.set(log, next)
+  return next
+}
+
+function deriveUniqueModules(logs: LogEntry[], prev: ModuleOption[]): ModuleOption[] {
+  const modules = new Map<string, string>()
+  for (const log of logs) {
+    const module = log.module.trim()
+    if (module) {
+      modules.set(module, getCachedLogMetadata(log).moduleDisplayName)
+    }
+  }
+  // 模块集合与别名未变化时复用原数组引用，避免触发来源面板及派生集合连锁重建
+  if (
+    modules.size === prev.length &&
+    prev.every((item) => modules.get(item.id) === item.displayName)
+  ) {
+    return prev
+  }
+  return Array.from(modules, ([id, displayName]) => ({ id, displayName })).sort((a, b) =>
+    moduleNameCollator.compare(a.displayName, b.displayName)
+  )
+}
+
 function loadStoredLogViewerTab(): LogViewerTab {
   if (typeof window === 'undefined') return 'terminal'
 
@@ -227,7 +283,13 @@ function LogTerminalPane({
   toolbarVisible,
 }: LogTerminalPaneProps) {
   const { enabled: motionEnabled, transitions } = useMotion()
-  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [{ logs, uniqueModules }, setLogSnapshot] = useState<{
+    logs: LogEntry[]
+    uniqueModules: ModuleOption[]
+  }>({
+    logs: [],
+    uniqueModules: [],
+  })
   const [searchQuery, setSearchQuery] = useState('')
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>(() => {
     const savedLevelFilter = getSetting('logLevelFilter')
@@ -283,11 +345,18 @@ function LogTerminalPane({
 
   // 订阅全局 WebSocket 连接
   useEffect(() => {
+    const applyLogsSnapshot = (nextLogs: LogEntry[]) => {
+      setLogSnapshot((prev) => ({
+        logs: nextLogs,
+        uniqueModules: deriveUniqueModules(nextLogs, prev.uniqueModules),
+      }))
+    }
+
     // 日志管理器会批量推送快照，避免每条日志都触发一次 React 更新。
     const unsubscribeLogs = logWebSocket.onLog((nextLogs) => {
-      setLogs(nextLogs)
+      applyLogsSnapshot(nextLogs)
     })
-    setLogs(logWebSocket.getAllLogs())
+    applyLogsSnapshot(logWebSocket.getAllLogs())
 
     // 订阅连接状态
     const unsubscribeConnection = logWebSocket.onConnectionChange((isConnected) => {
@@ -301,36 +370,37 @@ function LogTerminalPane({
     }
   }, [])
 
-  // 模块标识用于稳定过滤，后端下发的中文别名仅用于界面展示。
-  const uniqueModules = useMemo(() => {
-    const modules = new Map<string, string>()
-    for (const log of logs) {
-      const module = log.module.trim()
-      if (module) {
-        modules.set(module, getModuleDisplayName(log))
-      }
+  const parsedModuleFilter = useMemo<
+    { kind: 'set'; value: Set<string> } | { kind: 'legacy'; value: string }
+  >(() => {
+    if (storedModuleFilter === 'all') {
+      return { kind: 'set', value: EMPTY_HIDDEN_MODULES }
     }
-    return Array.from(modules, ([id, displayName]) => ({ id, displayName })).sort((a, b) =>
-      moduleNameCollator.compare(a.displayName, b.displayName)
-    )
-  }, [logs])
-
-  const hiddenModules = useMemo(() => {
-    if (storedModuleFilter === 'all') return new Set<string>()
 
     try {
       const parsed = JSON.parse(storedModuleFilter)
       if (Array.isArray(parsed) && parsed.every((module) => typeof module === 'string')) {
-        return new Set<string>(parsed)
+        return { kind: 'set', value: new Set<string>(parsed) }
       }
     } catch {
       // 兼容旧版单选设置：旧值代表只显示该模块。
     }
 
-    if (!uniqueModules.some(({ id }) => id === storedModuleFilter)) return new Set<string>()
+    return { kind: 'legacy', value: storedModuleFilter }
+  }, [storedModuleFilter])
 
-    return new Set(uniqueModules.filter(({ id }) => id !== storedModuleFilter).map(({ id }) => id))
-  }, [storedModuleFilter, uniqueModules])
+  const hiddenModules = useMemo(() => {
+    if (parsedModuleFilter.kind === 'set') return parsedModuleFilter.value
+    if (!uniqueModules.some(({ id }) => id === parsedModuleFilter.value)) {
+      return EMPTY_HIDDEN_MODULES
+    }
+
+    return new Set(
+      uniqueModules
+        .filter(({ id }) => id !== parsedModuleFilter.value)
+        .map(({ id }) => id)
+    )
+  }, [parsedModuleFilter, uniqueModules])
 
   // 日志级别徽标样式映射
   const getLevelColor = (level: LogEntry['level']) => {
@@ -486,11 +556,12 @@ function LogTerminalPane({
         ).getTime()
       : null
     return logs.filter((log) => {
+      const meta = getCachedLogMetadata(log)
       const matchesSearch =
         lowerQuery === '' ||
-        log.message.toLowerCase().includes(lowerQuery) ||
-        log.module.toLowerCase().includes(lowerQuery) ||
-        getModuleDisplayName(log).toLowerCase().includes(lowerQuery)
+        meta.lowerMessage.includes(lowerQuery) ||
+        meta.lowerModule.includes(lowerQuery) ||
+        meta.lowerDisplayName.includes(lowerQuery)
 
       // 级别过滤：选择某个级别时显示该级别及以上的日志
       const matchesLevel =
@@ -499,7 +570,7 @@ function LogTerminalPane({
       const matchesModule = !hiddenModules.has(log.module)
       if (!matchesSearch || !matchesLevel || !matchesModule) return false
       if (fromTs === null && toTs === null) return true
-      const logTs = new Date(log.timestamp).getTime()
+      const logTs = meta.timestampMs
       return (fromTs === null || logTs >= fromTs) && (toTs === null || logTs <= toTs)
     })
   }, [logs, searchQuery, levelFilter, hiddenModules, dateFrom, dateTo])
@@ -521,10 +592,11 @@ function LogTerminalPane({
   })
   useVirtualizerUnmountGuard(rowVirtualizer)
 
+  const tailLogId = filteredLogs.at(-1)?.id ?? null
   // 用于追踪是否是程序触发的滚动
   const isAutoScrollingRef = useRef(false)
-  // 用于追踪上一次的日志数量
-  const prevLogCountRef = useRef(filteredLogs.length)
+  // 用于追踪上一次尾部日志 ID（环形缓冲区满容量后 length 不再增加）
+  const prevTailLogIdRef = useRef<string | null>(tailLogId)
 
   const scrollToLatestLog = useCallback(() => {
     if (filteredLogs.length === 0) return
@@ -574,14 +646,13 @@ function LogTerminalPane({
 
   // 自动滚动到底部
   useEffect(() => {
-    // 只有在日志数量增加时才滚动（避免删除日志时触发）
-    const logCountIncreased = filteredLogs.length > prevLogCountRef.current
-    prevLogCountRef.current = filteredLogs.length
+    const tailIdChanged = tailLogId !== null && tailLogId !== prevTailLogIdRef.current
+    prevTailLogIdRef.current = tailLogId
 
-    if (autoScroll && filteredLogs.length > 0 && logCountIncreased) {
+    if (autoScroll && filteredLogs.length > 0 && tailIdChanged) {
       scrollToLatestLog()
     }
-  }, [filteredLogs.length, autoScroll, scrollToLatestLog])
+  }, [tailLogId, filteredLogs.length, autoScroll, scrollToLatestLog])
 
   // 级别、时间与显示设置：桌面端在工具栏下以紧凑单行条就地展开，手机上放进底部弹层
   const filterFields = (
@@ -740,10 +811,27 @@ function LogTerminalPane({
     </div>
   )
 
-  const visibleModuleCount = uniqueModules.filter(({ id }) => !hiddenModules.has(id)).length
   const selectedModules = useMemo(
     () => new Set(uniqueModules.filter(({ id }) => !hiddenModules.has(id)).map(({ id }) => id)),
     [uniqueModules, hiddenModules]
+  )
+  const visibleModuleCount = selectedModules.size
+  const moduleOptions = useMemo(
+    () =>
+      uniqueModules.map(({ id, displayName }) => ({
+        id,
+        label: displayName,
+        title: `${displayName}（${id}）`,
+      })),
+    [uniqueModules]
+  )
+  const selectAllModules = useCallback(
+    () => saveHiddenModules(EMPTY_HIDDEN_MODULES),
+    [saveHiddenModules]
+  )
+  const selectNoModules = useCallback(
+    () => saveHiddenModules(new Set(uniqueModules.map(({ id }) => id))),
+    [saveHiddenModules, uniqueModules]
   )
 
   const toolbarContent = (
@@ -863,15 +951,11 @@ function LogTerminalPane({
           id="log-source-panel"
           open={sourcesOpen}
           title="来源"
-          options={uniqueModules.map(({ id, displayName }) => ({
-            id,
-            label: displayName,
-            title: `${displayName}（${id}）`,
-          }))}
+          options={moduleOptions}
           selected={selectedModules}
           onToggle={toggleModuleVisibility}
-          onSelectAll={() => saveHiddenModules(new Set())}
-          onSelectNone={() => saveHiddenModules(new Set(uniqueModules.map(({ id }) => id)))}
+          onSelectAll={selectAllModules}
+          onSelectNone={selectNoModules}
         />
 
         {/* 手机上筛选改为底部弹层，这里只在桌面端以高度动效就地展开 */}
@@ -963,10 +1047,11 @@ function LogTerminalPane({
                 >
                   {rowVirtualizer.getVirtualItems().map((virtualRow) => {
                     const log = filteredLogs[virtualRow.index]
-                    const timestampText = formatLogTimestamp(log.timestamp)
+                    const meta = getCachedLogMetadata(log)
+                    const timestampText = meta.timestampText
                     const levelText = formatLogLevel(log.level)
-                    const moduleDisplayName = getModuleDisplayName(log)
-                    const moduleTextStyle = getModuleTextStyle(log)
+                    const moduleDisplayName = meta.moduleDisplayName
+                    const moduleTextStyle = meta.moduleStyle
                     return (
                       <div
                         key={virtualRow.key}

@@ -202,7 +202,8 @@ def test_duplicate_manifests_block_file_changes(client: TestClient, monkeypatch,
     manifest = (original / "_manifest.json").read_bytes()
     (duplicate / "_manifest.json").write_bytes(manifest)
     monkeypatch.setattr(management_module, "clone_repository", AsyncMock(side_effect=AssertionError("重复插件不应下载")))
-    monkeypatch.setattr(management_module, "pull_repository", AsyncMock(side_effect=AssertionError("重复插件不应下载")))
+    monkeypatch.setattr(management_module, "fetch_repository_updates", AsyncMock(side_effect=AssertionError("重复插件不应下载")))
+    monkeypatch.setattr(management_module, "apply_fetched_plugin_update", AsyncMock(side_effect=AssertionError("重复插件不应应用")))
     response = client.post(
         f"/api/webui/plugins/{operation}",
         json={"plugin_id": plugin_id, "repository_url": "https://github.com/test/demo"},
@@ -547,7 +548,7 @@ def test_get_plugin_icon_rejects_manifest_declared_parent_path(client: TestClien
 def test_install_plugin_rejects_mismatching_manifest_id(client: TestClient, monkeypatch):
     manager = integration_module.get_plugin_runtime_manager()
     refresh = AsyncMock(side_effect=RuntimeError("不应刷新目录"))
-    monkeypatch.setattr(manager, "refresh_plugin_catalog", refresh)
+    monkeypatch.setattr(manager._plugin_catalog, "refresh", refresh)
 
     async def fake_clone_repository(**kwargs):
         target_path = kwargs["target_path"]
@@ -718,7 +719,7 @@ def test_branch_install_preserves_success_when_catalog_refresh_fails(client: Tes
     progress = AsyncMock()
     monkeypatch.setattr(management_module, "update_progress", progress)
     monkeypatch.setattr(management_module, "clone_repository", clone)
-    monkeypatch.setattr(manager, "refresh_plugin_catalog", AsyncMock(side_effect=RuntimeError("索引不可用")))
+    monkeypatch.setattr(manager._plugin_catalog, "refresh", AsyncMock(side_effect=RuntimeError("索引不可用")))
     response = client.post(
         "/api/webui/plugins/install",
         json={"plugin_id": "market.new", "repository_url": "https://github.com/market/new"},
@@ -1123,15 +1124,17 @@ def test_disconnect_after_update_starts_writing_reports_result(client: TestClien
 
             return await release_module.commit_plugin_candidate(candidate, write())
 
-        async def refresh(paths):
+        orig_refresh = manager._plugin_catalog.refresh
+
+        async def refresh(paths=()):
             if stage == "refresh":
                 await disconnect()
-            await manager._plugin_catalog.refresh(paths)
+            await orig_refresh(paths)
 
         monkeypatch.setattr(management_module, "update_progress", progress)
         monkeypatch.setattr(management_module, "commit_plugin_candidate", commit)
         monkeypatch.setattr(management_module, "clone_repository", clone)
-        monkeypatch.setattr(manager, "refresh_plugin_catalog", refresh)
+        monkeypatch.setattr(manager._plugin_catalog, "refresh", refresh)
         request = management_module.UpdatePluginRequest.model_validate({
             "plugin_id": "test.demo", "repository_url": "https://github.com/test/demo",
         })
@@ -1250,3 +1253,207 @@ def test_builtin_plugins_are_visible_but_cannot_be_replaced_or_deleted(client, t
     assert response.status_code == 403, response.text
     assert "内置插件" in response.json()["detail"]
     assert json.loads(manifest_path.read_text(encoding="utf-8")) == manifest
+
+
+@pytest.mark.asyncio
+async def test_runtime_routes_snapshot_via_main_loop_and_detach_mutations(tmp_path: Path, monkeypatch) -> None:
+    """WBE-P2-16：runtime_routes 经 run_on_main_loop 采快照，并深拷贝可变 schema/Hook 避免并发篡改。"""
+    from src.plugin_runtime.host.component_registry import CommandEntry, ComponentTypes, HomeCardEntry, ToolEntry
+    from src.webui.routers.plugin import runtime_routes
+
+    plugin_dir = tmp_path / "plugins" / "demo_plugin"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "_manifest.json").write_text(
+        json.dumps({"id": "test.demo", "name": "Demo", "version": "1.0.0"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(support_module, "get_plugins_dir", lambda: tmp_path / "plugins")
+
+    raw_schema = {"type": "object", "properties": {"query": {"type": "string"}}}
+    tool = ToolEntry("search", ComponentTypes.TOOL.value, "test.demo", {"description": "search tool", "parameters_raw": raw_schema})
+    command = CommandEntry("ping", ComponentTypes.COMMAND.value, "test.demo", {"command_pattern": "^/ping$", "aliases": ["p"]})
+    home_card = HomeCardEntry("status", ComponentTypes.HOME_CARD.value, "test.demo", {"title": "Status", "order": 10})
+
+    class _FakeRegistry:
+        def get_components_by_plugin(self, plugin_id: str, enabled_only: bool = False):
+            return [tool, command] if plugin_id == "test.demo" else []
+
+        def get_components_by_type(self, component_type: str, enabled_only: bool = False):
+            if component_type == ComponentTypes.COMMAND.value:
+                return [command]
+            if component_type == ComponentTypes.HOME_CARD.value:
+                return [home_card]
+            return []
+
+    hook_specs = [
+        {
+            "name": "chat.reply",
+            "description": "reply hook",
+            "default_timeout_ms": 5000,
+            "allow_blocking": True,
+            "allow_observe": True,
+            "allow_abort": False,
+            "allow_kwargs_mutation": True,
+            "kwargs_schema": {"foo": "bar"},
+        }
+    ]
+    fake_service = SimpleNamespace(
+        _iter_supervisors=lambda: [SimpleNamespace(component_registry=_FakeRegistry())],
+        list_hook_specs=lambda: hook_specs,
+    )
+
+    main_loop_runs = 0
+
+    async def fake_run_on_main_loop(coro):
+        nonlocal main_loop_runs
+        main_loop_runs += 1
+        return await coro
+
+    monkeypatch.setattr(runtime_routes, "component_query_service", fake_service)
+    monkeypatch.setattr(runtime_routes, "run_on_main_loop", fake_run_on_main_loop)
+    monkeypatch.setattr(runtime_routes, "load_aliases", lambda: ["pm_alias"])
+
+    components_resp = await runtime_routes.list_plugin_components("test.demo")
+    commands_resp = await runtime_routes.list_runtime_commands()
+    cards_resp = await runtime_routes.list_runtime_home_cards()
+    hooks_resp = await runtime_routes.list_runtime_hook_specs()
+
+    assert main_loop_runs == 4
+    returned_tool = next(item for item in components_resp["components"] if item["component_type"] == "tool")
+    returned_tool["parameters_schema"]["properties"]["query"]["type"] = "integer"
+    assert raw_schema["properties"]["query"]["type"] == "string"
+
+    assert any(cmd["id"] == "test.demo.ping" for cmd in commands_resp["commands"])
+    assert any(cmd["aliases"] == ["pm_alias"] for cmd in commands_resp["commands"] if cmd["name"] == "pm")
+    assert cards_resp["cards"][0]["name"] == "status"
+    assert len(hooks_resp.hooks) == 1
+    assert hooks_resp.hooks[0].name == "chat.reply"
+
+
+def test_branch_and_git_updates_follow_locked_stop_swap_reload_order(client: TestClient, tmp_path: Path, monkeypatch) -> None:
+    """WBE-P2-17：非 Git 更新无锁克隆后再进文件锁停运/替换/恢复；Git 更新在文件锁内先停运再 pull 并恢复。"""
+    manager = integration_module.get_plugin_runtime_manager()
+    events: List[str] = []
+
+    class _FakeSupervisor:
+        def get_loaded_plugin_ids(self):
+            return {"test.demo"}
+
+        async def unload_plugins(self, plugin_ids, *, reason):
+            assert manager._plugin_file_update_lock.locked()
+            events.append(f"unload:{','.join(plugin_ids)}:{reason}")
+            return UnloadPluginsResultPayload(success=True, unloaded_plugins=list(plugin_ids), failed_plugins={})
+
+    orig_run_update = manager.run_plugin_file_update
+
+    async def tracked_run_update(operation, *, plugin_paths=()):
+        paths = list(plugin_paths)
+        assert non_git_dir.resolve() in {path.resolve() for path in paths}
+        events.append("enter_file_update")
+        return await orig_run_update(operation, plugin_paths=paths)
+
+    async def fake_reload(plugin_ids, *, reason):
+        assert manager._plugin_file_update_lock.locked()
+        events.append(f"reload:{','.join(plugin_ids)}:{reason}")
+        return True
+
+    monkeypatch.setattr(manager, "_third_party_supervisor", _FakeSupervisor())
+    monkeypatch.setattr(manager, "run_plugin_file_update", tracked_run_update)
+    monkeypatch.setattr(manager, "reload_plugins_globally", AsyncMock(side_effect=fake_reload))
+    monkeypatch.setattr(management_module, "update_progress", AsyncMock())
+
+    # 1) 非 Git 目录更新：clone_repository 不持 _plugin_file_update_lock
+    plugins_dir = support_module.get_plugins_dir()
+    non_git_dir = plugins_dir / "demo_plugin"
+
+    async def fake_clone(target_path, **kwargs):
+        assert not manager._plugin_file_update_lock.locked()
+        events.append("clone:unlocked")
+        target_path.mkdir(parents=True, exist_ok=True)
+        (target_path / "_manifest.json").write_text(
+            json.dumps({"manifest_version": 2, "id": "test.demo", "name": "Demo", "version": "2.0.0", "author": {"name": "a"}}),
+            encoding="utf-8",
+        )
+        return {"success": True}
+
+    monkeypatch.setattr(management_module, "clone_repository", fake_clone)
+    resp = client.post(
+        "/api/webui/plugins/update",
+        json={"plugin_id": "test.demo", "repository_url": "https://github.com/test/demo"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert events == [
+        "clone:unlocked",
+        "enter_file_update",
+        "unload:test.demo:branch_update",
+        "reload:test.demo:branch_update",
+    ]
+
+    # 2) Git 目录更新：先无锁执行网络 fetch（插件保持在线），再进文件锁 unload -> 本地切换 -> reload
+    events.clear()
+    (non_git_dir / ".git").mkdir()
+
+    async def fake_fetch(**kwargs):
+        assert not manager._plugin_file_update_lock.locked()
+        events.append("fetch:unlocked")
+        return "FETCH_HEAD"
+
+    async def fake_apply(**kwargs):
+        assert kwargs["target"] == "FETCH_HEAD"
+        assert manager._plugin_file_update_lock.locked()
+        events.append("apply:locked")
+        return {"success": True, "manifest": {"id": "test.demo", "name": "Demo", "version": "3.0.0"}}
+
+    monkeypatch.setattr(management_module, "fetch_repository_updates", fake_fetch)
+    monkeypatch.setattr(management_module, "apply_fetched_plugin_update", fake_apply)
+    git_resp = client.post(
+        "/api/webui/plugins/update",
+        json={"plugin_id": "test.demo", "repository_url": "https://github.com/test/demo"},
+    )
+    assert git_resp.status_code == 200, git_resp.text
+    assert events == [
+        "fetch:unlocked",
+        "enter_file_update",
+        "unload:test.demo:branch_update",
+        "apply:locked",
+        "reload:test.demo:branch_update",
+    ]
+
+    # 3) 客户端在网络 fetch 期间断连时直接取消，不进入卸载与文件更新锁
+    async def scenario_disconnect_during_fetch() -> None:
+        fetch_started = asyncio.Event()
+        fetch_cancelled = asyncio.Event()
+        unload_called = False
+
+        async def blocking_fetch(**kwargs):
+            del kwargs
+            fetch_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                fetch_cancelled.set()
+                raise
+
+        async def fail_unload(*args, **kwargs):
+            nonlocal unload_called
+            unload_called = True
+            return UnloadPluginsResultPayload(success=True, unloaded_plugins=[], failed_plugins={})
+
+        class DisconnectedRequest:
+            async def receive(self) -> Dict[str, Any]:
+                await fetch_started.wait()
+                return {"type": "http.disconnect"}
+
+        monkeypatch.setattr(management_module, "fetch_repository_updates", blocking_fetch)
+        monkeypatch.setattr(_FakeSupervisor, "unload_plugins", fail_unload)
+        request = management_module.UpdatePluginRequest.model_validate({
+            "plugin_id": "test.demo", "repository_url": "https://github.com/test/demo",
+        })
+        with pytest.raises(HTTPException) as exc_info:
+            await management_module.update_plugin(request, cast(Request, DisconnectedRequest()))
+        assert exc_info.value.status_code == 499
+        assert fetch_cancelled.is_set()
+        assert unload_called is False
+        assert not manager._plugin_file_update_lock.locked()
+
+    asyncio.run(asyncio.wait_for(scenario_disconnect_during_fetch(), timeout=5))

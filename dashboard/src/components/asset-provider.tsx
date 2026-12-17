@@ -2,8 +2,9 @@
 import { useEffect, useMemo } from 'react'
 import type { ReactNode } from 'react'
 
-import { getAsset } from '@/lib/asset-store'
+import { deleteAsset, getAsset } from '@/lib/asset-store'
 import { AssetStoreContext } from '@/lib/asset-store-context'
+import type { StyleBackgroundConfigMap } from '@/lib/theme/tokens'
 
 type AssetStoreProviderProps = {
   children: ReactNode
@@ -42,6 +43,51 @@ export function revokeAssetUrl(assetId: string): void {
   if (!url) return
   urlCache.delete(assetId)
   URL.revokeObjectURL(url)
+}
+
+/** 收集样式背景配置映射中当前仍在引用的全部资源 ID。 */
+export function collectBackgroundAssetIds(
+  styleBackgroundConfig?: StyleBackgroundConfigMap
+): Set<string> {
+  const ids = new Set<string>()
+  if (!styleBackgroundConfig) return ids
+  for (const bgMap of Object.values(styleBackgroundConfig)) {
+    if (!bgMap) continue
+    for (const layerConfig of Object.values(bgMap)) {
+      if (layerConfig?.assetId) {
+        ids.add(layerConfig.assetId)
+      }
+    }
+  }
+  return ids
+}
+
+/** 释放指定资源的 Blob URL 缓存并从 IndexedDB 中删除。 */
+export function releaseBackgroundAsset(assetId: string): void {
+  revokeAssetUrl(assetId)
+  void deleteAsset(assetId).catch((err) => {
+    console.error('Failed to delete unused background asset:', err)
+  })
+}
+
+/** 比对新旧背景配置，回收所有不再被引用的旧资源与临时草稿资源。 */
+export function cleanupUnusedBackgroundAssets(
+  previousConfig?: StyleBackgroundConfigMap,
+  nextConfig?: StyleBackgroundConfigMap,
+  extraCandidateIds?: Iterable<string>
+): void {
+  const retainedIds = collectBackgroundAssetIds(nextConfig)
+  const candidates = collectBackgroundAssetIds(previousConfig)
+  if (extraCandidateIds) {
+    for (const id of extraCandidateIds) {
+      if (id) candidates.add(id)
+    }
+  }
+  for (const id of candidates) {
+    if (!retainedIds.has(id)) {
+      releaseBackgroundAsset(id)
+    }
+  }
 }
 
 function readAssetUrl(assetId: string): Promise<string | undefined> {
@@ -84,6 +130,9 @@ export function AssetStoreProvider({ children }: AssetStoreProviderProps) {
   useEffect(() => {
     return () => {
       for (const assetId of urlCache.keys()) {
+        loadToken.set(assetId, currentToken(assetId) + 1)
+      }
+      for (const assetId of inFlight.keys()) {
         loadToken.set(assetId, currentToken(assetId) + 1)
       }
       for (const url of urlCache.values()) URL.revokeObjectURL(url)

@@ -215,4 +215,94 @@ describe('PluginIcon 图标回退', () => {
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('svg.lucide-plug')).not.toBeNull()
   })
+
+  it('仅订阅选中 Bot ID：无关宿主列表状态更新不会触发 PluginIcon 重渲染', async () => {
+    const { Profiler, act } = await import('react')
+    const stateMod = await import('@/host/state')
+    let renderCount = 0
+
+    const baseBot = {
+      bot_id: 'bot-a',
+      name: 'Bot A',
+      directory: '/bots/bot-a',
+      created_at: '2026-08-06T00:00:00.000Z',
+      owned: true,
+      initialization: 'initialized' as const,
+      initialization_error: null,
+      desired_state: 'running' as const,
+      restart_policy: 'on-failure' as const,
+      status: 'running' as const,
+      detail: '',
+      pid: 123,
+      started_at: '2026-08-06T00:00:00.000Z',
+      exited_at: null,
+      exit_code: null,
+      error: null,
+      retry_at: null,
+      log_path: '/bots/bot-a/log.txt',
+    }
+
+    stateMod.setHostRuntime({
+      host: true,
+      authenticated: true,
+      selected_bot_id: 'bot-a',
+      selected_bot_running: true,
+      bots: [baseBot],
+    })
+
+    try {
+      render(
+        <Profiler
+          id="plugin-icon-subscription"
+          onRender={() => {
+            renderCount += 1
+          }}
+        >
+          <PluginIcon
+            pluginId="host-bot-spy"
+            installed
+            installedVersion="1.2.3"
+            manifest={{
+              display: { icon: { type: 'local', value: 'icon.png' } },
+            }}
+          />
+        </Profiler>
+      )
+      expect(renderCount).toBe(1)
+
+      // 仅 bots 状态更新（selected_bot_id 不变）：PluginIcon 不应重渲染
+      act(() => {
+        stateMod.updateHostBots({
+          workspace: '/bots',
+          bots: [{ ...baseBot, status: 'stopped', pid: null }],
+        })
+      })
+      expect(renderCount).toBe(1)
+
+      // selected_bot_id 改变时触发重渲染并刷新 scoped src
+      act(() => {
+        stateMod.setHostRuntime({
+          host: true,
+          authenticated: true,
+          selected_bot_id: 'bot-b',
+          selected_bot_running: true,
+          bots: [baseBot, { ...baseBot, bot_id: 'bot-b', name: 'Bot B' }],
+        })
+      })
+      expect(renderCount).toBe(2)
+      expect(document.querySelector('img')).toHaveAttribute(
+        'src',
+        '/api/host/bots/bot-b/proxy/api/webui/plugins/icon/host-bot-spy?version=1.2.3&icon=icon.png'
+      )
+    } finally {
+      cleanup()
+      stateMod.setHostRuntime({
+        host: false,
+        authenticated: false,
+        selected_bot_id: null,
+        selected_bot_running: false,
+        bots: [],
+      })
+    }
+  })
 })

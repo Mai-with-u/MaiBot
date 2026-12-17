@@ -8,6 +8,8 @@ import { addAsset, getAsset } from '@/lib/asset-store'
 import { useAssetStore } from '@/lib/asset-store-context'
 import { cn } from '@/lib/utils'
 
+import { releaseBackgroundAsset, revokeAssetUrl } from './asset-provider'
+
 type BackgroundUploaderProps = {
   assetId?: string
   onAssetSelect: (id: string | undefined) => void
@@ -30,6 +32,14 @@ export function BackgroundUploader({
   const [urlInput, setUrlInput] = useState('')
 
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // 加载预览
   useEffect(() => {
@@ -52,6 +62,7 @@ export function BackgroundUploader({
             setAssetType(record.type)
           } else {
             // 如果找不到资源，可能是被删除了
+            revokeAssetUrl(assetId)
             onAssetSelect(undefined)
           }
         }
@@ -84,12 +95,20 @@ export function BackgroundUploader({
       }
 
       const id = await addAsset(file)
+      if (!mountedRef.current) {
+        releaseBackgroundAsset(id)
+        return
+      }
       onAssetSelect(id)
       setUrlInput('') // 清空 URL 输入框
     } catch (err) {
-      setError(err instanceof Error ? err.message : '上传失败')
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : '上传失败')
+      }
     } finally {
-      setIsLoading(false)
+      if (mountedRef.current) {
+        setIsLoading(false)
+      }
     }
   }
 

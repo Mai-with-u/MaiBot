@@ -1,7 +1,7 @@
 """黑话（俚语）管理路由"""
 
 from datetime import datetime
-from typing import Annotated, Any, Dict, List, Literal, Mapping, Optional, Set, Tuple, Type, cast as type_cast
+from typing import Annotated, Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Set, Tuple, Type, cast as type_cast
 import json
 
 from fastapi import APIRouter, HTTPException, Query
@@ -20,22 +20,26 @@ from src.common.database.sharing_models import SharingGroup, SharingGroupCapabil
 from src.common.logger import get_logger
 from src.common.utils.utils_message import MessageUtils
 from src.learners.learning_text import extract_learning_text
+from src.services.jargon_scope_service import copy_version, effective_scope_ids, inherit_evidence, scope_row
 from src.services.sharing_group_service import jargon_group_ids, list_groups, resolved_members
-from src.services.jargon_scope_service import attach_common_learning, copy_version, effective_scope_ids, inherit_evidence, scope_row
 from src.webui.services.chat_display_resolver import (
     batch_latest_message_display_names,
+    batch_latest_message_identities,
     batch_latest_message_times,
     count_rows,
-    latest_message_display_name,
     load_chat_sessions,
     nulls_last_order,
     page_offset,
     require_known_chat_id,
     session_display_name,
+    session_needs_latest_message_name,
     session_route_fields,
     sharing_group_is_global,
     unique_session_ids,
 )
+
+_DEFAULT_JARGON_GROUP_IDS = jargon_group_ids
+_IMPORT_CHUNK_SIZE = 200
 
 logger = get_logger("webui.jargon")
 
@@ -93,9 +97,24 @@ def build_session_display_name_cache(
     if not ordered_ids:
         return {}
 
+    chat_sessions_by_id = load_chat_sessions(ordered_ids, session)
+    latest_identities: Dict[str, Dict[str, Optional[str]]] = {}
+    if include_message_fallback:
+        needs_identity_ids = [
+            session_id
+            for session_id, chat_session in chat_sessions_by_id.items()
+            if session_needs_latest_message_name(chat_session)
+        ]
+        if needs_identity_ids:
+            latest_identities = batch_latest_message_identities(needs_identity_ids, session)
+
     display_name_by_session_id = {
-        session_id: session_display_name(chat_session, max_fallback_length=20)
-        for session_id, chat_session in load_chat_sessions(ordered_ids, session).items()
+        session_id: session_display_name(
+            chat_session,
+            latest_identity=latest_identities.get(session_id),
+            max_fallback_length=20,
+        )
+        for session_id, chat_session in chat_sessions_by_id.items()
     }
     if include_message_fallback:
         missing_session_ids = [session_id for session_id in ordered_ids if session_id not in display_name_by_session_id]
@@ -124,13 +143,12 @@ def get_display_name_for_session_id(session_id_str: str, session: Session) -> st
         return session_id_str[:20]
 
     primary_session_id = session_ids[0]
-    if message_name := latest_message_display_name(primary_session_id, session):
-        return message_name
+    return build_session_display_name_cache([primary_session_id], session, include_message_fallback=True)[
+        primary_session_id
+    ]
 
-    chat_session = load_chat_sessions([primary_session_id], session).get(primary_session_id)
-    if chat_session is None:
-        return primary_session_id[:20]
-    return session_display_name(chat_session, max_fallback_length=20)
+
+_DEFAULT_GET_DISPLAY_NAME = get_display_name_for_session_id
 
 
 # ==================== 请求/响应模型 ====================
@@ -419,21 +437,6 @@ def dump_session_id_dict(session_counts: Dict[str, int]) -> str:
     return json.dumps(session_counts, ensure_ascii=False)
 
 
-def get_primary_session_id(session_id_dict_str: Optional[str]) -> str:
-    """从会话计数字典中选出主聊天 ID。
-
-    Args:
-        session_id_dict_str: 数据库中保存的会话计数字典 JSON 字符串。
-
-    Returns:
-        str: 出现次数最多的聊天 ID，没有记录时返回空字符串。
-    """
-    if not (session_counts := parse_session_id_dict(session_id_dict_str)):
-        return ""
-
-    return max(session_counts.items(), key=lambda item: item[1])[0]
-
-
 def get_session_ids(session_id_dict_str: Optional[str]) -> List[str]:
     """从会话计数字典中按保存顺序取出全部聊天流 ID。"""
 
@@ -472,8 +475,77 @@ def is_legacy_empty_meaning_jargon(is_jargon: Any, meaning: Any) -> bool:
     return bool(is_jargon) and not str(meaning or "").strip()
 
 
-def visible_in_chats(chats: List[str], model: Type[Jargon] = Jargon) -> Any:
-    matches = [col(model.id).in_(effective_scope_ids(chat, jargon_group_ids(chat))) for chat in dict.fromkeys(chats)]
+def _batch_jargon_group_ids(session: Session, chats: List[str]) -> Dict[str, List[str]]:
+    """复用外层数据库会话，一次批量查询多个聊天流所属的黑话共享组。"""
+    ordered = list(dict.fromkeys(chat for chat in chats if chat))
+    if not ordered:
+        return {}
+    if jargon_group_ids is not _DEFAULT_JARGON_GROUP_IDS:
+        return {chat: jargon_group_ids(chat) for chat in ordered}
+
+    rows = session.connection().exec_driver_sql(
+        """WITH targets(id) AS (
+            SELECT value FROM json_each(:chats_json)
+        ), active AS (
+            SELECT g.id
+            FROM sharing_groups g
+            JOIN sharing_group_capabilities cap ON cap.group_id = g.id
+            WHERE g.enabled AND cap.capability = 'jargon' AND cap.enabled
+        ), members AS (
+            SELECT m.group_id, m.session_id
+            FROM sharing_group_members m
+            JOIN active ON active.id = m.group_id
+            WHERE m.session_id IN (SELECT id FROM targets)
+            UNION
+            SELECT r.group_id, c.session_id
+            FROM sharing_group_rules r
+            JOIN active ON active.id = r.group_id
+            JOIN chat_sessions c ON (r.platform = '*' OR r.platform = c.platform)
+              AND (r.rule_type = 'all' OR r.rule_type = CASE WHEN coalesce(c.group_id, '') != '' THEN 'group' ELSE 'private' END)
+              AND (r.item_id = '*' OR r.item_id = coalesce(nullif(c.group_id, ''), c.user_id))
+            WHERE c.session_id IN (SELECT id FROM targets)
+            UNION
+            SELECT r.group_id, t.id
+            FROM sharing_group_rules r
+            JOIN active ON active.id = r.group_id
+            CROSS JOIN targets t
+            WHERE r.platform = '*' AND r.item_id = '*' AND r.rule_type = 'all'
+        )
+        SELECT group_id, session_id FROM members""",
+        {"chats_json": json.dumps(ordered)},
+    )
+    groups_by_chat: Dict[str, List[str]] = {chat: [] for chat in ordered}
+    for group_id, session_id in rows:
+        groups_by_chat.setdefault(session_id, []).append(group_id)
+    return groups_by_chat
+
+
+def visible_in_chats(
+    chats: List[str],
+    model: Type[Jargon] = Jargon,
+    session: Optional[Session] = None,
+    *,
+    groups_by_chat: Optional[Dict[str, List[str]]] = None,
+) -> Any:
+    ordered_chats = list(dict.fromkeys(chat for chat in chats if chat))
+    if not ordered_chats:
+        return col(model.id).in_([])
+
+    resolved_groups = groups_by_chat
+    if resolved_groups is None:
+        if session is None:
+            raise RuntimeError("visible_in_chats 必须复用外层数据库会话")
+        resolved_groups = _batch_jargon_group_ids(session, ordered_chats)
+
+    matches = []
+    seen_scopes: Set[Tuple[str, Tuple[str, ...]]] = set()
+    for chat in ordered_chats:
+        groups = sorted(set(resolved_groups.get(chat, [])))
+        scope_key = ("" if groups else chat, tuple(groups))
+        if scope_key in seen_scopes:
+            continue
+        seen_scopes.add(scope_key)
+        matches.append(col(model.id).in_(effective_scope_ids(chat, groups)))
     return or_(*matches) if matches else col(model.id).in_([])
 
 
@@ -487,6 +559,8 @@ def apply_jargon_list_filters(
     is_jargon: Optional[bool],
     is_complete: Optional[bool],
     is_global: Optional[bool],
+    session: Optional[Session] = None,
+    groups_by_chat: Optional[Dict[str, List[str]]] = None,
 ) -> Any:
     """向黑话列表查询追加筛选条件。"""
 
@@ -496,7 +570,14 @@ def apply_jargon_list_filters(
         statement = statement.where(col(model.content).contains(normalized_search))
 
     if session_id:
-        statement = statement.where(visible_in_chats(parse_session_id_candidates(session_id) or [session_id], model))
+        statement = statement.where(
+            visible_in_chats(
+                parse_session_id_candidates(session_id) or [session_id],
+                model,
+                session=session,
+                groups_by_chat=groups_by_chat,
+            )
+        )
 
     if jargon_status == "confirmed_jargon":
         statement = statement.where(effective_jargon_condition(model))
@@ -516,19 +597,6 @@ def apply_jargon_list_filters(
         statement = statement.where(col(model.is_global) == is_global)
 
     return statement
-
-
-def build_session_id_dict_for_session(session_id: str, count: int = 1) -> str:
-    """为单个聊天 ID 构建会话计数字典。
-
-    Args:
-        session_id: 聊天流 ID。
-        count: 该聊天 ID 的出现次数。
-
-    Returns:
-        str: 可写入数据库的会话计数字典 JSON 字符串。
-    """
-    return dump_session_id_dict({session_id: count})
 
 
 def build_session_id_dict_for_sessions(session_ids: List[str], count: int = 1) -> str:
@@ -625,9 +693,31 @@ def jargon_to_export_item(
     )
 
 
+def _jargon_to_row_dict(jargon: Jargon) -> Dict[str, Any]:
+    """提取黑话 ORM 行字段快照，避免在释放写锁并提交会话后访问过期属性。"""
+    return {
+        "id": jargon.id,
+        "scope_kind": jargon.scope_kind,
+        "scope_id": jargon.scope_id,
+        "revision": jargon.revision,
+        "archived": jargon.archived,
+        "content": jargon.content,
+        "meaning": jargon.meaning,
+        "session_id_dict": jargon.session_id_dict,
+        "count": jargon.count,
+        "is_jargon": jargon.is_jargon,
+        "is_complete": jargon.is_complete,
+        "is_global": jargon.is_global,
+        "allow_update": jargon.allow_update,
+        "created_by": jargon.created_by,
+        "created_timestamp": jargon.created_timestamp,
+        "updated_timestamp": jargon.updated_timestamp,
+    }
+
+
 def jargon_to_dict(
     jargon: Jargon,
-    session: Session,
+    session: Optional[Session],
     chat_name_cache: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """将黑话模型转换为字典。
@@ -640,46 +730,35 @@ def jargon_to_dict(
         Dict[str, Any]: WebUI 可直接序列化的黑话数据。
     """
 
-    payload = jargon_list_row_to_dict(
-        {
-            "id": jargon.id,
-            "scope_kind": jargon.scope_kind,
-            "scope_id": jargon.scope_id,
-            "revision": jargon.revision,
-            "archived": jargon.archived,
-            "content": jargon.content,
-            "meaning": jargon.meaning,
-            "session_id_dict": jargon.session_id_dict,
-            "count": jargon.count,
-            "is_jargon": jargon.is_jargon,
-            "is_complete": jargon.is_complete,
-            "is_global": jargon.is_global,
-            "allow_update": jargon.allow_update,
-            "created_by": jargon.created_by,
-            "created_timestamp": jargon.created_timestamp,
-            "updated_timestamp": jargon.updated_timestamp,
-        },
-        session,
-        chat_name_cache,
-    )
-    payload["created_timestamp"] = jargon.created_timestamp
-    payload["updated_timestamp"] = jargon.updated_timestamp
+    row = _jargon_to_row_dict(jargon)
+    payload = jargon_list_row_to_dict(row, session, chat_name_cache)
+    payload["created_timestamp"] = row["created_timestamp"]
+    payload["updated_timestamp"] = row["updated_timestamp"]
     return payload
 
 
 def jargon_list_row_to_dict(
     row: Mapping[Any, Any],
-    session: Session,
+    session: Optional[Session],
     chat_name_cache: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """将列表查询的原始列映射转换为 WebUI 可序列化字典。"""
 
     session_ids = get_session_ids(str(row["session_id_dict"] or "{}"))
     session_id = session_ids[0] if session_ids else ""
+    if (
+        chat_name_cache is None
+        and session_ids
+        and session is not None
+        and get_display_name_for_session_id is _DEFAULT_GET_DISPLAY_NAME
+    ):
+        chat_name_cache = build_session_display_name_cache(session_ids, session, include_message_fallback=True)
 
     def resolve_chat_name(current_session_id: str) -> str:
         if chat_name_cache is not None and current_session_id in chat_name_cache:
             return chat_name_cache[current_session_id]
+        if session is None:
+            return current_session_id[:20]
         return get_display_name_for_session_id(current_session_id, session)
 
     chat_names = [resolve_chat_name(current_session_id) for current_session_id in session_ids]
@@ -707,6 +786,19 @@ def jargon_list_row_to_dict(
     }
 
 
+def _build_jargon_response_after_commit(row_snapshot: Dict[str, Any]) -> JargonResponse:
+    """在写事务提交释放锁之后批量补齐聊天显示名称并构建响应。"""
+    session_ids = get_session_ids(str(row_snapshot["session_id_dict"] or "{}"))
+    if not session_ids:
+        payload = jargon_list_row_to_dict(row_snapshot, None, {})
+    else:
+        with get_db_session(auto_commit=False) as read_session:
+            payload = jargon_list_row_to_dict(row_snapshot, read_session)
+    payload["created_timestamp"] = row_snapshot["created_timestamp"]
+    payload["updated_timestamp"] = row_snapshot["updated_timestamp"]
+    return JargonResponse(**payload)
+
+
 def build_jargon_compatible_select(model: Type[Jargon] = Jargon) -> Any:
     """构建黑话兼容读取列，避免历史异常值触发 ORM 类型转换错误。"""
 
@@ -724,12 +816,6 @@ def build_jargon_compatible_select(model: Type[Jargon] = Jargon) -> Any:
         cast(col(model.created_timestamp), SQLString).label("created_timestamp"),
         cast(col(model.updated_timestamp), SQLString).label("updated_timestamp"),
     )
-
-
-def build_jargon_list_select(model: Type[Jargon] = Jargon) -> Any:
-    """构建黑话列表读取列，列表页不读取原始上下文大字段。"""
-
-    return build_jargon_compatible_select(model)
 
 
 # ==================== API 端点 ====================
@@ -941,19 +1027,34 @@ def get_jargon_list(
 
     chats = (parse_session_id_candidates(session_id) or [session_id]) if session_id else session_ids
 
-    def filtered(model: Type[Jargon]) -> Any:
-        eligible = apply_jargon_list_filters(
-            build_jargon_list_select(model), model, search=search, session_id=session_id, jargon_status=jargon_status,
-            is_jargon=is_jargon, is_complete=is_complete, is_global=is_global,
-        )
-        if session_ids is not None:
-            eligible = eligible.where(visible_in_chats(session_ids, model))
-        if group_id:
-            eligible = eligible.where(model.scope_kind == "group", model.scope_id == group_id)
-        return eligible
-
     with get_db_session() as session:
+        def filtered(model: Type[Jargon]) -> Any:
+            eligible = apply_jargon_list_filters(
+                build_jargon_compatible_select(model),
+                model,
+                search=search,
+                session_id=session_id,
+                jargon_status=jargon_status,
+                is_jargon=is_jargon,
+                is_complete=is_complete,
+                is_global=is_global,
+                session=session,
+                groups_by_chat=groups_by_chat,
+            )
+            if session_ids is not None:
+                eligible = eligible.where(
+                    visible_in_chats(session_ids, model, session=session, groups_by_chat=groups_by_chat)
+                )
+            if group_id:
+                eligible = eligible.where(model.scope_kind == "group", model.scope_id == group_id)
+            return eligible
+
         inherited = has_snapshot_members(session)
+        filter_chats = [
+            *(parse_session_id_candidates(session_id) or [session_id] if session_id else []),
+            *(session_ids or []),
+        ]
+        groups_by_chat = _batch_jargon_group_ids(session, filter_chats) if filter_chats else {}
         model = read_jargons(representative=grouped and not chats, chats=chats) if inherited else Jargon
         eligible = filtered(model)
 
@@ -989,7 +1090,9 @@ def get_jargon_list(
             keys = [term_key(row["content"]) for row in page_rows]
             full = read_jargons(chats=chats) if inherited else Jargon
             # 先用词名索引提取当前页，再应用分类。否则 SQLite 会再次扫描该分类的所有记录。
-            candidates = build_jargon_list_select(full).where(func.lower(func.trim(full.content)).in_(keys)).cte(
+            candidates = build_jargon_compatible_select(full).where(
+                func.lower(func.trim(full.content)).in_(keys)
+            ).cte(
                 "page_versions").prefix_with("MATERIALIZED")
             full = aliased(Jargon, candidates, adapt_on_names=True)
             statement = filtered(full).order_by(
@@ -1034,6 +1137,194 @@ def get_jargon_list(
     )
 
 
+def _build_chat_list_in_session(
+    session: Session,
+    *,
+    include_empty: bool,
+    only_session_ids: Optional[Set[str]] = None,
+) -> List[ChatInfoResponse]:
+    """在指定数据库会话中构建聊天列表，支持按目标会话集合裁剪。"""
+    if only_session_ids is not None and not only_session_ids:
+        return []
+
+    db = session.connection()
+    target_ids = sorted(only_session_ids) if only_session_ids is not None else None
+    target_json = json.dumps(target_ids) if target_ids is not None else None
+
+    if target_ids is not None:
+        chat_sessions = session.exec(select(ChatSession).where(col(ChatSession.session_id).in_(target_ids))).all()
+        local_counts = dict(
+            db.exec_driver_sql(
+                """SELECT scope_id, count(*) FROM jargons
+                WHERE archived = 0 AND scope_kind = 'chat'
+                  AND scope_id IN (SELECT value FROM json_each(?))
+                GROUP BY scope_id""",
+                (target_json,),
+            ).all()
+        )
+        inherited = db.exec_driver_sql(
+            """SELECT chat, snapshot FROM jargon_snapshot_members
+            WHERE chat IS NOT NULL AND chat IN (SELECT value FROM json_each(?))""",
+            (target_json,),
+        ).all()
+        excluded_rows = db.exec_driver_sql(
+            """SELECT m.chat, lower(trim(f.content))
+            FROM jargons fork
+            JOIN jargon_snapshot_members m ON m.end_id = (
+                SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id >= -fork.id
+            )
+            JOIN jargons f ON f.id = -fork.id - m.shift AND f.scope_id = m.snapshot
+            WHERE fork.id < 0 AND m.chat IS NOT NULL
+              AND m.chat IN (SELECT value FROM json_each(?))""",
+            (target_json,),
+        ).all()
+    else:
+        chat_sessions = session.exec(select(ChatSession)).all()
+        local_counts = dict(
+            db.exec_driver_sql(
+                """SELECT scope_id, count(*) FROM jargons
+                WHERE archived = 0 AND scope_kind = 'chat' GROUP BY scope_id"""
+            ).all()
+        )
+        inherited = db.exec_driver_sql(
+            "SELECT chat, snapshot FROM jargon_snapshot_members WHERE chat IS NOT NULL"
+        ).all()
+        excluded_rows = db.exec_driver_sql(
+            """SELECT m.chat, lower(trim(f.content))
+            FROM jargons fork
+            JOIN jargon_snapshot_members m ON m.end_id = (
+                SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id >= -fork.id
+            )
+            JOIN jargons f ON f.id = -fork.id - m.shift AND f.scope_id = m.snapshot
+            WHERE fork.id < 0 AND m.chat IS NOT NULL"""
+        ).all()
+
+    terms: Dict[Tuple[str, str], Set[str]] = {}
+    for kind, owner, key in session.exec(
+        select(Jargon.scope_kind, Jargon.scope_id, func.lower(func.trim(Jargon.content))).where(
+            col(Jargon.archived) == false(), col(Jargon.scope_kind).in_(["global", "group"])
+        )
+    ):
+        terms.setdefault((kind, owner), set()).add(key)
+
+    seen_session_ids = set(local_counts)
+    seen_session_ids.update(chat for chat, _ in inherited)
+
+    frozen_terms: Dict[str, Set[str]] = {}
+    referenced_snapshots = sorted({snapshot for _, snapshot in inherited})
+    if referenced_snapshots:
+        for snap, key in db.exec_driver_sql(
+            """SELECT scope_id, lower(trim(content)) FROM jargons
+            WHERE scope_kind = 'snapshot'
+              AND scope_id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(referenced_snapshots),),
+        ):
+            frozen_terms.setdefault(snap, set()).add(key)
+
+    excluded: Dict[str, Set[str]] = {}
+    for chat, key in excluded_rows:
+        excluded.setdefault(chat, set()).add(key)
+
+    known_ids = seen_session_ids | {chat.session_id for chat in chat_sessions}
+    if only_session_ids is not None:
+        known_ids &= only_session_ids
+
+    shared_groups: Dict[str, List[str]] = {}
+    for group in list_groups():
+        group_terms = terms.get(("group", group["id"]))
+        if group_terms and group["enabled"] and group["capabilities"].get("jargon"):
+            for sid in resolved_members(group):
+                if only_session_ids is None or sid in known_ids:
+                    shared_groups.setdefault(sid, []).append(group["id"])
+
+    global_terms = terms.get(("global", ""), set())
+    # 物理聊天词条直接按作用域索引计数；同一组或快照的共享词集只构建一次。
+    snapshots = dict(inherited)
+    shared_cache: Dict[Tuple[Tuple[str, ...], Optional[str]], Set[str]] = {}
+    shared_by_sid: Dict[str, Set[str]] = {}
+    overlap_sids: List[str] = []
+    for sid in known_ids:
+        owners = tuple(shared_groups.get(sid, ()))
+        snapshot = snapshots.get(sid)
+        cache_key = owners, snapshot
+        if cache_key not in shared_cache:
+            snapshot_terms = frozen_terms.get(snapshot, set()) if isinstance(snapshot, str) else set()
+            shared_cache[cache_key] = global_terms.union(*(terms["group", owner] for owner in owners), snapshot_terms)
+        shared = shared_cache[cache_key]
+        hidden = excluded.get(sid)
+        if hidden:
+            shared = shared - (hidden - global_terms).difference(*(terms["group", owner] for owner in owners))
+        shared_by_sid[sid] = shared
+        if local_counts.get(sid, 0) and shared:
+            overlap_sids.append(sid)
+
+    local_terms_by_sid: Dict[str, Set[str]] = {}
+    if overlap_sids:
+        for sid, term in db.exec_driver_sql(
+            """SELECT scope_id, lower(trim(content))
+            FROM jargons
+            WHERE archived = 0
+              AND scope_kind = 'chat'
+              AND scope_id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(overlap_sids),),
+        ):
+            local_terms_by_sid.setdefault(sid, set()).add(term)
+
+    jargon_counts = {
+        sid: local_counts.get(sid, 0)
+        + len(shared_by_sid[sid])
+        - len(local_terms_by_sid.get(sid, set()) & shared_by_sid[sid])
+        for sid in known_ids
+    }
+    if not include_empty:
+        chat_sessions = [chat for chat in chat_sessions if jargon_counts.get(chat.session_id, 0)]
+    chat_by_session_id: Dict[str, ChatInfoResponse] = {}
+    display_name_cache = {
+        chat_session.session_id: session_display_name(chat_session, max_fallback_length=20)
+        for chat_session in chat_sessions
+    }
+    orphan_session_ids = [
+        session_id for session_id in seen_session_ids if session_id not in display_name_cache
+    ]
+    display_name_cache.update(
+        build_session_display_name_cache(orphan_session_ids, session, include_message_fallback=True)
+    )
+
+    for chat_session in chat_sessions:
+        platform, account_id, target_id, is_group = session_route_fields(chat_session)
+        chat_by_session_id[chat_session.session_id] = ChatInfoResponse(
+            session_id=chat_session.session_id,
+            chat_name=display_name_cache[chat_session.session_id],
+            platform=platform,
+            account_id=account_id,
+            target_id=target_id,
+            is_group=is_group,
+            jargon_count=jargon_counts.get(chat_session.session_id, 0),
+        )
+
+    # 兼容旧数据：黑话记录里可能还保留着已经不在 chat_sessions 表中的聊天流。
+    for stored_session_id in seen_session_ids:
+        if stored_session_id in chat_by_session_id:
+            continue
+        if not include_empty and not jargon_counts.get(stored_session_id, 0):
+            continue
+        chat_by_session_id[stored_session_id] = ChatInfoResponse(
+            session_id=stored_session_id,
+            chat_name=display_name_cache[stored_session_id],
+            platform=None,
+            account_id=None,
+            is_group=False,
+            jargon_count=jargon_counts[stored_session_id],
+        )
+
+    # 聚合最新消息时间，包含旧黑话保留但已不在会话表中的聊天。
+    latest_message_times = batch_latest_message_times(chat_by_session_id, session)
+
+    result = sorted(chat_by_session_id.values(), key=lambda item: (item.chat_name, item.session_id))
+    result.sort(key=lambda item: latest_message_times.get(item.session_id, datetime.min), reverse=True)
+    return result
+
+
 @router.get("/chats", response_model=ChatListResponse)
 def get_chat_list(include_empty: bool = Query(False, description="是否包含没有黑话记录的聊天流")) -> ChatListResponse:
     """获取可用于黑话新增、编辑和筛选的聊天流列表。
@@ -1042,111 +1333,7 @@ def get_chat_list(include_empty: bool = Query(False, description="是否包含�
         ChatListResponse: 已知真实聊天流，以及旧黑话记录中保留的聊天流。
     """
     with get_db_session() as session:
-        chat_sessions = session.exec(select(ChatSession)).all()
-        db = session.connection()
-        local_counts = dict(db.exec_driver_sql("""SELECT scope_id,count(*) FROM jargons
-            WHERE archived=0 AND scope_kind='chat' GROUP BY scope_id""").all())
-        terms: Dict[Tuple[str, str], Set[str]] = {}
-        for kind, owner, key in session.exec(select(
-            Jargon.scope_kind, Jargon.scope_id, func.lower(func.trim(Jargon.content))
-        ).where(col(Jargon.archived) == false(), col(Jargon.scope_kind).in_(["global", "group"]))):
-            terms.setdefault((kind, owner), set()).add(key)
-        seen_session_ids = set(local_counts)
-        inherited = session.connection().exec_driver_sql(
-            "SELECT chat,snapshot FROM jargon_snapshot_members WHERE chat IS NOT NULL"
-        ).all()
-        seen_session_ids.update(chat for chat, _ in inherited)
-        frozen_terms: Dict[str, Set[str]] = {}
-        excluded: Dict[str, Set[str]] = {}
-        for snap, key in session.connection().exec_driver_sql("""SELECT scope_id,lower(trim(content)) FROM jargons
-                WHERE scope_kind='snapshot' AND scope_id IN (SELECT snapshot FROM jargon_snapshot_members WHERE chat IS NOT NULL)"""):
-            frozen_terms.setdefault(snap, set()).add(key)
-        for chat, key in session.connection().exec_driver_sql("""SELECT m.chat,lower(trim(f.content))
-                FROM jargons fork JOIN jargon_snapshot_members m ON m.end_id=(
-                    SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id>=-fork.id)
-                JOIN jargons f ON f.id=-fork.id-m.shift AND f.scope_id=m.snapshot
-                WHERE fork.id<0 AND m.chat IS NOT NULL"""):
-            excluded.setdefault(chat, set()).add(key)
-        known_ids = seen_session_ids | {chat.session_id for chat in chat_sessions}
-        shared_groups: Dict[str, List[str]] = {}
-        for group in list_groups():
-            group_terms = terms.get(("group", group["id"]))
-            if group_terms and group["enabled"] and group["capabilities"].get("jargon"):
-                for sid in resolved_members(group):
-                    shared_groups.setdefault(sid, []).append(group["id"])
-        global_terms = terms.get(("global", ""), set())
-        # 物理聊天词条直接按作用域索引计数；同一组或快照的共享词集只构建一次。
-        snapshots = dict(inherited)
-        shared_cache: Dict[Tuple[Tuple[str, ...], Optional[str]], Set[str]] = {}
-        jargon_counts = {}
-        for sid in known_ids:
-            owners = tuple(shared_groups.get(sid, ()))
-            snapshot = snapshots.get(sid)
-            cache_key = owners, snapshot
-            if cache_key not in shared_cache:
-                snapshot_terms = frozen_terms.get(snapshot, set()) if isinstance(snapshot, str) else set()
-                shared_cache[cache_key] = global_terms.union(
-                    *(terms["group", owner] for owner in owners), snapshot_terms)
-            shared = shared_cache[cache_key]
-            hidden = excluded.get(sid)
-            if hidden:
-                shared = shared - (hidden - global_terms).difference(*(terms["group", owner] for owner in owners))
-            local = local_counts.get(sid, 0)
-            overlap = 0
-            if local and shared:
-                if local < len(shared):
-                    overlap = sum(key in shared for key in db.exec_driver_sql("""
-                        SELECT lower(trim(content)) FROM jargons WHERE archived=0 AND scope_kind='chat' AND scope_id=?
-                    """, (sid,)).scalars())
-                else:
-                    overlap = db.exec_driver_sql("""SELECT count(*) FROM json_each(?) k WHERE EXISTS (
-                        SELECT 1 FROM jargons WHERE archived=0 AND scope_kind='chat' AND scope_id=?
-                        AND lower(trim(content))=k.value)""", (json.dumps(list(shared)), sid)).scalar_one()
-            jargon_counts[sid] = local + len(shared) - overlap
-        if not include_empty:
-            chat_sessions = [chat for chat in chat_sessions if jargon_counts[chat.session_id]]
-        chat_by_session_id: Dict[str, ChatInfoResponse] = {}
-        display_name_cache = {
-            chat_session.session_id: session_display_name(chat_session, max_fallback_length=20)
-            for chat_session in chat_sessions
-        }
-        orphan_session_ids = [
-            session_id for session_id in seen_session_ids if session_id not in display_name_cache
-        ]
-        display_name_cache.update(
-            build_session_display_name_cache(orphan_session_ids, session, include_message_fallback=True)
-        )
-
-        for chat_session in chat_sessions:
-            platform, account_id, target_id, is_group = session_route_fields(chat_session)
-            chat_by_session_id[chat_session.session_id] = ChatInfoResponse(
-                session_id=chat_session.session_id,
-                chat_name=display_name_cache[chat_session.session_id],
-                platform=platform,
-                account_id=account_id,
-                target_id=target_id,
-                is_group=is_group,
-                jargon_count=jargon_counts.get(chat_session.session_id, 0),
-            )
-
-        # 兼容旧数据：黑话记录里可能还保留着已经不在 chat_sessions 表中的聊天流。
-        for stored_session_id in seen_session_ids:
-            if stored_session_id in chat_by_session_id:
-                continue
-            chat_by_session_id[stored_session_id] = ChatInfoResponse(
-                session_id=stored_session_id,
-                chat_name=display_name_cache[stored_session_id],
-                platform=None,
-                account_id=None,
-                is_group=False,
-                jargon_count=jargon_counts[stored_session_id],
-            )
-
-        # 聚合最新消息时间，包含旧黑话保留但已不在会话表中的聊天。
-        latest_message_times = batch_latest_message_times(chat_by_session_id, session)
-
-    result = sorted(chat_by_session_id.values(), key=lambda item: (item.chat_name, item.session_id))
-    result.sort(key=lambda item: latest_message_times.get(item.session_id, datetime.min), reverse=True)
+        result = _build_chat_list_in_session(session, include_empty=include_empty)
     return ChatListResponse(success=True, data=result)
 
 
@@ -1156,12 +1343,35 @@ def get_jargon_groups() -> JargonGroupListResponse:
     enabled = [group for group in list_groups() if group["enabled"] and group["capabilities"].get("jargon")]
     if not enabled:
         return JargonGroupListResponse(data=[])
-    chats = {chat.session_id: chat for chat in get_chat_list(include_empty=True).data}
+
+    resolved_by_group = [(group, sorted(resolved_members(group))) for group in enabled]
+    member_ids = {session_id for _, resolved_ids in resolved_by_group for session_id in resolved_ids}
+    group_ids = [group["id"] for group in enabled]
+
+    with get_db_session(auto_commit=False) as session:
+        chats = (
+            {
+                chat.session_id: chat
+                for chat in _build_chat_list_in_session(session, include_empty=True, only_session_ids=member_ids)
+            }
+            if member_ids
+            else {}
+        )
+        group_counts = dict(
+            session.exec(
+                select(Jargon.scope_id, func.count())
+                .where(
+                    col(Jargon.archived).is_(False),
+                    Jargon.scope_kind == "group",
+                    col(Jargon.scope_id).in_(group_ids),
+                )
+                .group_by(col(Jargon.scope_id))
+            ).all()
+        )
+
     groups: List[JargonGroupInfo] = []
-    for index, group in enumerate(enabled):
-        session_ids = resolved_members(group)
+    for index, (group, resolved_ids) in enumerate(resolved_by_group):
         is_global = sharing_group_is_global(group["rules"])
-        resolved_ids = sorted(session_ids)
         groups.append(
             JargonGroupInfo(
                 index=index,
@@ -1170,13 +1380,10 @@ def get_jargon_groups() -> JargonGroupListResponse:
                 name=group["name"],
                 session_ids=resolved_ids,
                 members=[chats[session_id] for session_id in resolved_ids if session_id in chats],
+                jargon_count=int(group_counts.get(group["id"], 0)),
                 is_global=is_global,
             )
         )
-    with get_db_session() as session:
-        for g in groups:
-            g.jargon_count = session.exec(select(func.count()).select_from(Jargon).where(
-                col(Jargon.archived).is_(False), Jargon.scope_kind == "group", Jargon.scope_id == g.id)).one()
     return JargonGroupListResponse(data=groups)
 
 
@@ -1263,17 +1470,21 @@ def get_jargon_stats(include_chat_distribution: bool = True) -> JargonStatsRespo
 def export_jargons(request: JargonExportRequest) -> JargonExportResponse:
     """导出黑话记录，可选携带 platform/id/type 形式的聊天目标信息。"""
 
-    model = read_jargons(chats=request.session_ids)
-    statement = select(model).where(col(model.archived).is_(False)).order_by(col(model.count).desc(), col(model.id).desc())
-    if request.group_id is not None:
-        statement = statement.where(model.scope_kind == "group", model.scope_id == request.group_id)
-    elif request.session_ids is not None:
-        statement = statement.where(visible_in_chats(request.session_ids, model))
-    if request.ids is not None:
-        unique_ids = list(dict.fromkeys(request.ids))
-        statement = statement.where(col(model.id).in_(unique_ids))
-
     with get_db_session() as session:
+        model = read_jargons(chats=request.session_ids)
+        statement = (
+            select(model)
+            .where(col(model.archived).is_(False))
+            .order_by(col(model.count).desc(), col(model.id).desc())
+        )
+        if request.group_id is not None:
+            statement = statement.where(model.scope_kind == "group", model.scope_id == request.group_id)
+        elif request.session_ids is not None:
+            statement = statement.where(visible_in_chats(request.session_ids, model, session=session))
+        if request.ids is not None:
+            unique_ids = list(dict.fromkeys(request.ids))
+            statement = statement.where(col(model.id).in_(unique_ids))
+
         jargons = session.exec(statement).all()
         if request.ids and len(jargons) != len(set(request.ids)):
             found_ids = {jargon.id for jargon in jargons}
@@ -1314,20 +1525,63 @@ def import_scopes(session: Session, chats: Set[str], is_global: bool) -> Set[Tup
 
 
 def find_import_conflicts(session: Session, content: str, owners: Set[Tuple[str, str]]) -> List[Jargon]:
+    return _find_import_conflicts_batch(session, [term_key(content)], owners).get(term_key(content), [])
+
+
+def _find_import_conflicts_batch(
+    session: Session,
+    keys: Sequence[str],
+    owners: Set[Tuple[str, str]],
+) -> Dict[str, List[Jargon]]:
+    """按 200 词分块批量预加载同名冲突记录。"""
+    unique_keys = list(dict.fromkeys(keys))
+    if not unique_keys or not owners:
+        return {}
     model = read_jargons(chats=[owner for kind, owner in owners if kind == "chat"])
-    stmt = select(model).where(col(model.archived).is_(False),
-                                func.lower(func.trim(model.content)) == term_key(content))
     scope = tuple_(model.scope_kind, model.scope_id).in_(owners)
-    return list(session.exec(stmt.where(scope).order_by(col(model.id))).all())
+    conflicts_by_key: Dict[str, List[Jargon]] = {}
+    for start in range(0, len(unique_keys), _IMPORT_CHUNK_SIZE):
+        key_chunk = unique_keys[start : start + _IMPORT_CHUNK_SIZE]
+        stmt = (
+            select(model)
+            .where(
+                col(model.archived).is_(False),
+                func.lower(func.trim(model.content)).in_(key_chunk),
+                scope,
+            )
+            .order_by(col(model.id))
+        )
+        for row in session.exec(stmt).all():
+            conflicts_by_key.setdefault(term_key(row.content), []).append(row)
+    return conflicts_by_key
 
 
-def conflict_record(session: Session, jargon: Jargon) -> JargonConflictRecord:
+def _load_group_names(session: Session, rows: Iterable[Jargon]) -> Dict[str, str]:
+    """批量加载冲突记录涉及的共享组名称。"""
+    group_ids = sorted({row.scope_id for row in rows if row.scope_kind == "group" and row.scope_id})
+    if not group_ids:
+        return {}
+    return dict(
+        session.exec(
+            select(SharingGroup.id, SharingGroup.name).where(col(SharingGroup.id).in_(group_ids))
+        ).all()
+    )
+
+
+def conflict_record(
+    session: Session,
+    jargon: Jargon,
+    group_names: Optional[Dict[str, str]] = None,
+) -> JargonConflictRecord:
     group_name = None
     if jargon.scope_kind == "group":
-        group = session.get(SharingGroup, jargon.scope_id)
-        if group is None:
-            raise RuntimeError("共享组不存在")
-        group_name = group.name
+        if group_names is not None and jargon.scope_id in group_names:
+            group_name = group_names[jargon.scope_id]
+        else:
+            group = session.get(SharingGroup, jargon.scope_id)
+            if group is None:
+                raise RuntimeError("共享组不存在")
+            group_name = group.name
     return JargonConflictRecord(
         id=_row_id(jargon.id), meaning=jargon.meaning, is_global=jargon.is_global,
         group_name=group_name,
@@ -1355,18 +1609,42 @@ def apply_import_meanings(records: List[Jargon], item: JargonExportItem, *, merg
         row.updated_timestamp = datetime.now()
 
 
-def link_import_evidence(session: Session, item: JargonImportItem, rows: List[Jargon]) -> None:
-    if not item.excerpt or not rows:
-        return
-    event = JargonLearningRecord(content=item.content, scope_kind="import", scope_id="", excerpt=item.excerpt,
-                                 recorded_at=datetime.now())
-    session.add(event)
+def _flush_chunk_evidence(
+    session: Session,
+    pending_evidence: List[Tuple[JargonImportItem, str, List[Jargon]]],
+    global_by_key: Dict[str, Jargon],
+) -> None:
+    """合并刷新当前分块内的新建词条与导入文段关联。"""
+    events_with_rows: List[Tuple[JargonLearningRecord, str, List[Jargon]]] = []
+    now = datetime.now()
+    for item, key, rows in pending_evidence:
+        if not item.excerpt or not rows:
+            continue
+        event = JargonLearningRecord(
+            content=item.content,
+            scope_kind="import",
+            scope_id="",
+            excerpt=item.excerpt,
+            recorded_at=now,
+        )
+        session.add(event)
+        events_with_rows.append((event, key, rows))
+
     session.flush()
-    record_id = _row_id(event.id)
-    for row in rows:
-        session.add(JargonEvidenceLink(jargon_id=_row_id(row.id), record_id=record_id))
-    if all(row.scope_kind != "global" for row in rows):
-        attach_common_learning(session, event)
+    for event, key, rows in events_with_rows:
+        record_id = _row_id(event.id)
+        for row in rows:
+            session.add(JargonEvidenceLink(jargon_id=_row_id(row.id), record_id=record_id))
+        if all(row.scope_kind != "global" for row in rows):
+            common = global_by_key.get(key)
+            if common is not None:
+                common.count += 1
+                recorded_at = event.recorded_at or now
+                common.updated_timestamp = (
+                    max(common.updated_timestamp, recorded_at) if common.updated_timestamp else recorded_at
+                )
+                session.add(common)
+                session.add(JargonEvidenceLink(jargon_id=_row_id(common.id), record_id=record_id))
 
 
 def import_target_sessions(request: JargonImportRequest) -> List[str]:
@@ -1384,10 +1662,25 @@ def preview_jargon_import(request: JargonImportRequest) -> List[JargonImportConf
     result: List[JargonImportConflict] = []
     with get_db_session(auto_commit=False) as session:
         owners = import_scopes(session, targets, request.is_global)
-        for content in dict.fromkeys(item.content.strip() for item in request.jargons):
-            records = find_import_conflicts(session, content, owners)
+        unique_contents = list(dict.fromkeys(item.content.strip() for item in request.jargons))
+        conflicts_by_key = _find_import_conflicts_batch(
+            session,
+            [term_key(content) for content in unique_contents if content],
+            owners,
+        )
+        group_names = _load_group_names(
+            session,
+            (row for rows in conflicts_by_key.values() for row in rows),
+        )
+        for content in unique_contents:
+            records = conflicts_by_key.get(term_key(content), []) if content else []
             if records:
-                result.append(JargonImportConflict(content=content, records=[conflict_record(session, row) for row in records]))
+                result.append(
+                    JargonImportConflict(
+                        content=content,
+                        records=[conflict_record(session, row, group_names) for row in records],
+                    )
+                )
     return result
 
 
@@ -1411,65 +1704,123 @@ def import_jargons(request: JargonImportRequest) -> JargonImportResponse:
             titles = [term_key(item.content.strip()) for item in request.jargons]
             if len(set(titles)) != len(titles):
                 raise HTTPException(status_code=400, detail="所选候选包含同名词条，请修改后再导入")
-        for item in request.jargons:
-            content = item.content.strip()
-            if not content:
-                failed_count += 1
+
+        total_items = len(request.jargons)
+        for chunk_start in range(0, total_items, _IMPORT_CHUNK_SIZE):
+            chunk = request.jargons[chunk_start : chunk_start + _IMPORT_CHUNK_SIZE]
+            chunk_items: List[Tuple[JargonImportItem, str, str]] = []
+            for item in chunk:
+                content = item.content.strip()
+                if not content:
+                    failed_count += 1
+                    continue
+                chunk_items.append((item, content, term_key(content)))
+            if not chunk_items:
                 continue
 
-            meaning = item.meaning.strip()
-            imported_rows = []
-            overlapping_jargons = find_import_conflicts(session, content, targets)
-            remaining = targets
-            if reviewed:
-                if content in request.reviewed_skips:
+            chunk_keys = list(dict.fromkeys(key for _, _, key in chunk_items))
+            conflicts_by_key = _find_import_conflicts_batch(session, chunk_keys, targets)
+            group_names = (
+                _load_group_names(session, (row for rows in conflicts_by_key.values() for row in rows))
+                if reviewed
+                else {}
+            )
+            global_by_key: Dict[str, Jargon] = {}
+            if not request.is_global:
+                excerpt_keys = list(dict.fromkeys(key for item, _, key in chunk_items if item.excerpt))
+                if excerpt_keys:
+                    global_by_key = {
+                        term_key(row.content): row
+                        for row in session.exec(
+                            select(Jargon).where(
+                                col(Jargon.archived).is_(False),
+                                Jargon.scope_kind == "global",
+                                Jargon.scope_id == "",
+                                func.lower(func.trim(col(Jargon.content))).in_(excerpt_keys),
+                            )
+                        ).all()
+                    }
+
+            pending_evidence: List[Tuple[JargonImportItem, str, List[Jargon]]] = []
+            has_new_rows = False
+            for item, content, key in chunk_items:
+                meaning = item.meaning.strip()
+                imported_rows: List[Jargon] = []
+                overlapping_jargons = list(conflicts_by_key.get(key, ()))
+                remaining = targets
+                if reviewed:
+                    if content in request.reviewed_skips:
+                        skipped_count += 1
+                        continue
+                    expected = request.merges[content] if content in request.merges else replacements.get(content, [])
+                    if expected != [conflict_record(session, row, group_names) for row in overlapping_jargons]:
+                        raise HTTPException(status_code=409, detail=f"「{content}」的冲突记录已变化，请重新导入并确认")
+                    if overlapping_jargons:
+                        neg_ids = [row.id for row in overlapping_jargons if row.id is not None and row.id < 0]
+                        if neg_ids:
+                            materialize(session.connection(), neg_ids)
+                        apply_import_meanings(overlapping_jargons, item, merge=content in request.merges)
+                        imported_rows.extend(overlapping_jargons)
+                        remaining = targets - {(row.scope_kind, row.scope_id) for row in overlapping_jargons}
+                        if request.is_global or not remaining:
+                            if item.excerpt and imported_rows:
+                                pending_evidence.append((item, key, imported_rows))
+                            imported_count += 1
+                            continue
+                        overlapping_jargons = []
+                    else:
+                        remaining = targets
+
+                if overlapping_jargons and request.conflict_strategy == "skip":
                     skipped_count += 1
                     continue
-                expected = request.merges[content] if content in request.merges else replacements.get(content, [])
-                if expected != [conflict_record(session, row) for row in overlapping_jargons]:
-                    raise HTTPException(status_code=409, detail=f"「{content}」的冲突记录已变化，请重新导入并确认")
-                if overlapping_jargons:
-                    materialize(session.connection(), [_row_id(row.id) for row in overlapping_jargons])
-                    apply_import_meanings(overlapping_jargons, item, merge=content in request.merges)
+
+                owners = remaining if reviewed else targets
+                if request.conflict_strategy == "overwrite" and overlapping_jargons:
+                    neg_ids = [row.id for row in overlapping_jargons if row.id is not None and row.id < 0]
+                    if neg_ids:
+                        materialize(session.connection(), neg_ids)
+                    apply_import_meanings(overlapping_jargons, item)
                     imported_rows.extend(overlapping_jargons)
-                    remaining = targets - {(row.scope_kind, row.scope_id) for row in overlapping_jargons}
-                    if request.is_global or not remaining:
-                        link_import_evidence(session, item, imported_rows)
+                    owners = owners - {(row.scope_kind, row.scope_id) for row in overlapping_jargons}
+                    if request.is_global or not owners:
+                        if item.excerpt and imported_rows:
+                            pending_evidence.append((item, key, imported_rows))
                         imported_count += 1
                         continue
-                    overlapping_jargons = []
-                else:
-                    remaining = targets
 
-            if overlapping_jargons and request.conflict_strategy == "skip":
-                skipped_count += 1
-                continue
+                new_rows: List[Jargon] = []
+                for kind, owner in sorted(owners):
+                    row = Jargon(
+                        content=content,
+                        meaning=meaning,
+                        scope_kind=kind,
+                        scope_id=owner,
+                        session_id_dict=dump_session_id_dict({owner: max(item.count, 1)} if kind == "chat" else {}),
+                        count=max(item.count, 0),
+                        is_jargon=None if item.is_jargon and not meaning else item.is_jargon,
+                        allow_update=item.allow_update if item.allow_update is not None else request.is_global,
+                        is_complete=item.is_complete and not request.is_global,
+                        is_global=request.is_global,
+                        created_by=JargonCreatedBy.MANUAL,
+                    )
+                    session.add(row)
+                    new_rows.append(row)
+                    imported_rows.append(row)
+                    has_new_rows = True
+                if new_rows:
+                    conflicts_by_key.setdefault(key, []).extend(new_rows)
+                if item.excerpt and imported_rows:
+                    pending_evidence.append((item, key, imported_rows))
+                imported_count += 1
 
-            owners = remaining if reviewed else targets
-            if request.conflict_strategy == "overwrite" and overlapping_jargons:
-                materialize(session.connection(), [_row_id(row.id) for row in overlapping_jargons])
-                apply_import_meanings(overlapping_jargons, item)
-                imported_rows.extend(overlapping_jargons)
-                owners = owners - {(row.scope_kind, row.scope_id) for row in overlapping_jargons}
-                if request.is_global or not owners:
-                    link_import_evidence(session, item, imported_rows)
-                    imported_count += 1
-                    continue
-
-            session.flush()
-            for kind, owner in sorted(owners):
-                row = Jargon(
-                    content=content, meaning=meaning, scope_kind=kind,
-                    scope_id=owner, session_id_dict=dump_session_id_dict({owner: max(item.count, 1)} if kind == "chat" else {}),
-                    count=max(item.count, 0), is_jargon=None if item.is_jargon and not meaning else item.is_jargon,
-                    allow_update=item.allow_update if item.allow_update is not None else request.is_global,
-                    is_complete=item.is_complete and not request.is_global, is_global=request.is_global, created_by=JargonCreatedBy.MANUAL,
-                )
-                session.add(row)
-                imported_rows.append(row)
-            session.flush()
-            link_import_evidence(session, item, imported_rows)
-            imported_count += 1
+            has_more_chunks = chunk_start + _IMPORT_CHUNK_SIZE < total_items
+            if pending_evidence:
+                _flush_chunk_evidence(session, pending_evidence, global_by_key)
+                if has_more_chunks:
+                    session.flush()
+            elif has_new_rows and has_more_chunks:
+                session.flush()
 
     logger.info(
         f"导入黑话完成: targets={target_session_ids}, imported={imported_count}, "
@@ -1493,7 +1844,7 @@ def get_jargon_detail(jargon_id: int) -> JargonDetailResponse:
     Returns:
         JargonDetailResponse: 指定黑话记录的详细信息。
     """
-    with get_db_session() as session:
+    with get_db_session(auto_commit=False) as session:
         inherited = inherited_source(session.connection(), jargon_id)
         row = session.execute(
             build_jargon_compatible_select().where(col(Jargon.id) == (inherited[0] if inherited else jargon_id))
@@ -1565,8 +1916,9 @@ def create_jargon(request: JargonCreateRequest) -> JargonCreateResponse:
             session.flush()
         if jargon is None:
             raise RuntimeError("没有可写入的黑话归属范围")
-        data = JargonResponse(**jargon_to_dict(jargon, session))
+        row_snapshot = _jargon_to_row_dict(jargon)
 
+    data = _build_jargon_response_after_commit(row_snapshot)
     return JargonCreateResponse(success=True, message="创建成功", data=data)
 
 
@@ -1638,8 +1990,9 @@ def update_jargon(jargon_id: int, request: JargonUpdateRequest) -> JargonUpdateR
                 apply_jargon_edit(session, target, changes)
 
         logger.info(f"更新黑话成功: id={jargon_id}")
-        data = JargonResponse(**jargon_to_dict(jargon, session))
+        row_snapshot = _jargon_to_row_dict(jargon)
 
+    data = _build_jargon_response_after_commit(row_snapshot)
     return JargonUpdateResponse(success=True, message="更新成功", data=data)
 
 

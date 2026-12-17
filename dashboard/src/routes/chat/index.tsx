@@ -18,7 +18,7 @@ import { useHideMobileTabBar } from '@/components/layout/mobile-nav-context'
 import { useMediaQuery } from '@/hooks/use-media-query'
 import { useFeatureFlags } from '@/hooks/use-feature-flags'
 import { takeQuickChatMessage } from '@/lib/quick-chat'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import { Button } from '@/components/ui/button'
 import { uploadWebuiUserAvatar } from '@/lib/avatar-url'
 import { chatWsClient } from '@/lib/chat-ws-client'
@@ -490,7 +490,7 @@ export function ChatPage() {
   const agentActive = agentEnabled && agentSelected
   const filesEnabled = featureFlags?.files === true
   const [isLoadingHistory, setIsLoadingHistory] = useState(true)
-  const [userName, setUserName] = useState(getStoredUserName())
+  const [userName, setUserName] = useState(getStoredUserName)
   const [userAvatarVersion, setUserAvatarVersion] = useState(getStoredUserAvatarVersion)
   const [isUploadingUserAvatar, setIsUploadingUserAvatar] = useState(false)
   // 页内聊天流设置弹窗：非空时打开
@@ -503,7 +503,6 @@ export function ChatPage() {
   const processedMessagesMapRef = useRef<Map<string, Set<string>>>(new Map())
   const sessionUnsubscribeMapRef = useRef<Map<string, () => void>>(new Map())
   const tabsRef = useRef<ChatTab[]>([])
-  const { toast } = useToast()
 
   useEffect(() => {
     tabsRef.current = tabs
@@ -785,7 +784,7 @@ export function ChatPage() {
           break
       }
     },
-    [addMessageToTab, clearTrialTimeout, startTrialTimeout, t, toast, updateTab]
+    [addMessageToTab, clearTrialTimeout, startTrialTimeout, t, updateTab]
   )
 
   const ensureSessionListener = useCallback(
@@ -837,7 +836,7 @@ export function ChatPage() {
         })
       }
     },
-    [ensureSessionListener, t, toast, updateTab, userId, userName]
+    [ensureSessionListener, t, updateTab, userId, userName]
   )
 
   // 用于追踪组件是否已卸载
@@ -1081,7 +1080,7 @@ export function ChatPage() {
         })
       }
     },
-    [activeTabId, draftImages.length, t, toast, updateTab]
+    [activeTabId, draftImages.length, t, updateTab]
   )
 
   // 处理输入框左侧设置中的昵称变更
@@ -1131,7 +1130,7 @@ export function ChatPage() {
         setIsUploadingUserAvatar(false)
       }
     },
-    [t, toast, userId]
+    [t, userId]
   )
 
   // 关闭标签页
@@ -1255,13 +1254,35 @@ export function ChatPage() {
       (message) => message.timestamp <= activeTab.clearedAt!
     )
 
+  const handleOpenMobileAgent = useCallback(() => {
+    setAgentSelected(true)
+    setMobileRoomOpen(true)
+  }, [])
+
+  const handleOpenMobileTab = useCallback(
+    (tabId: string) => {
+      switchTab(tabId)
+      setMobileRoomOpen(true)
+    },
+    [switchTab]
+  )
+
+  const handleOpenMobileObserved = useCallback(
+    (sessionId: string) => {
+      selectObservedSession(sessionId)
+      setMobileRoomOpen(true)
+    },
+    [selectObservedSession]
+  )
+
+  const activeTabStage = activeTab ? findStageForTab(activeTab, observedStageStatuses) : undefined
+  const activeTabNotice = activeTab ? findNoticeForTab(activeTab, llmNotices) : undefined
+
   const displayedRuntimeStatus = useMemo(() => {
     if (!activeTab) return null
-    const stage = findStageForTab(activeTab, observedStageStatuses)
-    const notice = findNoticeForTab(activeTab, llmNotices)
-    const monitorRuntime = runtimeFromMonitor(activeTab, stage, notice)
+    const monitorRuntime = runtimeFromMonitor(activeTab, activeTabStage, activeTabNotice)
     return mergeRuntimeStatus(activeTab, monitorRuntime)
-  }, [activeTab, llmNotices, observedStageStatuses])
+  }, [activeTab, activeTabNotice, activeTabStage])
 
   return (
     <div data-chat-workspace="true">
@@ -1288,29 +1309,20 @@ export function ChatPage() {
       )}
 
       {/* 移动端：会话列表（未进入对话时） */}
-      {!mobileRoomOpen && (
+      {isMobileChat && !mobileRoomOpen && (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col md:hidden">
           <MobileChatList
             agentEnabled={agentEnabled}
-            onOpenAgent={() => {
-              setAgentSelected(true)
-              setMobileRoomOpen(true)
-            }}
+            onOpenAgent={handleOpenMobileAgent}
             tabs={tabs}
             observedSessions={knownSessions}
             observedSessionsError={knownChatStreamsError}
             observedStageStatuses={observedStageStatuses}
             observedLatestMessages={observedLatestMessages}
-            onOpenTab={(tabId) => {
-              switchTab(tabId)
-              setMobileRoomOpen(true)
-            }}
-            onOpenObserved={(sessionId) => {
-              selectObservedSession(sessionId)
-              setMobileRoomOpen(true)
-            }}
+            onOpenTab={handleOpenMobileTab}
+            onOpenObserved={handleOpenMobileObserved}
             onOpenObservedSettings={openObservedSettings}
-            onClose={(tabId) => closeTab(tabId)}
+            onClose={closeTab}
           />
         </div>
       )}
@@ -1498,7 +1510,7 @@ export function ChatPage() {
                       activeTab?.type === 'virtual'
                         ? activeTab.virtualConfig?.platform
                         : userAvatarVersion
-                          ? 'webui'
+                          ? 'internal'
                           : undefined
                     }
                     userAvatarId={

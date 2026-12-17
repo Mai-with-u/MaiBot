@@ -5,8 +5,8 @@ from typing import Optional
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
-from src.files.service import disk_call, get_file_service
 from src.files.http import FileRoute, receive_upload
+from src.files.service import disk_call, get_file_service
 
 
 router = APIRouter(prefix="/files", tags=["Files"], route_class=FileRoute)
@@ -28,8 +28,9 @@ def list_files(session_id: Optional[str] = None, offset: int = 0, limit: int = 5
 def file_chats():
     from src.chat.message_receive.chat_manager import chat_manager
 
+    sessions = tuple(chat_manager.sessions.values())
     return [{"session_id": session.session_id, "name": chat_manager.get_session_name(session.session_id) or "未命名聊天"}
-            for session in list(chat_manager.sessions.values())]
+            for session in sessions]
 
 
 @router.post("/uploads")

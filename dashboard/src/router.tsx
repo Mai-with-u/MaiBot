@@ -23,7 +23,8 @@ import { rememberPersonalityImport } from './lib/personality-import'
 // Root 路由
 const rootRoute = createRootRoute({
   component: Outlet,
-  beforeLoad: ({ location }) => {
+  beforeLoad: ({ location, preload }) => {
+    if (preload) return
     // 只在目标路由确实是首页时异步鉴权。使用 window.location 会读到导航前的旧路径，
     // 并让离开首页的工作区切换无故进入 pending 状态。
     if (location.pathname !== '/') {
@@ -115,7 +116,8 @@ const statisticsRoute = createRoute({
 const botConfigRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/config/bot',
-  beforeLoad: ({ location }) => {
+  beforeLoad: ({ location, preload }) => {
+    if (preload) return
     if (rememberPersonalityImport(location.hash)) {
       throw redirect({ href: '/config/bot?tab=bot', replace: true })
     }
@@ -133,7 +135,8 @@ const botConfigRoute = createRoute({
 const desktopPetRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/desktop-pet',
-  beforeLoad: async () => {
+  beforeLoad: async ({ preload }) => {
+    if (preload) return
     const { host, selected_bot_running } = getHostRuntime()
     if (host && !selected_bot_running) throw redirect({ to: '/bots', replace: true })
     if (!isDesktopPetEnabled(await getBotConfig()))
@@ -304,7 +307,8 @@ const pluginsEmbedRoute = createRoute({
 const pluginsRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/plugins',
-  beforeLoad: ({ search }) => {
+  beforeLoad: ({ search, preload }) => {
+    if (preload) return
     rememberMarketInstall(search)
   },
   validateSearch: (

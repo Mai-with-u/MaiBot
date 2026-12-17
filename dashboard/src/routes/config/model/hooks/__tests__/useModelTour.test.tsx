@@ -237,4 +237,54 @@ describe('useModelTour', () => {
     expect(view.callbacks.onOpenProvidersTab).not.toHaveBeenCalled()
     expect(view.fns.goToStep).not.toHaveBeenCalled()
   })
+
+  it('回调引用变化不重复绑定事件，并调用最新回调', () => {
+    const addListenerSpy = vi.spyOn(document, 'addEventListener')
+    const fns = makeContextFns()
+    const firstCallbacks = makeCallbacks()
+    const secondCallbacks = makeCallbacks()
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <TourContext.Provider value={{ ...fns, state: runningState(17), tours: new Map() }}>
+        {children}
+      </TourContext.Provider>
+    )
+
+    const { rerender } = renderHook(({ callbacks }) => useModelTour(callbacks), {
+      initialProps: { callbacks: firstCallbacks },
+      wrapper,
+    })
+    const clickRegistrationsAfterMount = addListenerSpy.mock.calls.filter(
+      ([type]) => type === 'click'
+    ).length
+
+    rerender({ callbacks: secondCallbacks })
+    const clickRegistrationsAfterRerender = addListenerSpy.mock.calls.filter(
+      ([type]) => type === 'click'
+    ).length
+    expect(clickRegistrationsAfterRerender).toBe(clickRegistrationsAfterMount)
+
+    const cancel = addTourElement('model-cancel-button')
+    cancel.click()
+    expect(firstCallbacks.onCloseEditDialog).not.toHaveBeenCalled()
+    expect(secondCallbacks.onCloseEditDialog).toHaveBeenCalledTimes(1)
+    addListenerSpy.mockRestore()
+  })
+
+  it('引导停止或卸载时清理尚未触发的延时切步定时器', () => {
+    vi.useFakeTimers()
+    const view = setup(runningState(17))
+    const cancel = addTourElement('model-cancel-button')
+
+    cancel.click()
+    view.setState({ ...idleState })
+    vi.advanceTimersByTime(300)
+    expect(view.fns.goToStep).not.toHaveBeenCalled()
+
+    view.setState(runningState(17))
+    cancel.click()
+    view.unmount()
+    vi.advanceTimersByTime(300)
+    expect(view.fns.goToStep).not.toHaveBeenCalled()
+  })
 })

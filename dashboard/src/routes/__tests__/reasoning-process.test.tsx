@@ -4,7 +4,7 @@
  * 只 mock 请求层（reasoning-process-api / config-api）、路由、toast 与头像开关，
  * 用真实组件树锁定类型卡片、筛选搜索、复制导出、清空、重放 Items 与结构化预览。
  */
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -713,14 +713,19 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     expect(screen.getByText('输入 8 Token')).toBeInTheDocument()
   })
 
-  it('动作过滤与搜索会重置到第一页并带入查询参数', async () => {
+  it('动作过滤与搜索均防抖后重置到第一页并带入查询参数', async () => {
     renderPage()
     await enterStage(userEvent.setup(), 'planner')
     await screen.findByText('晚饭计划')
 
+    const callsBeforeAction = vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.length
     fireEvent.change(screen.getByPlaceholderText('动作过滤'), {
       target: { value: '午饭' },
     })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(
+      vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.slice(callsBeforeAction)
+    ).toHaveLength(0)
     await waitFor(() => {
       expect(lastFilesQuery()).toMatchObject({ action: '午饭', search: '', page: 1 })
     })
@@ -786,7 +791,7 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     expect(await screen.findByText('加载推理过程失败')).toBeInTheDocument()
   })
 
-  it('后端 selected_session 会覆盖自动会话并触发二次拉取', async () => {
+  it('后端 selected_session 回写选中会话但不自激二次拉取，手动刷新才带上已解析会话', async () => {
     const user = userEvent.setup()
     vi.mocked(reasoningApi.listReasoningPromptFiles).mockImplementation(async (params) =>
       makeListResponse({
@@ -796,7 +801,14 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     )
     renderPage()
     await enterStage(user, 'planner')
+    await screen.findByText('晚饭计划')
+
+    expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
+    expect(lastFilesQuery()).toMatchObject({ session: 'auto' })
+
+    await user.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
+      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(2)
       expect(lastFilesQuery()).toMatchObject({ session: 'sess-1' })
     })
   })
@@ -1230,7 +1242,7 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     expect(screen.queryByText('编辑重放 Items')).not.toBeInTheDocument()
   })
 
-  it('LLM 异常记录展示状态、摘要与无效时间原文', async () => {
+  it('LLM 异常记录展示状态（含 completed 语义色）、摘要与单份时间线', async () => {
     const user = userEvent.setup()
     renderPage()
     await user.click(await screen.findByRole('button', { name: /分组/ }))
@@ -1244,6 +1256,20 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     expect(screen.getByText('reply')).toBeInTheDocument()
     expect(screen.getByText('not-a-date')).toBeInTheDocument()
     expect(screen.getAllByText('gpt-error').length).toBeGreaterThan(0)
+    expect(screen.getAllByRole('region', { name: 'Generation Attempt 时间线' })).toHaveLength(1)
+
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockResolvedValueOnce(
+      makeFileContent(
+        '/data/llm_error/completed.json',
+        JSON.stringify({
+          ...llmErrorPayload,
+          metadata: { ...llmErrorPayload.metadata, status: 'completed' },
+        })
+      )
+    )
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    const completedBadge = await screen.findByText('请求成功')
+    expect(completedBadge.className).toContain('emerald')
   })
 
   it('黑话含义推断多 JSON 会合并推断阶段，空阶段名回退 stage_N', async () => {
@@ -1280,12 +1306,13 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
 })
 
 describe('ReasoningProcessPage 深链与嵌入', () => {
-  it('stage/session/stem 深链自动进入浏览并选中记录', async () => {
+  it('stage/session/stem 深链自动进入浏览并选中记录，且不自激二次拉取', async () => {
+    const user = userEvent.setup()
     setLocationSearch('stage=planner&session=sess-1&stem=stem-dinner')
     renderPage()
 
     await waitFor(() => {
-      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalled()
+      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
     })
     expect(vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls[0][0]).toMatchObject({
       stage: 'planner',
@@ -1293,6 +1320,9 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
       targetStem: 'stem-dinner',
     })
     expect((await screen.findAllByText(/规划器\/测试群\/晚饭计划/)).length).toBeGreaterThan(0)
+    expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
       expect(lastFilesQuery()).toMatchObject({ targetStem: '' })
     })
@@ -1377,5 +1407,110 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
 
     await user.click(screen.getByRole('tab', { name: /HTML/ }))
     expect(await screen.findByText('没有 HTML 预览')).toBeInTheDocument()
+  })
+
+  it('快速连续切换 sess-1 -> sess-2 -> sess-1 时不会将 loading 死锁为 true', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>((r) => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+    const user = userEvent.setup()
+    let pendingSess2 = createDeferred<ReasoningPromptListResponse>()
+    let pendingReturnSess1 = createDeferred<ReasoningPromptListResponse>()
+    let phase: 'init' | 's1' | 's2' | 'back-s1' = 'init'
+
+    vi.mocked(reasoningApi.listReasoningPromptFiles).mockImplementation(async (params) => {
+      if (phase === 'init') {
+        return makeListResponse({
+          selected_session: 'sess-1',
+          items: [plannerItem],
+        })
+      }
+      if (params.session === 'sess-2' && phase === 's2') {
+        return pendingSess2.promise
+      }
+      if (params.session === 'sess-1' && phase === 'back-s1') {
+        return pendingReturnSess1.promise
+      }
+      return makeListResponse({
+        selected_session: params.session ?? 'sess-1',
+        items: params.session === 'sess-2' ? [plannerAltItem] : [plannerItem],
+      })
+    })
+
+    renderPage({}, { toolbar: true })
+    await enterStage(user, 'planner')
+    await screen.findByText('晚饭计划')
+    const panelToolbar = document.querySelector('[data-reasoning-panel-toolbar="true"]') as HTMLElement
+    expect(panelToolbar).not.toBeNull()
+    await waitFor(() => {
+      expect(within(panelToolbar).getByRole('button', { name: '刷新' })).not.toBeDisabled()
+    })
+
+    const sessionTrigger = screen.getAllByRole('combobox')[0]
+
+    // 先切换到 sess-2（保持 pending），再立刻切回 sess-1
+    phase = 's2'
+    await user.click(sessionTrigger)
+    await user.click(await screen.findByRole('option', { name: /备用群/ }))
+    await waitFor(() => {
+      expect(lastFilesQuery()).toMatchObject({ session: 'sess-2' })
+    })
+
+    phase = 'back-s1'
+    await user.click(sessionTrigger)
+    await user.click(await screen.findByRole('option', { name: /测试群/ }))
+
+    // 切回 sess-1 时可能立即触发请求，或复用尚未被覆盖的签名，无论哪种情况最终都不允许 loading 死锁
+    await act(async () => {
+      pendingSess2.resolve(
+        makeListResponse({
+          selected_session: 'sess-2',
+          items: [plannerAltItem],
+        })
+      )
+      pendingReturnSess1.resolve(
+        makeListResponse({
+          selected_session: 'sess-1',
+          items: [plannerItem],
+        })
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(within(panelToolbar).getByRole('button', { name: '刷新' })).not.toBeDisabled()
+    })
+
+    // 再进行一轮快速 sess-1 -> sess-2 -> sess-1，并模拟 sess-2 请求在返回 sess-1 后被中断
+    pendingSess2 = createDeferred<ReasoningPromptListResponse>()
+    pendingReturnSess1 = createDeferred<ReasoningPromptListResponse>()
+    phase = 's2'
+    await user.click(sessionTrigger)
+    await user.click(await screen.findByRole('option', { name: /备用群/ }))
+
+    phase = 'back-s1'
+    await user.click(sessionTrigger)
+    await user.click(await screen.findByRole('option', { name: /测试群/ }))
+
+    await act(async () => {
+      pendingReturnSess1.resolve(
+        makeListResponse({
+          selected_session: 'sess-1',
+          items: [plannerItem],
+        })
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(within(panelToolbar).getByRole('button', { name: '刷新' })).not.toBeDisabled()
+      expect(lastFilesQuery()).toMatchObject({ session: 'sess-1' })
+    })
   })
 })

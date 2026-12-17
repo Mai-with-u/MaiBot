@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Literal, Tuple
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 import asyncio
@@ -307,17 +306,33 @@ def _snapshot_projection(snapshot: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def _resolve_reasoning_record_path(relative_path: str) -> Tuple[Path, Path]:
+    """在诊断日志根目录内校验并解析相对推理记录路径。"""
+
+    root = _REASONING_ROOT.resolve()
+    safe_path = Path(relative_path)
+    if safe_path.is_absolute() or ".." in safe_path.parts:
+        raise ValueError("路径不合法")
+    resolved_path = (root / safe_path).resolve()
+    try:
+        relative = resolved_path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("路径不合法") from exc
+    if resolved_path.suffix.lower() != ".json":
+        raise ValueError("不支持的文件类型")
+    if not resolved_path.is_file():
+        raise ValueError("文件不存在")
+    if len(relative.parts) != 3:
+        raise ValueError("推理记录路径必须包含类型、会话和 JSON 文件名")
+    return resolved_path, relative
+
+
 def _read_reasoning_record(request: ReasoningRecordRequest) -> Dict[str, Any]:
     if request.record_path is not None:
-        from src.webui.routers.reasoning_process import PROMPT_LOG_ROOT, _resolve_prompt_log_path
-
         try:
-            path = _resolve_prompt_log_path(request.record_path, {".json"})
-        except HTTPException as exc:
-            return {"error": str(exc.detail)}
-        relative = path.relative_to(PROMPT_LOG_ROOT)
-        if len(relative.parts) != 3:
-            return {"error": "推理记录路径必须包含类型、会话和 JSON 文件名"}
+            path, relative = _resolve_reasoning_record_path(request.record_path)
+        except ValueError as exc:
+            return {"error": str(exc)}
         return _project_reasoning_record(_record_id(relative), _safe_identifier(relative.parts[0]), path)
 
     for record_id, stage, path in _recent_reasoning_files():

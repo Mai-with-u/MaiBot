@@ -140,27 +140,13 @@ class MemoryService:
         args: Optional[Dict[str, Any]] = None,
         *,
         timeout_ms: Optional[int] = None,
-    ) -> Any:
+    ) -> Dict[str, Any]:
         if timeout_ms is None:
             response = await a_memorix_host_service.invoke(component_name, args or {})
         else:
             response = await a_memorix_host_service.invoke(component_name, args or {}, timeout_ms=timeout_ms)
-        if isinstance(response, dict):
-            return response
-        payload = getattr(response, "payload", None)
-        if isinstance(payload, dict):
-            if isinstance(payload.get("result"), dict):
-                return payload["result"]
-            return payload
-        model_dump = getattr(response, "model_dump", None)
-        if callable(model_dump):
-            dumped = model_dump()
-            if isinstance(dumped, dict):
-                inner_payload = dumped.get("payload")
-                if isinstance(inner_payload, dict):
-                    if isinstance(inner_payload.get("result"), dict):
-                        return inner_payload["result"]
-                    return inner_payload
+        if not isinstance(response, dict):
+            raise TypeError(f"A_Memorix {component_name} 返回格式异常: {type(response).__name__}")
         return response
 
     async def _invoke_admin(
@@ -174,10 +160,8 @@ class MemoryService:
     ) -> Dict[str, Any]:
         try:
             if timeout_ms is None:
-                payload = await self._invoke(component_name, {"action": action, **kwargs})
-            else:
-                payload = await self._invoke(component_name, {"action": action, **kwargs}, timeout_ms=timeout_ms)
-            return payload if isinstance(payload, dict) else {"success": False, "error": "invalid_payload"}
+                return await self._invoke(component_name, {"action": action, **kwargs})
+            return await self._invoke(component_name, {"action": action, **kwargs}, timeout_ms=timeout_ms)
         except Exception as exc:
             logger.warning(f"{label}调用失败: {exc}")
             return {"success": False, "error": str(exc)}

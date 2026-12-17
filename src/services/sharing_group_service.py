@@ -31,6 +31,7 @@ from src.common.database.sharing_models import (
 
 CAPABILITIES = {"expression": "表达", "jargon": "黑话", "memory": "记忆"}
 COLORS = ("#39845A", "#397FAE", "#B97132", "#9863A5", "#B45C6E", "#438E91")
+GLOBAL_SHARING_RULE: Dict[str, str] = {"platform": "*", "item_id": "*", "rule_type": "all"}
 _lock = RLock()
 _snapshot: Optional[List[Dict[str, Any]]] = None
 
@@ -232,7 +233,7 @@ def _compute_scope(session_id: str, capability: str) -> Tuple[Set[str], bool]:
     for group in _snapshot:
         if not group["enabled"] or not group["capabilities"].get(capability, False):
             continue
-        all_chats = any(rule == {"platform": "*", "item_id": "*", "rule_type": "all"} for rule in group["rules"])
+        all_chats = any(rule == GLOBAL_SHARING_RULE for rule in group["rules"])
         members = resolved_members(group)
         # 判断的是原始请求会话，不能用不断扩大的 result 判断下一组。
         if session_id in members or all_chats:

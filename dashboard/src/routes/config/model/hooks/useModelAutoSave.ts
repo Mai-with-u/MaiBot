@@ -184,11 +184,64 @@ export function useModelAutoSave({
     [commitSaveBarrier, enqueueWrite, onSaveError, onSavingChange, onUnsavedChange, saveChanges]
   )
 
-  // 先登记卸载状态，后面的定时器清理才能区分重新编辑与离开页面。
+  const rescheduleIfDirty = useCallback(() => {
+    if (initialLoadRef.current || !isMounted.current || timer.current) return
+    const hasDiff =
+      !isEqualValue(latestRef.current.models, savedRef.current.models) ||
+      !isEqualValue(latestRef.current.tasks, savedRef.current.tasks)
+    if (!hasDiff && pendingRef.current.models === 0 && pendingRef.current.tasks === 0) {
+      syncDirty(true)
+      return
+    }
+    const checkpoint = prepareSaveBarrier(latestRef.current.models, latestRef.current.tasks)
+    const dirty = checkpoint.saveModels || checkpoint.saveTasks
+    dirtyRef.current = { models: checkpoint.saveModels, tasks: checkpoint.saveTasks }
+    onUnsavedChange(dirty)
+    if (!dirty) return
+    timer.current = setTimeout(() => {
+      timer.current = null
+      void queueSave(checkpoint)
+    }, debounceMs)
+  }, [debounceMs, onUnsavedChange, prepareSaveBarrier, queueSave, syncDirty])
+
+  const runSaveBarrier = useCallback(
+    async <T,>(
+      nextModels: ModelInfo[],
+      nextTasks: ModelTaskConfig | null,
+      operation: (checkpoint: Checkpoint) => Promise<T>
+    ): Promise<{ result: T; applied: ReturnType<typeof commitSaveBarrier> }> => {
+      const checkpoint = prepareSaveBarrier(nextModels, nextTasks)
+      try {
+        const result = await operation(checkpoint)
+        const applied = commitSaveBarrier(checkpoint)
+        return { result, applied }
+      } catch (error) {
+        rescheduleIfDirty()
+        throw error
+      }
+    },
+    [commitSaveBarrier, prepareSaveBarrier, rescheduleIfDirty]
+  )
+
+  const flushOnUnmountRef = useRef<() => void>(() => {})
+  useLayoutEffect(() => {
+    flushOnUnmountRef.current = () => {
+      cancelPendingTimers()
+      if (!initialLoadRef.current && (dirtyRef.current.models || dirtyRef.current.tasks)) {
+        const checkpoint = prepareSaveBarrier(latestRef.current.models, latestRef.current.tasks)
+        if (checkpoint.saveModels || checkpoint.saveTasks) {
+          void queueSave(checkpoint)
+        }
+      }
+    }
+  }, [cancelPendingTimers, prepareSaveBarrier, queueSave])
+
+  // 仅在组件真实卸载时更新挂载态并基于 dirtyRef 补刷未持久化草稿。
   useEffect(() => {
     isMounted.current = true
     return () => {
       isMounted.current = false
+      flushOnUnmountRef.current()
     }
   }, [])
 
@@ -206,10 +259,7 @@ export function useModelAutoSave({
     }, debounceMs)
 
     return () => {
-      if (!timer.current) return
       cancelPendingTimers()
-      // 离开页面时立即入队，保留防抖期间的最后一次编辑。
-      if (!isMounted.current) void queueSave(checkpoint)
     }
   }, [
     cancelPendingTimers,
@@ -226,6 +276,8 @@ export function useModelAutoSave({
     commitSaveBarrier,
     initialLoadRef,
     prepareSaveBarrier,
+    rescheduleIfDirty,
     resetSnapshots,
+    runSaveBarrier,
   }
 }

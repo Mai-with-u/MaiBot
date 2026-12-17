@@ -63,6 +63,7 @@ class UnifiedWebSocketClient {
   private connectPromise: Promise<void> | null = null
   private connectionListeners: Set<ConnectionListener> = new Set()
   private eventListeners: Set<EventListener> = new Set()
+  private readonly defaultSubscriberTokens: Map<string, symbol> = new Map()
   private hasConnectedOnce = false
   private heartbeatIntervalId: number | null = null
   private lastInboundAt = 0
@@ -74,6 +75,7 @@ class UnifiedWebSocketClient {
   private recoveryWatchEnabled = false
   private requestCounter = 0
   private status: ConnectionStatus = 'idle'
+  private subscribersByChannel: Map<string, Map<unknown, SubscriptionDefinition>> = new Map()
   private subscriptions: Map<string, SubscriptionDefinition> = new Map()
   private ws: WebSocket | null = null
 
@@ -88,6 +90,18 @@ class UnifiedWebSocketClient {
 
   private getSubscriptionKey(domain: string, topic: string): string {
     return `${domain}:${topic}`
+  }
+
+  private resolveSubscriberToken(key: string, subscriberToken?: unknown): unknown {
+    if (subscriberToken !== undefined) {
+      return subscriberToken
+    }
+    let token = this.defaultSubscriberTokens.get(key)
+    if (!token) {
+      token = Symbol(`default-subscriber:${key}`)
+      this.defaultSubscriberTokens.set(key, token)
+    }
+    return token
   }
 
   private nextRequestId(): string {
@@ -218,7 +232,8 @@ class UnifiedWebSocketClient {
     payload: Record<string, unknown>,
     timeoutMs = 10000
   ): Promise<Record<string, unknown>> {
-    if (this.ws?.readyState !== WebSocket.OPEN) {
+    const socket = this.ws
+    if (socket?.readyState !== WebSocket.OPEN) {
       throw new Error('统一 WebSocket 尚未连接')
     }
 
@@ -234,7 +249,13 @@ class UnifiedWebSocketClient {
         reject,
         timeoutId,
       })
-      this.ws?.send(JSON.stringify(payload))
+      try {
+        socket.send(JSON.stringify(payload))
+      } catch (error) {
+        clearTimeout(timeoutId)
+        this.pendingRequests.delete(requestId)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
@@ -364,11 +385,21 @@ class UnifiedWebSocketClient {
       return await this.connectPromise
     }
 
+    if (this.ws) {
+      this.releaseSocket(new Error('统一 WebSocket 连接已重置'))
+    }
+
     this.manualDisconnect = false
     this.setStatus('connecting')
 
-    const connectPromise = (async () => {
+    let connectPromise: Promise<void> | null = null
+    connectPromise = (async () => {
       const wsUrl = await this.createWebSocketUrl()
+      if (this.manualDisconnect || this.connectPromise !== connectPromise) {
+        throw new Error(
+          this.manualDisconnect ? '统一 WebSocket 已手动断开' : '统一 WebSocket 正在重启'
+        )
+      }
       if (!wsUrl) {
         this.setStatus('idle')
         // 后端重启期间 token 接口也不可用；此时尚未创建 socket，不会有 close 事件驱动重连
@@ -430,7 +461,7 @@ class UnifiedWebSocketClient {
       await connectPromise
     } finally {
       // restart 可能已换上新的握手 Promise，只清理属于本次握手的引用
-      if (this.connectPromise === connectPromise && this.status !== 'connected') {
+      if (this.connectPromise === connectPromise) {
         this.connectPromise = null
       }
     }
@@ -482,15 +513,26 @@ class UnifiedWebSocketClient {
   async subscribe(
     domain: string,
     topic: string,
-    data?: Record<string, unknown>
+    data?: Record<string, unknown>,
+    subscriberToken?: unknown
   ): Promise<Record<string, unknown>> {
     await this.connect()
     const key = this.getSubscriptionKey(domain, topic)
+    const token = this.resolveSubscriberToken(key, subscriberToken)
     const subscription: SubscriptionDefinition = {
       domain,
       topic,
       data,
     }
+
+    let channelMap = this.subscribersByChannel.get(key)
+    if (!channelMap) {
+      channelMap = new Map()
+      this.subscribersByChannel.set(key, channelMap)
+    }
+    const previousChannelSubscription = this.subscriptions.get(key)
+    const previousTokenSubscription = channelMap.get(token)
+    channelMap.set(token, subscription)
     this.subscriptions.set(key, subscription)
 
     try {
@@ -502,15 +544,75 @@ class UnifiedWebSocketClient {
         data: data ?? {},
       })
     } catch (error) {
-      if (this.subscriptions.get(key) === subscription) {
-        this.subscriptions.delete(key)
+      const currentMap = this.subscribersByChannel.get(key)
+      if (currentMap && currentMap.get(token) === subscription) {
+        if (previousTokenSubscription) {
+          currentMap.set(token, previousTokenSubscription)
+        } else {
+          currentMap.delete(token)
+        }
+        if (currentMap.size === 0) {
+          this.subscribersByChannel.delete(key)
+          this.subscriptions.delete(key)
+        } else if (this.subscriptions.get(key) === subscription) {
+          const fallback = previousChannelSubscription ?? Array.from(currentMap.values()).at(-1)
+          if (fallback) {
+            this.subscriptions.set(key, fallback)
+          }
+        }
       }
       throw error
     }
   }
 
-  async unsubscribe(domain: string, topic: string): Promise<Record<string, unknown> | null> {
-    this.subscriptions.delete(this.getSubscriptionKey(domain, topic))
+  async unsubscribe(
+    domain: string,
+    topic: string,
+    subscriberToken?: unknown
+  ): Promise<Record<string, unknown> | null> {
+    const key = this.getSubscriptionKey(domain, topic)
+    const channelMap = this.subscribersByChannel.get(key)
+
+    if (subscriberToken !== undefined) {
+      if (!channelMap || !channelMap.has(subscriberToken)) {
+        return null
+      }
+      const removed = channelMap.get(subscriberToken)
+      channelMap.delete(subscriberToken)
+      if (channelMap.size > 0) {
+        if (this.subscriptions.get(key) === removed) {
+          const nextActive = Array.from(channelMap.values()).at(-1)
+          if (nextActive) {
+            this.subscriptions.set(key, nextActive)
+          }
+        }
+        return null
+      }
+      this.subscribersByChannel.delete(key)
+      this.subscriptions.delete(key)
+    } else if (channelMap) {
+      const defaultToken = this.defaultSubscriberTokens.get(key)
+      if (defaultToken !== undefined && channelMap.has(defaultToken)) {
+        const removed = channelMap.get(defaultToken)
+        channelMap.delete(defaultToken)
+        if (channelMap.size > 0) {
+          if (this.subscriptions.get(key) === removed) {
+            const nextActive = Array.from(channelMap.values()).at(-1)
+            if (nextActive) {
+              this.subscriptions.set(key, nextActive)
+            }
+          }
+          return null
+        }
+      } else if (channelMap.size > 0) {
+        return null
+      }
+      this.subscribersByChannel.delete(key)
+      this.subscriptions.delete(key)
+    } else {
+      this.subscriptions.delete(key)
+    }
+
     if (this.ws?.readyState !== WebSocket.OPEN) {
       return null
     }

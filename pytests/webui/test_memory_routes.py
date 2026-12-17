@@ -888,60 +888,98 @@ def test_webui_memory_profile_list_enriches_person_identity(client: TestClient, 
 
 
 @pytest.mark.parametrize(
-    ("params", "items", "expected_ids", "expected_items", "expect_limit"),
+    ("params", "profiles", "people", "expected_ids", "expected_first"),
     [
         # 群名片是用户最常用来指代某人的说法，必须能命中（此前只匹配 person_name/profile_text）。
         pytest.param(
             {"person_keyword": "群里的B"},
+            [("person-1", "喜欢咖啡"), ("person-2", "喜欢茶")],
             [
-                {"person_id": "person-1", "person_name": "Alice", "user_nickname": "小A", "group_cardname_list": ["群里的A"], "profile_text": "喜欢咖啡"},
-                {"person_id": "person-2", "person_name": "Bob", "user_nickname": "小B", "group_cardname_list": ["群里的B"], "profile_text": "喜欢茶"},
+                ("person-1", "Alice", "小A", '[{"group_id": "g1", "group_cardname": "群里的A"}]'),
+                ("person-2", "Bob", "小B", '[{"group_id": "g2", "group_cardname": "群里的B"}]'),
             ],
-            ["person-2"], None, 200, id="group-cardname",
+            ["person-2"],
+            None,
+            id="group-cardname",
         ),
         # 平台昵称同样要参与命中，否则用户按聊天里看到的名字搜不到画像。
         pytest.param(
             {"person_keyword": "小A"},
-            [
-                {"person_id": "person-1", "person_name": "Alice", "user_nickname": "小A"},
-                {"person_id": "person-2", "person_name": "Bob", "user_nickname": "小B"},
-            ],
-            ["person-1"], None, None, id="user-nickname",
+            [("person-1", "喜欢咖啡"), ("person-2", "喜欢茶")],
+            [("person-1", "Alice", "小A", "[]"), ("person-2", "Bob", "小B", "[]")],
+            ["person-1"],
+            None,
+            id="user-nickname",
         ),
-        # 身份字段缺失时不应报错：群名片可能为空，或人物不在 PersonInfo 里。
+        # 身份缺失或不在 PersonInfo 里时，仍可通过画像正文检索。
         pytest.param(
             {"person_keyword": "咖啡"},
-            [{"person_id": "person-1", "profile_text": "喜欢咖啡"}, {"person_id": "person-2", "group_cardname_list": None}],
-            ["person-1"], None, None, id="missing-group-cardname",
+            [("person-1", "喜欢咖啡"), ("person-2", "喜欢茶")],
+            [("person-2", "Bob", "小B", None)],
+            ["person-1"],
+            None,
+            id="missing-person-info",
         ),
         pytest.param(
             {"person_keyword": "咖啡", "limit": 50},
-            [
-                {"person_id": "person-1", "person_name": "Alice", "profile_text": "喜欢咖啡"},
-                {"person_id": "person-2", "person_name": "Bob", "profile_text": "喜欢茶"},
-            ],
-            None, [{"person_id": "person-1", "person_name": "Alice", "profile_text": "喜欢咖啡"}], 200, id="keyword-profile-text",
+            [("person-1", "喜欢咖啡"), ("person-2", "喜欢茶")],
+            [("person-1", "Alice", "", "[]"), ("person-2", "Bob", "", "[]")],
+            ["person-1"],
+            {"person_id": "person-1", "person_name": "Alice", "profile_text": "喜欢咖啡"},
+            id="keyword-profile-text",
         ),
     ],
 )
 def test_webui_memory_profile_search_matches_identity_fields(
-    client, monkeypatch, params, items, expected_ids, expected_items, expect_limit,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    params,
+    profiles,
+    people,
+    expected_ids,
+    expected_first,
 ):
-    async def fake_profile_list(limit: int):
-        if expect_limit is not None:
-            assert limit == expect_limit
-        return {"success": True, "items": items}
+    store = MetadataStore(data_dir=tmp_path / "profile-search-identities")
+    store.connect()
+    try:
+        conn = store.get_connection()
+        now = 1_720_000_000.0
+        for index, (pid, text) in enumerate(profiles):
+            conn.execute(
+                """
+                INSERT INTO person_profile_snapshots (
+                    person_id, profile_version, profile_text, evidence_ids_json,
+                    fact_claim_ids_json, updated_at, source_note
+                ) VALUES (?, 1, ?, '[]', '[]', ?, 'seed')
+                """,
+                (pid, text, now + index),
+            )
+        conn.commit()
 
-    monkeypatch.setattr(memory_router_module, "_get_person_profile_manual_aliases", lambda _ids: {})
-    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw, _aliases: [])
-    monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
-    response = client.get("/api/webui/memory/profiles/search", params=params)
+        class _PeopleSession:
+            def exec(self, statement):
+                del statement
+                return people
 
-    assert response.status_code == 200
-    if expected_items is not None:
-        assert response.json()["items"] == expected_items
-    else:
-        assert [item["person_id"] for item in response.json()["items"]] == expected_ids
+        monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+        monkeypatch.setattr(
+            memory_router_module,
+            "get_db_session",
+            lambda auto_commit=False: _FakeDbContext(_PeopleSession()),
+        )
+        spy = _patch_admin(monkeypatch, "profile_admin", [])
+
+        response = client.get("/api/webui/memory/profiles/search", params=params)
+        assert response.status_code == 200, response.text
+        items = response.json()["items"]
+        assert [item["person_id"] for item in items] == expected_ids
+        if expected_first is not None:
+            for key, value in expected_first.items():
+                assert items[0][key] == value
+        assert spy.calls == []
+    finally:
+        store.close()
 
 
 def test_webui_memory_profile_search_resolves_platform_user_id(client: TestClient, monkeypatch):
@@ -1030,29 +1068,54 @@ def test_webui_memory_profile_search_finds_person_id_beyond_recent_window(
         store.close()
 
 
-def test_webui_memory_profile_list_covering_expands_without_exponential_loops(
+def test_webui_memory_profile_search_queries_metadata_without_profile_list_rpc(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ):
-    requested_limits: list[int] = []
-    all_items = [
-        {"person_id": f"person-{index}", "profile_text": "拿铁" if index == 850 else "白水"}
-        for index in range(900)
-    ]
+    store = MetadataStore(data_dir=tmp_path / "profile-search-batch")
+    store.connect()
+    try:
+        conn = store.get_connection()
+        now = 1_720_000_000.0
+        conn.executemany(
+            """
+            INSERT INTO person_profile_snapshots (
+                person_id, profile_version, profile_text, evidence_ids_json,
+                fact_claim_ids_json, updated_at, source_note
+            ) VALUES (?, 1, ?, '[]', '[]', ?, 'seed')
+            """,
+            [
+                (f"person-{index}", "白水", now + index + 10)
+                for index in range(250)
+            ]
+            + [("target-older", "拿铁", now)],
+        )
+        conn.commit()
 
-    async def fake_profile_list(limit: int):
-        requested_limits.append(limit)
-        return {"success": True, "items": all_items[:limit]}
+        class _EmptySession:
+            def exec(self, statement):
+                del statement
+                return []
 
-    monkeypatch.setattr(memory_router_module, "_get_person_profile_manual_aliases", lambda _ids: {})
-    monkeypatch.setattr(memory_router_module, "_find_person_ids_by_identity_keyword", lambda _kw, _aliases: [])
-    monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
+        monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+        monkeypatch.setattr(
+            memory_router_module,
+            "get_db_session",
+            lambda auto_commit=False: _FakeDbContext(_EmptySession()),
+        )
+        spy = _patch_admin(monkeypatch, "profile_admin", [])
 
-    response = client.get("/api/webui/memory/profiles/search", params={"person_keyword": "拿铁"})
+        response = client.get("/api/webui/memory/profiles/search", params={"person_keyword": "拿铁"})
+        assert response.status_code == 200, response.text
+        assert [item["person_id"] for item in response.json()["items"]] == ["target-older"]
 
-    assert response.status_code == 200
-    assert [item["person_id"] for item in response.json()["items"]] == ["person-850"]
-    assert requested_limits == [200, memory_router_module._PROFILE_SEARCH_LIST_CAP]
+        recent_resp = client.get("/api/webui/memory/profiles/search", params={"limit": 3})
+        assert recent_resp.status_code == 200, recent_resp.text
+        assert [item["person_id"] for item in recent_resp.json()["items"]] == ["person-249", "person-248", "person-247"]
+        assert spy.calls == []
+    finally:
+        store.close()
 
 
 def test_episode_list_does_not_query_missing_people_again(
@@ -2155,77 +2218,26 @@ def test_webui_memory_profile_search_and_query_support_alias_overrides_and_ranki
         )
 
         monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
-        monkeypatch.setattr(
-            memory_router_module,
-            "_get_person_identities",
-            lambda person_ids: {
-                "person-exact-alias": {
-                    "person_name": "某群友",
-                    "user_nickname": "画师A",
-                    "group_cardname_list": [],
-                },
-                "person-prefix": {
-                    "person_name": "可儿酱",
-                    "user_nickname": "",
-                    "group_cardname_list": [],
-                },
-                "person-substring": {
-                    "person_name": "路人乙",
-                    "user_nickname": "",
-                    "group_cardname_list": ["群可儿"],
-                },
-                "person-mention": {
-                    "person_name": "路人丙",
-                    "user_nickname": "",
-                    "group_cardname_list": [],
-                },
-            },
-        )
-        # Stub PersonInfo table scan in _find_person_ids_by_identity_keyword / exact resolution.
-        class _EmptyExec:
-            def __iter__(self):
-                return iter(())
+        people_rows = [
+            ("person-exact-alias", "某群友", "画师A", "[]"),
+            ("person-prefix", "可儿酱", "", "[]"),
+            ("person-substring", "路人乙", "", '[{"group_id":"g1","group_cardname":"群可儿"}]'),
+            ("person-mention", "路人丙", "", "[]"),
+        ]
 
-        class _EmptySession:
-            def exec(self, _statement):
-                return _EmptyExec()
+        class _FakePeopleSession:
+            def exec(self, statement):
+                statement_text = str(statement)
+                if "IN" in statement_text:
+                    # 按 sqlmodel IN 查询时返回全部样例，由 _iter_person_identities 过滤归集
+                    return people_rows
+                return people_rows
 
         monkeypatch.setattr(
             memory_router_module,
             "get_db_session",
-            lambda auto_commit=True: _FakeDbContext(_EmptySession()),
+            lambda auto_commit=False: _FakeDbContext(_FakePeopleSession()),
         )
-
-        async def fake_profile_list(limit: int):
-            del limit
-            return {
-                "success": True,
-                "items": [
-                    {
-                        "person_id": "person-mention",
-                        "person_name": "路人丙",
-                        "group_cardname_list": [],
-                        "profile_text": "经常和可儿一起打游戏",
-                        "updated_at": now + 100,
-                    },
-                    {
-                        "person_id": "person-substring",
-                        "person_name": "路人乙",
-                        "group_cardname_list": ["群可儿"],
-                        "profile_text": "群里活跃",
-                        "updated_at": now + 50,
-                    },
-                    {
-                        "person_id": "person-prefix",
-                        "person_name": "可儿酱",
-                        "group_cardname_list": [],
-                        "profile_text": "日常潜水",
-                        "updated_at": now + 20,
-                    },
-                ],
-            }
-
-        monkeypatch.setattr(memory_router_module, "_profile_list", fake_profile_list)
 
         search_resp = client.get("/api/webui/memory/profiles/search", params={"person_keyword": "可儿"})
         assert search_resp.status_code == 200
@@ -2262,6 +2274,346 @@ def test_webui_memory_profile_search_and_query_support_alias_overrides_and_ranki
         assert spy_ambiguous.calls[0][1]["person_id"] == ""
     finally:
         store.close()
+
+
+def test_timeline_skips_other_chat_delete_items_and_scans_bounded_batches(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    memory_records,
+) -> None:
+    store, _ = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.executemany(
+            """INSERT INTO delete_operations (operation_id, mode, selector, status, created_at, summary_json)
+               VALUES (?, 'source', ?, 'done', ?, ?)""",
+            [
+                ("op-other-summary", "ignored", 300.0, '{"sources":["memory:chat-2"]}'),
+                ("op-other-selector", "memory:chat-2", 250.0, "{}"),
+                ("op-other-2", "memory:chat-3", 240.0, "{}"),
+                ("op-other-3", "memory:chat-4", 230.0, "{}"),
+                ("op-mixed-empty-summary", "memory:chat-1", 150.0, '{"sources":["memory:chat-2", ""]}'),
+                ("op-mine-old", "memory:chat-1", 100.0, "{}"),
+            ],
+        )
+
+    queries: list[str] = []
+    orig_query = store.query
+
+    def track(sql: str, params: Sequence[Any]):
+        queries.append(sql)
+        return orig_query(sql, params)
+
+    monkeypatch.setattr(store, "query", track)
+    monkeypatch.setattr(memory_router_module, "_DELETE_TIMELINE_SCAN_BATCH_SIZE", 2)
+
+    unbounded = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "delete", "limit": 2})
+    assert unbounded.status_code == 200, unbounded.text
+    # 即使前几批全是他群操作，仍按游标分批扫完并命中本群旧操作，且混合/空来源 summary 不会被跳过、他群行不查 delete_operation_items。
+    assert [item["key_id"] for item in unbounded.json()["items"]] == ["op-mixed-empty-summary", "op-mine-old"]
+    delete_batch_queries = [sql for sql in queries if "FROM (SELECT operation_id" in sql and "delete_operations" in sql]
+    assert len(delete_batch_queries) == 3
+    assert not any("FROM delete_operation_items" in sql for sql in queries)
+
+    queries.clear()
+    bounded = client.get(
+        "/api/webui/memory/timeline",
+        params={"chat_id": "chat-1", "types": "delete", "time_start": 50.0, "time_end": 120.0, "limit": 10},
+    )
+    assert bounded.status_code == 200, bounded.text
+    assert [item["key_id"] for item in bounded.json()["items"]] == ["op-mine-old"]
+    assert not any("FROM delete_operation_items" in sql for sql in queries)
+
+
+def test_summary_belongs_to_other_chats_rejects_empty_and_mixed_sources() -> None:
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2"]}, "chat-1") is True
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2", ""]}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2", None]}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2"], "source": ""}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2", "global"]}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2", "memory:chat-1"]}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({}, "chat-1") is False
+
+
+def test_timeline_caches_target_paragraph_hashes_across_profile_and_relations(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    memory_records,
+) -> None:
+    store, ids = memory_records
+    _patch_timeline(monkeypatch, store)
+    with store.transaction() as conn:
+        conn.execute(
+            """INSERT INTO person_profile_snapshots (
+                person_id, profile_version, profile_text, aliases_json, relation_edges_json,
+                vector_evidence_json, evidence_ids_json, fact_claim_ids_json, updated_at, source_note
+            ) VALUES ('person-profile', 1, '测试画像', '[]', '[]', '[]', ?, '[]', 200.0, 'seed')""",
+            (json.dumps([ids["paragraph"]]),),
+        )
+
+    queries: list[str] = []
+    orig_query = store.query
+
+    def track(sql: str, params: Sequence[Any]):
+        queries.append(sql)
+        return orig_query(sql, params)
+
+    monkeypatch.setattr(store, "query", track)
+
+    response = client.get(
+        "/api/webui/memory/timeline",
+        params={"chat_id": "chat-1", "types": "profile_updated,relation_reinforced"},
+    )
+    assert response.status_code == 200, response.text
+    paragraph_like_scans = [sql for sql in queries if "CAST(metadata AS TEXT) LIKE" in sql]
+    # 同一请求内 profile 与 maintenance 共用缓存的目标段落哈希，只做 1 次段落 LIKE 扫描
+    assert len(paragraph_like_scans) == 1
+
+    queries.clear()
+    _patch_timeline(monkeypatch, store, session=_chat_session(session_id="chat-no-data"))
+    empty_chat_resp = client.get(
+        "/api/webui/memory/timeline",
+        params={"chat_id": "chat-no-data", "types": "profile_updated,relation_reinforced"},
+    )
+    assert empty_chat_resp.status_code == 200, empty_chat_resp.text
+    # 无目标段落时，profile 与 relations 查询直接短路跳过
+    assert not any("person_profile_snapshots" in sql for sql in queries)
+    assert not any("FROM relations" in sql for sql in queries)
+
+
+def test_ensure_timeline_indexes_tracks_per_store_and_guards_closed_store(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store_a = MetadataStore(data_dir=tmp_path / "store-a")
+    store_b = MetadataStore(data_dir=tmp_path / "store-b")
+    store_a.connect()
+    store_b.connect()
+    try:
+        txn_counts = {"a": 0, "b": 0}
+        orig_txn_a = store_a.transaction
+        orig_txn_b = store_b.transaction
+
+        def spy_txn_a():
+            txn_counts["a"] += 1
+            return orig_txn_a()
+
+        def spy_txn_b():
+            txn_counts["b"] += 1
+            return orig_txn_b()
+
+        monkeypatch.setattr(store_a, "transaction", spy_txn_a)
+        monkeypatch.setattr(store_b, "transaction", spy_txn_b)
+        monkeypatch.setattr(memory_router_module, "_TIMELINE_INDEXES_READY", False)
+
+        current_store: list[Any] = [store_a]
+        monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: current_store[0])
+
+        memory_router_module._ensure_timeline_indexes()
+        assert txn_counts["a"] == 1
+        memory_router_module._ensure_timeline_indexes()
+        assert txn_counts["a"] == 1
+
+        # 切换到另一个 store_b 时不能因全局布尔标记而跳过建索引
+        current_store[0] = store_b
+        memory_router_module._ensure_timeline_indexes()
+        assert txn_counts["b"] == 1
+
+        # 关库后查询时间线明确返回 503，而不是抛未捕获连接异常
+        store_b.close()
+        _patch_timeline(monkeypatch, store_b)
+        closed_resp = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "episode"})
+        assert closed_resp.status_code == 503
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+def test_stage_upload_files_enforces_size_limit_and_cleans_staging(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
+    monkeypatch.setattr(memory_router_module, "_import_upload_limits", lambda: (10, 5, 10))
+    spy = _patch_admin(monkeypatch, "import_admin", [{"success": True}])
+
+    oversized_resp = client.post(
+        "/api/webui/memory/import/upload",
+        data={"payload_json": "{}"},
+        files=[("files", ("big.txt", b"0123456789", "text/plain"))],
+    )
+    assert oversized_resp.status_code == 413
+    assert list(tmp_path.iterdir()) == []
+    assert spy.calls == []
+
+
+def test_memory_records_search_slices_before_decorating_origins(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = MetadataStore(data_dir=tmp_path / "records-slice")
+    store.connect()
+    try:
+        conn = store.get_connection()
+        conn.executemany(
+            """
+            INSERT INTO paragraphs (hash, content, source, knowledge_type, word_count, created_at, updated_at, is_deleted)
+            VALUES (?, ?, ?, 'mixed', 3, ?, ?, 0)
+            """,
+            [(f"p-{idx}", f"段落 {idx}", f"chat_summary:chat-{idx}", 100.0 + idx, 100.0 + idx) for idx in range(5)],
+        )
+        conn.execute(
+            "INSERT INTO entities (hash, name, appearance_count, created_at, is_deleted) VALUES ('e-1', '测试实体', 2, 105.0, 0)"
+        )
+        conn.executemany(
+            "INSERT INTO paragraph_entities (paragraph_hash, entity_hash) VALUES (?, 'e-1')",
+            [("p-0",), ("p-1",)],
+        )
+        conn.commit()
+        monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+
+        decorated_batches: list[int] = []
+        orig_decorate = memory_router_module._decorate_record_origins
+
+        def track_decorate(rows):
+            decorated_batches.append(len(rows))
+            return orig_decorate(rows)
+
+        monkeypatch.setattr(memory_router_module, "_decorate_record_origins", track_decorate)
+        monkeypatch.setattr(
+            memory_router_module,
+            "_resolve_source_chat_names",
+            lambda chat_ids: {cid: f"群-{cid}" for cid in chat_ids},
+        )
+
+        resp = client.get("/api/webui/memory/records/search", params={"types": "paragraph", "limit": 2})
+        assert resp.status_code == 200, resp.text
+        assert [item["id"] for item in resp.json()["items"]] == ["p-4", "p-3"]
+        assert decorated_batches == [2]
+
+        detail_resp = client.get("/api/webui/memory/records/entity/e-1")
+        assert detail_resp.status_code == 200, detail_resp.text
+        detail_payload = detail_resp.json()
+        assert detail_payload["record"]["metadata"]["active_evidence_count"] == 2
+        assert detail_payload["related"]["entities"][0]["metadata"]["active_evidence_count"] == 2
+        assert len(detail_payload["related"]["paragraphs"]) == 2
+    finally:
+        store.close()
+
+
+def test_import_guide_preserves_backend_failure(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_admin(monkeypatch, "import_admin", [{"success": False, "error": "guide unavailable"}])
+    response = client.get("/api/webui/memory/import/guide")
+    assert response.status_code == 200
+    assert response.json() == {"success": False, "error": "guide unavailable"}
+
+
+def test_profile_search_supports_non_ascii_casefold_and_chunks_identity_queries(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = MetadataStore(data_dir=tmp_path / "profile-non-ascii")
+    store.connect()
+    try:
+        conn = store.get_connection()
+        conn.execute(
+            """
+            INSERT INTO person_profile_snapshots (
+                person_id, profile_version, profile_text, evidence_ids_json,
+                fact_claim_ids_json, updated_at, source_note
+            ) VALUES ('p-cafe', 1, '常去 CAFÉ 与 АЛИСА 聚会', '[]', '[]', 100.0, 'seed')
+            """
+        )
+        conn.commit()
+        monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+
+        class _EmptySession:
+            def exec(self, _statement):
+                return []
+
+        monkeypatch.setattr(
+            memory_router_module,
+            "get_db_session",
+            lambda auto_commit=False: _FakeDbContext(_EmptySession()),
+        )
+
+        for query in ("café", "алиса"):
+            resp = client.get("/api/webui/memory/profiles/search", params={"person_keyword": query})
+            assert resp.status_code == 200, resp.text
+            assert [item["person_id"] for item in resp.json()["items"]] == ["p-cafe"]
+
+        # 超过 SQLite 999 绑定参数上限时应分批执行 PersonInfo IN 查询。
+        from sqlalchemy import create_engine
+        from sqlmodel import SQLModel, Session
+        from src.common.database.database_model import PersonInfo
+
+        person_engine = create_engine("sqlite:///:memory:")
+        SQLModel.metadata.tables["individuals"].create(person_engine)
+        SQLModel.metadata.tables["person_info"].create(person_engine)
+        with Session(person_engine) as session:
+            session.add(PersonInfo(person_id="p-0", platform="qq", user_id="u0", user_nickname="Zero", group_cardname="[]"))
+            session.add(PersonInfo(person_id="p-1050", platform="qq", user_id="u1050", user_nickname="Max", group_cardname="[]"))
+            session.commit()
+
+        monkeypatch.setattr(
+            memory_router_module,
+            "get_db_session",
+            lambda auto_commit=False: _FakeDbContext(Session(person_engine)),
+        )
+        identities = memory_router_module._get_person_identities([f"p-{idx}" for idx in range(1100)])
+        assert identities["p-0"]["user_nickname"] == "Zero"
+        assert identities["p-1050"]["user_nickname"] == "Max"
+        person_engine.dispose()
+    finally:
+        store.close()
+
+
+def test_import_upload_limits_and_bundle_upload_stream_without_arbitrary_cutoff(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_cfg = SimpleNamespace(
+        a_memorix=SimpleNamespace(
+            web=SimpleNamespace(
+                import_config=SimpleNamespace(max_files_per_task=10, max_file_size_mb=5)
+            )
+        )
+    )
+    monkeypatch.setattr(memory_router_module.config_manager, "global_config", fake_cfg)
+    assert memory_router_module._import_upload_limits() == (10, 5 * 1024 * 1024, 50 * 1024 * 1024)
+
+    monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
+    seen_limits: list[tuple[Any, Any, Any]] = []
+    orig_stage = memory_router_module._stage_upload_files
+
+    async def spy_stage(files, *, max_files=None, max_file_bytes=None, max_total_bytes=None):
+        seen_limits.append((max_files, max_file_bytes, max_total_bytes))
+        return await orig_stage(
+            files,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+        )
+
+    monkeypatch.setattr(memory_router_module, "_stage_upload_files", spy_stage)
+    spy = _patch_admin(monkeypatch, "bundle_admin", [{"success": True, "imported": 1}])
+    resp = client.post(
+        "/api/webui/memory/bundles/import",
+        data={"payload_json": "{}", "preview": "false"},
+        files={"file": ("bundle.zip", b"zip-content", "application/zip")},
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen_limits == [(1, None, None)]
+    assert spy.calls[0][0] == "import"
+    assert list(tmp_path.iterdir()) == []
 
 
 

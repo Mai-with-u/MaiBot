@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useMemo, useState, type CSSProperties } from 'react'
 
 import { Plus, RefreshCw, Search, Trash2 } from 'lucide-react'
 
@@ -17,12 +17,33 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { fieldTitleClassName } from '@/components/dynamic-form/fieldStyle'
-import { getChatStreams, type ChatStream } from '@/lib/chat-management-api'
+import type { ChatStream } from '@/lib/chat-management-api'
 import type { FieldHookComponent } from '@/lib/field-hooks'
 import {
   buildAMemorixRetrievalChatTokenOptions,
   resolveAMemorixRetrievalChatsCopy,
+  type RetrievalChatTokenOption,
 } from './AMemorixRetrievalChatsHook.utils'
+import { useChatStreamsQuery } from './useChatStreamsQuery'
+
+const EMPTY_CHAT_STREAMS: ChatStream[] = []
+const tokenOptionsCache = new WeakMap<
+  ChatStream[],
+  { options: RetrievalChatTokenOption[]; optionByToken: Map<string, RetrievalChatTokenOption> }
+>()
+
+function getCachedTokenOptions(chats: ChatStream[]) {
+  let cached = tokenOptionsCache.get(chats)
+  if (!cached) {
+    const options = buildAMemorixRetrievalChatTokenOptions(chats)
+    cached = {
+      options,
+      optionByToken: new Map(options.map((option) => [option.token, option])),
+    }
+    tokenOptionsCache.set(chats, cached)
+  }
+  return cached
+}
 
 const normalizeTokenList = (value: unknown): string[] => {
   if (!Array.isArray(value)) {
@@ -39,34 +60,20 @@ export const AMemorixRetrievalChatsHook: FieldHookComponent = ({
 }) => {
   const tokens = useMemo(() => normalizeTokenList(value), [value])
   const tokenSet = useMemo(() => new Set(tokens), [tokens])
-  const [chats, setChats] = useState<ChatStream[]>([])
-  const [loading, setLoading] = useState(false)
-  const [errorText, setErrorText] = useState('')
   const [query, setQuery] = useState('')
   const [addDialogOpen, setAddDialogOpen] = useState(false)
   const [pendingTokens, setPendingTokens] = useState<string[]>([])
 
-  const loadChats = async () => {
-    try {
-      setLoading(true)
-      setErrorText('')
-      setChats(await getChatStreams())
-    } catch (error) {
-      setErrorText(error instanceof Error ? error.message : '获取聊天流失败')
-    } finally {
-      setLoading(false)
-    }
-  }
+  const chatsQuery = useChatStreamsQuery()
+  const chats = chatsQuery.data ?? EMPTY_CHAT_STREAMS
+  const loading = chatsQuery.isFetching
+  const errorText = chatsQuery.error
+    ? chatsQuery.error instanceof Error
+      ? chatsQuery.error.message
+      : '获取聊天流失败'
+    : ''
 
-  useEffect(() => {
-    void loadChats()
-  }, [])
-
-  const options = useMemo(() => buildAMemorixRetrievalChatTokenOptions(chats), [chats])
-  const optionByToken = useMemo(
-    () => new Map(options.map((option) => [option.token, option])),
-    [options]
-  )
+  const { options, optionByToken } = useMemo(() => getCachedTokenOptions(chats), [chats])
   const filteredOptions = useMemo(() => {
     const cleanQuery = query.trim().toLowerCase()
     if (!cleanQuery) {
@@ -205,7 +212,7 @@ export const AMemorixRetrievalChatsHook: FieldHookComponent = ({
               type="button"
               variant="outline"
               disabled={loading}
-              onClick={() => void loadChats()}
+              onClick={() => void chatsQuery.refetch()}
             >
               <RefreshCw className={loading ? 'mr-2 h-4 w-4 animate-spin' : 'mr-2 h-4 w-4'} />
               刷新

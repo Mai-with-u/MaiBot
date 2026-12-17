@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -318,7 +318,7 @@ function RelatedRecordsList({
   )
 }
 
-export function MemoryRecordsTab({
+export const MemoryRecordsTab = memo(function MemoryRecordsTab({
   onAction,
   onCorrectionPlan,
   searchModeTabs,
@@ -1192,4 +1192,4 @@ export function MemoryRecordsTab({
       ) : null}
     </TabsContent>
   )
-}
+})

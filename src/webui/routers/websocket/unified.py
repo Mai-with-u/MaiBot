@@ -30,6 +30,7 @@ from .plugin_runtime import stop_plugin_runtime_subscription, subscribe_plugin_r
 logger = get_logger("webui.unified_ws")
 router = APIRouter()
 _background_tasks: Set["asyncio.Task[None]"] = set()
+_REPLAY_YIELD_BATCH = 64
 
 
 def _build_error(code: str, message: str) -> Dict[str, Any]:
@@ -179,7 +180,11 @@ async def _handle_maisaka_monitor_subscribe(
             since_event_id=since_event_id,
             limit=replay_limit,
         )
-        for replay_event in replay_events:
+        for index, replay_event in enumerate(replay_events):
+            if index > 0 and index % _REPLAY_YIELD_BATCH == 0:
+                await asyncio.sleep(0)
+            if not await websocket_manager.wait_for_capacity(connection_id):
+                return
             await websocket_manager.send_event(
                 connection_id,
                 domain="maisaka_monitor",
@@ -259,7 +264,11 @@ async def _handle_maisaka_monitor_call(connection_id: str, message: Dict[str, An
             )
 
     # 历史事件与实时事件共用出站队列和增量编码，应答排在最后，前端收到应答时本页已全部到达。
-    for history_event in page.events:
+    for index, history_event in enumerate(page.events):
+        if index > 0 and index % _REPLAY_YIELD_BATCH == 0:
+            await asyncio.sleep(0)
+        if not await websocket_manager.wait_for_capacity(connection_id):
+            return
         await websocket_manager.send_event(
             connection_id,
             domain="maisaka_monitor",
@@ -358,6 +367,8 @@ async def _handle_unsubscribe(connection_id: str, message: Dict[str, Any]) -> No
     websocket_manager.unsubscribe(connection_id, domain=domain, topic=topic)
     if domain == "plugin_runtime" and topic == "main":
         stop_plugin_runtime_subscription(connection_id)
+    elif domain == "chat":
+        chat_manager.disconnect(f"{connection_id}:{topic}")
     await websocket_manager.send_response(
         connection_id,
         request_id=request_id,
@@ -403,7 +414,7 @@ async def _open_chat_session(connection_id: str, message: Dict[str, Any]) -> Non
         except Exception as exc:
             # 同一标签重新打开失败时也要解除旧绑定，防止后续消息发往原身份。
             chat_manager.disconnect(session_id)
-            websocket_manager.unregister_chat_session(connection_id, client_session_id)
+            websocket_manager.unsubscribe(connection_id, domain="chat", topic=client_session_id)
             logger.exception(f"打开虚拟聊天失败: session={session_id}")
             detail = str(exc) if isinstance(exc, ValueError) else "查询虚拟身份失败"
             await websocket_manager.send_response(
@@ -442,7 +453,7 @@ async def _open_chat_session(connection_id: str, message: Dict[str, Any]) -> Non
         client_info=client_info,
         sender=send_chat_event,
     )
-    websocket_manager.register_chat_session(connection_id, client_session_id, session_id)
+    websocket_manager.subscribe(connection_id, domain="chat", topic=client_session_id)
     await websocket_manager.send_response(
         connection_id,
         request_id=request_id,
@@ -484,7 +495,7 @@ async def _close_chat_session(connection_id: str, message: Dict[str, Any]) -> No
         return
 
     chat_manager.disconnect(session_id)
-    websocket_manager.unregister_chat_session(connection_id, client_session_id)
+    websocket_manager.unsubscribe(connection_id, domain="chat", topic=client_session_id)
     await websocket_manager.send_response(
         connection_id,
         request_id=request_id,

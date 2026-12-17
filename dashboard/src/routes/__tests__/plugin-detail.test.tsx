@@ -56,9 +56,13 @@ vi.mock('@/lib/plugin-api', async (importOriginal) => {
     updatePlugin: vi.fn(),
   }
 })
-vi.mock('@/lib/plugin-progress-client', () => ({
-  pluginProgressClient: { subscribe: vi.fn(async () => async () => undefined) },
-}))
+vi.mock('@/lib/plugin-progress-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-progress-client')>()
+  return {
+    ...actual,
+    pluginProgressClient: { subscribe: vi.fn(async () => async () => undefined) },
+  }
+})
 vi.mock('@/lib/plugin-stats', () => ({ recordPluginDownload: vi.fn() }))
 // 展示型子组件打桩：只透出关键内容，避免引入 markdown 渲染与统计请求链路
 vi.mock('@/components/markdown-renderer', () => ({
@@ -728,5 +732,29 @@ describe('公共插件文档展示', () => {
       ctrlKey: false,
     })
     await waitFor(() => expect(screen.getByText('加载更新日志失败')).toBeInTheDocument())
+  })
+
+  it('Release 模式选中版本直取 release_notes，不再请求 /changelog 文档', async () => {
+    const releasePlugin = makeReleasePlugin()
+    vi.mocked(pluginApi.fetchPluginList).mockResolvedValue([releasePlugin])
+    vi.mocked(pluginApi.fetchPluginDocument).mockImplementation(async (_id, kind) =>
+      kind === 'readme' ? '# Release README' : '# 不应被请求的 Changelog'
+    )
+
+    renderPage()
+    await waitDetailReady()
+    await waitFor(() => expect(screen.getByText('# Release README')).toBeInTheDocument())
+
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), {
+      button: 0,
+      ctrlKey: false,
+    })
+    await waitFor(() => expect(screen.getByText('2.0.0 发布说明')).toBeInTheDocument())
+
+    expect(
+      vi
+        .mocked(pluginApi.fetchPluginDocument)
+        .mock.calls.filter(([, kind]) => kind === 'changelog')
+    ).toHaveLength(0)
   })
 })

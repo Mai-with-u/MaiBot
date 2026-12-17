@@ -168,7 +168,7 @@ const BOT_CONFIG_FIELD_HOOKS: ReadonlyArray<
 
 interface SubtabPane {
   advanced: boolean
-  content: ReactNode
+  renderContent: () => ReactNode
   id: string
   label: string
   presentation?: 'tab' | 'dialog'
@@ -366,9 +366,13 @@ function BotConfigPageContent() {
 
   // 加载配置
   const loadConfig = useCallback(
-    async (refresh = false): Promise<boolean> => {
+    async (options: boolean | { refresh?: boolean; silent?: boolean } = false): Promise<boolean> => {
+      const refresh = typeof options === 'boolean' ? options : Boolean(options.refresh)
+      const silent = typeof options === 'boolean' ? false : Boolean(options.silent)
       try {
-        setLoading(true)
+        if (!silent) {
+          setLoading(true)
+        }
         // 用 allSettled：主配置为必需，schema 为可选，二者失败互不影响
         const [result, schemaResult] = await Promise.allSettled([
           getBotConfigCached(refresh),
@@ -407,7 +411,9 @@ function BotConfigPageContent() {
         })
         return false
       } finally {
-        setLoading(false)
+        if (!silent) {
+          setLoading(false)
+        }
       }
     },
     [toast, parseAndSetConfig]
@@ -483,8 +489,8 @@ function BotConfigPageContent() {
       setView({ content: sourceCode, revision: saved.revision })
       setTomlErrorMessage('')
       toast({ title: '保存成功', description: '配置已保存' })
-      // 重新加载可视化配置
-      if (await loadConfig()) resetAutoSaveState()
+      // 重新加载可视化配置（静默刷新，保持 CodeEditor 挂载与光标/滚动位置）
+      if (await loadConfig({ silent: true })) resetAutoSaveState()
     } catch (error) {
       const message = error instanceof Error ? error.message : '保存配置失败'
       setTomlErrorMessage(message)
@@ -1267,90 +1273,92 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
       },
     ]
   })
-  const sectionLeadingContent = {
-    personality: (
-      <div className="space-y-3">
-        <PersonalityProfiles
-          values={{
-            ...sectionValues.personality,
-            group_chat_prompt: (sectionValues.chat?.reply_style as ConfigSectionData)
-              ?.group_chat_prompt,
-            private_chat_prompts: (sectionValues.chat?.reply_style as ConfigSectionData)
-              ?.private_chat_prompts,
-          }}
-          onChange={(value) => {
-            void onPersonalityChange(value)
-          }}
+  const buildPersonalityDecorations = () => ({
+    sectionLeadingContent: {
+      personality: (
+        <div className="space-y-3">
+          <PersonalityProfiles
+            values={{
+              ...sectionValues.personality,
+              group_chat_prompt: (sectionValues.chat?.reply_style as ConfigSectionData)
+                ?.group_chat_prompt,
+              private_chat_prompts: (sectionValues.chat?.reply_style as ConfigSectionData)
+                ?.private_chat_prompts,
+            }}
+            onChange={(value) => {
+              void onPersonalityChange(value)
+            }}
+          />
+          {identitySchema && (
+            <DynamicConfigForm
+              schema={identitySchema}
+              values={sectionValues.bot ?? {}}
+              onChange={(field, value) => updateSectionValueByPath('bot', [field], value)}
+              basePath="bot"
+              hooks={fieldHooks}
+              advancedVisible={advancedVisible}
+            />
+          )}
+        </div>
+      ),
+    },
+    sectionTrailingContent: {
+      personality: (
+        <GlobalLearningSettings
+          values={sectionValues}
+          sections={(['expression', 'jargon'] as const).filter(
+            (section) => configSchema.nested?.[section]
+          )}
+          onChange={(section, rules) => updateSectionValueByPath(section, ['learning_list'], rules)}
         />
-        {identitySchema && (
-          <DynamicConfigForm
-            schema={identitySchema}
-            values={sectionValues.bot ?? {}}
-            onChange={(field, value) => updateSectionValueByPath('bot', [field], value)}
-            basePath="bot"
-            hooks={fieldHooks}
-            advancedVisible={advancedVisible}
-          />
-        )}
-      </div>
-    ),
-  }
-  const sectionTrailingContent = {
-    personality: (
-      <GlobalLearningSettings
-        values={sectionValues}
-        sections={(['expression', 'jargon'] as const).filter(
-          (section) => configSchema.nested?.[section]
-        )}
-        onChange={(section, rules) => updateSectionValueByPath(section, ['learning_list'], rules)}
-      />
-    ),
-  }
-  const fieldTrailingContent = {
-    'personality.reply_style': (
-      <div className="space-y-3">
-        {alternateStyleSchema && alternateStyleSchema.fields.length > 0 && (
-          <Popover open={alternateStylesOpen} onOpenChange={setAlternateStylesOpen}>
-            <PopoverTrigger asChild>
-              <Button type="button" variant="outline" size="sm" className="group gap-1.5">
-                备用表达风格
-                <ChevronDown
-                  strokeWidth={1.75}
-                  className="text-muted-foreground/75 size-3.5 shrink-0 transition-transform duration-150 group-data-[state=open]:rotate-180"
-                  aria-hidden="true"
+      ),
+    },
+    fieldTrailingContent: {
+      'personality.reply_style': (
+        <div className="space-y-3">
+          {alternateStyleSchema && alternateStyleSchema.fields.length > 0 && (
+            <Popover open={alternateStylesOpen} onOpenChange={setAlternateStylesOpen}>
+              <PopoverTrigger asChild>
+                <Button type="button" variant="outline" size="sm" className="group gap-1.5">
+                  备用表达风格
+                  <ChevronDown
+                    strokeWidth={1.75}
+                    className="text-muted-foreground/75 size-3.5 shrink-0 transition-transform duration-150 group-data-[state=open]:rotate-180"
+                    aria-hidden="true"
+                  />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent
+                align="start"
+                className="max-h-[min(24rem,var(--radix-popover-content-available-height))] w-[28rem] max-w-[calc(100vw-2rem)] overflow-y-auto p-3"
+                aria-label="备用表达风格设置"
+              >
+                <DynamicConfigForm
+                  schema={alternateStyleSchema}
+                  values={sectionValues.personality ?? {}}
+                  onChange={(field, value) => updateSectionValueByPath('personality', [field], value)}
+                  basePath="personality"
+                  hooks={fieldHooks}
                 />
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent
-              align="start"
-              className="max-h-[min(24rem,var(--radix-popover-content-available-height))] w-[28rem] max-w-[calc(100vw-2rem)] overflow-y-auto p-3"
-              aria-label="备用表达风格设置"
-            >
-              <DynamicConfigForm
-                schema={alternateStyleSchema}
-                values={sectionValues.personality ?? {}}
-                onChange={(field, value) => updateSectionValueByPath('personality', [field], value)}
-                basePath="personality"
-                hooks={fieldHooks}
-              />
-            </PopoverContent>
-          </Popover>
-        )}
-        {basicChatPromptSchema && (
-          <DynamicConfigForm
-            schema={basicChatPromptSchema}
-            values={(sectionValues.chat?.reply_style as ConfigSectionData) ?? {}}
-            onChange={(field, value) =>
-              updateSectionValueByPath('chat', ['reply_style', field], value)
-            }
-            basePath="chat.reply_style"
-            hooks={fieldHooks}
-            advancedVisible={advancedVisible}
-          />
-        )}
-      </div>
-    ),
-  }
+              </PopoverContent>
+            </Popover>
+          )}
+          {basicChatPromptSchema && (
+            <DynamicConfigForm
+              schema={basicChatPromptSchema}
+              values={(sectionValues.chat?.reply_style as ConfigSectionData) ?? {}}
+              onChange={(field, value) =>
+                updateSectionValueByPath('chat', ['reply_style', field], value)
+              }
+              basePath="chat.reply_style"
+              hooks={fieldHooks}
+              advancedVisible={advancedVisible}
+            />
+          )}
+        </div>
+      ),
+    },
+  })
 
   // 仅调整展示归属，身份信息与聊天提示词仍通过原配置路径读写。
   const getDisplaySectionSchema = (sectionName: string, schema: ConfigSchema): ConfigSchema => {
@@ -1439,6 +1447,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     }
 
     const renderSectionGroupContent = (sectionEntries: Array<readonly [string, ConfigSchema]>) => {
+      const personalityDecorations = sectionEntries.some(([sectionName]) => sectionName === 'personality')
+        ? buildPersonalityDecorations()
+        : undefined
       const [firstEntry] = sectionEntries
       if (
         sectionEntries.length === 1 &&
@@ -1458,9 +1469,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
               hooks={fieldHooks}
               advancedVisible={advancedVisible}
               sectionColumns={1}
-              sectionLeadingContent={sectionLeadingContent}
-              sectionTrailingContent={sectionTrailingContent}
-              fieldTrailingContent={fieldTrailingContent}
+              sectionLeadingContent={personalityDecorations?.sectionLeadingContent}
+              sectionTrailingContent={personalityDecorations?.sectionTrailingContent}
+              fieldTrailingContent={personalityDecorations?.fieldTrailingContent}
             />
           </div>
         )
@@ -1491,9 +1502,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
           hooks={fieldHooks}
           advancedVisible={advancedVisible}
           sectionColumns={2}
-          sectionLeadingContent={sectionLeadingContent}
-          sectionTrailingContent={sectionTrailingContent}
-          fieldTrailingContent={fieldTrailingContent}
+          sectionLeadingContent={personalityDecorations?.sectionLeadingContent}
+          sectionTrailingContent={personalityDecorations?.sectionTrailingContent}
+          fieldTrailingContent={personalityDecorations?.fieldTrailingContent}
         />
       )
     }
@@ -1527,7 +1538,7 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
           advanced: Boolean(sectionSchema.uiAdvanced),
           id: sectionName,
           label: sectionSchema.uiRootSubLabel || getSubtabLabel(sectionSchema, sectionName),
-          content: (
+          renderContent: () => (
             <div className="space-y-3">
               {sectionName === 'chat' ? (
                 renderChatSettings()
@@ -1555,7 +1566,7 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
           id: `${sectionName}.${subcategoryName}`,
           label: getSubtabLabel(subcategorySchema, subcategoryName),
           presentation: subcategorySchema.uiPresentation,
-          content: (
+          renderContent: () => (
             <DynamicConfigForm
               schema={subcategorySchema}
               values={(sectionValue[subcategoryName] as Record<string, unknown>) || {}}
@@ -1584,7 +1595,7 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
           advanced: Boolean(childSchema.uiAdvanced),
           id: childName,
           label: getSubtabLabel(childSchema, childName),
-          content: renderSectionGroupContent(sectionGroupEntries),
+          renderContent: () => renderSectionGroupContent(sectionGroupEntries),
         })
       }
     }
@@ -1662,31 +1673,36 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
         )}
 
         {visibleSubtabPanes.map((pane) => {
-          const content = (
-            <>
-              {pane.content}
-              {visibleDialogPanes
-                .filter((dialog) => dialog.id.startsWith(`${pane.id}.`))
-                .map((dialog) => (
-                  <div key={dialog.id} className="mt-3">
-                    <ConfigSectionDialog
-                      label={dialog.label}
-                      open={openConfigDialog === dialog.id}
-                      onOpenChange={(open) => setOpenConfigDialog(open ? dialog.id : null)}
-                    >
-                      {dialog.content}
-                    </ConfigSectionDialog>
-                  </div>
-                ))}
-            </>
-          )
+          const isActiveSubtab = pane.id === resolvedActiveSubtab
           return (
             <TabsContent key={pane.id} value={pane.id} className="mt-0">
-              {hasSubtabBar ? (
-                <DashboardFolderPanel className="p-4">{content}</DashboardFolderPanel>
-              ) : (
-                content
-              )}
+              {isActiveSubtab
+                ? (() => {
+                    const content = (
+                      <>
+                        {pane.renderContent()}
+                        {visibleDialogPanes
+                          .filter((dialog) => dialog.id.startsWith(`${pane.id}.`))
+                          .map((dialog) => (
+                            <div key={dialog.id} className="mt-3">
+                              <ConfigSectionDialog
+                                label={dialog.label}
+                                open={openConfigDialog === dialog.id}
+                                onOpenChange={(open) => setOpenConfigDialog(open ? dialog.id : null)}
+                              >
+                                {openConfigDialog === dialog.id ? dialog.renderContent() : null}
+                              </ConfigSectionDialog>
+                            </div>
+                          ))}
+                      </>
+                    )
+                    return hasSubtabBar ? (
+                      <DashboardFolderPanel className="p-4">{content}</DashboardFolderPanel>
+                    ) : (
+                      content
+                    )
+                  })()
+                : null}
             </TabsContent>
           )
         })}
@@ -1734,6 +1750,11 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     const values = Object.fromEntries(
       tabNestedEntries.map(([sectionName]) => [sectionName, sectionValues[sectionName] ?? {}])
     )
+    const personalityDecorations = tabNestedEntries.some(
+      ([sectionName]) => sectionName === 'personality'
+    )
+      ? buildPersonalityDecorations()
+      : undefined
 
     const tabSchema: ConfigSchema = {
       className: tab.id,
@@ -1758,9 +1779,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
           hooks={fieldHooks}
           advancedVisible={advancedVisible}
           sectionColumns={2}
-          sectionLeadingContent={sectionLeadingContent}
-          sectionTrailingContent={sectionTrailingContent}
-          fieldTrailingContent={fieldTrailingContent}
+          sectionLeadingContent={personalityDecorations?.sectionLeadingContent}
+          sectionTrailingContent={personalityDecorations?.sectionTrailingContent}
+          fieldTrailingContent={personalityDecorations?.fieldTrailingContent}
         />
         {tab.id === 'bot' && renderChatSettings(true)}
         {tab.id === 'bot' && basicMemoryFields.length > 0 && (
@@ -1799,7 +1820,7 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
             value={tab.id}
             className="space-y-4 motion-safe:animate-[config-tab-content-enter_var(--motion-duration-fast)_var(--motion-ease)_both]"
           >
-            {renderTabContent(tab)}
+            {tab.id === activeTab ? renderTabContent(tab) : null}
           </TabsContent>
         ))}
         <AlertDialog

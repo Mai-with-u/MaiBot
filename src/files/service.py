@@ -16,10 +16,11 @@ import time
 
 from src.common.async_work import run_sync_work
 from src.common.runtime_context import runtime_context
+from src.common.runtime_loop import run_on_main_loop
 
 from .config import files_enabled
-from .network import download_chunks
 from .models import FileAsset
+from .network import download_chunks
 from .store import FileStore
 
 if TYPE_CHECKING:
@@ -121,6 +122,9 @@ class FileService:
         return f"{base}/api/files/bots/{runtime_context().bot_id}/transfers/{token}"
 
     async def resolve_url(self, source: Dict[str, Any]) -> str:
+        return await run_on_main_loop(self._resolve_url_on_main_loop(source))
+
+    async def _resolve_url_on_main_loop(self, source: Dict[str, Any]) -> str:
         from src.platform_io import get_platform_io_manager
         from src.plugin_runtime.integration import get_plugin_runtime_manager
 
@@ -225,8 +229,14 @@ class FileService:
         asset = await self.ensure(file_ref, session_id, admin=admin)
         if admin:
             await disk_call(self.store.grant, file_ref, session_id)
-        message = await custom_to_stream_with_message("file", self.store.public(asset), session_id,
-                                                      sync_to_maisaka_history=True)
+        message = await run_on_main_loop(
+            custom_to_stream_with_message(
+                "file",
+                self.store.public(asset),
+                session_id,
+                sync_to_maisaka_history=True,
+            )
+        )
         # 发送超时可能已经到达平台，不能盲目重试而产生重复附件。
         return {"file_ref": file_ref, "status": "sent" if message is not None else "unknown",
                 "message_id": message.message_id if message is not None else "",

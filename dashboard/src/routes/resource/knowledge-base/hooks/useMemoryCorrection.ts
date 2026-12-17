@@ -156,6 +156,7 @@ export function useMemoryCorrection({
     queryFn: () => getMemoryCorrectionPlans({ limit: MEMORY_CORRECTION_FETCH_LIMIT }),
     enabled: active,
   })
+  const { refetch: refetchPlans } = plansQuery
   const chatTargetsQuery = useQuery({
     queryKey: ['memory-correction', 'chat-targets'],
     queryFn: getMemoryImportChatTargets,
@@ -323,8 +324,8 @@ export function useMemoryCorrection({
   }, [previewPayload, selectedPlan?.plan_id, selectedPlan?.preview])
 
   const refreshPlans = useCallback(async () => {
-    await plansQuery.refetch()
-  }, [plansQuery])
+    await refetchPlans()
+  }, [refetchPlans])
 
   const warnSyncFailure = useCallback(
     (title: string, error?: unknown) => {
@@ -385,7 +386,7 @@ export function useMemoryCorrection({
         description: planId ? `计划 ${planId} 等待确认` : '请检查预览结果后再确认执行',
       })
       try {
-        await plansQuery.refetch()
+        await refetchPlans()
         if (planId) {
           await queryClient.fetchQuery({
             queryKey: ['memory-correction', 'plan', planId],
@@ -414,8 +415,8 @@ export function useMemoryCorrection({
     personId,
     personKeyword,
     personLookupMode,
-    plansQuery,
     queryClient,
+    refetchPlans,
     requestText,
     scope,
     toast,
@@ -458,7 +459,7 @@ export function useMemoryCorrection({
           }
         }
         const syncResults = await Promise.allSettled([
-          plansQuery.refetch(),
+          refetchPlans(),
           onSourcesChanged?.(),
           onRuntimeChanged?.(),
           queryClient.invalidateQueries({ queryKey: ['memory-records'] }),
@@ -482,8 +483,8 @@ export function useMemoryCorrection({
       correctionReason,
       onRuntimeChanged,
       onSourcesChanged,
-      plansQuery,
       queryClient,
+      refetchPlans,
       selectedPlan?.plan_id,
       toast,
       warnSyncFailure,
@@ -524,7 +525,7 @@ export function useMemoryCorrection({
           }
         }
         const syncResults = await Promise.allSettled([
-          plansQuery.refetch(),
+          refetchPlans(),
           onSourcesChanged?.(),
           onRuntimeChanged?.(),
           queryClient.invalidateQueries({ queryKey: ['memory-records'] }),
@@ -548,61 +549,102 @@ export function useMemoryCorrection({
       correctionReason,
       onRuntimeChanged,
       onSourcesChanged,
-      plansQuery,
       queryClient,
+      refetchPlans,
       selectedPlan?.plan_id,
       toast,
       warnSyncFailure,
     ]
   )
 
-  return {
-    requestText,
-    setRequestText,
-    scope,
-    setScope,
-    personId,
-    setPersonId,
-    personKeyword,
-    setPersonKeyword,
-    personLookupMode,
-    setPersonLookupMode,
-    chatId,
-    setChatId,
-    candidateLimit,
-    setCandidateLimit,
-    candidateLimitMax: configuredCandidateLimit,
-    correctionReason,
-    setCorrectionReason,
-    planSearch,
-    setPlanSearch,
-    planStatusFilter,
-    setPlanStatusFilter,
-    planScopeFilter,
-    setPlanScopeFilter,
-    plans,
-    filteredPlans,
-    pagedPlans,
-    planPage,
-    setPlanPage,
-    planPageCount,
-    selectedPlanId,
-    setSelectedPlanId,
-    selectedPlan,
-    selectedPreview,
-    selectedPlanLoading,
-    selectedPlanError,
-    chatTargets,
-    chatTargetsLoading: chatTargetsQuery.isLoading,
-    chatTargetsErrorText,
-    correctionErrorText,
-    previewPayload,
-    previewing,
-    executingPlanId,
-    rollingBackPlanId,
-    submitPreview,
-    executePlan,
-    rollbackPlan,
-    refreshPlans,
-  }
+  const chatTargetsLoading = chatTargetsQuery.isLoading
+
+  return useMemo(
+    () => ({
+      requestText,
+      setRequestText,
+      scope,
+      setScope,
+      personId,
+      setPersonId,
+      personKeyword,
+      setPersonKeyword,
+      personLookupMode,
+      setPersonLookupMode,
+      chatId,
+      setChatId,
+      candidateLimit,
+      setCandidateLimit,
+      candidateLimitMax: configuredCandidateLimit,
+      correctionReason,
+      setCorrectionReason,
+      planSearch,
+      setPlanSearch,
+      planStatusFilter,
+      setPlanStatusFilter,
+      planScopeFilter,
+      setPlanScopeFilter,
+      plans,
+      filteredPlans,
+      pagedPlans,
+      planPage,
+      setPlanPage,
+      planPageCount,
+      selectedPlanId,
+      setSelectedPlanId,
+      selectedPlan,
+      selectedPreview,
+      selectedPlanLoading,
+      selectedPlanError,
+      chatTargets,
+      chatTargetsLoading,
+      chatTargetsErrorText,
+      correctionErrorText,
+      previewPayload,
+      previewing,
+      executingPlanId,
+      rollingBackPlanId,
+      submitPreview,
+      executePlan,
+      rollbackPlan,
+      refreshPlans,
+    }),
+    [
+      candidateLimit,
+      chatId,
+      chatTargets,
+      chatTargetsErrorText,
+      chatTargetsLoading,
+      configuredCandidateLimit,
+      correctionErrorText,
+      correctionReason,
+      executePlan,
+      executingPlanId,
+      filteredPlans,
+      pagedPlans,
+      personId,
+      personKeyword,
+      personLookupMode,
+      planPage,
+      planPageCount,
+      planScopeFilter,
+      planSearch,
+      planStatusFilter,
+      plans,
+      previewPayload,
+      previewing,
+      refreshPlans,
+      requestText,
+      rollbackPlan,
+      rollingBackPlanId,
+      scope,
+      selectedPlan,
+      selectedPlanError,
+      selectedPlanId,
+      selectedPlanLoading,
+      selectedPreview,
+      setCandidateLimit,
+      submitPreview,
+    ]
+  )
 }

@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Tuple
 
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
+from PIL import Image
 from sqlalchemy import event
+from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, Session, create_engine, select
+from starlette.datastructures import Headers
 
 import asyncio
 import json
@@ -18,6 +22,7 @@ import random
 import threading
 
 from src.common import runtime_loop
+from src.common.data_models import image_data_model as image_data_model_module
 from src.common.data_models.image_data_model import MaiEmoji
 from src.common.database.database_model import (
     ChatSession,
@@ -25,21 +30,38 @@ from src.common.database.database_model import (
     Images,
     ImageType,
     Individual,
+    Jargon,
+    JargonEvidenceLink,
+    JargonLearningRecord,
     Messages,
     ModifiedBy,
     PersonInfo,
 )
+from src.common.database.sharing_models import (
+    SharingGroup,
+    SharingGroupCapability,
+    SharingGroupMember,
+    SharingGroupMigration,
+)
 from src.emoji_system import emoji_manager as emoji_manager_module
 from src.emoji_system.emoji_manager import EmojiManager, _normalize_emoji_tag_text
+from src.services import jargon_scope_service, sharing_group_service
 from src.webui.routers import expression as expression_routes
+from src.webui.routers import jargon as jargon_routes
 from src.webui.routers import person as person_routes
 from src.webui.routers import reasoning_process as reasoning_routes
 from src.webui.routers import system as system_routes
 from src.webui.routers.emoji import routes as emoji_routes
+from src.webui.routers.emoji import schemas as emoji_schemas
+from src.webui.routers.emoji import support as emoji_support
 
 
 def _make_sqlite_harness() -> Tuple[Any, Dict[str, int], Any]:
-    engine = create_engine("sqlite:///:memory:")
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     SQLModel.metadata.create_all(engine)
     metrics = {"sessions": 0, "queries": 0}
 
@@ -509,17 +531,19 @@ def test_emoji_stats_single_pass_counts_and_catalog_sync_pbt(
         assert metrics["sessions"] == 1
         assert metrics["queries"] == 3
         expected_reg = sum(1 for r, _, _, _, _ in rows if r)
+        expected_adopted = sum(1 for r, b, _, _, _ in rows if r and not b)
         expected_ban = sum(1 for _, b, _, _, _ in rows if b)
         assert stats["total"] == len(rows)
         assert stats["locked"] == sum(1 for _, _, lk, _, _ in rows if lk)
         assert stats["recent_count"] == sum(1 for _, _, _, rc, _ in rows if rc)
         assert stats["registered"] == expected_reg
-        assert stats["adopted"] == expected_reg
+        assert stats["adopted"] == expected_adopted
         assert stats["banned"] == expected_ban
         assert stats["discarded"] == expected_ban
         assert stats["unregistered"] == len(rows) - expected_reg
         assert stats["known"] == sum(1 for r, b, _, _, d in rows if (not r and not b and d.strip() != ""))
         assert stats["unknown"] == sum(1 for r, b, _, _, d in rows if (not r and not b and d.strip() == ""))
+        assert stats["adopted"] + stats["discarded"] + stats["known"] + stats["unknown"] == stats["total"]
 
     # 2. 验证 EmojiManager 目录在跨线程主事件循环调度下保持 emojis / _emoji_by_hash / _emoji_num 严格一致
     manager = EmojiManager()
@@ -770,3 +794,666 @@ def test_reasoning_all_stages_summary_cache_and_batch_session_names(
         )
     assert metrics["queries"] == 1
     assert batch_names["rs-19"] == "推理群-19"
+
+
+def _make_png_bytes() -> bytes:
+    buf = BytesIO()
+    Image.new("RGBA", (8, 8), (12, 34, 56, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_emoji_update_enforces_registered_banned_mutual_exclusion_pbt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.emoji_system import semantic_match
+
+    engine, _metrics, fake_get_db_session = _make_sqlite_harness()
+    monkeypatch.setattr(emoji_routes, "get_db_session", fake_get_db_session)
+    monkeypatch.setattr(semantic_match, "schedule_emoji_index", lambda *_a, **_k: None)
+
+    published_hashes: List[str] = []
+    removed_batches: List[List[str]] = []
+
+    async def allow_review(_target: Any) -> bool:
+        return True
+
+    fake_manager = SimpleNamespace(
+        review_emoji_for_registration=allow_review,
+        publish_registered_emoji=lambda item: published_hashes.append(item.file_hash),
+        remove_emojis_by_hash=lambda hashes: removed_batches.append(list(hashes)),
+    )
+    monkeypatch.setattr(emoji_manager_module, "emoji_manager", fake_manager)
+
+    emoji_file = tmp_path / "e-mutex.png"
+    emoji_file.write_bytes(_make_png_bytes())
+    monkeypatch.setattr(emoji_routes, "resolve_stored_image_path", lambda _p: emoji_file)
+    monkeypatch.setattr(image_data_model_module, "resolve_stored_image_path", lambda _p: emoji_file)
+
+    with Session(engine) as session:
+        session.add(
+            Images(
+                id=1,
+                image_hash="hash-mutex-1",
+                description="开心",
+                full_path=str(emoji_file),
+                image_type=ImageType.EMOJI,
+                is_registered=True,
+                is_banned=False,
+            )
+        )
+        # 历史同时为 True 的脏数据
+        session.add(
+            Images(
+                id=2,
+                image_hash="hash-mutex-dirty",
+                description="旧脏数据",
+                full_path=str(emoji_file),
+                image_type=ImageType.EMOJI,
+                is_registered=True,
+                is_banned=True,
+            )
+        )
+        session.commit()
+
+    async def _run() -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            await emoji_routes.update_emoji(
+                1,
+                emoji_schemas.EmojiUpdateRequest(is_registered=True, is_banned=True),
+            )
+        assert exc_info.value.status_code == 400
+
+        # 禁用已注册表情：自动清除 is_registered 并从内存目录移除
+        banned_resp = await emoji_routes.update_emoji(
+            1,
+            emoji_schemas.EmojiUpdateRequest(is_banned=True),
+        )
+        assert banned_resp.data is not None
+        assert banned_resp.data.is_banned is True
+        assert banned_resp.data.is_registered is False
+        assert removed_batches[-1] == ["hash-mutex-1"]
+
+        # 重新注册已禁用表情：自动清除 is_banned 并发布到内存目录
+        reg_resp = await emoji_routes.update_emoji(
+            1,
+            emoji_schemas.EmojiUpdateRequest(is_registered=True),
+        )
+        assert reg_resp.data is not None
+        assert reg_resp.data.is_registered is True
+        assert reg_resp.data.is_banned is False
+        assert published_hashes[-1] == "hash-mutex-1"
+
+        # 更新历史脏数据的描述时，以禁用优先消除互斥违例
+        dirty_resp = await emoji_routes.update_emoji(
+            2,
+            emoji_schemas.EmojiUpdateRequest(description="修正后"),
+        )
+        assert dirty_resp.data is not None
+        assert not (dirty_resp.data.is_registered and dirty_resp.data.is_banned)
+        assert dirty_resp.data.is_banned is True
+        assert dirty_resp.data.is_registered is False
+
+    asyncio.run(_run())
+    engine.dispose()
+
+
+def test_emoji_registration_review_and_upload_invariants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.emoji_system import semantic_match
+
+    # 验证 support 模块封装了锁与状态且移除冗余导出的属性
+    assert not hasattr(emoji_support, "EMOJI_REGISTERED_DIR")
+    assert not hasattr(emoji_support, "get_thumbnail_executor")
+    assert not hasattr(emoji_support, "get_generating_lock")
+    assert not hasattr(emoji_support, "get_generating_thumbnails")
+    assert not hasattr(emoji_support, "background_generate_thumbnail")
+
+    engine, _metrics, fake_get_db_session = _make_sqlite_harness()
+    monkeypatch.setattr(emoji_routes, "get_db_session", fake_get_db_session)
+    monkeypatch.setattr(emoji_routes, "EMOJI_DIR", tmp_path)
+    monkeypatch.setattr(emoji_routes, "resolve_stored_image_path", lambda p: Path(p))
+    monkeypatch.setattr(emoji_routes, "serialize_stored_image_path", lambda p: str(p))
+    monkeypatch.setattr(image_data_model_module, "resolve_stored_image_path", lambda p: Path(p))
+    monkeypatch.setattr(semantic_match, "schedule_emoji_index", lambda *_a, **_k: None)
+
+    published: List[str] = []
+    removed: List[List[str]] = []
+    review_flags = {"result": False, "saw_loop": False}
+
+    main_loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def _run_loop() -> None:
+        asyncio.set_event_loop(main_loop)
+        ready.set()
+        main_loop.run_forever()
+
+    thread = threading.Thread(target=_run_loop, daemon=True)
+    thread.start()
+    ready.wait(timeout=5)
+    monkeypatch.setattr(runtime_loop, "get_main_loop", lambda: main_loop)
+
+    async def fake_review(target: MaiEmoji) -> bool:
+        assert asyncio.get_running_loop() is main_loop
+        assert target.image_format == "png"
+        review_flags["saw_loop"] = True
+        return review_flags["result"]
+
+    fake_manager = SimpleNamespace(
+        review_emoji_for_registration=fake_review,
+        publish_registered_emoji=lambda item: published.append(item.file_hash),
+        publish_registered_emojis=lambda items: published.extend(item.file_hash for item in items),
+        remove_emojis_by_hash=lambda hashes: removed.append(list(hashes)),
+    )
+    monkeypatch.setattr(emoji_manager_module, "emoji_manager", fake_manager)
+
+    try:
+        png_bytes = _make_png_bytes()
+
+        async def _run_async_checks() -> None:
+            # 1. upload_emoji(is_registered=False) 应入库未注册态且不进内存
+            upload_file_1 = UploadFile(
+                filename="a.png",
+                file=BytesIO(png_bytes),
+                headers=Headers({"content-type": "image/png"}),
+            )
+            resp_unreg = await emoji_routes.upload_emoji(
+                file=upload_file_1,
+                description="未注册上传",
+                is_registered=False,
+            )
+            assert resp_unreg.data is not None
+            assert resp_unreg.data.is_registered is False
+            assert published == []
+
+            # 2. _review_emoji_record_for_registration 未通过审核时拒绝注册
+            with pytest.raises(HTTPException) as reject_exc:
+                await emoji_routes.update_emoji(
+                    resp_unreg.data.id,
+                    emoji_schemas.EmojiUpdateRequest(is_registered=True),
+                )
+            assert reject_exc.value.status_code == 400
+            assert review_flags["saw_loop"] is True
+
+            # 3. 覆盖已注册表情为 is_registered=False 时应同步从内存目录移出
+            review_flags["result"] = True
+            await emoji_routes.update_emoji(
+                resp_unreg.data.id,
+                emoji_schemas.EmojiUpdateRequest(is_registered=True),
+            )
+            assert len(published) == 1
+
+            upload_file_2 = UploadFile(
+                filename="a.png",
+                file=BytesIO(png_bytes),
+                headers=Headers({"content-type": "image/png"}),
+            )
+            resp_overwrite_unreg = await emoji_routes.upload_emoji(
+                file=upload_file_2,
+                description="取消注册覆盖",
+                is_registered=False,
+                overwrite=True,
+            )
+            assert resp_overwrite_unreg.data is not None
+            assert resp_overwrite_unreg.data.is_registered is False
+            assert resp_unreg.data.emoji_hash in removed[-1]
+
+        asyncio.run(_run_async_checks())
+
+        # 4. batch_upload_emoji 对损坏 PNG 或单文件存储失败应记录到 failed/details，不因单文件异常中止整批上传
+        bad_upload = UploadFile(
+            filename="corrupt.png",
+            file=BytesIO(b"\x89PNG\r\n\x1a\ncorrupt-payload"),
+            headers=Headers({"content-type": "image/png"}),
+        )
+        batch_bad = emoji_routes.batch_upload_emoji(files=[bad_upload], emotion="困惑", is_registered=False)
+        assert batch_bad["failed"] == 1
+        assert batch_bad["uploaded"] == 0
+
+        orig_save = emoji_routes._save_uploaded_emoji_file
+        save_calls = {"count": 0}
+
+        def fail_first_save(*args: Any, **kwargs: Any) -> str:
+            save_calls["count"] += 1
+            if save_calls["count"] == 1:
+                raise OSError("disk full")
+            return orig_save(*args, **kwargs)
+
+        monkeypatch.setattr(emoji_routes, "_save_uploaded_emoji_file", fail_first_save)
+        failing_upload = UploadFile(
+            filename="fail_save.png",
+            file=BytesIO(_make_png_bytes() + b"\x00"),
+            headers=Headers({"content-type": "image/png"}),
+        )
+        succeeding_upload = UploadFile(
+            filename="succeed_save.png",
+            file=BytesIO(_make_png_bytes() + b"\x01"),
+            headers=Headers({"content-type": "image/png"}),
+        )
+        batch_partial = emoji_routes.batch_upload_emoji(
+            files=[failing_upload, succeeding_upload],
+            emotion="开心",
+            is_registered=True,
+        )
+        assert batch_partial["failed"] == 1
+        assert batch_partial["uploaded"] == 1
+        assert batch_partial["details"][0] == {"filename": "fail_save.png", "success": False, "error": "disk full"}
+        assert batch_partial["details"][1]["filename"] == "succeed_save.png"
+        assert batch_partial["details"][1]["success"] is True
+    finally:
+        main_loop.call_soon_threadsafe(main_loop.stop)
+        thread.join(timeout=5)
+        main_loop.close()
+        engine.dispose()
+
+
+def test_expression_chat_and_group_routes_reuse_session_and_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not hasattr(expression_routes, "read_expression_vector_index_payload")
+
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    metrics = {"sessions": 0, "nested_sessions": 0, "load_chat_sessions_calls": 0}
+    depth = {"count": 0}
+
+    @contextmanager
+    def tracked_get_db_session(*_args: Any, **_kwargs: Any) -> Iterator[Session]:
+        metrics["sessions"] += 1
+        if depth["count"] > 0:
+            metrics["nested_sessions"] += 1
+        depth["count"] += 1
+        try:
+            with Session(engine) as session:
+                yield session
+                session.commit()
+        finally:
+            depth["count"] -= 1
+
+    monkeypatch.setattr(expression_routes, "get_db_session", tracked_get_db_session)
+    monkeypatch.setattr(sharing_group_service, "get_db_session", tracked_get_db_session)
+    monkeypatch.setattr(sharing_group_service, "_snapshot", None)
+    monkeypatch.setattr(
+        expression_routes,
+        "get_configured_platform_accounts",
+        lambda: {("qq", "bot-1")},
+    )
+    monkeypatch.setattr(
+        expression_routes.global_config.expression,
+        "learning_list",
+        [{"platform": "qq", "item_id": "g-101", "type": "group", "use": True, "learn": False}],
+    )
+
+    orig_load_chat_sessions = expression_routes.load_chat_sessions
+
+    def counted_load_chat_sessions(session_ids: List[str], db_session: Session) -> Dict[str, ChatSession]:
+        metrics["load_chat_sessions_calls"] += 1
+        return orig_load_chat_sessions(session_ids, db_session)
+
+    monkeypatch.setattr(expression_routes, "load_chat_sessions", counted_load_chat_sessions)
+    monkeypatch.setattr(
+        expression_routes,
+        "_chat_manager",
+        SimpleNamespace(get_session_name=lambda sid: None, get_session_by_session_id=lambda sid: None),
+    )
+
+    now_dt = datetime(2026, 6, 1, 12, 0, 0)
+    now_ts = now_dt.timestamp()
+    with Session(engine) as session:
+        session.add(
+            ChatSession(
+                session_id="expr-s1",
+                platform="qq",
+                account_id="bot-1",
+                user_id=None,
+                group_id="g-101",
+                group_name="测试群 101",
+                created_timestamp=now_dt,
+                last_active_timestamp=now_dt,
+            )
+        )
+        session.add(
+            ChatSession(
+                session_id="expr-s2",
+                platform="qq",
+                account_id="bot-1",
+                user_id="u-202",
+                user_nickname="测试用户 202",
+                created_timestamp=now_dt,
+                last_active_timestamp=now_dt,
+            )
+        )
+        session.add(
+            Expression(
+                situation="你好",
+                style="自然",
+                content_list="[]",
+                count=2,
+                last_active_time=datetime(2026, 6, 1, 12, 0, 0),
+                create_time=datetime(2026, 6, 1, 10, 0, 0),
+                session_id="expr-s1",
+            )
+        )
+        session.add(
+            SharingGroup(
+                id="eg-1",
+                name="表达测试组",
+                color="#3b82f6",
+                enabled=True,
+                created_at=now_ts,
+                updated_at=now_ts,
+            )
+        )
+        session.add(SharingGroupCapability(group_id="eg-1", capability="expression", enabled=True))
+        session.add(SharingGroupMember(group_id="eg-1", session_id="expr-s1", created_at=now_ts))
+        session.add(SharingGroupMember(group_id="eg-1", session_id="expr-s2", created_at=now_ts))
+        session.add(SharingGroupMigration(source="config-v1-complete", payload="{}", migrated_at=now_ts))
+        session.commit()
+
+    metrics["sessions"] = 0
+    metrics["nested_sessions"] = 0
+    metrics["load_chat_sessions_calls"] = 0
+    chat_list_resp = expression_routes.get_chat_list(include_legacy=False)
+    assert metrics["sessions"] == 1
+    assert metrics["nested_sessions"] == 0
+    assert metrics["load_chat_sessions_calls"] == 1
+    assert [item.chat_id for item in chat_list_resp.data] == ["expr-s1"]
+    assert chat_list_resp.data[0].chat_name == "测试群 101"
+    assert chat_list_resp.data[0].use_expression is True
+    assert chat_list_resp.data[0].enable_learning is False
+
+    metrics["sessions"] = 0
+    metrics["nested_sessions"] = 0
+    metrics["load_chat_sessions_calls"] = 0
+    targets_resp = expression_routes.get_chat_targets(include_legacy=False)
+    assert metrics["sessions"] == 1
+    assert metrics["nested_sessions"] == 0
+    assert metrics["load_chat_sessions_calls"] == 0
+    assert {item.chat_id for item in targets_resp.data} == {"expr-s1", "expr-s2"}
+
+    metrics["nested_sessions"] = 0
+    metrics["load_chat_sessions_calls"] = 0
+    groups_resp = expression_routes.get_expression_groups(include_legacy=False)
+    assert metrics["nested_sessions"] == 0
+    assert metrics["load_chat_sessions_calls"] == 1
+    assert len(groups_resp.data) == 1
+    assert groups_resp.data[0].chat_ids == ["expr-s1"]
+    assert [m.chat_name for m in groups_resp.data[0].members] == ["测试群 101"]
+    engine.dispose()
+
+
+def test_jargon_visibility_names_groups_and_chunked_import_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not hasattr(jargon_routes, "get_primary_session_id")
+    assert not hasattr(jargon_routes, "build_session_id_dict_for_session")
+    assert not hasattr(jargon_routes, "build_jargon_list_select")
+
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine)
+    metrics = {"sessions": 0, "nested_sessions": 0, "queries": 0}
+    depth = {"count": 0}
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _count_query(_conn: Any, _cursor: Any, statement: str, _params: Any, _context: Any, _executemany: Any) -> None:
+        normalized = statement.strip().upper()
+        if normalized.startswith(("SELECT", "INSERT", "UPDATE", "DELETE")):
+            metrics["queries"] += 1
+
+    @contextmanager
+    def tracked_get_db_session(*_args: Any, **_kwargs: Any) -> Iterator[Session]:
+        metrics["sessions"] += 1
+        if depth["count"] > 0:
+            metrics["nested_sessions"] += 1
+        depth["count"] += 1
+        try:
+            with Session(engine) as session:
+                try:
+                    yield session
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
+        finally:
+            depth["count"] -= 1
+
+    for mod in (jargon_routes, sharing_group_service, jargon_scope_service):
+        monkeypatch.setattr(mod, "get_db_session", tracked_get_db_session)
+    monkeypatch.setattr(sharing_group_service, "_snapshot", None)
+
+    fake_chat_mgr = SimpleNamespace(
+        get_existing_session_by_session_id=lambda sid: (
+            SimpleNamespace(session_id=sid, is_group_session=(sid != "chat-u1"))
+            if sid in {"chat-g1", "chat-g2", "chat-u1"}
+            else None
+        ),
+        get_session_name=lambda sid: "管理器群1" if sid == "chat-g1" else None,
+        get_session_by_session_id=lambda sid: None,
+    )
+    monkeypatch.setattr(jargon_routes, "_chat_manager", fake_chat_mgr)
+    monkeypatch.setattr(jargon_routes, "_IMPORT_CHUNK_SIZE", 5)
+
+    now = datetime(2026, 6, 1, 12, 0, 0)
+    now_ts = now.timestamp()
+    with Session(engine) as session:
+        session.add(
+            ChatSession(
+                session_id="chat-g1",
+                platform="qq",
+                account_id="acc-1",
+                user_id=None,
+                group_id="1001",
+                group_name="黑话群1",
+                created_timestamp=now,
+                last_active_timestamp=now,
+            )
+        )
+        session.add(
+            ChatSession(
+                session_id="chat-g2",
+                platform="qq",
+                account_id="acc-1",
+                user_id=None,
+                group_id="1002",
+                group_name="黑话群2",
+                created_timestamp=now,
+                last_active_timestamp=now,
+            )
+        )
+        session.add(
+            ChatSession(
+                session_id="chat-u1",
+                platform="qq",
+                account_id="acc-1",
+                user_id="2001",
+                user_nickname="黑话私聊",
+                created_timestamp=now,
+                last_active_timestamp=now,
+            )
+        )
+        session.add(
+            SharingGroup(
+                id="jg-1",
+                name="黑话互通组",
+                color="#10b981",
+                enabled=True,
+                created_at=now_ts,
+                updated_at=now_ts,
+            )
+        )
+        session.add(SharingGroupCapability(group_id="jg-1", capability="jargon", enabled=True))
+        session.add(SharingGroupMember(group_id="jg-1", session_id="chat-g1", created_at=now_ts))
+        session.add(SharingGroupMember(group_id="jg-1", session_id="chat-g2", created_at=now_ts))
+        session.add(SharingGroupMigration(source="config-v1-complete", payload="{}", migrated_at=now_ts))
+        session.add(
+            Jargon(
+                id=1,
+                content="组内词",
+                meaning="组内含义",
+                scope_kind="group",
+                scope_id="jg-1",
+                is_global=False,
+                session_id_dict=json.dumps({"chat-g1": 1}),
+            )
+        )
+        session.add(
+            Jargon(
+                id=2,
+                content="全球词",
+                meaning="旧全球含义",
+                scope_kind="global",
+                scope_id="",
+                is_global=True,
+                allow_update=True,
+                session_id_dict="{}",
+            )
+        )
+        session.add(
+            Jargon(
+                id=3,
+                content="私聊专属词",
+                meaning="仅私聊",
+                scope_kind="chat",
+                scope_id="chat-u1",
+                is_global=False,
+                session_id_dict=json.dumps({"chat-u1": 1}),
+            )
+        )
+        session.commit()
+
+    # 1. visible_in_chats / get_jargon_list / get_jargon_groups 无嵌套 session
+    metrics["nested_sessions"] = 0
+    metrics["sessions"] = 0
+    visible_resp = jargon_routes.get_jargon_list(
+        page=1,
+        page_size=20,
+        search=None,
+        session_id="chat-g1",
+        session_ids=None,
+        jargon_status=None,
+        is_jargon=None,
+        is_complete=None,
+        is_global=None,
+        grouped=False,
+        compact=False,
+        group_id=None,
+        sort_by="time",
+    )
+    assert metrics["sessions"] == 1
+    assert metrics["nested_sessions"] == 0
+    assert {item["content"] for item in visible_resp.data} == {"组内词", "全球词"}
+
+    list_resp = jargon_routes.get_jargon_list(
+        page=1,
+        page_size=20,
+        search=None,
+        session_id="chat-g1",
+        session_ids=None,
+        jargon_status=None,
+        is_jargon=None,
+        is_complete=None,
+        is_global=False,
+        grouped=False,
+        compact=False,
+        group_id=None,
+        sort_by="time",
+    )
+    assert metrics["nested_sessions"] == 0
+    assert [item["content"] for item in list_resp.data] == ["组内词"]
+    assert list_resp.data[0]["chat_name"] == "黑话群1"
+    with Session(engine) as check_session:
+        batch_map = jargon_routes.build_session_display_name_cache(
+            ["chat-g1", "chat-g2", "chat-u1"],
+            check_session,
+            include_message_fallback=True,
+        )
+        single_name = jargon_routes.get_display_name_for_session_id("chat-g1", check_session)
+    assert batch_map["chat-g1"] == single_name == "黑话群1"
+
+    metrics["nested_sessions"] = 0
+    metrics["queries"] = 0
+    groups_resp = jargon_routes.get_jargon_groups()
+    assert metrics["nested_sessions"] == 0
+    assert len(groups_resp.data) == 1
+    assert groups_resp.data[0].jargon_count == 1
+    assert {m.session_id for m in groups_resp.data[0].members} == {"chat-g1", "chat-g2"}
+
+    # 2. create_jargon / update_jargon 释放 BEGIN IMMEDIATE 写锁后再构名（写锁外另起读会话）
+    metrics["sessions"] = 0
+    metrics["nested_sessions"] = 0
+    created = jargon_routes.create_jargon(
+        jargon_routes.JargonCreateRequest(
+            content="锁外构名",
+            meaning="解释",
+            session_id="chat-u1",
+            session_ids=None,
+            is_global=False,
+        )
+    )
+    assert metrics["sessions"] == 2
+    assert metrics["nested_sessions"] == 0
+    assert created.data is not None
+    assert created.data.chat_name == "黑话私聊的私聊"
+
+    metrics["sessions"] = 0
+    metrics["nested_sessions"] = 0
+    updated = jargon_routes.update_jargon(
+        created.data.id,
+        jargon_routes.JargonUpdateRequest(meaning="锁外更新释义"),
+    )
+    assert metrics["sessions"] == 2
+    assert metrics["nested_sessions"] == 0
+    assert updated.data is not None
+    assert updated.data.chat_name == "黑话私聊的私聊"
+    assert updated.data.meaning == "锁外更新释义"
+
+    # 3. import_jargons 按分块批量预判去重、合并 flush、关联 global excerpt
+    import_items = [
+        jargon_routes.JargonImportItem(content="全球词", meaning="新含义", excerpt="这是一段原话上下文"),
+        jargon_routes.JargonImportItem(content="全球词", meaning="重复同批"),
+        *[
+            jargon_routes.JargonImportItem(content=f"批量词-{idx}", meaning=f"释义-{idx}")
+            for idx in range(7)
+        ],
+    ]
+    import_resp = jargon_routes.import_jargons(
+        jargon_routes.JargonImportRequest(
+            target_session_ids=["chat-u1"],
+            is_global=False,
+            conflict_strategy="overwrite",
+            jargons=import_items,
+        )
+    )
+    assert import_resp.imported_count == 9
+    assert import_resp.skipped_count == 0
+    with Session(engine) as session:
+        chat_globals = session.exec(
+            select(Jargon).where(Jargon.scope_kind == "chat", Jargon.scope_id == "chat-u1", Jargon.content == "全球词")
+        ).all()
+        assert len(chat_globals) == 1
+        assert chat_globals[0].meaning == "重复同批"
+        evidence_rows = session.exec(select(JargonLearningRecord)).all()
+        assert len(evidence_rows) == 1
+        assert "这是一段原话上下文" in evidence_rows[0].excerpt
+        links = session.exec(select(JargonEvidenceLink)).all()
+        assert len(links) == 2
+
+    skip_resp = jargon_routes.import_jargons(
+        jargon_routes.JargonImportRequest(
+            target_session_ids=["chat-u1"],
+            is_global=False,
+            conflict_strategy="skip",
+            jargons=[
+                jargon_routes.JargonImportItem(content="批量词-0", meaning="应跳过"),
+                jargon_routes.JargonImportItem(content="新词-extra", meaning="新增"),
+                jargon_routes.JargonImportItem(content="新词-extra", meaning="同批重复应跳过"),
+            ],
+        )
+    )
+    assert skip_resp.imported_count == 1
+    assert skip_resp.skipped_count == 2
+
+    engine.dispose()

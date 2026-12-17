@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useMotionValue, useSpring } from 'motion/react'
 
@@ -689,18 +697,22 @@ export function MotionHoldButton({
   const [completed, setCompleted] = useState(false)
   const timerRef = useRef<number | null>(null)
 
-  const cancelHold = () => {
+  const cancelHold = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current)
       timerRef.current = null
     }
     setHolding(false)
-  }
+  }, [])
 
-  useEffect(() => cancelHold, [])
+  useEffect(() => cancelHold, [cancelHold])
+
+  useEffect(() => {
+    if (disabled) cancelHold()
+  }, [cancelHold, disabled])
 
   const startHold = () => {
-    if (disabled) return
+    if (disabled || timerRef.current !== null) return
     setCompleted(false)
     setHolding(true)
     timerRef.current = window.setTimeout(() => {
@@ -722,10 +734,14 @@ export function MotionHoldButton({
       data-modern-hold-button="true"
       data-holding={holding ? 'true' : 'false'}
       data-completed={completed ? 'true' : 'false'}
-      onPointerDown={startHold}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return
+        startHold()
+      }}
       onPointerUp={cancelHold}
       onPointerLeave={cancelHold}
       onPointerCancel={cancelHold}
+      onBlur={cancelHold}
       onKeyDown={(event) => {
         if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) {
           startHold()

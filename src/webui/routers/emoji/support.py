@@ -16,8 +16,7 @@ logger = get_logger("webui.emoji")
 THUMBNAIL_CACHE_DIR = Path("data/emoji_thumbnails")
 THUMBNAIL_SIZE = (200, 200)
 THUMBNAIL_QUALITY = 80
-EMOJI_REGISTERED_DIR = os.path.join("data", "emoji")
-EMOJI_DIR = EMOJI_REGISTERED_DIR
+EMOJI_DIR = os.path.join("data", "emoji")
 
 _THUMBNAIL_LOCK_COUNT = 64
 _THUMBNAIL_LOCKS: Tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(_THUMBNAIL_LOCK_COUNT))
@@ -26,19 +25,19 @@ _generating_thumbnails: Set[str] = set()
 _generating_lock = threading.Lock()
 
 
-def get_thumbnail_executor() -> ThreadPoolExecutor:
-    """获取缩略图生成线程池。"""
-    return _thumbnail_executor
-
-
-def get_generating_lock() -> threading.Lock:
-    """获取缩略图生成状态锁。"""
-    return _generating_lock
-
-
-def get_generating_thumbnails() -> Set[str]:
-    """获取正在生成的缩略图哈希集合。"""
-    return _generating_thumbnails
+def schedule_thumbnail_generation(source_path: str, file_hash: str) -> bool:
+    """若该表情尚未在生成队列中，提交后台缩略图生成任务。"""
+    with _generating_lock:
+        if file_hash in _generating_thumbnails:
+            return False
+        _generating_thumbnails.add(file_hash)
+    try:
+        _thumbnail_executor.submit(_background_generate_thumbnail, source_path, file_hash)
+    except Exception:
+        with _generating_lock:
+            _generating_thumbnails.discard(file_hash)
+        raise
+    return True
 
 
 def _get_thumbnail_lock(file_hash: str) -> threading.Lock:
@@ -49,7 +48,7 @@ def _get_thumbnail_lock(file_hash: str) -> threading.Lock:
 def _background_generate_thumbnail(source_path: str, file_hash: str) -> None:
     """在线程池中后台生成缩略图。"""
     try:
-        _generate_thumbnail(source_path, file_hash)
+        generate_thumbnail(source_path, file_hash)
     except Exception as e:
         logger.warning(f"后台生成缩略图失败 {file_hash}: {e}")
     finally:
@@ -68,7 +67,7 @@ def get_thumbnail_cache_path(file_hash: str) -> Path:
     return THUMBNAIL_CACHE_DIR / f"{file_hash}.webp"
 
 
-def _generate_thumbnail(source_path: str, file_hash: str) -> Path:
+def generate_thumbnail(source_path: str, file_hash: str) -> Path:
     """生成缩略图并保存到缓存目录。"""
     ensure_thumbnail_cache_dir()
     cache_path = get_thumbnail_cache_path(file_hash)
@@ -106,16 +105,6 @@ def _generate_thumbnail(source_path: str, file_hash: str) -> Path:
                 temp_path.unlink(missing_ok=True)
 
     return cache_path
-
-
-def generate_thumbnail(source_path: str, file_hash: str) -> Path:
-    """暴露给路由层的缩略图生成函数。"""
-    return _generate_thumbnail(source_path, file_hash)
-
-
-def background_generate_thumbnail(source_path: str, file_hash: str) -> None:
-    """暴露给路由层的后台缩略图生成函数。"""
-    _background_generate_thumbnail(source_path, file_hash)
 
 
 def cleanup_orphaned_thumbnails() -> Tuple[int, int]:

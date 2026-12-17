@@ -1,14 +1,18 @@
 """聊天流列表按已有索引定位最新消息，浅历史与长历史使用同一条查询。"""
 
 from datetime import datetime, timedelta
-from typing import List
+from types import SimpleNamespace
+from typing import Any, List, cast
 
 from sqlalchemy import create_engine, event
 from sqlmodel import SQLModel, Session
 import sqlite3
 
+from src.chat.message_receive.chat_manager import ChatManager
 from src.common.database.database_model import Messages
+from src.services.sharing_group_service import GLOBAL_SHARING_RULE as SERVICE_GLOBAL_SHARING_RULE
 from src.webui.services.chat_display_resolver import (
+    GLOBAL_SHARING_RULE as RESOLVER_GLOBAL_SHARING_RULE,
     batch_latest_message_display_names,
     batch_latest_message_identities,
     batch_latest_message_times,
@@ -77,3 +81,42 @@ def test_latest_message_queries_use_index_and_resolve_ties() -> None:
         assert len(sql) == 4
         assert not ticks
     engine.dispose()
+
+
+def test_chat_manager_and_resolver_share_private_name_priority_and_global_rule() -> None:
+    assert RESOLVER_GLOBAL_SHARING_RULE is SERVICE_GLOBAL_SHARING_RULE
+
+    manager = object.__new__(ChatManager)
+    manager.sessions = cast(
+        Any,
+        {
+            "p-card": SimpleNamespace(
+                is_group_session=False,
+                user_cardname="群名片",
+                user_nickname="昵称",
+                context=None,
+            ),
+            "p-nick": SimpleNamespace(
+                is_group_session=False,
+                user_cardname=None,
+                user_nickname="昵称",
+                context=None,
+            ),
+            "p-msg": SimpleNamespace(
+                is_group_session=False,
+                user_cardname="",
+                user_nickname="",
+                context=SimpleNamespace(
+                    message=SimpleNamespace(
+                        message_info=SimpleNamespace(
+                            user_info=SimpleNamespace(user_cardname="消息名片", user_nickname="消息昵称")
+                        )
+                    )
+                ),
+            ),
+        },
+    )
+
+    assert manager.get_session_name("p-card") == "群名片的私聊"
+    assert manager.get_session_name("p-nick") == "昵称的私聊"
+    assert manager.get_session_name("p-msg") == "消息名片的私聊"

@@ -280,10 +280,12 @@ export async function getReasoningPromptImageUrl(path: string): Promise<string> 
 }
 
 export async function replayReasoningPrompt(
-  request: ReasoningReplayRequest
+  request: ReasoningReplayRequest,
+  options?: { signal?: AbortSignal }
 ): Promise<ReasoningReplayResponse> {
   return backendApi.post<ReasoningReplayResponse>(`${API_BASE}/replay`, {
     body: request,
+    signal: options?.signal,
     errorMessage: '重放推理请求失败',
   })
 }

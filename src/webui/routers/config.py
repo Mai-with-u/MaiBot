@@ -4,7 +4,7 @@
 
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Any, Dict, List, Literal, Tuple, Union, get_args, get_origin
+from typing import Annotated, Any, Dict, List, Literal, Mapping, Tuple, Union, get_args, get_origin
 
 from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -86,7 +86,13 @@ from src.config.official_configs import (
     WebUIConfig,
 )
 from src.webui.config_schema import ConfigSchemaGenerator
-from src.webui.utils.toml_utils import _update_toml_doc, config_revision, edit_bot_config, save_toml_with_format
+from src.webui.utils.toml_utils import (
+    BOT_CONFIG_SKIP_PATHS,
+    _update_toml_doc,
+    config_revision,
+    edit_bot_config,
+    save_toml_with_format,
+)
 
 logger = get_logger("webui")
 _MODEL_CONFIG_LOCK = Lock()
@@ -265,6 +271,34 @@ def _get_cached_schema(cache_key: str, config_class: type[ConfigBase], include_n
         schema = ConfigSchemaGenerator.generate_config_schema(config_class, include_nested=include_nested)
         _SCHEMA_CACHE[cache_key] = schema
     return schema
+
+
+def _collect_schema_replace_paths(
+    schema: Mapping[str, Any],
+    prefix: Tuple[str, ...] = (),
+) -> Tuple[Tuple[str, ...], ...]:
+    """从配置 Schema 中收集动态字典映射路径，使保存时同步删除已移除键。"""
+    nested = schema.get("nested")
+    nested_map = nested if isinstance(nested, Mapping) else {}
+    paths: List[Tuple[str, ...]] = []
+    for field in schema.get("fields", ()):
+        if not isinstance(field, Mapping):
+            continue
+        field_name = field.get("name")
+        if not isinstance(field_name, str) or not field_name:
+            continue
+        field_type = field.get("type")
+        if field_name in nested_map:
+            if field_type == "object":
+                paths.extend(_collect_schema_replace_paths(nested_map[field_name], (*prefix, field_name)))
+        elif field_type == "object":
+            paths.append((*prefix, field_name))
+    return tuple(paths)
+
+
+def _get_dynamic_mapping_paths(cache_key: str, config_class: type[ConfigBase]) -> frozenset[Tuple[str, ...]]:
+    """获取指定配置类的动态字典映射路径集合。"""
+    return frozenset(_collect_schema_replace_paths(_get_cached_schema(cache_key, config_class)))
 
 
 def _safe_prompt_path(language: str, filename: str) -> Path:
@@ -813,7 +847,7 @@ def _safe_maisaka_prompt_preview_path(relative_path: str) -> Path:
 def _coerce_numeric_value(value: Any, target_type: Any) -> Any:
     """根据配置字段类型，把旧 WebUI 可能写入的数字字符串还原为数字。"""
     if target_type is str:
-        if isinstance(value, (int, float)):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
             return str(value)
         return value
 
@@ -912,17 +946,18 @@ def list_prompt_files():
         prompt_files: List[PromptFileInfo] = []
         for prompt_file in sorted(iter_prompt_files(language_dir), key=lambda item: item.name):
             custom_prompt_file = _safe_custom_prompt_path(language, prompt_file.name)
-            effective_prompt_file = custom_prompt_file if custom_prompt_file.exists() else prompt_file
+            customized = custom_prompt_file.exists()
+            effective_prompt_file = custom_prompt_file if customized else prompt_file
             stat = effective_prompt_file.stat()
             template_info = prompt_template_infos.get(prompt_file.stem)
             metadata = template_info.metadata if template_info and template_info.path == prompt_file else None
             versions = _list_prompt_versions(language, prompt_file.name)
-            default_content = prompt_file.read_text(encoding="utf-8")
-            effective_content = (
-                custom_prompt_file.read_text(encoding="utf-8")
-                if custom_prompt_file.exists()
-                else default_content
-            )
+            if customized:
+                default_content = prompt_file.read_text(encoding="utf-8")
+                effective_content = custom_prompt_file.read_text(encoding="utf-8")
+                validation = _build_prompt_validation(default_content, effective_content)
+            else:
+                validation = PromptValidationResult()
             prompt_files.append(
                 PromptFileInfo(
                     name=prompt_file.name,
@@ -933,9 +968,9 @@ def list_prompt_files():
                     advanced=metadata.advanced if metadata else False,
                     kind="instruction" if "instructions" in prompt_file.relative_to(language_dir).parts[:-1] else "main",
                     description=metadata.description if metadata else "",
-                    customized=custom_prompt_file.exists(),
+                    customized=customized,
                     custom_version_count=len(versions),
-                    validation=_build_prompt_validation(default_content, effective_content),
+                    validation=validation,
                 )
             )
 
@@ -954,15 +989,19 @@ def get_prompt_file(language: str, filename: str):
     if not prompt_path.exists() or not prompt_path.is_file():
         raise HTTPException(status_code=404, detail="Prompt 文件不存在")
 
-    effective_prompt_path = custom_prompt_path if custom_prompt_path.exists() else prompt_path
-    content = effective_prompt_path.read_text(encoding="utf-8")
-    default_content = prompt_path.read_text(encoding="utf-8")
-    validation = _build_prompt_validation(default_content, content)
+    customized = custom_prompt_path.exists()
+    if customized:
+        content = custom_prompt_path.read_text(encoding="utf-8")
+        default_content = prompt_path.read_text(encoding="utf-8")
+        validation = _build_prompt_validation(default_content, content)
+    else:
+        content = prompt_path.read_text(encoding="utf-8")
+        validation = PromptValidationResult()
     return PromptFileResponse(
         language=language,
         filename=filename,
         content=content,
-        customized=custom_prompt_path.exists(),
+        customized=customized,
         active_version_id=_get_active_prompt_version_id(language, filename),
         versions=_list_prompt_versions(language, filename),
         validation=validation,
@@ -983,7 +1022,7 @@ def get_default_prompt_file(language: str, filename: str):
         filename=filename,
         content=content,
         customized=False,
-        validation=_build_prompt_validation(content, content),
+        validation=PromptValidationResult(),
         active_version_id=_get_active_prompt_version_id(language, filename),
         versions=_list_prompt_versions(language, filename),
     )
@@ -1414,15 +1453,23 @@ def _save_effective_model_config(data: Dict[str, Any], revision: str | None = No
             raise HTTPException(409, "模型配置已改变，请重新加载后再保存")
         if expected_tasks is not None and expected_tasks != task_revision(previous):
             raise HTTPException(409, "当前 Bot 的模型分工已改变，请重新加载后保存")
-        _update_toml_doc(document, submitted)
-        # 联网服务整节替换，使删除或重命名的服务及时退出配置。
-        if "web" in submitted:
-            document["web"] = submitted["web"]
+        replace_paths = _get_dynamic_mapping_paths("model", ModelConfig)
+        _update_toml_doc(
+            document,
+            submitted,
+            replace_paths=replace_paths,
+            skip_paths=BOT_CONFIG_SKIP_PATHS,
+        )
         update_task_references(document, model_reference_changes(previous, document, renames))
         new_errors = missing_references(document) - missing_references(previous)
         if new_errors:
             raise ValueError("；".join(sorted(new_errors)))
-        save_toml_with_format(document, str(path))
+        save_toml_with_format(
+            document,
+            str(path),
+            replace_paths=replace_paths,
+            skip_paths=BOT_CONFIG_SKIP_PATHS,
+        )
         saved = document.unwrap()
         return _local_catalog_revision(saved), task_revision(saved), model_config_warnings(saved)
 
@@ -1560,7 +1607,12 @@ def update_bot_config(config_data: ConfigBody):
     with edit_bot_config(Path(CONFIG_DIR) / "bot_config.toml") as document:
         if revisions is not None and revisions != _section_revisions(document):
             raise HTTPException(409, "配置已改变，请刷新后再保存")
-        _update_toml_doc(document, config_data)
+        _update_toml_doc(
+            document,
+            config_data,
+            replace_paths=_get_dynamic_mapping_paths("bot", Config),
+            skip_paths=BOT_CONFIG_SKIP_PATHS,
+        )
         _validate_bot_config(document)
         saved_revisions = _section_revisions(document)
 
@@ -1604,8 +1656,13 @@ def _save_bot_config_section(section_name: str, section_data: Any, revision: str
         if revision is not None and revision != config_revision(document[section_name]):
             raise HTTPException(409, f"配置节 '{section_name}' 已改变，请刷新后再保存")
 
-        # 字典递归合并，数组（如 platforms、aliases）整项替换。
-        _update_toml_doc(document, patch)
+        # 字典递归合并，数组（如 platforms、aliases）整项替换，动态映射同步删键。
+        _update_toml_doc(
+            document,
+            patch,
+            replace_paths=_get_dynamic_mapping_paths("bot", Config),
+            skip_paths=BOT_CONFIG_SKIP_PATHS,
+        )
         _validate_bot_config(document)
         saved_revision = config_revision(document[section_name])
 

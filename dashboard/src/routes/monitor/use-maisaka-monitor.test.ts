@@ -742,7 +742,7 @@ describe('会话详情与全局摘要隔离', () => {
     expect(view.result.current.timeline[0].data).toMatchObject({ event_id: 303 })
   })
 
-  it('其他群的消息、识图和阶段更新只刷新摘要，切过去直接显示已更新的记录', async () => {
+  it('其他群的消息、识图和阶段更新只刷新摘要；已打开过的后台会话切回时显示更新后的记录', async () => {
     const hooks = await importHookModule()
     const overview = renderHook(() => hooks.useMaisakaMonitorOverview())
     let detailRenders = 0
@@ -753,6 +753,9 @@ describe('会话详情与全局摘要隔离', () => {
     await act(async () => {})
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 100 })
     emitMonitorEvent('message.ingested', makeMessageData())
+    // 先打开一次 session-b 再切回 session-a，验证已打开过的会话才会在后台继续追踪详单增量
+    act(() => overview.result.current.setSelectedSession('session-b'))
+    act(() => overview.result.current.setSelectedSession('session-a'))
     const before = detail.result.current
     const rendersBefore = detailRenders
 
@@ -805,13 +808,15 @@ describe('会话详情与全局摘要隔离', () => {
     expect(detail.result.current.timeline).toHaveLength(0)
   })
 
-  it('后台群的 Planner 进度合并不刷新当前群，阶段更新不重建最新消息摘要', async () => {
+  it('已打开过的后台群 Planner 进度合并不刷新当前群，阶段更新不重建最新消息摘要', async () => {
     const hooks = await importHookModule()
     const overview = renderHook(() => hooks.useMaisakaMonitorOverview())
     const detail = renderHook(() => hooks.useMaisakaMonitorSession())
     await act(async () => {})
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 100 })
     emitMonitorEvent('message.ingested', makeMessageData())
+    act(() => overview.result.current.setSelectedSession('session-b'))
+    act(() => overview.result.current.setSelectedSession('session-a'))
     const before = detail.result.current
     const previews = overview.result.current.latestMessages
     const planner = { session_id: 'session-b', run_id: 'run-b', cycle_id: 1, timestamp: 200 }
@@ -896,6 +901,8 @@ describe('会话选择与清空', () => {
     const view = await mountMonitor(hookModule)
 
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 901, timestamp: 100 }))
+    // 先将 session-b 加入已打开会话，再接收其事件并切回 session-a 验证过滤
+    act(() => view.result.current.setSelectedSession('session-b'))
     emitMonitorEvent(
       'message.ingested',
       makeMessageData({
@@ -907,8 +914,9 @@ describe('会话选择与清空', () => {
         timestamp: 200,
       })
     )
+    act(() => view.result.current.setSelectedSession('session-a'))
 
-    // 自动选中首个会话，timeline 只含该会话的条目
+    // 选中 session-a 后，timeline 只含该会话的条目
     expect(view.result.current.selectedSession).toBe('session-a')
     expect(view.result.current.timeline.map((entry) => entry.sessionId)).toEqual(['session-a'])
 
@@ -1153,6 +1161,7 @@ describe('阶段状态与消息更新边界', () => {
         timestamp: 110,
       })
     )
+    act(() => view.result.current.setSelectedSession('session-b'))
     emitMonitorEvent(
       'message.ingested',
       makeMessageData({
@@ -1165,6 +1174,7 @@ describe('阶段状态与消息更新边界', () => {
         timestamp: 120,
       })
     )
+    act(() => view.result.current.setSelectedSession('session-a'))
 
     emitMonitorEvent('message.updated', {
       event_id: 2805,
@@ -1657,6 +1667,183 @@ describe('历史分页', () => {
     expect(view.result.current.timeline[0].eventId).toBe(1)
     expect(view.result.current.timeline.at(-1)?.eventId).toBe(3998)
     expect(view.result.current.timeline.some((entry) => entry.eventId === 4000)).toBe(false)
+  })
+})
+
+describe('详单 LRU 淘汰与子代理历史批重建', () => {
+  const flushHistory = () => act(async () => {})
+
+  it('超过最近打开的 10 个会话后才淘汰最早详单与 historyStates，且 4 个以上会话保留历史不淘汰', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    const sessionIds = Array.from({ length: 11 }, (_, i) => `s${i + 1}`)
+    for (const [index, sessionId] of sessionIds.entries()) {
+      act(() => view.result.current.setSelectedSession(sessionId))
+      emitMonitorEvent(
+        'message.ingested',
+        makeMessageData({
+          event_id: 500 + index,
+          session_id: sessionId,
+          session_name: `群-${sessionId}`,
+          group_id: `group-${sessionId}`,
+          message_id: `msg-${sessionId}`,
+          content: `消息-${sessionId}`,
+          timestamp: 100 + index,
+        })
+      )
+      emitMonitorEvent(
+        'subagent.started',
+        {
+          event_id: 600 + index,
+          session_id: sessionId,
+          task_id: `task-${sessionId}`,
+          call_id: `call-${sessionId}`,
+          description: `子代理-${sessionId}`,
+          granted_tools: [],
+          max_rounds: 3,
+          timestamp: 150 + index,
+        }
+      )
+    }
+    await flushHistory()
+
+    // 第 2~11 个会话（超过 3 个、共 10 个）都保留在详单 LRU 中，切回 s4 不会丢历史重拉
+    const s4CallsBefore = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's4').length
+    act(() => view.result.current.setSelectedSession('s4'))
+    expect(view.result.current.timeline).toHaveLength(1)
+    expect(view.result.current.subagentTasks).toHaveLength(1)
+    const s4CallsAfter = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's4').length
+    expect(s4CallsAfter).toBe(s4CallsBefore)
+
+    // 最早的 s1 已被淘汰：overview 保留，再切回 s1 时详单已清空并重新触发 loadHistory
+    expect(view.result.current.sessions.get('s1')?.eventCount).toBe(2)
+    expect(view.result.current.latestMessages.get('s1')?.data).toMatchObject({ content: '消息-s1' })
+    const callsBefore = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's1').length
+    act(() => view.result.current.setSelectedSession('s1'))
+    expect(view.result.current.timeline).toEqual([])
+    expect(view.result.current.subagentTasks).toEqual([])
+    const callsAfter = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's1').length
+    expect(callsAfter).toBe(callsBefore + 1)
+  })
+
+  it('未打开的后台会话无论当前已打开几个会话都只更新概览而不占详单与子代理内存', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    // 仅打开 1 个会话（远小于上限 10），仍不得给未打开的后台会话分配详单 LRU 名额
+    act(() => view.result.current.setSelectedSession('s1'))
+    emitMonitorEvent(
+      'message.ingested',
+      makeMessageData({
+        event_id: 700,
+        session_id: 's1',
+        session_name: '群-s1',
+        group_id: 'group-s1',
+        message_id: 'msg-s1',
+        content: '消息-s1',
+        timestamp: 200,
+      })
+    )
+
+    for (let i = 0; i < 6; i += 1) {
+      const bgId = `bg-${i}`
+      emitMonitorEvent(
+        'message.ingested',
+        makeMessageData({
+          event_id: 800 + i * 2,
+          session_id: bgId,
+          session_name: `后台群-${i}`,
+          group_id: `group-bg-${i}`,
+          message_id: `msg-${bgId}`,
+          content: `后台消息-${i}`,
+          timestamp: 300 + i,
+        })
+      )
+      emitMonitorEvent('subagent.started', {
+        event_id: 801 + i * 2,
+        session_id: bgId,
+        task_id: `task-${bgId}`,
+        call_id: `call-${bgId}`,
+        description: '后台子代理',
+        granted_tools: [],
+        max_rounds: 3,
+        timestamp: 310 + i,
+      })
+    }
+
+    expect(view.result.current.sessions.get('bg-0')?.eventCount).toBe(2)
+    expect(view.result.current.latestMessages.get('bg-0')?.data).toMatchObject({
+      content: '后台消息-0',
+    })
+
+    // s1 保留详单，bg-0 未占详单内存
+    act(() => view.result.current.setSelectedSession('s1'))
+    expect(view.result.current.timeline).toHaveLength(1)
+    act(() => view.result.current.setSelectedSession('bg-0'))
+    expect(view.result.current.timeline).toEqual([])
+    expect(view.result.current.subagentTasks).toEqual([])
+  })
+
+  it('高 event_id 实时事件后批量到达大量历史 subagent.history 时单次重建并保持顺序', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 1 }))
+    emitMonitorEvent('subagent.finished', {
+      event_id: 1000,
+      session_id: 'session-a',
+      task_id: 'subagent-batch',
+      status: 'completed',
+      conclusion: '完成',
+      error_message: '',
+      tool_usage: { docs_search: 250 },
+      duration_ms: 5000,
+      timestamp: 500,
+    })
+
+    const olderEvents = [
+      {
+        event: 'subagent.started',
+        data: {
+          event_id: 10,
+          session_id: 'session-a',
+          task_id: 'subagent-batch',
+          call_id: 'call-batch',
+          description: '批量任务',
+          granted_tools: ['docs_search'],
+          max_rounds: 300,
+          timestamp: 100,
+        },
+      },
+      ...Array.from({ length: 250 }, (_, index) => ({
+        event: 'subagent.round',
+        data: {
+          event_id: 20 + index,
+          session_id: 'session-a',
+          task_id: 'subagent-batch',
+          round_index: index + 1,
+          content: `第 ${index + 1} 轮`,
+          tool_calls: [],
+          timestamp: 101 + index,
+        },
+      })),
+    ]
+
+    emitMonitorEvent('subagent.history', {
+      session_id: 'session-a',
+      events: olderEvents,
+    })
+
+    expect(view.result.current.subagentTasks).toHaveLength(1)
+    expect(view.result.current.subagentTasks[0]).toMatchObject({
+      taskId: 'subagent-batch',
+      status: 'completed',
+      conclusion: '完成',
+    })
+    expect(view.result.current.subagentTasks[0].rounds).toHaveLength(250)
+    expect(view.result.current.subagentTasks[0].rounds[0].roundIndex).toBe(1)
+    expect(view.result.current.subagentTasks[0].rounds[249].roundIndex).toBe(250)
   })
 })
 
