@@ -6,7 +6,6 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import asyncio
 import hashlib
 import json
 import re
@@ -17,7 +16,7 @@ import numpy as np
 
 from ...storage.knowledge_types import resolve_stored_knowledge_type
 from ...storage.paragraph_reads import SCOPE_BUCKET
-from ...utils.async_work import cancellation_safe_to_thread
+from ...utils.async_work import cancellation_safe_to_thread, wait_for_completion
 from ...utils.hash import compute_hash, normalize_text
 from .base import KernelServiceBase
 
@@ -276,7 +275,8 @@ class MemoryBundleAdminService(KernelServiceBase):
             }
         if act == "import":
             async with self._storage_cleanup_lock:
-                return await self._import_bundle(kwargs)
+                # 安装记录、向量和完成状态必须一起提交或清理完毕后再释放锁。
+                return await wait_for_completion(self._import_bundle(kwargs))
         if act == "list":
             return await cancellation_safe_to_thread(
                 self._list_installed, limit=max(1, min(200, int(kwargs.get("limit", 50) or 50))),
@@ -455,8 +455,21 @@ class MemoryBundleAdminService(KernelServiceBase):
                 """,
                 (chat_id, json.dumps(sources)),
             )
-            hashes = [row["hash"] for row in candidates if self._paragraph_matches_chat(row, chat_id)]
-            return self._query_by_values("paragraphs", "hash", hashes)
+            # 同一段落可被多个安装复用，安装范围以映射表为准。
+            hashes = {
+                row["hash"] for row in candidates
+                if not str(row["source"] or "").startswith("knowledge_pack:")
+                and not _json_object(row.get("metadata")).get("knowledge_package_installation_id")
+                and self._paragraph_matches_chat(row, chat_id)
+            }
+            hashes.update(row["paragraph_hash"] for row in self.metadata_store.query(
+                """SELECT m.paragraph_hash FROM knowledge_packages k
+                   JOIN knowledge_package_paragraphs m ON m.installation_id=k.installation_id
+                   JOIN paragraphs p ON p.hash=m.paragraph_hash
+                   WHERE k.status='installed' AND k.scope_type='chat' AND k.chat_id=?
+                     AND COALESCE(p.is_deleted,0)=0""", (chat_id,),
+            ))
+            return self._query_by_values("paragraphs", "hash", sorted(hashes))
 
     @staticmethod
     def _paragraph_matches_chat(row: Dict[str, Any], chat_id: str) -> bool:
@@ -719,7 +732,12 @@ class MemoryBundleAdminService(KernelServiceBase):
             by_hash.setdefault(row["paragraph_hash"], []).append(row)
         exported = []
         for doc in docs:
-            mappings = by_hash.get(str(doc["id"]), [])
+            # 仅合并不同安装中正文和出处完全相同的映射。
+            unique = {}
+            for row in by_hash.get(str(doc["id"]), []):
+                key = json.dumps(json.loads(row["document_metadata_json"] or "{}"), sort_keys=True)
+                unique.setdefault(key, row)
+            mappings = list(unique.values())
             for index, mapping in enumerate(mappings):
                 item = {**doc, "id": f"{doc['id']}:{index}" if len(mappings) > 1 else doc["id"]}
                 item["a_memorix"] = {**doc["a_memorix"], "source": "", "metadata": {}}
@@ -1350,7 +1368,7 @@ class MemoryBundleAdminService(KernelServiceBase):
                 content = str(doc["passage"])
                 paragraph_hash = compute_hash(normalize_text(content))
                 extension = doc["extension"]
-                metadata = _json_object(extension.get("metadata"))
+                metadata = self._installation_metadata(extension.get("metadata"))
                 metadata.update(
                     {
                         "scope_type": scope_type,
@@ -1479,6 +1497,13 @@ class MemoryBundleAdminService(KernelServiceBase):
         return mappings, entity_hashes, relation_hashes, resources
 
     @staticmethod
+    def _installation_metadata(raw: Any) -> Dict[str, Any]:
+        metadata = _json_object(raw)
+        for field in ("chat_id", "session_id", "stream_id", "chat_ids", "session_ids", "stream_ids"):
+            metadata.pop(field, None)
+        return metadata
+
+    @staticmethod
     def _remap_full_state(
         tables: Dict[str, List[Dict[str, Any]]],
         *,
@@ -1491,7 +1516,7 @@ class MemoryBundleAdminService(KernelServiceBase):
         copied = {table: [dict(row) for row in rows] for table, rows in tables.items()}
         for paragraph in copied.get("paragraphs", []):
             paragraph["vector_index"] = None
-            metadata = _json_object(paragraph.get("metadata"))
+            metadata = MemoryBundleAdminService._installation_metadata(paragraph.get("metadata"))
             metadata["scope_type"] = scope_type
             metadata["knowledge_package_id"] = package_id
             metadata["knowledge_package_installation_id"] = installation_id
@@ -1971,7 +1996,7 @@ class MemoryBundleAdminService(KernelServiceBase):
             raise ValueError("当前运行时未启用图片记忆，无法安装含图片的记忆包")
 
         valid_mappings, paragraph_hashes, entity_hashes, relation_hashes, inserted = (
-            await asyncio.to_thread(
+            await cancellation_safe_to_thread(
                 self._install_bundle_metadata, loaded,
                 normalized_docs,
                 package_id=package_id,

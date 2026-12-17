@@ -382,7 +382,7 @@ class AMemorixHostService:
             scoped_payload.pop("action", None)
             return await kernel.image_memory(action=action, **scoped_payload)
 
-        if component_name == "memory_bundle_admin" and payload.get("action") == "catalog":
+        if component_name == "memory_bundle_admin" and str(payload.get("action") or "").strip().lower() == "catalog":
             chat_id = str(payload.get("chat_id", "")).strip()
             payload = {**payload, "chat_id": chat_id,
                        "shared_chat_ids": tuple(resolve_scope(chat_id, "memory")[0])}
