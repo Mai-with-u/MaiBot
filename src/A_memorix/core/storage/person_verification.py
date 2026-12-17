@@ -71,7 +71,9 @@ def expected_statement(fact: str, name: str, *, target_bound: bool = False) -> s
     return ""
 
 
-def inspect_source(row: Dict[str, Any], pid: str, fact: str, supplement: str = "[]") -> Tuple[str, str]:
+def inspect_source(
+    row: Dict[str, Any], pid: str, fact: str, supplement: str = "[]", *, canonical_name: str = ""
+) -> Tuple[str, str]:
     from sqlalchemy import case, func
     from sqlmodel import select
 
@@ -129,15 +131,18 @@ def inspect_source(row: Dict[str, Any], pid: str, fact: str, supplement: str = "
                 return "insufficient", "oversized_message"
             try:
                 components = MessageUtils.from_db_record_msg_to_MaiSeq(msg.body).components
-            except (ValueError, TypeError, KeyError, IndexError, NotImplementedError):
+            except (AssertionError, ValueError, TypeError, KeyError, IndexError, NotImplementedError):
                 return "insufficient", "invalid_message_content"
             if len(components) != 1 or not isinstance(components[0], TextComponent):
                 continue
             if components[0].text.strip().rstrip("。.!！") == statement:
+                if not (msg.platform or "").strip() or not (msg.user_id or "").strip():
+                    return "insufficient", "missing_sender"
                 author = person_id_for(msg.platform, resolve_user_id(msg.platform, msg.user_id))
                 if (
                     named
                     and author == pid
+                    and name != canonical_name
                     and name.removesuffix(f" [{pid}]")
                     not in {
                         msg.user_nickname,
@@ -169,7 +174,7 @@ def candidate_has_sender(metadata: Dict[str, Any], pid: str) -> bool:
     ids = metadata.get("evidence_message_ids")
     if not isinstance(ids, list) or not 0 < len(ids) <= 256 or not all(isinstance(i, str) and i for i in ids):
         return False
-    if not metadata.get("chat_id") or not metadata.get("platform"):
+    if not metadata.get("chat_id") or not str(metadata.get("platform") or "").strip():
         return False
     ids = set(ids)
     with get_db_session(auto_commit=False) as session:
@@ -186,13 +191,29 @@ def candidate_has_sender(metadata: Dict[str, Any], pid: str) -> bool:
         len(rows) == len(ids)
         and {row[0] for row in rows} == ids
         and all(
-            person_id_for(metadata["platform"], resolve_user_id(metadata["platform"], user)) == pid
+            bool((user or "").strip()) and person_id_for(metadata["platform"], resolve_user_id(metadata["platform"], user)) == pid
             for user in {row[1] for row in rows}
         )
     )
 
 
 class PersonVerificationMixin:
+    def _inspect_bound_source(
+        self, row: Dict[str, Any], pid: str, fact: str, supplement: str
+    ) -> Tuple[str, str]:
+        # 摘要会把身份标记还原为稳定名称，群名片可能已变化。只信任本库同一人物的绑定。
+        declared = (row.get("metadata") or {}).get("identity_bindings")
+        canonical = ""
+        if isinstance(declared, dict):
+            record = self._conn.execute(
+                "SELECT canonical_name FROM person_identities WHERE person_id=?", (pid,)
+            ).fetchone()
+            if record:
+                binding = declared.get(record[0])
+                if isinstance(binding, dict) and binding.get("person_id") == pid:
+                    canonical = record[0]
+        return inspect_source(row, pid, fact, supplement, canonical_name=canonical)
+
     def hold_writeback_candidate(self, candidate_id: str, person_id: str, kwargs: Dict[str, Any]) -> None:
         with self.transaction(immediate=True) as conn:
             conn.execute(
@@ -279,7 +300,7 @@ class PersonVerificationMixin:
         ).fetchall():
             if person_id and pid != person_id:
                 continue
-            state, latest = inspect_source(row, pid, fact, supplement)
+            state, latest = self._inspect_bound_source(row, pid, fact, supplement)
             if (state, latest) != (old_state, proof):
                 with self.transaction(immediate=True) as conn:
                     updated = conn.execute(
@@ -361,7 +382,7 @@ class PersonVerificationMixin:
         if batch:
             last = batch[-1][0]
         for platform, user, group, nickname, card in dict.fromkeys(tuple(row[1:]) for row in batch):
-            if platform and user:
+            if platform and platform.strip() and user and user.strip():
                 observe_identity(
                     self, platform=platform, user_id=user, group_id=group or "", aliases=[nickname or "", card or ""]
                 )
@@ -454,7 +475,7 @@ class PersonVerificationMixin:
             if row:
                 self._request_verification(row, 0)
             return
-        state, proof = inspect_source(row, pid, fact, supplement)
+        state, proof = self._inspect_bound_source(row, pid, fact, supplement)
         with self.transaction(immediate=True) as conn:
             current = self.get_paragraph(key)
             if current and revision(current) == rev:

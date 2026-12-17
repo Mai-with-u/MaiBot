@@ -424,7 +424,7 @@ async def test_scope_lock_serializes_independent_coordinators(store):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_stage", ["vector", "persist"])
 async def test_person_receipt_resumes_without_rejudging_or_duplicating_evidence(store, monkeypatch, failure_stage):
-    monkeypatch.setattr("src.A_memorix.core.storage.person_verification.inspect_source", lambda *args: ("verified", "proof"))
+    monkeypatch.setattr("src.A_memorix.core.storage.person_verification.inspect_source", lambda *args, **kwargs: ("verified", "proof"))
     failed = False
     writes = []
 

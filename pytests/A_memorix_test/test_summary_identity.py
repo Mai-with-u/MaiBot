@@ -84,6 +84,50 @@ def test_direct_fact_needs_exact_author_and_real_message(identity_store):
     assert inspect_source(row, pid, "她对花生过敏。")[0] == "insufficient"
 
 
+def test_bad_source_does_not_block_next_verification(identity_store):
+    import msgpack
+
+    store, sessions = identity_store
+    pid = person_info.get_person_id("qq", "1001")
+    with sessions() as session:
+        broken = message("1001", "甲", "我喜欢猫。").to_db_instance()
+        payload = msgpack.packb([{"type": "text", "data": None}])
+        assert isinstance(payload, bytes)
+        broken.raw_content = payload
+        session.add(broken)
+        session.add(message("1001", "甲", "我喜欢狗。", message_id="m2").to_db_instance())
+    for mid, fact in [("m1", "我喜欢猫。"), ("m2", "我喜欢狗。")]:
+        store.add_paragraph(
+            fact, source=f"person_fact:{pid}",
+            metadata={"chat_id": "existing-real-session", "platform": "qq", "evidence_message_ids": [mid]},
+        )
+    assert store.verify_person_fact_batch() == 2
+    rows = store.query("SELECT fact,state FROM person_fact_verification")
+    assert {r["fact"]: r["state"] for r in rows} == {"我喜欢猫。": "insufficient", "我喜欢狗。": "verified"}
+
+
+def test_renamed_sender_must_match_both_message_and_stored_identity(identity_store):
+    store, sessions = identity_store
+    old = SummaryIdentityContext(store, [message("1001", "旧名", "我喜欢猫。")])
+    old.render()
+    msg = message("1001", "新名", "我喜欢猫。")
+    with sessions() as session:
+        session.add(msg.to_db_instance())
+    current = SummaryIdentityContext(store, [msg])
+    current.render()
+    text = "[U1]喜欢猫。"
+    fact = current.restore_text(text)
+    pid = person_info.get_person_id("qq", "1001")
+    meta = {
+        **current.metadata([text]), "chat_id": msg.session_id, "platform": "qq", "evidence_message_ids": ["m1"]
+    }
+    key = store.add_paragraph(fact, source="chat_summary:existing-real-session", metadata=meta)
+    store.verify_written_fact(key, pid, fact)
+    assert store.verified_facts(store.get_paragraph(key), pid) == [fact]
+    meta["identity_bindings"] = {"其他人": {"person_id": pid}}
+    assert store._inspect_bound_source({"metadata": meta}, pid, "其他人喜欢猫。", "[]")[0] == "insufficient"
+
+
 def test_changed_names_keep_id_and_canonical_name_across_reopen(identity_store):
     store, _ = identity_store
     first = SummaryIdentityContext(store, [message("1001", "旧昵称", "我住杭州")])
