@@ -664,7 +664,7 @@ class FocusGroupRuntime:
                 response = await self._service.chat_loop_step(
                     history,
                     tool_definitions=self.tools.definitions(),
-                    knowledge_chat_ids=sorted(self.members),
+                    knowledge_chat_ids=self.tools.knowledge_chat_ids(),
                     deferred_tools_reminder=self.tools.deferred_notice(),
                     injected_user_messages=[self._roster(), *references],
                     tail_user_messages=build_consecutive_wait_reminders(self._consecutive_waits),

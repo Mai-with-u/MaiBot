@@ -150,7 +150,7 @@ async def test_focus_group_waits_and_refreshes_image_placeholder_before_planner(
     group._emit_response = AsyncMock()
     group.tools = cast(
         Any,
-        SimpleNamespace(refresh=AsyncMock(), definitions=lambda: [], deferred_notice=lambda: ""),
+        SimpleNamespace(refresh=AsyncMock(), definitions=lambda: [], deferred_notice=lambda: "", knowledge_chat_ids=lambda: []),
     )
 
     captured_planner_texts: list[str] = []

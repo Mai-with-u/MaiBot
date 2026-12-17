@@ -1,12 +1,17 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from src.common.i18n import use_locale
 from src.common.prompt_i18n import load_prompt
+from src.core.tooling import ToolInvocation
 from src.maisaka.builtin_tool import query_memory
+from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.chat_loop_service import MaisakaChatLoopService
+from src.maisaka.focus.group_runtime import FocusGroupRuntime
+from src.maisaka.focus.tools import FocusToolRouter
 from src.services.memory_service import MemoryHit, MemorySearchResult
 
 
@@ -19,11 +24,11 @@ async def test_private_knowledge_query_does_not_resolve_current_person(monkeypat
         hits=[MemoryHit(content="林舟是船长", evidence_id="K1", provenance=[{"name": "蓝舟", "version": "2"}])],
     ))
     monkeypatch.setattr(query_memory.memory_service, "search", search)
-    runtime = SimpleNamespace(session_id="real", log_prefix="test", chat_stream=SimpleNamespace(
+    runtime = Mock(session_id="real", log_prefix="test", chat_stream=SimpleNamespace(
         platform="qq", user_id="current-user", group_id="",
     ))
-    context = SimpleNamespace(runtime=runtime, build_success_result=lambda name, content, **kw: {"content": content, **kw})
-    invocation = SimpleNamespace(tool_name="query_memory", arguments={
+    context = BuiltinToolRuntimeContext(Mock(), runtime)
+    invocation = ToolInvocation(tool_name="query_memory", arguments={
         "purpose": "knowledge", "query": "林舟的身份", "installation_ids": ["p"],
     })
     response = await query_memory.handle_tool(context, invocation)
@@ -33,9 +38,9 @@ async def test_private_knowledge_query_does_not_resolve_current_person(monkeypat
     assert search.call_args.kwargs["purpose"] == "knowledge"
     assert search.call_args.kwargs["installation_ids"] == ["p"]
     assert search.call_args.kwargs["limit"] == 5
-    assert "待核验" in response["content"] and "来源" in response["content"]
-    assert response["metadata"] == {}
-    reference = response["content"]
+    assert "待核验" in response.content and "来源" in response.content
+    assert response.metadata == {}
+    reference = response.content
     assert "K1" in reference and "蓝舟" in reference and "2" in reference
 
 
@@ -48,10 +53,10 @@ async def test_private_knowledge_query_does_not_resolve_current_person(monkeypat
 async def test_invalid_knowledge_parameters_fail_before_search(monkeypatch, extra):
     search = AsyncMock()
     monkeypatch.setattr(query_memory.memory_service, "search", search)
-    context = SimpleNamespace(runtime=SimpleNamespace(chat_stream=SimpleNamespace()),
-                              build_failure_result=lambda name, error: {"error": error})
-    invocation = SimpleNamespace(tool_name="query_memory", arguments={"purpose": "knowledge", "query": "q", **extra})
-    assert "error" in await query_memory.handle_tool(context, invocation)
+    context = BuiltinToolRuntimeContext(Mock(), Mock())
+    invocation = ToolInvocation(tool_name="query_memory", arguments={"purpose": "knowledge", "query": "q", **extra})
+    response = await query_memory.handle_tool(context, invocation)
+    assert not response.success and response.error_message
     search.assert_not_awaited()
 
 
@@ -65,6 +70,25 @@ def test_all_planner_modes_receive_knowledge_rules(locale, prompt_name):
         assert "purpose=knowledge" in prompt
         assert "purpose=memory" in prompt
         assert "installation_ids" in prompt
+
+
+@pytest.mark.asyncio
+async def test_focus_catalog_follows_live_query_memory_routes():
+    members = {}
+    for sid in ("active", "disabled", "expired"):
+        specs = [] if sid == "disabled" else [query_memory.get_tool_spec()]
+        members[sid] = SimpleNamespace(
+            session_id=sid,
+            chat_stream=SimpleNamespace(is_group_session=True, group_id=sid, user_id="", platform="qq"),
+            _tool_registry=SimpleNamespace(list_tools=AsyncMock(return_value=specs)),
+            update_deferred_tool_specs=lambda specs: None,
+        )
+    valid = set(members)
+    group = SimpleNamespace(members=members, is_member_valid=lambda member: member.session_id in valid)
+    router = FocusToolRouter(cast(FocusGroupRuntime, group))
+    await router.refresh()
+    valid.remove("expired")
+    assert router.knowledge_chat_ids() == ["active"]
 
 
 @pytest.mark.asyncio
