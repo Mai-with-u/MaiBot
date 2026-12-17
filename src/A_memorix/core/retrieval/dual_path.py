@@ -1974,7 +1974,7 @@ class DualPathRetriever:
         scope: Optional[RetrievalScope] = None,
     ) -> Dict[str, Dict[str, Any]]:
         cfg = self.config.vector_pools
-        graph_store = self.graph_vector_store
+        graph_store = self.graph_vector_store if cfg.mode == "dual" else self.vector_store
         allowed_graph_ids = None
         if scope:
             allowed_graph_ids = frozenset(
@@ -2188,6 +2188,8 @@ class DualPathRetriever:
         self, query: str, top_k: int, graph_top_k: int,
         temporal: Optional[TemporalQueryOptions], scope: Optional[RetrievalScope],
     ) -> Tuple[Dict[str, RetrievalResult], bool]:
+        if self._is_sparse_only_runtime():
+            return {}, False
         try:
             query_emb = await self.embedding_manager.encode(query)
             embedding_ok = self._is_embedding_ready_for_vector_search(
@@ -2207,7 +2209,7 @@ class DualPathRetriever:
             )
             para_ids, para_scores = await asyncio.to_thread(
                 self._search_vector_store,
-                self.paragraph_vector_store,
+                self.paragraph_vector_store if self.config.vector_pools.mode == "dual" else self.vector_store,
                 query_emb,
                 k=paragraph_top_k,
                 allowed_ids=scope.paragraph_ids if scope else None,

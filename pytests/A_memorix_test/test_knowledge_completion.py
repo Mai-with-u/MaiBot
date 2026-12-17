@@ -1,39 +1,48 @@
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from typing import Any, Dict, List, cast
+from unittest.mock import AsyncMock, Mock
 import asyncio
 import json
 
 import pytest
 
+from src.A_memorix.core.embedding import EmbeddingAPIAdapter
 from src.A_memorix.core.retrieval import RetrievalResult
+from src.A_memorix.core.retrieval.sparse_bm25 import SparseBM25Index
 from src.A_memorix.core.runtime.models import KernelSearchRequest
-from src.A_memorix.core.runtime.services.bundle_admin_service import MemoryBundleAdminService
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.knowledge_search_service import (
     KnowledgeInstallationUnavailable,
     KnowledgeSearchService,
 )
 from src.A_memorix.core.runtime.services.memory_search_service import MemorySearchService
 from src.A_memorix.core.storage import MetadataStore
+from src.A_memorix.core.storage.vector_store import VectorStore
 from src.A_memorix.core.utils.search_execution_service import SearchExecutionRequest, SearchExecutionService
 from src.services.memory_service import MemoryService
 
-from pytests.A_memorix_test.test_memory_bundle_admin import _BundleKernel, _copy_bundle_for_install
+from pytests.A_memorix_test.test_memory_bundle_admin import _BundleKernel, _bundle_admin, _copy_bundle_for_install
 
 
 @pytest.fixture
-def kernel(tmp_path):
+def kernel(tmp_path, monkeypatch):
     value = _BundleKernel(tmp_path / "store")
-    value._is_chat_filtered = lambda **kwargs: False
-    value._build_runtime_config = lambda: {}
-    value._runtime_capability_status = lambda: {
-        "degraded": False, "retrieval_ready": True, "retrieval_mode": "hybrid",
-        "available_channels": ["semantic", "sparse"], "unavailable_channels": [],
-    }
-    value.retriever = SimpleNamespace(
+    monkeypatch.setattr(value, "_is_chat_filtered", lambda **kwargs: False, raising=False)
+    monkeypatch.setattr(value, "_build_runtime_config", lambda: {}, raising=False)
+
+    def status():
+        return {
+            "degraded": False, "retrieval_ready": True, "retrieval_mode": "hybrid",
+            "available_channels": ["semantic", "sparse"], "unavailable_channels": [],
+        }
+
+    monkeypatch.setattr(value, "_runtime_capability_status", status, raising=False)
+    retriever = SimpleNamespace(
         config=SimpleNamespace(top_k_paragraphs=20, top_k_relations=10, enable_ppr=False),
         retrieve=AsyncMock(return_value=[]),
     )
+    monkeypatch.setattr(value, "retriever", retriever, raising=False)
     yield value
     value.metadata_store.close()
 
@@ -43,7 +52,7 @@ def install(kernel, installation_id="global", *, chat_id="", content="蓝舟号�
     paragraph_hash = kernel.metadata_store.add_paragraph(
         content, source="knowledge_pack:synthetic", metadata={"chat_id": "deliberately-wrong-chat"},
     )
-    MemoryBundleAdminService(kernel)._register_installation(
+    _bundle_admin(kernel)._register_installation(
         {"package": {"id": "synthetic." + installation_id, "version": version,
                      "name": installation_id, "description": "公开合成资料" * 30},
          "content_level": content_level, "content_digest": installation_id},
@@ -242,11 +251,12 @@ async def test_graph_only_runtime_and_oversized_evidence_are_not_empty_results(k
 
 
 def test_request_keys_include_purpose_selection_and_policy():
-    requests = [SearchExecutionRequest(caller="test", query="same", **kwargs) for kwargs in (
+    variants: List[Dict[str, Any]] = [
         {}, {"purpose": "knowledge"}, {"purpose": "knowledge", "installation_ids": ("a",)},
         {"purpose": "knowledge", "installation_ids": ("b",)},
         {"purpose": "knowledge", "policy_key": "knowledge-v2"},
-    )]
+    ]
+    requests = [SearchExecutionRequest(caller="test", query="same", **kwargs) for kwargs in variants]
     assert len({SearchExecutionService._build_request_key(r, "search", 5, None) for r in requests}) == 5
 
 
@@ -258,22 +268,22 @@ async def test_bundle_roundtrip_retains_real_source_and_optional_order(tmp_path)
         metadata = {"original_source": "https://example.org/synthetic-manual", "document_id": "manual",
                     "section_path": ["3", "3.1"], "chunk_index": 4}
         source.metadata_store.add_paragraph("公开合成资料。", source="manual", metadata=metadata)
-        exported = await MemoryBundleAdminService(source).memory_bundle_admin(
+        exported = await _bundle_admin(source).memory_bundle_admin(
             action="export", content_level="knowledge", include_vectors=False,
             selector={"type": "source", "value": "manual"},
         )
-        installed = await MemoryBundleAdminService(target).memory_bundle_admin(
+        installed = await _bundle_admin(target).memory_bundle_admin(
             action="import", path=str(_copy_bundle_for_install(exported["path"], target.data_dir)),
             scope_type="global",
         )
         assert installed["success"]
         stored = target.metadata_store.query("SELECT document_metadata_json FROM knowledge_package_paragraphs")
         assert json.loads(stored[0]["document_metadata_json"]) == metadata
-        reexported = await MemoryBundleAdminService(target).memory_bundle_admin(
+        reexported = await _bundle_admin(target).memory_bundle_admin(
             action="export", content_level="knowledge", include_vectors=False,
             selector={"type": "package", "installation_id": installed["installation_id"]},
         )
-        loaded = MemoryBundleAdminService(target)._load_bundle(Path(reexported["path"]))
+        loaded = _bundle_admin(target)._load_bundle(Path(reexported["path"]))
         restored_doc = loaded["knowledge"]["docs"][0]
         assert all(restored_doc[key] == value for key, value in metadata.items())
     finally:
@@ -346,7 +356,7 @@ async def test_knowledge_forces_both_channels_without_mutating_configuration(ker
     scope = KnowledgeSearchService(kernel).resolve("real")[2]
     events = []
 
-    class VectorStore:
+    class SemanticStore:
         dimension = 4
 
         def search(self, query, k=10, allowed_ids=None):
@@ -362,13 +372,19 @@ async def test_knowledge_forces_both_channels_without_mutating_configuration(ker
         def search(self, query, k, allowed_ids=None):
             events.append(("sparse", allowed_ids))
             return [{"hash": h, "score": score, "matched_token_count": 1} for h, score in
-                    [(secret, 10), (keyword, 1), (semantic, .001)] if allowed_ids is None or h in allowed_ids][:k]
+                    [(secret, 10), (keyword, 1)] if allowed_ids is None or h in allowed_ids][:k]
 
     config = DualPathRetrieverConfig(
         enable_ppr=False, sparse=SparseBM25Config(mode="auto"), vector_pools=VectorPoolsConfig(mode=pool_mode),
     )
-    retriever = DualPathRetriever(VectorStore(), None, kernel.metadata_store, _FakeEmbeddingManager(),
-                                  sparse_index=SparseIndex(), config=config)
+    retriever = DualPathRetriever(
+        cast(VectorStore, SemanticStore()), None, kernel.metadata_store, cast(EmbeddingAPIAdapter, _FakeEmbeddingManager()),
+        sparse_index=cast(SparseBM25Index, SparseIndex()), config=config,
+    )
+    if pool_mode == "single":
+        # 单池运行时仍会构造两个独立的空向量库。
+        retriever.paragraph_vector_store = Mock(spec=VectorStore, search=Mock(return_value=([], [])))
+        retriever.graph_vector_store = Mock(spec=VectorStore, search=Mock(return_value=([], [])))
     before = asdict(config)
     memory, knowledge = await asyncio.gather(
         retriever.retrieve("QL-471", top_k=5, scope=scope),
@@ -377,6 +393,11 @@ async def test_knowledge_forces_both_channels_without_mutating_configuration(ker
     assert asdict(config) == before
     assert semantic in {r.hash_value for r in memory}
     assert {r.hash_value for r in knowledge} == {semantic, keyword}
+    retriever.set_runtime_sparse_only(True)
+    previous_events = len(events)
+    degraded = await retriever.retrieve("QL-471", top_k=5, scope=scope, policy=KNOWLEDGE_POLICY)
+    assert {r.hash_value for r in degraded} == {keyword}
+    assert [channel for channel, _ in events[previous_events:]] == ["sparse"]
     assert any(channel == "sparse" for channel, _ in events)
     assert all(ids is not None for _, ids in events)
     assert all(r.metadata["score_breakdown"]["score_calibration_method"] == "weighted_rrf" for r in knowledge)
@@ -403,8 +424,10 @@ async def test_graph_support_scope_is_applied_before_expansion_limit(kernel):
             rows = [(h, score) for h, score in rows if allowed_ids is None or h in allowed_ids]
             return [r[0] for r in rows[:k]], [r[1] for r in rows[:k]]
 
-    retriever = DualPathRetriever(Store(), None, kernel.metadata_store, _FakeEmbeddingManager(),
-                                  config=DualPathRetrieverConfig(enable_ppr=False, vector_pools=VectorPoolsConfig(mode="dual")))
+    retriever = DualPathRetriever(
+        cast(VectorStore, Store()), None, kernel.metadata_store, cast(EmbeddingAPIAdapter, _FakeEmbeddingManager()),
+        config=DualPathRetrieverConfig(enable_ppr=False, vector_pools=VectorPoolsConfig(mode="dual")),
+    )
     scope = KnowledgeSearchService(kernel).resolve("real")[2]
     hits = await retriever.retrieve("蓝舟 船长 林舟", scope=scope, policy=KNOWLEDGE_POLICY)
     assert [h.hash_value for h in hits] == [visible]
@@ -415,9 +438,54 @@ async def test_catalog_host_uses_configured_sharing_instead_of_caller_scope(monk
     from pytests.A_memorix_test.test_host_service_shared_memory_groups import _FakeKernel, _ready_service
 
     fake = _FakeKernel()
-    fake.memory_bundle_admin = AsyncMock(return_value={"success": True, "items": []})
+    admin = AsyncMock(return_value={"success": True, "items": []})
+    monkeypatch.setattr(fake, "memory_bundle_admin", admin, raising=False)
     host = _ready_service(fake)
     monkeypatch.setattr(host, "is_enabled", lambda: True)
     monkeypatch.setattr("src.A_memorix.host_service.resolve_scope", lambda *_: ({"shared"}, True))
     await host._invoke("memory_bundle_admin", {"action": "catalog", "chat_id": "real", "shared_chat_ids": ["private"]})
-    fake.memory_bundle_admin.assert_awaited_once_with(action="catalog", chat_id="real", shared_chat_ids=("shared",))
+    admin.assert_awaited_once_with(action="catalog", chat_id="real", shared_chat_ids=("shared",))
+
+
+@pytest.mark.asyncio
+async def test_multi_chat_installation_roundtrip_deduplicates_coordinates(tmp_path: Path):
+    source, target, restored = [_BundleKernel(tmp_path / name) for name in ("source", "target", "restored")]
+    try:
+        for i in range(3):
+            source.metadata_store.add_paragraph(
+                f"测试章节{i}", source="manual",
+                metadata={"session_id": "old", "chat_ids": ["other"], "document_id": "d",
+                          "section_path": ["s"], "chunk_index": i},
+            )
+        package = {"id": "test.guide", "version": "1.0", "name": "章节"}
+        exported = await _bundle_admin(source).memory_bundle_admin(
+            action="export", content_level="knowledge", include_vectors=False, package=package,
+            selector={"type": "source", "value": "manual"},
+        )
+        admin = _bundle_admin(target)
+        for sid in ("first", "second"):
+            await admin.memory_bundle_admin(
+                action="import", path=str(_copy_bundle_for_install(exported["path"], target.data_dir)),
+                scope_type="chat", chat_id=sid,
+            )
+        for sid in ("first", "second"):
+            assert len(admin._select_chat_paragraphs(sid)) == 3
+        assert not admin._select_chat_paragraphs("old")
+        assert not admin._select_chat_paragraphs("other")
+        combined = await admin.memory_bundle_admin(
+            action="export", content_level="knowledge", include_vectors=False, package=package,
+            selector={"type": "package", "package_id": package["id"]},
+        )
+        await _bundle_admin(restored).memory_bundle_admin(
+            action="import", path=str(_copy_bundle_for_install(combined["path"], restored.data_dir)),
+            scope_type="global",
+        )
+        search = KnowledgeSearchService(cast(SDKMemoryKernel, restored))
+        packages, mappings, _ = search.resolve("first")
+        assert len(mappings) == 3
+        middle = next(row for row in mappings if row["content"] == "测试章节1")
+        hits = search.build_evidence([result(middle["paragraph_hash"])], packages, mappings, 1)
+        assert len(hits[0]["context"]) == 2
+    finally:
+        for instance in (source, target, restored):
+            instance.metadata_store.close()
