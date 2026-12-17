@@ -65,13 +65,21 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
             except BaseException as exc:
                 logger.warning(f"初始化失败后的任务管理器清理异常: {exc}")
 
-        if self.metadata_store is not None:
-            try:
-                self.metadata_store.close()
-            except BaseException as exc:
-                logger.warning(f"初始化失败后的元数据连接清理异常: {exc}")
+        try:
+            await run_sync_work(self._close_storage_connections)
+        except BaseException as exc:
+            logger.warning(f"初始化失败后的存储连接清理异常: {exc}")
         self._clear_runtime_references()
         self._initialized = False
+
+    def _close_storage_connections(self) -> None:
+        """稀疏索引持有独立连接，卸载时仍需访问元数据存储。"""
+        try:
+            if self.sparse_index is not None:
+                self.sparse_index.unload()
+        finally:
+            if self.metadata_store is not None:
+                self.metadata_store.close()
 
     def _clear_runtime_references(self) -> None:
         """失效全部运行时引用，防止锁释放后的旧内核继续写存储。"""
@@ -255,6 +263,8 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
                 )
             self._set_runtime_capability("sparse", sparse_enabled)
         except Exception as exc:
+            if self.sparse_index is not None:
+                await run_sync_work(self.sparse_index.unload)
             self.sparse_index = None
             self._set_runtime_capability("sparse", False)
             logger.exception(f"[sdk] 稀疏通道初始化失败，其他检索通道继续运行: {exc}")
@@ -394,14 +404,12 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
         )
         if has_writable_store and not self._runtime_writer_lock.held:
             raise RuntimeError("A_Memorix 存储仍可写，但数据目录写者锁未持有")
-        metadata_store = self.metadata_store
         try:
             if has_writable_store:
                 self._persist()
         finally:
             try:
-                if metadata_store is not None:
-                    metadata_store.close()
+                self._close_storage_connections()
             finally:
                 # persist 或 close 失败时也要先废弃可写引用，再释放跨进程锁。
                 self._clear_runtime_references()

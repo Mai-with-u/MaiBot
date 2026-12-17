@@ -14,6 +14,7 @@ from src.common.atomic_file import replace_file
 from src.common.logger import get_logger
 
 from ...storage.input_fingerprints import InputFingerprints
+from ...utils.async_work import cancellation_safe_to_thread
 from .base import KernelServiceBase
 from .vector_rebuild_checkpoint import EmbeddingConfigurationChanged
 
@@ -73,12 +74,7 @@ class MemoryVectorSpaceService(KernelServiceBase):
 
     async def run_io(self, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """取消时先等当前文件操作结束，避免关机后线程继续改动向量目录。"""
-        worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-        try:
-            return await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            await worker
-            raise
+        return await cancellation_safe_to_thread(function, *args, **kwargs)
 
     def _register_current_space(self, fingerprint: Dict[str, Any]) -> None:
         space_id = self._active_vector_space_id

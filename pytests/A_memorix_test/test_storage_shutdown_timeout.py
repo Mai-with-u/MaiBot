@@ -15,6 +15,7 @@ from src.A_memorix.core.runtime.services.background_task_service import MemoryBa
 from src.A_memorix.core.runtime.services.runtime_dependency_service import MemoryRuntimeDependencyService
 from src.A_memorix.core.runtime.services.runtime_lifecycle_service import MemoryRuntimeLifecycleService
 from src.A_memorix.core.runtime.services.vector_runtime_service import MemoryVectorRuntimeService
+from src.A_memorix.core.runtime.services.vector_space_service import MemoryVectorSpaceService
 from src.A_memorix.core.utils import async_work
 from src.A_memorix.core.utils.retrieval_tuning_manager import RetrievalTuningManager
 from src.A_memorix.core.utils.web_import_manager import ImportTaskManager
@@ -35,7 +36,11 @@ async def test_blocked_write_keeps_resources_until_shutdown_retry(monkeypatch, k
 
     async def run():
         async with lock:
-            await async_work.cancellation_safe_to_thread(write)
+            if kind == "background":
+                service = MemoryVectorSpaceService(cast(SDKMemoryKernel, SimpleNamespace()))
+                await service.run_io(write)
+            else:
+                await async_work.cancellation_safe_to_thread(write)
 
     worker = asyncio.create_task(run(), name="blocked-storage-write")
     kernel = None
@@ -131,8 +136,9 @@ async def test_inflight_save_does_not_block_loop_or_release_locks_on_cancel(oper
         _save_vector_store=save,
         vector_store=SimpleNamespace(needs_training=lambda threshold: True, warmup_index=lambda **kw: {"trained": True}),
     )
-    kernel._runtime_dependency_service = MemoryRuntimeDependencyService(kernel)
-    service = MemoryBackgroundTaskService(kernel)
+    typed_kernel = cast(SDKMemoryKernel, kernel)
+    kernel._runtime_dependency_service = MemoryRuntimeDependencyService(typed_kernel)
+    service = MemoryBackgroundTaskService(typed_kernel)
     if operation == "auto_save":
         run = service._auto_save_loop
         locks = [kernel._storage_cleanup_lock, kernel._vector_space_write_lock]
@@ -181,7 +187,7 @@ async def test_backfill_marks_done_only_after_durable_save(fail_save):
             mark_paragraph_vector_backfill_done=lambda hashes: events.append("done"),
         ),
     )
-    task = asyncio.create_task(MemoryVectorRuntimeService(kernel)._run_paragraph_backfill_once(limit=1, max_retry=1))
+    task = asyncio.create_task(MemoryVectorRuntimeService(cast(SDKMemoryKernel, kernel))._run_paragraph_backfill_once(limit=1, max_retry=1))
     try:
         assert await asyncio.to_thread(entered.wait, 3)
         if not fail_save:
@@ -236,7 +242,7 @@ async def test_backfill_defers_only_before_claim_and_has_bounded_progress(monkey
         _sleep_background=sleep,
         _run_paragraph_backfill_once=claim,
     )
-    await MemoryBackgroundTaskService(kernel)._paragraph_vector_backfill_loop()
+    await MemoryBackgroundTaskService(cast(SDKMemoryKernel, kernel))._paragraph_vector_backfill_loop()
     assert sleeps[0] == 60 and sum(sleeps[1:]) == expected_delay
     assert claims == ([] if pressure == "shutdown" else [{"limit": 64, "max_retry": 5, "trigger": "loop"}])
 
