@@ -223,7 +223,7 @@ class MemoryProfileAdminService(KernelServiceBase):
         )
 
     async def refresh_person_profile(
-        self, person_id: str, limit: int = 10, *, mark_active: bool = True
+        self, person_id: str, limit: int = 10, *, mark_active: bool = True, force_refresh: bool = True
     ) -> Dict[str, Any]:
         await self.initialize()
         assert self.person_profile_service
@@ -232,7 +232,7 @@ class MemoryProfileAdminService(KernelServiceBase):
         profile = await self.person_profile_service.query_person_profile(
             person_id=person_id,
             top_k=max(4, int(limit or 10)),
-            force_refresh=True,
+            force_refresh=force_refresh,
             source_note="sdk_memory_kernel.refresh_person_profile",
         )
         return profile if isinstance(profile, dict) else {}

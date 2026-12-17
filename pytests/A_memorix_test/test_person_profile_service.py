@@ -25,7 +25,7 @@ class FakeMetadataStore:
                 for pid in json.loads(params[-1])]
 
     def get_paragraphs_by_hashes(self, hashes):
-        rows = {key: self.get_paragraph(key) for key in hashes}
+        rows = {key: row for key in hashes if (row := self.get_paragraph(key)) is not None}
         if "chat-summary-1" in rows and self.retriever:
             rows["chat-summary-1"].update(content=self.retriever.content, metadata=self.retriever.metadata)
         if "person-fact-1" in rows and self.fact_claims:
@@ -45,7 +45,7 @@ class FakeMetadataStore:
         return None
 
     def __init__(self) -> None:
-        self.retriever = None
+        self.retriever: Optional["FakeRetriever"] = None
         self.snapshots: list[dict] = []
         self.refresh_count = 0
         self.fact_claims: list[dict] = [
@@ -184,7 +184,7 @@ class FakeRetriever:
         ]
 
 
-def _profile_service(metadata_store: FakeMetadataStore, retriever: FakeRetriever) -> PersonProfileService:
+def _profile_service(metadata_store: FakeMetadataStore, retriever: Optional[FakeRetriever] = None) -> PersonProfileService:
     metadata_store.retriever = retriever
     return PersonProfileService(
         metadata_store=cast(MetadataStore, metadata_store),
@@ -238,7 +238,7 @@ async def test_large_alias_history_bounds_refresh_without_losing_aliases(monkeyp
             return _original(*args, **kwargs)
 
         monkeypatch.setattr(store, name, checked)
-    service = PersonProfileService(metadata_store=store, retriever=retriever)
+    service = _profile_service(metadata_store=store, retriever=retriever)
     monkeypatch.setattr(service, "_get_derived_person_aliases", lambda pid: (aliases, aliases[0]))
     monkeypatch.setattr(service, "_resolve_profile_classification_model", lambda: None)
 
@@ -255,7 +255,7 @@ def test_alias_suggestions_use_bounded_distinct_names(monkeypatch) -> None:
     store = FakeMetadataStore()
     queries = []
     monkeypatch.setattr(store, "get_paragraphs_by_entity", lambda alias: queries.append(alias) or [])
-    service = PersonProfileService(metadata_store=store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=store, retriever=FakeRetriever())
     aliases = ["", " Main ", "main", *[f"old-{i}" for i in range(916)]]
 
     service._collect_alias_suggestions_from_memory("person-1", aliases)
@@ -277,7 +277,7 @@ async def test_content_evidence_queries_are_bounded_and_run_in_worker(monkeypatc
         return []
 
     monkeypatch.setattr(store, "search_paragraphs_by_content", search, raising=False)
-    service = PersonProfileService(metadata_store=store)
+    service = _profile_service(metadata_store=store)
     evidence = await service._collect_vector_evidence([f"name-{i}" for i in range(916)], person_id="person-1")
 
     assert evidence == []
@@ -407,7 +407,7 @@ def test_current_names_precede_large_historical_alias_list(monkeypatch) -> None:
     store = FakeMetadataStore()
     monkeypatch.setattr(store, "get_person_identity", lambda pid: {"canonical_name": "主名称", "aliases": history})
     monkeypatch.setattr(profile_service_module, "get_db_session", lambda **kwargs: PersonSession())
-    service = PersonProfileService(metadata_store=store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=store, retriever=FakeRetriever())
 
     aliases, primary_name = service.get_person_aliases("person-1")
 
@@ -418,7 +418,7 @@ def test_current_names_precede_large_historical_alias_list(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_profile_classification_prompt_has_bounded_aliases(monkeypatch) -> None:
-    service = PersonProfileService(metadata_store=FakeMetadataStore(), retriever=FakeRetriever())
+    service = _profile_service(metadata_store=FakeMetadataStore(), retriever=FakeRetriever())
     monkeypatch.setattr(service, "_resolve_profile_classification_model", lambda: SimpleNamespace())
     aliases = [f"alias-{i:04}" for i in range(916)]
     prompts = []
@@ -640,6 +640,23 @@ async def test_profile_classification_uses_llm_buckets_and_guards_uncertain_stab
     assert buckets["relationship_settings"] == ["测试用户把麦麦当搭档。"]
     assert "测试用户可能长期熬夜。" in buckets["stable_facts"]
     assert "测试用户似乎偏好蓝色。" in buckets["uncertain_notes"]
+
+
+@pytest.mark.asyncio
+async def test_only_manual_claims_are_visible_without_a_verified_paragraph(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = FakeMetadataStore()
+    store.fact_claims = [
+        {"claim_id": authority, "value_text": text, "profile_section": "stable_facts", "authority": authority}
+        for authority, text in [("manual", "管理员确认的事实"), ("direct_user", "未核验的事实")]
+    ]
+    service = _profile_service(store, FakeRetriever())
+    monkeypatch.setattr(service, "get_person_aliases", lambda pid: (["甲"], "甲"))
+    monkeypatch.setattr(service, "_resolve_profile_classification_model", lambda: None)
+    monkeypatch.setattr(service, "_verified_profile_evidence", lambda pid, limit: [])
+    profile = await service.query_person_profile(person_id="person-1")
+    assert "管理员确认的事实" in profile["profile_text"]
+    assert "未核验的事实" not in profile["profile_text"]
+    assert store.snapshots[-1]["fact_claim_ids"] == ["manual"]
 
 
 @pytest.mark.asyncio

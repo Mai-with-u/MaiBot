@@ -492,7 +492,7 @@ class PersonProfileService:
         )
         keys_by_person = {
             row["pid"]: list(dict.fromkeys(
-                key for category in ("proven", "direct", "revoked") for key in json.loads(row[category])
+                key for category in ("direct", "proven", "revoked") for key in json.loads(row[category])
             ))
             for row in candidates
         }
@@ -509,7 +509,7 @@ class PersonProfileService:
                 if row:
                     evidence.append({"hash": key, "type": "paragraph", "content": row["content"],
                                      "metadata": row["metadata"], "source": row["source"], "score": 1.0})
-            result[pid] = evidence[:limit]
+            result[pid] = self._exclude_stale_relations(evidence)[:limit]
         return result
 
     def _collect_relation_evidence(
@@ -638,6 +638,14 @@ class PersonProfileService:
             limit=max(1, int(limit)),
         )
 
+    def _profile_claims_for_evidence(
+        self, pid: str, evidence: List[Dict[str, Any]], top_k: int
+    ) -> List[Dict[str, Any]]:
+        # 管理员录入的事实独立于聊天段落，自动提取的事实仍须匹配已核验原文。
+        texts = {text for item in evidence for text in item["content"].splitlines()}
+        claims = self._collect_person_fact_claims(pid, limit=max(32, top_k * 8))
+        return [c for c in claims if c.get("authority") == "manual" or c["value_text"] in texts]
+
     def _merge_fact_claim_buckets(
         self,
         classified_buckets: Dict[str, List[str]],
@@ -757,7 +765,9 @@ class PersonProfileService:
             if "metadata" in item:
                 item = {**item, "metadata": visible_fact_metadata(coerce_metadata_dict(item["metadata"]))}
             projected.append(item)
-        evidence = projected
+        return self._exclude_stale_relations(projected)
+
+    def _exclude_stale_relations(self, evidence: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         memory_cfg = global_config.a_memorix.integration
         if not bool(getattr(memory_cfg, "feedback_correction_paragraph_hard_filter_enabled", True)):
             return evidence
@@ -1221,16 +1231,14 @@ class PersonProfileService:
 
         aliases, primary_name = await cancellation_safe_to_thread(self.get_person_aliases, pid)
         vector_evidence = await cancellation_safe_to_thread(self._verified_profile_evidence, pid, max(4, top_k))
-        if not vector_evidence:
+        fact_claims = await cancellation_safe_to_thread(self._profile_claims_for_evidence, pid, vector_evidence, top_k)
+        if not vector_evidence and not fact_claims:
             return await cancellation_safe_to_thread(self._apply_manual_override, pid, {
                 "success": True, "person_id": pid, "person_name": primary_name, "aliases": aliases,
                 "profile_text": "", "evidence_ids": [], "from_cache": False,
             })
         latest = await cancellation_safe_to_thread(self.metadata_store.get_latest_person_profile_snapshot, pid)
         relation_edges: List[Dict[str, Any]] = []
-        verified_texts = {text for item in vector_evidence for text in item["content"].splitlines()}
-        claims = await cancellation_safe_to_thread(self._collect_person_fact_claims, pid, limit=max(32, top_k * 8))
-        fact_claims = [claim for claim in claims if claim["value_text"] in verified_texts]
         evidence_fingerprint = self._profile_evidence_fingerprint(
             person_id=pid,
             primary_name=primary_name,
@@ -1295,7 +1303,8 @@ class PersonProfileService:
         )
 
         current = await cancellation_safe_to_thread(self._verified_profile_evidence, pid, max(4, top_k))
-        if current != vector_evidence:
+        current_claims = await cancellation_safe_to_thread(self._profile_claims_for_evidence, pid, current, top_k)
+        if current != vector_evidence or current_claims != fact_claims:
             return await cancellation_safe_to_thread(self._apply_manual_override, pid, {
                 "success": True, "person_id": pid, "person_name": primary_name, "profile_text": "",
                 "evidence_ids": [], "from_cache": False,

@@ -480,6 +480,7 @@ class MemoryBackgroundTaskService(KernelServiceBase):
                                 person_id,
                                 limit=max(4, int(self._cfg("person_profile.top_k_evidence", 12) or 12)),
                                 mark_active=False,
+                                force_refresh=False,
                             )
                         except Exception as exc:
                             logger.warning("定时刷新人物画像失败", person_id=person_id, error=str(exc))

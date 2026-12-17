@@ -1061,7 +1061,7 @@ class SDKMemoryKernel(KernelCompatibilityMixin):
         )
 
     async def refresh_person_profile(
-        self, person_id: str, limit: int = 10, *, mark_active: bool = True
+        self, person_id: str, limit: int = 10, *, mark_active: bool = True, force_refresh: bool = True
     ) -> Dict[str, Any]:
         service = self._profile_admin_service
         return await type(service).refresh_person_profile(
@@ -1069,6 +1069,7 @@ class SDKMemoryKernel(KernelCompatibilityMixin):
             person_id,
             limit=limit,
             mark_active=mark_active,
+            force_refresh=force_refresh,
         )
 
     async def maintain_memory(
