@@ -319,6 +319,8 @@ export function RelationshipGraph({
     (next: Camera) => {
       interactingRef.current = true
       viewRef.current = next
+      const zoomNode = zoomLabelRef.current
+      if (zoomNode) zoomNode.textContent = `${Math.round(next.scale * 100)}%`
       if (rafRef.current !== null) return
       let invoked = false
       const id = requestAnimationFrame(() => {
