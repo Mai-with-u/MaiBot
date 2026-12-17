@@ -185,8 +185,7 @@ class MigrationStore:
                 if {source, target}.intersection(json.loads(row["session_id_dict"]))
             ]
         ledger = [
-            dict(row)
-            for row in conn.execute(select(copies).where(copies.c.target.in_([source, target]))).mappings()
+            dict(row) for row in conn.execute(select(copies).where(copies.c.target.in_([source, target]))).mappings()
         ]
         data["ledger"] = ledger
         self._attach_lookup_indexes(data)

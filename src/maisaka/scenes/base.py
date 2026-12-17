@@ -227,9 +227,8 @@ def _strip_reply_spans(text: str, spans: List[Tuple[int, int, str, str]]) -> str
     parts: List[str] = []
     cursor = 0
     for start, end, kind, account in spans:
-        should_strip = (
-            (kind == "paren" and (account.isdigit() or account in {"未知id", "你"}))
-            or (kind == "angle" and account.isdigit())
+        should_strip = (kind == "paren" and (account.isdigit() or account in {"未知id", "你"})) or (
+            kind == "angle" and account.isdigit()
         )
         if not should_strip:
             continue

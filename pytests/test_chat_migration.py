@@ -311,7 +311,9 @@ def test_snapshot_filters_ledger_by_target_and_avoids_python_blob_sort(
             )
         )
 
-    monkeypatch.setattr(chat_migration_store, "dumps", lambda _v: (_ for _ in ()).throw(AssertionError("unexpected dumps")))
+    monkeypatch.setattr(
+        chat_migration_store, "dumps", lambda _v: (_ for _ in ()).throw(AssertionError("unexpected dumps"))
+    )
     snapshot = store.snapshot("A", "B")
     assert all(item["target"] in {"A", "B"} for item in snapshot["ledger"])
     assert [item["origin"] for item in snapshot["ledger"]] == ["X:2"]

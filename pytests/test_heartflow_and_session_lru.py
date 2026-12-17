@@ -559,6 +559,7 @@ async def test_forward_empty_id_and_cycle_detection_do_not_deadlock() -> None:
         msg.process(enable_heavy_media_analysis=False, enable_voice_transcription=False),
         timeout=2.0,
     )
+    assert msg.processed_plain_text is not None
     assert "[循环引用消息]" in msg.processed_plain_text
     assert "c1" in msg.processed_plain_text and "c2" in msg.processed_plain_text
 

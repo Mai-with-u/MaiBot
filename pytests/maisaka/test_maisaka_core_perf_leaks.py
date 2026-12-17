@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator, cast
+from typing import Any, Iterator, List, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import asyncio
@@ -32,26 +32,49 @@ from src.common.data_models.message_component_data_model import (
 from src.common.data_models.reply_generation_data_models import LLMCompletionResult, ReplyGenerationResult
 from src.common.database.database_model import Images, MaisakaMonitorEventRecord
 from src.config.config import global_config
-from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolRegistry, ToolSpec
+from src.core.tooling import (
+    ToolAvailabilityContext,
+    ToolExecutionContext,
+    ToolExecutionResult,
+    ToolInvocation,
+    ToolRegistry,
+    ToolSpec,
+)
 from src.llm_models.exceptions import LLMTaskTimeoutError
 from src.llm_models.model_client.base_client import ResponseRequest
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
+    ContextItem,
     ContextItemBuilder,
     ContextItemMeta,
     ContextTextPart,
     ContextToolCall,
     FunctionCallItem,
+    FunctionCallOutputItem,
     RoleType,
+    SystemMessageItem,
+    UserMessageItem,
 )
 from src.llm_models.payload_content.tool_option import ToolCall
 from src.llm_models.request_privacy import request_snapshots_suppressed, suppress_request_snapshots
 from src.maisaka import chat_loop_service as chat_loop_module
 from src.maisaka import reply_supplement
-from src.maisaka.builtin_tool import _get_query_memory_tool_spec, _get_query_person_profile_tool_spec, memory_result_preview, query_memory, reply, subagent
+from src.maisaka.builtin_tool import (
+    _get_query_memory_tool_spec,
+    _get_query_person_profile_tool_spec,
+    memory_result_preview,
+    query_memory,
+    reply,
+    subagent,
+)
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext, PostProcessedReplyMessage
 from src.maisaka.context import compaction, messages as context_messages
-from src.maisaka.context.compaction import ContextSummaryMessage, PlannerRequestSnapshot, build_context_summary, save_compaction_prompt_preview
+from src.maisaka.context.compaction import (
+    ContextSummaryMessage,
+    PlannerRequestSnapshot,
+    build_context_summary,
+    save_compaction_prompt_preview,
+)
 from src.maisaka.context.history import normalize_tool_result_order
 from src.maisaka.context.messages import (
     ComplexSessionMessage,
@@ -109,10 +132,12 @@ class _StableToolProvider:
 
 def _image_message(*, text: str, binary_data: bytes) -> ContentContextMessage:
     return ContentContextMessage(
-        raw_message=MessageSequence([
-            TextComponent(text),
-            ImageComponent(binary_hash="perf-image", content="", binary_data=binary_data),
-        ]),
+        raw_message=MessageSequence(
+            [
+                TextComponent(text),
+                ImageComponent(binary_hash="perf-image", content="", binary_data=binary_data),
+            ]
+        ),
         visible_text=text,
         timestamp=datetime(2026, 12, 6, 12, 0, 0),
     )
@@ -258,9 +283,12 @@ def test_record_monitor_event_inserts_once_and_drops_data_url() -> None:
                 raise
 
     image = ImageComponent(binary_hash="abc123", content="[图片]", binary_data=b"\x89PNG\r\n\x1a\n" + b"y" * 32)
-    media = build_monitor_message_media(cast(
-        SessionMessage, SimpleNamespace(raw_message=SimpleNamespace(components=[image])),
-    ))
+    media = build_monitor_message_media(
+        cast(
+            SessionMessage,
+            SimpleNamespace(raw_message=SimpleNamespace(components=[image])),
+        )
+    )
     assert media and "data_url" not in media[0]
 
     with patch("src.maisaka.monitor.event_store.get_db_session", _session):
@@ -310,9 +338,11 @@ async def test_private_screen_sanitizes_snapshot_and_suppresses_compaction_and_c
         )
 
     service = chat_loop_module.MaisakaChatLoopService("sys", "s-priv", False)
-    monkeypatch.setattr(service, "_get_llm_chat_client", lambda _kind: SimpleNamespace(
-        generate_response_with_context=fake_generate_with_context
-    ))
+    monkeypatch.setattr(
+        service,
+        "_get_llm_chat_client",
+        lambda _kind: SimpleNamespace(generate_response_with_context=fake_generate_with_context),
+    )
     monkeypatch.setattr(global_config.debug, "save_maisaka_reasoning", True)
     preview_mock = Mock()
     monkeypatch.setattr(chat_loop_module.PromptCLIVisualizer, "build_prompt_section_result", preview_mock)
@@ -327,7 +357,7 @@ async def test_private_screen_sanitizes_snapshot_and_suppresses_compaction_and_c
     snapshot_texts = [
         part.text
         for item in service.planner_request_snapshot.request.context_items
-        if hasattr(item, "parts")
+        if isinstance(item, (SystemMessageItem, UserMessageItem, AssistantMessageItem, FunctionCallOutputItem))
         for part in item.parts
         if isinstance(part, ContextTextPart)
     ]
@@ -351,7 +381,9 @@ async def test_private_screen_sanitizes_snapshot_and_suppresses_compaction_and_c
     monkeypatch.setattr("src.maisaka.reasoning_engine.should_condense_tool_result", lambda *_a, **_kw: True)
     monkeypatch.setattr("src.maisaka.reasoning_engine.condense_tool_result", fake_condense)
     runtime = SimpleNamespace(
-        _tool_registry=SimpleNamespace(invoke=AsyncMock(return_value=ToolExecutionResult(tool_name="lookup", success=True, content="big"))),
+        _tool_registry=SimpleNamespace(
+            invoke=AsyncMock(return_value=ToolExecutionResult(tool_name="lookup", success=True, content="big"))
+        ),
         _update_stage_status=Mock(),
         _reset_consecutive_wait_count=Mock(),
         is_action_tool_currently_available=lambda _: True,
@@ -363,7 +395,9 @@ async def test_private_screen_sanitizes_snapshot_and_suppresses_compaction_and_c
     engine._build_tool_execution_context = Mock()
     engine._build_tool_availability_context = Mock()
     engine._log_tool_call_source = Mock()
-    engine._build_tool_invocation = lambda call, _t: ToolInvocation(tool_name=call.func_name, arguments={})
+    engine._build_tool_invocation = lambda tool_call, latest_thought: ToolInvocation(
+        tool_name=tool_call.func_name, arguments={}
+    )
     engine._record_tool_execution_effects = AsyncMock()
     engine._append_tool_execution_result = Mock()
     engine._append_tool_post_history_messages = Mock()
@@ -373,10 +407,19 @@ async def test_private_screen_sanitizes_snapshot_and_suppresses_compaction_and_c
         kwargs["tool_monitor_results"].append({})
 
     engine._append_tool_display_results = fake_display
-    state = CycleRuntimeState(response=chat_loop_module.ChatResponse(
-        output_items=(), request_messages=[], selected_history_count=0, tool_count=0,
-        prompt_tokens=1, built_message_count=1, completion_tokens=1, total_tokens=2, private_screen=True,
-    ))
+    state = CycleRuntimeState(
+        response=chat_loop_module.ChatResponse(
+            output_items=(),
+            request_messages=[],
+            selected_history_count=0,
+            tool_count=0,
+            prompt_tokens=1,
+            built_message_count=1,
+            completion_tokens=1,
+            total_tokens=2,
+            private_screen=True,
+        )
+    )
     await engine._handle_tool_calls(
         [ToolCall(call_id="c1", func_name="lookup", args={})], "thought", cast(CycleDetail, SimpleNamespace()), state
     )
@@ -385,7 +428,8 @@ async def test_private_screen_sanitizes_snapshot_and_suppresses_compaction_and_c
 
 @pytest.mark.asyncio
 async def test_focus_compact_visual_reuse_and_readonly_jargon(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     ts_old = datetime(2026, 12, 6, 10, 0, 0)
     ts_new = datetime(2026, 12, 6, 10, 5, 0)
@@ -449,11 +493,14 @@ async def test_focus_compact_visual_reuse_and_readonly_jargon(
         FocusContextEntry([old_msg, media_old], {"s1"}, 1),
         FocusContextEntry([kept_msg], {"s1"}, 2),
     ]
-    group._service = SimpleNamespace(
-        planner_request_snapshot=PlannerRequestSnapshot(
-            ResponseRequest(model_info=cast(Any, SimpleNamespace(name="m")), context_items=[]), ()
+    group._service = cast(
+        Any,
+        SimpleNamespace(
+            planner_request_snapshot=PlannerRequestSnapshot(
+                ResponseRequest(model_info=cast(Any, SimpleNamespace(name="m")), context_items=[]), ()
+            ),
+            last_planner_prompt_tokens=9999,
         ),
-        last_planner_prompt_tokens=9999,
     )
 
     # 1) _refresh_visual_placeholders_once reuses rebuilt entry instance into member._chat_history
@@ -511,7 +558,9 @@ async def test_focus_subagent_resolves_renamed_display_tools() -> None:
         session_id="s2",
         log_prefix="test",
         _tool_registry=SimpleNamespace(list_tools=AsyncMock(return_value=[native_spec])),
-        _subagent_tasks=SimpleNamespace(running_count=0, allocate_task_id=lambda: "sub-1", start=Mock(return_value=SimpleNamespace(task_id="sub-1"))),
+        _subagent_tasks=SimpleNamespace(
+            running_count=0, allocate_task_id=lambda: "sub-1", start=Mock(return_value=SimpleNamespace(task_id="sub-1"))
+        ),
         deliver_subagent_result=Mock(),
     )
     engine = SimpleNamespace(_build_tool_availability_context=lambda: availability_ctx)
@@ -527,7 +576,9 @@ async def test_focus_subagent_resolves_renamed_display_tools() -> None:
     with patch("src.maisaka.builtin_tool.subagent.emit_subagent_started", monkeypatch_emit):
         ok_res = await subagent.handle_tool(
             tool_ctx,
-            ToolInvocation(tool_name="subagent", arguments={"task": "查找", "tools": ["search_123456abcdef"]}, call_id="c-1"),
+            ToolInvocation(
+                tool_name="subagent", arguments={"task": "查找", "tools": ["search_123456abcdef"]}, call_id="c-1"
+            ),
             exec_ctx,
         )
     assert ok_res.success is True
@@ -562,28 +613,37 @@ async def test_reply_supplement_and_compaction_only_retry_output_contract_errors
         await reply_supplement.generate_reply_supplement(snapshot, "hi", "s1", False)
     assert gen_sup_timeout.await_count == 1
 
-    monkeypatch.setattr(compaction, "_build_compaction_request", lambda *_a, **_kw: ResponseRequest(
-        model_info=cast(Any, SimpleNamespace(name="m")), context_items=[]
-    ))
+    monkeypatch.setattr(
+        compaction,
+        "_build_compaction_request",
+        lambda *_a, **_kw: ResponseRequest(model_info=cast(Any, SimpleNamespace(name="m")), context_items=[]),
+    )
     gen_comp = AsyncMock(side_effect=[ValueError("tool call forbidden"), "summary ok"])
     monkeypatch.setattr(compaction, "_generate_compaction_summary", gen_comp)
     old_msg = ContentContextMessage(
-        raw_message=MessageSequence([TextComponent("hi")]), visible_text="hi", timestamp=datetime.now(),
+        raw_message=MessageSequence([TextComponent("hi")]),
+        visible_text="hi",
+        timestamp=datetime.now(),
     )
-    summary = await build_context_summary([old_msg], planner_snapshot=snapshot, previous_summary=None, recent_messages=[], session_id="s1")
+    summary = await build_context_summary(
+        [old_msg], planner_snapshot=snapshot, previous_summary=None, recent_messages=[], session_id="s1"
+    )
     assert summary.content == "summary ok"
     assert gen_comp.await_count == 2
 
     gen_comp_timeout = AsyncMock(side_effect=LLMTaskTimeoutError("planner", "m", 5.0))
     monkeypatch.setattr(compaction, "_generate_compaction_summary", gen_comp_timeout)
     with pytest.raises(LLMTaskTimeoutError):
-        await build_context_summary([old_msg], planner_snapshot=snapshot, previous_summary=None, recent_messages=[], session_id="s1")
+        await build_context_summary(
+            [old_msg], planner_snapshot=snapshot, previous_summary=None, recent_messages=[], session_id="s1"
+        )
     assert gen_comp_timeout.await_count == 1
 
 
 @pytest.mark.asyncio
 async def test_focus_manager_syncs_pending_on_attach_and_locks_clear_context(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     manager = FocusModeManager()
     manager.is_enabled_for_session = lambda _sid, **_kw: True  # type: ignore[method-assign]
@@ -598,7 +658,13 @@ async def test_focus_manager_syncs_pending_on_attach_and_locks_clear_context(
         original_message=pending_msg,
         source_kind="user",
     )
-    fake_group = SimpleNamespace(scope_id="scope-sync", register_message=AsyncMock(), _store=SimpleNamespace(path=tmp_path / "x.json"), members={}, entries=[])
+    fake_group = SimpleNamespace(
+        scope_id="scope-sync",
+        register_message=AsyncMock(),
+        _store=SimpleNamespace(path=tmp_path / "x.json"),
+        members={},
+        entries=[],
+    )
 
     async def fake_attach(rt: Any) -> Any:
         rt._focus_group = fake_group
@@ -656,8 +722,11 @@ def test_messages_defer_pil_decode_and_expose_zero_decode_tool_call_refs(monkeyp
     msg.to_context_item(enable_visual_message=False)
     assert guess_calls == 0
 
-    @defer_context_image_encoding(lambda items: items)
-    def build_and_drop_first() -> list[Any]:
+    def _select_all(items: List[ContextItem]) -> List[ContextItem]:
+        return items
+
+    @defer_context_image_encoding(_select_all)
+    def build_and_drop_first() -> List[ContextItem]:
         kept = msg.to_context_item(enable_visual_message=True)
         dropped = msg.to_context_item(enable_visual_message=True)
         assert kept is not None and dropped is not None
@@ -678,9 +747,15 @@ def test_messages_defer_pil_decode_and_expose_zero_decode_tool_call_refs(monkeyp
         refs = output_msg.tool_call_refs
         assert [(r.call_id, r.func_name) for r in refs] == [("c1", "tool_search")]
         res_msg = ToolResultMessage(
-            content='{"matched_tools":["echo"]}', timestamp=datetime.now(), tool_call_id="c1", logical_turn_id="t1", tool_name="tool_search",
+            content='{"matched_tools":["echo"]}',
+            timestamp=datetime.now(),
+            tool_call_id="c1",
+            logical_turn_id="t1",
+            tool_name="tool_search",
         )
-        ordered, _ = normalize_tool_result_order([output_msg, ContentContextMessage(MessageSequence([TextComponent("gap")]), "gap", datetime.now()), res_msg])
+        ordered, _ = normalize_tool_result_order(
+            [output_msg, ContentContextMessage(MessageSequence([TextComponent("gap")]), "gap", datetime.now()), res_msg]
+        )
         assert [type(m) for m in ordered] == [ModelOutputContextMessage, ToolResultMessage, ContentContextMessage]
         assert _trim_history_to_context_target([output_msg, res_msg], target_context_count=5) == []
         group = object.__new__(FocusGroupRuntime)
@@ -707,11 +782,14 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
     )
     tool_ctx = BuiltinToolRuntimeContext(
         cast(Any, SimpleNamespace()),
-        cast(Any, SimpleNamespace(
-            session_id="s-mem",
-            log_prefix="test",
-            chat_stream=SimpleNamespace(platform="qq", user_id="u1", group_id="g1"),
-        )),
+        cast(
+            Any,
+            SimpleNamespace(
+                session_id="s-mem",
+                log_prefix="test",
+                chat_stream=SimpleNamespace(platform="qq", user_id="u1", group_id="g1"),
+            ),
+        ),
     )
     q_res = await query_memory.handle_tool(
         tool_ctx,
@@ -736,7 +814,10 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
     with patch.object(MemorySearchResult, "to_dict", side_effect=AssertionError("to_dict must not be called")):
         monkeypatch.setattr(memory_result_preview.tool_result_store, "save", lambda *_a: "res-1")
         preview = memory_result_preview.build_memory_result_preview(
-            mem_result, "x" * 3200, session_id="s-mem", limit=5,
+            mem_result,
+            "x" * 3200,
+            session_id="s-mem",
+            limit=5,
         )
         assert "res-1" in preview
 
@@ -749,16 +830,21 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
     )  # type: ignore[assignment]
     reply_ctx = BuiltinToolRuntimeContext(
         cast(Any, SimpleNamespace()),
-        cast(Any, SimpleNamespace(
-            session_id="s-rep",
-            log_prefix="test",
-            chat_stream=SimpleNamespace(platform="qq", account_id="bot", group_id="", user_id="u1", is_group_session=False),
-            _chat_history=[],
-            _update_stage_status=Mock(),
-            build_reply_history=Mock(),
-            record_planner_reply=Mock(),
-            _get_reply_context_by_id=lambda _id: None,
-        )),
+        cast(
+            Any,
+            SimpleNamespace(
+                session_id="s-rep",
+                log_prefix="test",
+                chat_stream=SimpleNamespace(
+                    platform="qq", account_id="bot", group_id="", user_id="u1", is_group_session=False
+                ),
+                _chat_history=[],
+                _update_stage_status=Mock(),
+                build_reply_history=Mock(),
+                record_planner_reply=Mock(),
+                _get_reply_context_by_id=lambda _id: None,
+            ),
+        ),
     )
     generation = ReplyGenerationResult(success=True, completion=LLMCompletionResult(response_text="正文"))
     monkeypatch.setattr(reply, "send_service", send_service)
@@ -766,17 +852,34 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
     monkeypatch.setattr(reply, "is_bot_self", lambda *_a: False)
     monkeypatch.setattr(reply, "get_reply_extensions", lambda _: {})
     monkeypatch.setattr(reply, "_resolve_reply_quote", AsyncMock(return_value=(False, None)))
-    monkeypatch.setattr(reply.replyer_manager, "get_replyer", lambda **_: SimpleNamespace(
-        generate_reply_with_context=AsyncMock(return_value=(True, generation)),
-    ))
-    monkeypatch.setattr(reply, "_invoke_before_post_process_hook", AsyncMock(return_value=("正文", {
-        "skip_post_process": True,
-        "enable_splitter": False,
-        "enable_chinese_typo": False,
-    })))
-    reply_ctx.post_process_reply_message_items_async = AsyncMock(return_value=[  # type: ignore[method-assign]
-        PostProcessedReplyMessage(sequence=MessageSequence([ImageComponent(binary_hash="img-h")]), quote_previous=False),
-    ])
+    monkeypatch.setattr(
+        reply.replyer_manager,
+        "get_replyer",
+        lambda **_: SimpleNamespace(
+            generate_reply_with_context=AsyncMock(return_value=(True, generation)),
+        ),
+    )
+    monkeypatch.setattr(
+        reply,
+        "_invoke_before_post_process_hook",
+        AsyncMock(
+            return_value=(
+                "正文",
+                {
+                    "skip_post_process": True,
+                    "enable_splitter": False,
+                    "enable_chinese_typo": False,
+                },
+            )
+        ),
+    )
+    reply_ctx.post_process_reply_message_items_async = AsyncMock(
+        return_value=[  # type: ignore[method-assign]
+            PostProcessedReplyMessage(
+                sequence=MessageSequence([ImageComponent(binary_hash="img-h")]), quote_previous=False
+            ),
+        ]
+    )
     rep_res = await reply.execute_reply(
         reply_ctx,
         {"chat_anlyze": "发图", "msg_id": "in-1"},
@@ -792,10 +895,12 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
         )
     )
     monkeypatch.setattr(reply, "send_service", partial_send)
-    reply_ctx.post_process_reply_message_items_async = AsyncMock(return_value=[  # type: ignore[method-assign]
-        PostProcessedReplyMessage(sequence=MessageSequence([TextComponent("第一段")]), quote_previous=False),
-        PostProcessedReplyMessage(sequence=MessageSequence([TextComponent("第二段")]), quote_previous=False),
-    ])
+    reply_ctx.post_process_reply_message_items_async = AsyncMock(
+        return_value=[  # type: ignore[method-assign]
+            PostProcessedReplyMessage(sequence=MessageSequence([TextComponent("第一段")]), quote_previous=False),
+            PostProcessedReplyMessage(sequence=MessageSequence([TextComponent("第二段")]), quote_previous=False),
+        ]
+    )
     partial_res = await reply.execute_reply(
         reply_ctx,
         {"chat_anlyze": "分段", "msg_id": "in-1"},
@@ -816,9 +921,13 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
     monkeypatch.setattr(global_config.debug, "save_maisaka_reasoning", False)
     monkeypatch.setattr(chat_loop_module, "measure_request_sections", fake_measure)
     service = chat_loop_module.MaisakaChatLoopService("sys", "s-tools", False)
-    monkeypatch.setattr(service, "_get_llm_chat_client", lambda _kind: SimpleNamespace(
-        generate_response_with_context=AsyncMock(return_value=LLMResponseResult(model_name="m"))
-    ))
+    monkeypatch.setattr(
+        service,
+        "_get_llm_chat_client",
+        lambda _kind: SimpleNamespace(
+            generate_response_with_context=AsyncMock(return_value=LLMResponseResult(model_name="m"))
+        ),
+    )
     mcp_tool = {"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {}}}}
     await service.chat_loop_step(
         [],
@@ -829,7 +938,9 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
     assert captured_provider_types == [("mcp",)]
 
     router = FocusToolRouter(cast(Any, SimpleNamespace(members={})))
-    spec_mcp = ToolSpec(name="search", description="s", provider_name="p", provider_type="mcp", metadata={"visibility": "visible"})
+    spec_mcp = ToolSpec(
+        name="search", description="s", provider_name="p", provider_type="mcp", metadata={"visibility": "visible"}
+    )
     router.routes = {"search": SimpleNamespace(spec=spec_mcp, variants={})}  # type: ignore[dict-item]
     assert router.provider_types() == ["mcp"]
     assert len(router.definitions()) == 1
@@ -883,7 +994,9 @@ async def test_focus_compact_preserves_quiet_session_and_handles_mixed_timestamp
     quiet_member = make_member("s-quiet", [quiet_pre_summary, quiet_pre_msg, quiet_pre_internal])
 
     batch_output = ModelOutputContextMessage(
-        output_item=AssistantMessageItem(meta=ContextItemMeta.create(timestamp=ts_old_aware), parts=(ContextTextPart("ok"),))
+        output_item=AssistantMessageItem(
+            meta=ContextItemMeta.create(timestamp=ts_old_aware), parts=(ContextTextPart("ok"),)
+        )
     )
     group = object.__new__(FocusGroupRuntime)
     group.scope_id = "scope-quiet-isolation"
@@ -902,11 +1015,14 @@ async def test_focus_compact_preserves_quiet_session_and_handles_mixed_timestamp
         FocusContextEntry([batch_output], {"s-active", "s-quiet"}, 2),
         FocusContextEntry([active_kept], {"s-active"}, 3),
     ]
-    group._service = SimpleNamespace(
-        planner_request_snapshot=PlannerRequestSnapshot(
-            ResponseRequest(model_info=cast(Any, SimpleNamespace(name="m")), context_items=[]), ()
+    group._service = cast(
+        Any,
+        SimpleNamespace(
+            planner_request_snapshot=PlannerRequestSnapshot(
+                ResponseRequest(model_info=cast(Any, SimpleNamespace(name="m")), context_items=[]), ()
+            ),
+            last_planner_prompt_tokens=9999,
         ),
-        last_planner_prompt_tokens=9999,
     )
     monkeypatch.setattr(
         "src.maisaka.focus.group_runtime.process_chat_history_after_cycle",
@@ -939,9 +1055,11 @@ async def test_stop_runtime_runs_all_cleanup_and_reraises_loop_exception(
     runtime.log_prefix = "[test]"
     runtime._running = True
     runtime.stop_pending = False
-    runtime._message_turn_scheduler = SimpleNamespace(close=Mock())
+    consume_mock = Mock()
+    close_mock = AsyncMock()
+    runtime._message_turn_scheduler = cast(Any, SimpleNamespace(close=Mock()))
     runtime._internal_loop_task = failed_task
-    runtime._fixed_message_debouncer = SimpleNamespace(consume=Mock())
+    runtime._fixed_message_debouncer = cast(Any, SimpleNamespace(consume=consume_mock))
     runtime._mark_message_turn_unscheduled = Mock()  # type: ignore[method-assign]
     runtime._cancel_deferred_message_turn_task = Mock()  # type: ignore[method-assign]
     runtime._cancel_wait_timeout_task = Mock()  # type: ignore[method-assign]
@@ -949,7 +1067,7 @@ async def test_stop_runtime_runs_all_cleanup_and_reraises_loop_exception(
     runtime._stop_background_subagents = AsyncMock()  # type: ignore[method-assign]
     runtime._internal_turn_queue = asyncio.Queue()
     runtime._internal_turn_queue.put_nowait("message")
-    runtime._tool_registry = SimpleNamespace(close=AsyncMock())
+    runtime._tool_registry = cast(Any, SimpleNamespace(close=close_mock))
 
     detach_mock = AsyncMock()
     remove_stage_mock = Mock()
@@ -963,13 +1081,13 @@ async def test_stop_runtime_runs_all_cleanup_and_reraises_loop_exception(
     assert runtime.stop_pending is False
     assert runtime._internal_turn_queue.empty()
     detach_mock.assert_awaited_once_with(runtime)
-    runtime._fixed_message_debouncer.consume.assert_called_once()
+    consume_mock.assert_called_once()
     runtime._mark_message_turn_unscheduled.assert_called_once()
     runtime._cancel_deferred_message_turn_task.assert_called_once()
     runtime._cancel_wait_timeout_task.assert_called_once()
     runtime._cancel_trimmed_history_learning_task.assert_awaited_once()
     runtime._stop_background_subagents.assert_awaited_once()
-    runtime._tool_registry.close.assert_awaited_once()
+    close_mock.assert_awaited_once()
     remove_stage_mock.assert_called_once_with("s-stop-crash")
 
 
@@ -989,21 +1107,25 @@ def test_focus_checkpoint_preserves_part_order_and_skips_complex_raw_refs(
     )
     ts = datetime(2026, 12, 6, 12, 0, 0)
     mixed = ContentContextMessage(
-        raw_message=MessageSequence([
-            TextComponent("前面文字"),
-            ImageComponent(binary_hash="hash-cat", content="橘猫", binary_data=b"raw-cat"),
-            TextComponent("后面文字"),
-            ImageComponent(binary_hash="hash-raw", content="", binary_data=b"raw-unrecognized"),
-        ]),
+        raw_message=MessageSequence(
+            [
+                TextComponent("前面文字"),
+                ImageComponent(binary_hash="hash-cat", content="橘猫", binary_data=b"raw-cat"),
+                TextComponent("后面文字"),
+                ImageComponent(binary_hash="hash-raw", content="", binary_data=b"raw-unrecognized"),
+            ]
+        ),
         visible_text="前面文字 橘猫 后面文字",
         timestamp=ts,
         source_kind="user",
     )
     orig_complex = SessionMessage(message_id="m-complex", timestamp=ts, platform="qq")
-    orig_complex.raw_message = MessageSequence([
-        ImageComponent(binary_hash="hash-should-not-leak", content="隐藏图", binary_data=b"secret-img"),
-        ForwardNodeComponent([ForwardComponent("张三", "m-node", [TextComponent("转发正文")])]),
-    ])
+    orig_complex.raw_message = MessageSequence(
+        [
+            ImageComponent(binary_hash="hash-should-not-leak", content="隐藏图", binary_data=b"secret-img"),
+            ForwardNodeComponent([ForwardComponent("张三", "m-node", [TextComponent("转发正文")])]),
+        ]
+    )
     complex_msg = ComplexSessionMessage.from_complex_session_message(
         orig_complex,
         planner_prefix="[张三]: ",

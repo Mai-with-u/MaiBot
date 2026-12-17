@@ -69,8 +69,7 @@ class FocusModeManager:
             return False
         targets = global_config.experimental.focus_chat_whitelist
         if targets and not any(
-            ChatConfigUtils.target_matches_session(target, session_id, is_group_chat)
-            for target in targets
+            ChatConfigUtils.target_matches_session(target, session_id, is_group_chat) for target in targets
         ):
             return False
         return self.get_focus_scope_key(session_id) is not None
@@ -204,11 +203,7 @@ class FocusModeManager:
             runtime._end_logical_turn()
             focus_group = await self.attach(runtime)
             pending.extend(runtime.message_cache[runtime._last_processed_index :])
-            existing_ids = {
-                msg.message_id
-                for msg in runtime._chat_history
-                if isinstance(msg, SessionBackedMessage)
-            }
+            existing_ids = {msg.message_id for msg in runtime._chat_history if isinstance(msg, SessionBackedMessage)}
             for message in {message.message_id: message for message in pending}.values():
                 history = runtime._reasoning_engine._build_history_message(message)
                 if history is not None and (

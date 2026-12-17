@@ -220,6 +220,7 @@ async def test_finalize_cycle_and_learning_skip_when_cancelled_or_stopped(
     state = CycleRuntimeState(cycle_end=CycleEnd("cancelled", "cancelled"))
     await engine._finalize_cycle(cycle_detail=CycleDetail(cycle_id=1), round_index=0, state=state)
     end_cycle_mock.assert_awaited_once()
+    assert end_cycle_mock.await_args is not None
     assert end_cycle_mock.await_args.kwargs["enable_compaction"] is False
     assert end_cycle_mock.await_args.kwargs["enable_learning"] is False
 
@@ -256,17 +257,23 @@ async def test_trimmed_history_learning_cancellation_does_not_overwrite_with_run
         await asyncio.sleep(10)
         return False
 
-    runtime._expression_learner = SimpleNamespace(
-        pending_messages=SimpleNamespace(__len__=lambda _self: 1, dropped_count=0, clear=Mock()),
-        min_messages_for_extraction=1,
-        learning_status="completed",
-        learning_detail="ok",
-        learn_from_context_messages=blocking_learn,
-    )  # type: ignore[assignment]
-    runtime._jargon_learner = SimpleNamespace(
-        pending_messages=SimpleNamespace(__len__=lambda _self: 0, clear=Mock()),
-    )  # type: ignore[assignment]
-    runtime._min_extraction_interval = 0.0
+    runtime._expression_learner = cast(
+        Any,
+        SimpleNamespace(
+            pending_messages=SimpleNamespace(__len__=lambda _self: 1, dropped_count=0, clear=Mock()),
+            min_messages_for_extraction=1,
+            learning_status="completed",
+            learning_detail="ok",
+            learn_from_context_messages=blocking_learn,
+        ),
+    )
+    runtime._jargon_learner = cast(
+        Any,
+        SimpleNamespace(
+            pending_messages=SimpleNamespace(__len__=lambda _self: 0, clear=Mock()),
+        ),
+    )
+    runtime._min_extraction_interval = 0
     runtime._last_expression_extraction_time = 0.0
     statuses: list[str] = []
 

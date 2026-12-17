@@ -412,9 +412,7 @@ async def test_reload_config_converges_to_main_loop_and_forwards_suppression_tok
         def run_from_worker_thread() -> None:
             worker_loop = asyncio.new_event_loop()
             try:
-                result = worker_loop.run_until_complete(
-                    manager.reload_config(["bot"], suppression_token="tok-123")
-                )
+                result = worker_loop.run_until_complete(manager.reload_config(["bot"], suppression_token="tok-123"))
                 result_holder.append(result)
             except BaseException as exc:
                 errors.append(exc)
@@ -491,4 +489,3 @@ async def test_suppression_token_only_callback_does_not_collide_with_scopes(
         ("kw_only", "tok-xyz"),
         ("both", (("bot",), "tok-xyz")),
     ]
-

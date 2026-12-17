@@ -153,15 +153,23 @@ class FocusGroupRuntime:
 
     async def publish_monitor_session(self) -> None:
         await emit_session_start(
-            self.monitor_id, self.monitor_name,
-            is_group_chat=False, group_id=None, user_id=None, platform="",
+            self.monitor_id,
+            self.monitor_name,
+            is_group_chat=False,
+            group_id=None,
+            user_id=None,
+            platform="",
             focus_session_ids=list(self.members),
         )
 
     def _publish_monitor_stage(self, stage: str, detail: str) -> None:
         update_stage_status(
-            session_id=self.monitor_id, session_name=self.monitor_name,
-            stage=stage, detail=detail, agent_state=self.state, wait_until=self._wait_until,
+            session_id=self.monitor_id,
+            session_name=self.monitor_name,
+            stage=stage,
+            detail=detail,
+            agent_state=self.state,
+            wait_until=self._wait_until,
             focus_session_ids=list(self.members),
         )
 
@@ -265,10 +273,7 @@ class FocusGroupRuntime:
         self.members[runtime.session_id] = runtime
         # 恢复只属于目标聊天的工具媒体，不把共享思考链送给回复器。
         for message in self.history:
-            if (
-                isinstance(message, ToolResultMediaMessage)
-                and message.session_id == runtime.session_id
-            ):
+            if isinstance(message, ToolResultMediaMessage) and message.session_id == runtime.session_id:
                 runtime._chat_history.append(message)
         if self._wait_until is not None or any(
             entry.progress.get(runtime.session_id, 0) > self._considered.get(runtime.session_id, 0)
@@ -388,7 +393,11 @@ class FocusGroupRuntime:
             last = runtime._chat_history[-1]
             if isinstance(last, ContentContextMessage) and last.message_id == trigger.message_id:
                 text = last.processed_plain_text
-                if isinstance(last, InternalContextMessage) and last.source_kind == "schedule" and self._wait_until is not None:
+                if (
+                    isinstance(last, InternalContextMessage)
+                    and last.source_kind == "schedule"
+                    and self._wait_until is not None
+                ):
                     self._finish_wait(f"{runtime.session_name} 的日程到期")
         notice = ReferenceMessage(
             content=f'<focus_event session_id="{escape(runtime.session_id, quote=True)}" '
@@ -455,9 +464,7 @@ class FocusGroupRuntime:
             self._state = agent_state
         self._publish_monitor_stage(stage, detail)
         for runtime in self.members.values():
-            runtime._agent_state = (
-                runtime._STATE_STOP if self.state == "failed" else _runtime_agent_state(self.state)
-            )
+            runtime._agent_state = runtime._STATE_STOP if self.state == "failed" else _runtime_agent_state(self.state)
             # Planner 阶段只属于组级流，成员展示归属，避免看起来各自运行一轮规划。
             runtime._update_stage_status(
                 "失败" if self.state == "failed" else "Focus 共享",
@@ -532,10 +539,10 @@ class FocusGroupRuntime:
             refreshed_by_session: Dict[str, Dict[str, SessionBackedMessage]] = {}
             for entry in self.entries:
                 for message in entry.messages:
-                    if isinstance(message, SessionBackedMessage):
-                        refreshed_by_session.setdefault(message.original_message.session_id, {})[
-                            message.message_id
-                        ] = message
+                    if isinstance(message, SessionBackedMessage) and message.message_id:
+                        refreshed_by_session.setdefault(message.original_message.session_id, {})[message.message_id] = (
+                            message
+                        )
             for sid, member in list(self.members.items()):
                 member_refreshed = refreshed_by_session.get(sid)
                 unmatched_messages: List[LLMContextMessage] = []
@@ -543,6 +550,7 @@ class FocusGroupRuntime:
                     if (
                         member_refreshed is not None
                         and isinstance(message, SessionBackedMessage)
+                        and message.message_id
                         and (replacement := member_refreshed.get(message.message_id)) is not None
                     ):
                         member._chat_history[index] = replacement
@@ -638,16 +646,20 @@ class FocusGroupRuntime:
         if sid is not None and self.members:
             # 等待结束是整组事件；发起者退出后仍交给剩余成员，不留下孤立队列。
             self._sequence += 1
-            self._pending.append(FocusContextEntry(
-                [ReferenceMessage(
-                    content=f"session_id={sid} 发起的整组等待已结束：{reason}。请结合所有聊天的新消息继续判断。",
-                    timestamp=datetime.now(),
-                    remaining_uses_value=None,
-                    display_prefix="[Focus 等待结束]",
-                )],
-                set(self.members),
-                self._sequence,
-            ))
+            self._pending.append(
+                FocusContextEntry(
+                    [
+                        ReferenceMessage(
+                            content=f"session_id={sid} 发起的整组等待已结束：{reason}。请结合所有聊天的新消息继续判断。",
+                            timestamp=datetime.now(),
+                            remaining_uses_value=None,
+                            display_prefix="[Focus 等待结束]",
+                        )
+                    ],
+                    set(self.members),
+                    self._sequence,
+                )
+            )
         self._event.set()
 
     async def run(self) -> None:
@@ -731,11 +743,15 @@ class FocusGroupRuntime:
                 response = await self._service.chat_loop_step(
                     history,
                     tool_definitions=self.tools.definitions(),
-                    tool_provider_types=self.tools.provider_types() if isinstance(self.tools, FocusToolRouter) else None,
+                    tool_provider_types=self.tools.provider_types()
+                    if isinstance(self.tools, FocusToolRouter)
+                    else None,
                     deferred_tools_reminder=self.tools.deferred_notice(),
                     injected_user_messages=[self._roster(), *references],
                     tail_user_messages=build_consecutive_wait_reminders(self._consecutive_waits),
-                    max_context_size=max(self.max_context_size, sum(message.count_in_context for message in history) + 1),
+                    max_context_size=max(
+                        self.max_context_size, sum(message.count_in_context for message in history) + 1
+                    ),
                     logical_turn_id=logical_turn_id,
                 )
             except (
@@ -787,8 +803,7 @@ class FocusGroupRuntime:
                 if len(content_preview) > 120:
                     content_preview = f"{content_preview[:119]}…"
                 logger.warning(
-                    f"Focus Planner 本轮未返回工具调用: scope={self.scope_id} "
-                    f"content_preview={content_preview!r}"
+                    f"Focus Planner 本轮未返回工具调用: scope={self.scope_id} content_preview={content_preview!r}"
                 )
             monitor_tools, paused = await self._execute_tools(response, tool_calls, batch, generation)
             if self._sent:
@@ -1056,7 +1071,8 @@ class FocusGroupRuntime:
         generation = self._generation
         history = self.history
         plan = process_chat_history_after_cycle(
-            history, max_context_size=self.max_context_size,
+            history,
+            max_context_size=self.max_context_size,
             max_context_tokens=global_config.chat.max_context_tokens if global_config.chat.use_token_limit else None,
             prompt_tokens=self._service.last_planner_prompt_tokens,
             consume_references=False,
@@ -1067,7 +1083,9 @@ class FocusGroupRuntime:
         split = 0
         # 共享时间线以完整入站片段或模型—工具批次为单位；不能在条目内部截断。
         for item in snapshot:
-            if not all(id(message) in removed_ids or isinstance(message, ContextSummaryMessage) for message in item.messages):
+            if not all(
+                id(message) in removed_ids or isinstance(message, ContextSummaryMessage) for message in item.messages
+            ):
                 break
             split += 1
         if split <= 0:
@@ -1082,7 +1100,9 @@ class FocusGroupRuntime:
         summary: ContextSummaryMessage | None = None
         try:
             summary = await build_context_summary(
-                sources, planner_snapshot=planner_snapshot, previous_summary=previous,
+                sources,
+                planner_snapshot=planner_snapshot,
+                previous_summary=previous,
                 recent_messages=[message for item in snapshot[split:] for message in item.messages],
                 source_context="\n".join(
                     f"session_ids={sorted(item.session_ids)}; "
@@ -1094,8 +1114,11 @@ class FocusGroupRuntime:
         except Exception:
             logger.exception("Focus 上下文压缩失败，将丢弃本批旧原文并继续共享 Planner: scope=%s", self.scope_id)
         # 清空/成员变更会使旧来源失效；不能在模型返回后恢复被移除的聊天材料。
-        if generation != self._generation or self._closed or len(snapshot) != len(self.entries) or any(
-            old_entry is not current for old_entry, current in zip(snapshot, self.entries, strict=True)
+        if (
+            generation != self._generation
+            or self._closed
+            or len(snapshot) != len(self.entries)
+            or any(old_entry is not current for old_entry, current in zip(snapshot, self.entries, strict=True))
         ):
             return
         watermarks: Dict[str, int] = {}
@@ -1130,8 +1153,8 @@ class FocusGroupRuntime:
                 title="共享上下文压缩" if summary is not None else "共享上下文裁切",
                 detail=(
                     f"已压缩 {len(old)} 个完整片段，保留会话来源与近期完整轮次。"
-                    if summary is not None else
-                    f"压缩失败，已丢弃 {len(old)} 个旧片段，保留近期完整轮次并继续运行。"
+                    if summary is not None
+                    else f"压缩失败，已丢弃 {len(old)} 个旧片段，保留近期完整轮次并继续运行。"
                 ),
             )
         trimmed_obj_ids: Set[int] = set()

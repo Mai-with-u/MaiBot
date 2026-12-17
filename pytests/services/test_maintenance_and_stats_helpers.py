@@ -489,7 +489,10 @@ def test_apply_summary_activity_uses_and_filter_and_single_message_query(
     from contextlib import contextmanager
 
     engine = create_engine(f"sqlite:///{tmp_path / 'stats.db'}")
-    SQLModel.metadata.create_all(engine, tables=[OnlineTime.__table__, Messages.__table__])
+    SQLModel.metadata.create_all(
+        engine,
+        tables=[SQLModel.metadata.tables["online_time"], SQLModel.metadata.tables["mai_messages"]],
+    )
     start = datetime(2026, 12, 1, 10, 0, 0)
     end = datetime(2026, 12, 1, 12, 0, 0)
 

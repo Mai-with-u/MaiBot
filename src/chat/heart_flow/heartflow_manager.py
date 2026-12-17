@@ -265,9 +265,7 @@ class HeartflowManager:
                     logger.exception(f"空闲巡检回收心流聊天失败: session_id={session_id}")
         await self._evict_over_limit_chats(protected_session_id="", isolate_errors=True)
 
-    async def _evict_over_limit_chats(
-        self, *, protected_session_id: str, isolate_errors: bool = False
-    ) -> None:
+    async def _evict_over_limit_chats(self, *, protected_session_id: str, isolate_errors: bool = False) -> None:
         """软上限只淘汰超出 24 小时保护期的会话；硬上限按 LRU 强制淘汰。"""
         skipped_ids = {protected_session_id} if protected_session_id else set()
         while len(self.heartflow_chat_list) > self.hard_max_active_sessions:
