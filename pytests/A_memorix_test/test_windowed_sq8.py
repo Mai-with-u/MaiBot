@@ -1,12 +1,13 @@
 from pathlib import Path
 from shutil import copytree
 from typing import List, Tuple
+from unittest.mock import patch
 
 import json
 import numpy as np
 import pytest
 
-from src.A_memorix.core.storage import vector_store as storage
+from src.A_memorix.core.storage import vector_store as storage, windowed_sq8
 from src.A_memorix.core.storage.vector_store import VectorStore
 
 faiss = pytest.importorskip("faiss")
@@ -33,6 +34,21 @@ def _store(path: Path, budget: int = 1) -> VectorStore:
     return store
 
 
+def test_pending_codes_use_index_directory(tmp_path: Path) -> None:
+    directory = tmp_path / "bounded"
+    with patch.object(windowed_sq8, "TemporaryFile", wraps=windowed_sq8.TemporaryFile) as temporary:
+        store = _store(directory)
+        temporary.assert_called_with(mode="w+b", dir=directory)
+        store.save()
+        temporary.reset_mock()
+        restored = VectorStore(32, data_dir=directory, index_cache_mib=1)
+        restored.load()
+        vectors, _ = _sample()
+        restored.add(vectors[:1], ["after-restart"])
+        restored.save()
+        temporary.assert_called_with(mode="w+b", dir=directory)
+
+
 def test_windowed_matches_native_across_writes_and_restarts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(WindowedSQ8, "BLOCK_BYTES", 32 * 5)
     vectors, keys = _sample()
@@ -49,6 +65,7 @@ def test_windowed_matches_native_across_writes_and_restarts(tmp_path: Path, monk
                 assert bounded.search_batch(queries, k=k, allowed_ids=allowed) == expected
         for store in (native, bounded):
             store.save()
+        assert native.data_dir is not None and bounded.data_dir is not None
         assert (native.data_dir / "vectors.index").read_bytes() == (bounded.data_dir / "vectors.index").read_bytes()
 
     compare()
@@ -115,6 +132,7 @@ def test_global_batch_reuses_prefix_until_delete_or_scope_change(tmp_path: Path,
     store.save()
     store.load()
     index = store._index
+    assert isinstance(index, WindowedSQ8)
     index.cache_bytes = 17 * 32
     vectors, keys = _sample()
     queries = np.vstack([vectors[:19], np.zeros(32, dtype=np.float32)])
@@ -134,6 +152,7 @@ def test_global_batch_reuses_prefix_until_delete_or_scope_change(tmp_path: Path,
         reads.clear()
         assert store.search_batch(queries, k=8) == [native.search(q, k=8) for q in queries]
         assert reads == [(skip, count)]
+        assert index._prefix is not None
         assert index._prefix.nbytes == index.cache_bytes
 
     compare(0, 93)
@@ -160,6 +179,7 @@ def test_large_batch_splits_scoring_without_changing_ties(tmp_path: Path) -> Non
     native.save()
     store = VectorStore(32, data_dir=tmp_path, index_cache_mib=1)
     store.load()
+    assert isinstance(store._index, WindowedSQ8)
     store._index.cache_bytes = 32 * 480
     queries = vectors[:160]
     assert store.search_batch(queries, k=8) == [native.search(q, k=8) for q in queries]
@@ -176,10 +196,12 @@ def test_overlapping_windows_reuse_only_unchanged_global_queries(
     native.add(vectors, keys)
     assert native.warmup_index(force_train=True)["trained"]
     native.save()
+    assert native.data_dir is not None
     copytree(native.data_dir, tmp_path / "bounded")
     store = VectorStore(256, data_dir=tmp_path / "bounded", index_cache_mib=1)
     store.load()
     index = store._index
+    assert isinstance(index, WindowedSQ8)
     scan = index._scan
     batches = []
 
@@ -209,6 +231,7 @@ def test_overlapping_windows_reuse_only_unchanged_global_queries(
     compare()
     compare(9)
     assert batches == [20, 1, 1, 20]
+    assert index._prefix is not None
     assert index._prefix.nbytes + sum(a.nbytes for entry in index._recent.values() for a in entry) <= index.cache_bytes
     for pool in (native, store):
         pool.add(vectors[20:21], ["new"])
@@ -227,6 +250,7 @@ def test_overlapping_windows_reuse_only_unchanged_global_queries(
     store.save()
     store.load()
     compare()
+    assert store.data_dir is not None
     path = store.data_dir / "vectors.index"
     replacement = tmp_path / "replacement"
     replacement.write_bytes(path.read_bytes())
@@ -240,6 +264,7 @@ def test_windowed_rejects_replaced_snapshot_even_on_cache_hit(tmp_path: Path, gl
     store = _store(tmp_path)
     store.save()
     vectors, keys = _sample()
+    assert isinstance(store._index, WindowedSQ8)
     store._index.cache_bytes = len(vectors) * 32
     allowed = None if global_search else keys[:5]
     store.search(vectors[1], k=2, allowed_ids=allowed)

@@ -15,8 +15,8 @@ from src.A_memorix.core.retrieval.topic_graph_retriever import (
     _extend_paragraph_positions,
     _paragraph_positions,
 )
-from src.A_memorix.core.storage import MetadataStore, VectorStore
-from src.A_memorix.core.storage.packed_hashes import HashRowView, PackedHashSet
+from src.A_memorix.core.storage import MetadataStore, VectorStore, vector_metadata
+from src.A_memorix.core.storage.packed_hashes import HashRowView, PackedHashRows, PackedHashSet
 from src.A_memorix.core.storage.vector_metadata import read_vector_metadata
 from src.A_memorix.core.storage.vector_store import _DiskIdOffsets, _SortedOwners
 
@@ -38,6 +38,29 @@ def test_large_v2_json_preserves_order_duplicates_and_utf8(tmp_path: Path, inden
     assert list(packed) == sorted(set(keys))
     assert result == {k: v for k, v in meta.items() if k != "known_hashes"}
     assert read_vector_metadata(path, header_only=True) == {**result, "known_hashes": []}
+
+
+def test_large_deleted_id_list_keeps_streaming_hashes(tmp_path: Path) -> None:
+    path = tmp_path / "vectors_metadata.json"
+    deleted = [VectorStore._generate_id(str(i)) for i in range(26000)]
+    meta = {"deleted_ids": deleted, "known_hashes": _keys(30), "schema_version": 2, "vector_norm": "l2"}
+    path.write_text(json.dumps(meta), encoding="utf-8")
+    actual = read_vector_metadata(path)
+    assert isinstance(actual["known_hashes"], PackedHashSet)
+    assert set(actual["known_hashes"]) == set(_keys(30))
+    assert actual["deleted_ids"] == deleted
+
+
+@pytest.mark.parametrize("offset", [-6, 0, 20])
+def test_hash_array_at_block_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int) -> None:
+    path = tmp_path / "vectors_metadata.json"
+    keys = _keys(30)
+    text = json.dumps({"deleted_ids": list(range(80)), "known_hashes": keys, "schema_version": 2, "vector_norm": "l2"})
+    monkeypatch.setattr(vector_metadata, "_BLOCK", text.index(keys[0]) - 1 + offset)
+    path.write_text(text, encoding="utf-8")
+    actual = read_vector_metadata(path)
+    assert isinstance(actual["known_hashes"], PackedHashSet)
+    assert set(actual["known_hashes"]) == set(keys)
 
 
 def test_vector_metadata_preserves_nonstandard_layout_and_rejects_corruption(tmp_path: Path) -> None:
@@ -190,6 +213,7 @@ def test_packed_replay_append_restore_compact_and_reload(tmp_path: Path) -> None
     assert isinstance(pool._known_hashes, PackedHashSet)
     assert original == pool.vector_source_digest()
     frozen = pool.snapshot_hash_references(compact=True)
+    assert isinstance(frozen, PackedHashRows)
     assert frozen is pool._known_hashes.base
     assert pool.delete(keys[1:4]) == 3
     assert pool.restore([keys[2]]) == 1

@@ -26,12 +26,23 @@ def _read_sha_metadata(stream: BinaryIO, *, header_only: bool) -> Optional[Dict[
     """只对顶层纯 SHA-256 数组分段。每段都交给标准库检查 JSON 语法和转义。"""
     block = stream.read(_BLOCK)
     match = _HASH_ARRAY.search(block)
-    if not match or len(block) < _BLOCK:
+    if len(block) < _BLOCK:
         return None
-    prefix = block[:match.start()]
+    # deleted_ids 排在 known_hashes 前，长删除列表可能跨过多个读取块。
+    prefix_parts = []
+    while not match:
+        chunk = stream.read(_BLOCK)
+        if not chunk:
+            return None
+        prefix_parts.append(block[:-64])
+        block = block[-64:] + chunk
+        match = _HASH_ARRAY.search(block)
+    prefix = b"".join(prefix_parts) + block[:match.start()]
     # 只有位于根对象的键才能在此处直接闭合对象。
     json.loads(prefix.decode("utf-8") + '"known_hashes":[]}')
     block = block[match.end():]
+    if len(block) < _BLOCK:
+        block += stream.read(_BLOCK - len(block))
     data = bytearray()
     while True:
         end = block.find(b"]")

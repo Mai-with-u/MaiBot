@@ -708,7 +708,7 @@ class VectorStore:
 
     def _new_sq8_index(self) -> "Union[faiss.IndexIDMap2, WindowedSQ8]":
         if self.index_cache_bytes:
-            return WindowedSQ8(self.dimension, self.index_cache_bytes)
+            return WindowedSQ8(self.dimension, self.index_cache_bytes, data_dir=self.data_dir)
         quantizer = faiss.IndexScalarQuantizer(
             self.dimension, faiss.ScalarQuantizer.QT_8bit, faiss.METRIC_INNER_PRODUCT
         )

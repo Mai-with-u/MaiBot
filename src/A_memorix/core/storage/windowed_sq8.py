@@ -32,10 +32,11 @@ class WindowedSQ8:
 
     BLOCK_BYTES = 2 * 1024 * 1024
 
-    def __init__(self, dimension: int, cache_bytes: int):
+    def __init__(self, dimension: int, cache_bytes: int, *, data_dir: Optional[Path] = None):
         if not hasattr(faiss, "ZeroCopyIOReader") or not hasattr(faiss, "IO_FLAG_MMAP_IFC"):
             raise WindowedIndexUnsupported("SQ8 索引缓存需要支持 ZeroCopyIOReader 和 IO_FLAG_MMAP_IFC 的 FAISS")
         self.dimension = dimension
+        self._data_dir = data_dir
         self.cache_bytes = cache_bytes
         self._quantizer = faiss.IndexScalarQuantizer(
             dimension, faiss.ScalarQuantizer.QT_8bit, faiss.METRIC_INNER_PRODUCT,
@@ -119,7 +120,8 @@ class WindowedSQ8:
         if codes.shape != (len(ids), self.dimension):
             raise ValueError("SQ8 编码行数与 ID 数量不一致")
         if self._pending is None:
-            self._pending = TemporaryFile(mode="w+b")
+            directory = self._source.parent if self._source is not None else self._data_dir
+            self._pending = TemporaryFile(mode="w+b", dir=directory)
         start = self._pending.seek(0, os.SEEK_END)
         first = self._base_rows + start // self.dimension
         count = self.ntotal
