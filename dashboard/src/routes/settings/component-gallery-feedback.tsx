@@ -37,6 +37,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { FieldHintPopover } from '@/components/ui/field-hint-popover'
 import { FloatingPanel } from '@/components/ui/floating-panel'
 import { HelpTooltip } from '@/components/ui/help-tooltip'
 import { InfoTooltip } from '@/components/ui/info-tooltip'
@@ -457,6 +458,23 @@ export const feedbackExamples: ComponentExample[] = [
     category: '反馈',
     description: '可聚焦的信息图标与提示。',
     preview: <InfoTooltip label="示例信息" content="这里是补充信息。" />,
+  },
+  {
+    file: 'field-hint-popover',
+    name: 'FieldHintPopover',
+    category: '反馈',
+    description: '支持悬停展开、点击固定与独立路径一键复制的表单字段说明浮层。',
+    preview: (
+      <div className="inline-flex items-center gap-1.5 text-sm font-medium">
+        <span>固定回复图片文件</span>
+        <FieldHintPopover
+          label="固定回复图片文件"
+          hint={
+            '把图片/GIF 放进插件目录的 media 文件夹，然后填写文件名。支持 PNG/JPG/JPEG/GIF。\n/opt/maibot/plugins/demo_guard/media'
+          }
+        />
+      </div>
+    ),
   },
   {
     file: 'kbd',

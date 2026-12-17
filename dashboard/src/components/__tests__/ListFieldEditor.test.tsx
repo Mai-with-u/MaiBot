@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { useState, type ReactNode } from 'react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ListFieldEditor } from '@/components/ListFieldEditor'
 
@@ -49,10 +49,21 @@ vi.mock('@dnd-kit/sortable', async (importOriginal) => {
 })
 
 describe('ListFieldEditor', () => {
+  const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+
   beforeEach(() => {
     Element.prototype.scrollIntoView = vi.fn()
     dndState.onDragEnd = undefined
     dndState.sortableItems = []
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    if (originalClipboardDescriptor) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor)
+    } else {
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
   })
 
   it('将 multiple=true 的 select 子字段渲染为多选下拉', async () => {
@@ -534,9 +545,16 @@ describe('ListFieldEditor', () => {
     expect(screen.getByDisplayValue('fallback-title')).toBeInTheDocument()
   })
 
-  it('对象子字段标题与顶层一致且支持各类字段的独立多行与长路径 hint', () => {
-    const multilineHint =
-      '文件目录\n/Users/example/Applications/MaiBot/data/plugins/custom_rules/extremely_long_segment_without_spaces/rules.json\n支持保存后热重载'
+  it('对象子字段按策略 1 保留短单行内联提示，并将多行长路径自动收进可交互 ⓘ 浮层', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const longRulePath =
+      '/Users/example/Applications/MaiBot/data/plugins/custom_rules/extremely_long_segment_without_spaces/rules.json'
+    const multilineHint = `文件目录\n${longRulePath}\n支持保存后热重载`
 
     render(
       <ListFieldEditor
@@ -578,9 +596,85 @@ describe('ListFieldEditor', () => {
       )
     }
 
-    const multilineHintEl = screen.getByText((_, element) => element?.tagName === 'P' && element.textContent === multilineHint)
-    expect(multilineHintEl).toHaveClass('whitespace-pre-line', '[overflow-wrap:anywhere]')
+    // 多行与路径提示默认不内联铺在卡片里，而是收进标题旁的 ⓘ 浮层按钮
+    expect(screen.queryByText(longRulePath)).not.toBeInTheDocument()
+    const trigger = screen.getByRole('button', { name: '规则路径说明' })
+    expect(trigger).toHaveAttribute('data-dashboard-info-trigger', 'true')
+
+    fireEvent.click(trigger)
+    expect(screen.getByText('文件目录')).toBeInTheDocument()
+    expect(screen.getByText('支持保存后热重载')).toBeInTheDocument()
+
+    const copyBtn = screen.getByRole('button', { name: `复制 ${longRulePath}` })
+    expect(copyBtn).toHaveTextContent('点击路径复制')
+
+    await act(async () => {
+      fireEvent.click(copyBtn)
+      await Promise.resolve()
+    })
+    expect(writeText).toHaveBeenCalledWith(longRulePath)
+    expect(copyBtn).toHaveTextContent('已复制')
     expect(screen.getByRole('switch')).toHaveClass('shrink-0')
+  })
+
+  it('支持显式 hint_display 覆盖与 copy_text/copy_label 及超长单行自动切换为浮层', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const longSingleLine = '这是一条长度超过三十六个字符阈值而且没有换行符的对象数组子字段说明文本内容验证'
+    const forcedInlinePath = 'D:\\MaiBot\\plugins\\demo_guard\\media'
+    const explicitCopyDir = '/opt/maibot/plugins/demo_guard/media'
+
+    render(
+      <ListFieldEditor
+        value={[{}]}
+        onChange={vi.fn()}
+        itemType="object"
+        itemFields={{
+          media_file: {
+            type: 'string',
+            label: '固定回复图片文件',
+            hint: '将图片放到插件目录 media 文件夹后填入文件名。',
+            copy_text: explicitCopyDir,
+            copy_label: '点击复制插件媒体目录',
+          },
+          verbose_option: {
+            type: 'string',
+            label: '长单行开关',
+            hint: longSingleLine,
+          },
+          inline_path_field: {
+            type: 'string',
+            label: '强制内联路径',
+            hint: `说明：\n${forcedInlinePath}`,
+            hint_display: 'inline',
+          },
+        }}
+      />
+    )
+
+    expect(screen.queryByText(longSingleLine)).not.toBeInTheDocument()
+    expect(screen.queryByText(explicitCopyDir)).not.toBeInTheDocument()
+
+    // 显式 hint_display: 'inline' 时保持内联且路径块可点击复制
+    expect(screen.getByText(forcedInlinePath)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '强制内联路径说明' })).not.toBeInTheDocument()
+
+    // 显式 copy_text 与超长单行均出现 ⓘ 浮层触发器
+    expect(screen.getByRole('button', { name: '长单行开关说明' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '固定回复图片文件说明' }))
+
+    const copyBtn = screen.getByRole('button', { name: `复制 ${explicitCopyDir}` })
+    expect(copyBtn).toHaveTextContent('点击复制插件媒体目录')
+    await act(async () => {
+      fireEvent.click(copyBtn)
+      await Promise.resolve()
+    })
+    expect(writeText).toHaveBeenCalledWith(explicitCopyDir)
+    expect(copyBtn).toHaveTextContent('已复制')
   })
 })
 

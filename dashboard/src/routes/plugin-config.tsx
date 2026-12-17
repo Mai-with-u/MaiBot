@@ -31,6 +31,11 @@ import { ChatStreamSelect } from '@/components/ChatStreamSelect'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { PillNav } from '@/components/ui/pill-nav'
 import { StatefulButton, type StatefulButtonStatus } from '@/components/ui/stateful-button'
+import {
+  FieldHintPopover,
+  RichHintContent,
+  resolveFieldHintDisplay,
+} from '@/components/ui/field-hint-popover'
 import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert'
 import { CodeEditor } from '@/components/CodeEditor'
 import { useTheme } from '@/components/use-theme'
@@ -94,6 +99,7 @@ import type {
   ConfigFieldSchema,
   ConfigSectionSchema,
   ConfigTabSchema,
+  FieldHintDisplay,
   ItemFieldDefinition,
   PluginLoadProgress,
   PluginRuntimeComponent,
@@ -177,18 +183,45 @@ function localizeItemFields(
           resolveLocalizedText(field.placeholder, language, '', field.i18n, 'placeholder') ||
           undefined,
         hint: resolveLocalizedText(field.hint, language, '', field.i18n, 'hint') || undefined,
+        copy_label:
+          resolveLocalizedText(field.copy_label, language, '', field.i18n, 'copy_label') ||
+          undefined,
         item_fields: localizeItemFields(field.item_fields, language),
       },
     ])
   )
 }
 
-function FieldHint({ hint }: { hint?: string }) {
-  if (!hint) return null
+interface FieldHintMeta {
+  hint?: string
+  hintDisplay: FieldHintDisplay
+  copyText?: string
+  copyLabel?: string
+}
+
+function FieldLabel({
+  label,
+  hint,
+  hintDisplay,
+  copyText,
+  copyLabel,
+}: { label: string } & FieldHintMeta) {
+  const hasPopoverContent = Boolean(hint?.trim() || copyText?.trim())
+  if (hintDisplay === 'popover' && hasPopoverContent) {
+    return (
+      <div className="inline-flex min-w-0 items-center gap-1.5">
+        <Label>{label}</Label>
+        <FieldHintPopover label={label} hint={hint} copyText={copyText} copyLabel={copyLabel} />
+      </div>
+    )
+  }
+  return <Label>{label}</Label>
+}
+
+function FieldHint({ hint, hintDisplay, copyText, copyLabel }: FieldHintMeta) {
+  if (hintDisplay !== 'inline') return null
   return (
-    <p className="text-muted-foreground text-xs leading-relaxed whitespace-pre-line [overflow-wrap:anywhere]">
-      {hint}
-    </p>
+    <RichHintContent hint={hint} copyText={copyText} copyLabel={copyLabel} variant="inline" />
   )
 }
 
@@ -205,6 +238,21 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
     field.i18n,
     'placeholder'
   )
+  const copyText = field.copy_text?.trim() || undefined
+  const copyLabel =
+    resolveLocalizedText(field.copy_label, language, '', field.i18n, 'copy_label') || undefined
+  const hintDisplay = resolveFieldHintDisplay({
+    hint,
+    hintDisplay: field.hint_display,
+    copyText,
+    context: 'field',
+  })
+  const hintMeta: FieldHintMeta = {
+    hint,
+    hintDisplay,
+    copyText,
+    copyLabel,
+  }
   const localizedItemFields = localizeItemFields(field.item_fields, language)
 
   // 根据 ui_type 渲染不同的控件
@@ -222,7 +270,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
       const selected = (value ?? field.default ?? []) as ConfigTarget[]
       return (
         <div className="space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <TargetSelect
             value={selected}
             onChange={onChange}
@@ -233,7 +281,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             label={label}
             disabled={field.disabled}
           />
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
     }
@@ -248,7 +296,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
           : []
       return (
         <div className="space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <ChatStreamSelect
             value={selected}
             onChange={(ids) => onChange(multiple ? ids : (ids[0] ?? ''))}
@@ -256,19 +304,20 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             disabled={field.disabled}
             placeholder={placeholder}
           />
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
     }
 
     case 'switch':
       return (
-        <div className="flex items-center justify-between">
-          <div className="space-y-0.5">
-            <Label>{label}</Label>
-            <FieldHint hint={hint} />
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <FieldLabel label={label} {...hintMeta} />
+            <FieldHint {...hintMeta} />
           </div>
           <Switch
+            className="shrink-0"
             checked={Boolean(value ?? field.default)}
             onCheckedChange={onChange}
             disabled={field.disabled}
@@ -279,7 +328,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
     case 'number':
       return (
         <div className="space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <DraftNumberInput
             value={value}
             defaultValue={field.default}
@@ -290,16 +339,16 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             placeholder={placeholder}
             disabled={field.disabled}
           />
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
 
     case 'slider':
       return (
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <Label>{label}</Label>
-            <span className="text-muted-foreground text-sm">
+          <div className="flex items-center justify-between gap-2">
+            <FieldLabel label={label} {...hintMeta} />
+            <span className="text-muted-foreground shrink-0 text-sm">
               {(value as number) ?? field.default}
             </span>
           </div>
@@ -311,7 +360,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             step={field.step ?? 1}
             disabled={field.disabled}
           />
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
 
@@ -335,7 +384,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
 
         return (
           <div className="space-y-2">
-            <Label>{label}</Label>
+            <FieldLabel label={label} {...hintMeta} />
             <MultiSelect
               options={(field.choices ?? []).map((choice) => ({
                 label: choiceLabel(choice),
@@ -346,14 +395,14 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
               placeholder={placeholder || '请选择'}
               disabled={field.disabled}
             />
-            <FieldHint hint={hint} />
+            <FieldHint {...hintMeta} />
           </div>
         )
       }
 
       return (
         <div className="space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <Select
             value={String(value ?? field.default)}
             onValueChange={onChange}
@@ -370,7 +419,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
               ))}
             </SelectContent>
           </Select>
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
     }
@@ -378,7 +427,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
     case 'textarea':
       return (
         <div className="space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <Textarea
             value={(value as string) ?? field.default}
             onChange={(e) => onChange(e.target.value)}
@@ -386,14 +435,14 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             rows={field.rows ?? 3}
             disabled={field.disabled}
           />
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
 
     case 'password':
       return (
         <div className="space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <div className="relative">
             <Input
               type={showPassword ? 'text' : 'password'}
@@ -413,14 +462,14 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
               {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             </Button>
           </div>
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
 
     case 'list':
       return (
         <div className="space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <ListFieldEditor
             value={Array.isArray(value) ? value : Array.isArray(field.default) ? field.default : []}
             onChange={(newValue) => onChange(newValue)}
@@ -431,20 +480,20 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             disabled={field.disabled}
             placeholder={placeholder}
           />
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
 
     case 'json':
       return (
         <fieldset disabled={field.disabled} className="min-w-0 space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <KeyValueEditor
             value={(value ?? field.default ?? {}) as Record<string, unknown>}
             onChange={onChange}
             placeholder={placeholder || undefined}
           />
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </fieldset>
       )
 
@@ -452,7 +501,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
     default:
       return (
         <div className="space-y-2">
-          <Label>{label}</Label>
+          <FieldLabel label={label} {...hintMeta} />
           <Input
             type="text"
             value={(value as string) ?? field.default ?? ''}
@@ -461,7 +510,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             maxLength={field.max_length}
             disabled={field.disabled}
           />
-          <FieldHint hint={hint} />
+          <FieldHint {...hintMeta} />
         </div>
       )
   }
