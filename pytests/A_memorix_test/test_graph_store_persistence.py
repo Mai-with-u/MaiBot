@@ -265,3 +265,26 @@ def test_graph_retention_includes_active_generation(tmp_path, retain):
     assert (root / active / "graph_metadata.json").is_file()
     assert len(list(root.iterdir())) == retain
     store.load()
+
+
+@pytest.mark.parametrize("operation", ["get_neighbors", "compute_pagerank", "get_incident_relation_hashes"])
+def test_graph_read_waits_for_writer(tmp_path: Path, operation: str) -> None:
+    graph = GraphStore(data_dir=tmp_path)
+    graph.add_edges([("a", "b")], relation_hashes=["ab"])
+    started = Event()
+
+    def read():
+        started.set()
+        if operation == "compute_pagerank":
+            return graph.compute_pagerank()
+        if operation == "get_neighbors":
+            return graph.get_neighbors("a")
+        return graph.get_incident_relation_hashes("a")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with graph._state_lock:
+            future = pool.submit(read)
+            assert started.wait(2)
+            assert not future.done()
+            graph.clear()
+        assert not future.result(timeout=3)

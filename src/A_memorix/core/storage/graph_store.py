@@ -813,6 +813,7 @@ class GraphStore:
         """兼容性别名：删除边"""
         return self.delete_edges(edges)
 
+    @_with_graph_state_lock
     def get_nodes(self) -> List[str]:
         """
         获取所有节点
@@ -822,6 +823,7 @@ class GraphStore:
         """
         return self._nodes.copy()
 
+    @_with_graph_state_lock
     def has_node(self, node: str) -> bool:
         """
         检查节点是否存在
@@ -831,6 +833,7 @@ class GraphStore:
         """
         return self._canonicalize(node) in self._node_to_idx
 
+    @_with_graph_state_lock
     def find_node(self, node: str, ignore_case: bool = False) -> Optional[str]:
         """
         查找节点 (由于底层已统一规范化，ignore_case 始终有效)
@@ -847,6 +850,7 @@ class GraphStore:
             return self._nodes[self._node_to_idx[canon]]
         return None
 
+    @_with_graph_state_lock
     def get_node_attributes(self, node: str) -> Optional[Dict[str, Any]]:
         """
         获取节点属性
@@ -860,6 +864,7 @@ class GraphStore:
         canon = self._canonicalize(node)
         return self._node_attrs.get(canon)
 
+    @_with_graph_state_lock
     def get_neighbors(self, node: str) -> List[str]:
         """
         获取节点的出邻居
@@ -878,6 +883,7 @@ class GraphStore:
         neighbor_indices = self._row_neighbor_indices(self._adjacency, idx)
         return [self._nodes[int(i)] for i in neighbor_indices]
 
+    @_with_graph_state_lock
     def get_weighted_neighbors(self, node: str) -> List[Tuple[str, float]]:
         """获取节点的出邻居及对应边权重。"""
         canon = self._canonicalize(node)
@@ -900,6 +906,7 @@ class GraphStore:
             if float(weight) != 0.0
         ]
 
+    @_with_graph_state_lock
     def get_in_neighbors(self, node: str) -> List[str]:
         """
         获取节点的入邻居
@@ -922,6 +929,7 @@ class GraphStore:
         neighbor_indices = self._row_neighbor_indices(self._adjacency_T, idx)
         return [self._nodes[int(i)] for i in neighbor_indices]
 
+    @_with_graph_state_lock
     def get_edge_weight(self, source: str, target: str) -> float:
         """
         获取边的权重
@@ -944,10 +952,12 @@ class GraphStore:
         """公开节点规范化接口，避免外部访问私有方法。"""
         return self._canonicalize(node)
 
+    @_with_graph_state_lock
     def has_edge_hash_map(self) -> bool:
         """是否存在 relation-hash 映射。"""
         return bool(self._edge_hash_map)
 
+    @_with_graph_state_lock
     def get_relation_hashes_for_edge(self, source: str, target: str) -> Set[str]:
         """获取边 (source -> target) 关联的关系哈希集合。"""
         src_canon = self._canonicalize(source)
@@ -958,6 +968,7 @@ class GraphStore:
         tgt_idx = self._node_to_idx[tgt_canon]
         return set(self._edge_hash_map.get((src_idx, tgt_idx), set()))
 
+    @_with_graph_state_lock
     def get_incident_relation_hashes(self, node: str, limit: Optional[int] = None) -> List[str]:
         """获取与指定节点关联的关系哈希列表（入边 + 出边）。"""
         canon = self._canonicalize(node)
@@ -992,12 +1003,14 @@ class GraphStore:
                 break
         return out
 
+    @_with_graph_state_lock
     def edge_contains_relation_hash(self, source: str, target: str, hash_value: str) -> bool:
         """判断边是否包含指定关系哈希。"""
         if not hash_value:
             return False
         return str(hash_value) in self.get_relation_hashes_for_edge(source, target)
 
+    @_with_graph_state_lock
     def iter_edge_hash_entries(self) -> List[Tuple[str, str, Set[str]]]:
         """以节点名形式遍历 edge-hash-map。"""
         out: List[Tuple[str, str, Set[str]]] = []
@@ -1076,6 +1089,7 @@ class GraphStore:
         _, indices = row.nonzero()
         return np.asarray(indices, dtype=np.int32)
 
+    @_with_graph_state_lock
     def find_paths(
         self, start_node: str, end_node: str, max_depth: int = 3, max_paths: int = 5, max_expansions: int = 20000
     ) -> List[List[str]]:
@@ -1163,6 +1177,7 @@ class GraphStore:
 
         return found_paths
 
+    @_with_graph_state_lock
     def compute_pagerank(
         self,
         personalization: Optional[Dict[str, float]] = None,
@@ -1249,6 +1264,7 @@ class GraphStore:
         # 转换为真实节点名称字典
         return {self._nodes[idx]: float(val) for idx, val in enumerate(p)}
 
+    @_with_graph_state_lock
     def get_saliency_scores(self) -> Dict[str, float]:
         """
         获取节点显著性得分 (带有缓存机制)
@@ -1370,6 +1386,7 @@ class GraphStore:
             self.deactivate_edges(list(edges_to_check_removal))
             self._total_edges_deleted += len(edges_to_check_removal)
 
+    @_with_graph_state_lock
     def get_low_weight_edges(self, threshold: float) -> List[Tuple[str, str]]:
         """
         获取低于阈值的边 (candidates for pruning/freezing)
@@ -1395,6 +1412,7 @@ class GraphStore:
 
         return results
 
+    @_with_graph_state_lock
     def get_isolated_nodes(self, include_inactive: bool = True) -> List[str]:
         """
         获取孤儿节点 (Active Degree = 0)
