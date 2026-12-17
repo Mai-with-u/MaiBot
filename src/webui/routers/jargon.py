@@ -1028,12 +1028,6 @@ def get_jargon_list(
     chats = (parse_session_id_candidates(session_id) or [session_id]) if session_id else session_ids
 
     with get_db_session() as session:
-        filter_chats = [
-            *(parse_session_id_candidates(session_id) or [session_id] if session_id else []),
-            *(session_ids or []),
-        ]
-        groups_by_chat = _batch_jargon_group_ids(session, filter_chats) if filter_chats else {}
-
         def filtered(model: Type[Jargon]) -> Any:
             eligible = apply_jargon_list_filters(
                 build_jargon_compatible_select(model),
@@ -1056,6 +1050,11 @@ def get_jargon_list(
             return eligible
 
         inherited = has_snapshot_members(session)
+        filter_chats = [
+            *(parse_session_id_candidates(session_id) or [session_id] if session_id else []),
+            *(session_ids or []),
+        ]
+        groups_by_chat = _batch_jargon_group_ids(session, filter_chats) if filter_chats else {}
         model = read_jargons(representative=grouped and not chats, chats=chats) if inherited else Jargon
         eligible = filtered(model)
 

@@ -20,6 +20,7 @@ from src.common.database.database import get_db_session
 from src.common.database.database_model import ChatSession, Messages, PersonInfo
 from src.common.logger import get_logger
 from src.common.message_repository import find_messages
+from src.common.utils.image_path import StoredImagePathError
 from src.config.config import global_config
 from src.core.internal_chat import INTERNAL_CHAT_BOT_ID, INTERNAL_CHAT_PLATFORM, INTERNAL_CHAT_USER_ID
 from src.core.local_operator import PLUGIN_RELAY_CONFIG_KEY
@@ -28,6 +29,7 @@ from src.services.internal_chat_profile import get_internal_chat_user_name, set_
 from .serializers import serialize_message_sequence, serialize_message_sequences
 
 logger = get_logger("webui.chat")
+_ISOLATED_SERIALIZE_ERRORS = (StoredImagePathError, ValueError, KeyError, TypeError, OSError)
 
 # 虚拟群聊的默认平台；普通聊天室独立使用 internal，不关联旧 webui 私聊。
 WEBUI_CHAT_PLATFORM = "webui"
@@ -96,7 +98,11 @@ class ChatHistoryManager:
         if pre_serialized_segments is not None:
             segments = pre_serialized_segments
         elif msg.raw_message is not None and msg.raw_message.components:
-            segments = serialize_message_sequence(msg.raw_message)
+            try:
+                segments = serialize_message_sequence(msg.raw_message)
+            except _ISOLATED_SERIALIZE_ERRORS as exc:
+                logger.warning(f"序列化历史消息段失败，降级为纯文本: message_id={msg.message_id}, error={exc}")
+                segments = []
         else:
             segments = []
 
@@ -199,7 +205,13 @@ class ChatHistoryManager:
         with get_db_session(auto_commit=False) as db_session:
             for expected_sid, statement in statements:
                 for row in db_session.exec(statement).all():
-                    target_msg = SessionMessage.from_db_instance(row)
+                    try:
+                        target_msg = SessionMessage.from_db_instance(row)
+                    except _ISOLATED_SERIALIZE_ERRORS as exc:
+                        logger.warning(
+                            f"反序列化 reply 目标消息失败，已跳过损坏行: message_id={row.message_id}, error={exc}"
+                        )
+                        continue
                     if expected_sid is not None:
                         prefetched.setdefault((expected_sid, row.message_id), target_msg)
                     else:
@@ -245,24 +257,30 @@ class ChatHistoryManager:
                 continue
 
             target_msg = message_index.get(target_message_id)
-            if target_msg is None:
-                if prefetched_targets is not None:
-                    target_msg = prefetched_targets.get((normalized_session_id, target_message_id))
-                else:
-                    from src.services.message_service import get_message_by_id
+            try:
+                if target_msg is None:
+                    if prefetched_targets is not None:
+                        target_msg = prefetched_targets.get((normalized_session_id, target_message_id))
+                    else:
+                        from src.services.message_service import get_message_by_id
 
-                    target_msg = get_message_by_id(target_message_id, normalized_session_id)
-            if target_msg is None:
+                        target_msg = get_message_by_id(target_message_id, normalized_session_id)
+                if target_msg is None:
+                    continue
+
+                user_info = target_msg.message_info.user_info
+                if not has_content:
+                    content_text = target_msg.processed_plain_text or ""
+                    data["target_message_content"] = content_text
+                if not has_sender:
+                    data["target_message_sender_id"] = user_info.user_id or ""
+                    data["target_message_sender_nickname"] = user_info.user_nickname or ""
+                    data["target_message_sender_cardname"] = user_info.user_cardname or ""
+            except _ISOLATED_SERIALIZE_ERRORS as exc:
+                logger.warning(
+                    f"回填 reply 目标消息失败，跳过损坏引用段: target_message_id={target_message_id}, error={exc}"
+                )
                 continue
-
-            user_info = target_msg.message_info.user_info
-            if not has_content:
-                content_text = target_msg.processed_plain_text or ""
-                data["target_message_content"] = content_text
-            if not has_sender:
-                data["target_message_sender_id"] = user_info.user_id or ""
-                data["target_message_sender_nickname"] = user_info.user_nickname or ""
-                data["target_message_sender_cardname"] = user_info.user_cardname or ""
 
     def _resolve_session_ids(
         self,
@@ -347,16 +365,23 @@ class ChatHistoryManager:
 
         # 批量预取图片/表情/语音并按 hash 去重，避免历史消息按组件触发 N+1 查询。
         serialized_batch = serialize_message_sequences([msg.raw_message for msg in messages])
-        items_with_messages = [
-            (msg, self._message_to_dict(msg, group_id, pre_serialized_segments=segments))
-            for msg, segments in zip(messages, serialized_batch, strict=True)
-        ]
+        items_with_messages: List[Tuple[SessionMessage, Dict[str, Any]]] = []
+        for msg, segments in zip(messages, serialized_batch, strict=True):
+            try:
+                item = self._message_to_dict(msg, group_id, pre_serialized_segments=segments)
+            except _ISOLATED_SERIALIZE_ERRORS as exc:
+                logger.warning(f"转换历史消息失败，跳过损坏消息: message_id={msg.message_id}, error={exc}")
+                continue
+            items_with_messages.append((msg, item))
         reply_targets = self._prefetch_missing_reply_targets(items_with_messages, message_index)
         result: List[Dict[str, Any]] = []
         for msg, item in items_with_messages:
             segments = item.get("segments")
             if segments:
-                self._enrich_reply_segments(segments, message_index, msg.session_id, prefetched_targets=reply_targets)
+                try:
+                    self._enrich_reply_segments(segments, message_index, msg.session_id, prefetched_targets=reply_targets)
+                except _ISOLATED_SERIALIZE_ERRORS as exc:
+                    logger.warning(f"回填消息引用段失败，降级保留原段: message_id={msg.message_id}, error={exc}")
             result.append(item)
         logger.debug(
             f"从数据库加载了 {len(result)} 条聊天记录 (platform={platform}, group_id={group_id}, user_id={user_id})"

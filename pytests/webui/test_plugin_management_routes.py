@@ -202,7 +202,8 @@ def test_duplicate_manifests_block_file_changes(client: TestClient, monkeypatch,
     manifest = (original / "_manifest.json").read_bytes()
     (duplicate / "_manifest.json").write_bytes(manifest)
     monkeypatch.setattr(management_module, "clone_repository", AsyncMock(side_effect=AssertionError("重复插件不应下载")))
-    monkeypatch.setattr(management_module, "pull_repository", AsyncMock(side_effect=AssertionError("重复插件不应下载")))
+    monkeypatch.setattr(management_module, "fetch_repository_updates", AsyncMock(side_effect=AssertionError("重复插件不应下载")))
+    monkeypatch.setattr(management_module, "apply_fetched_plugin_update", AsyncMock(side_effect=AssertionError("重复插件不应应用")))
     response = client.post(
         f"/api/webui/plugins/{operation}",
         json={"plugin_id": plugin_id, "repository_url": "https://github.com/test/demo"},
@@ -1388,24 +1389,71 @@ def test_branch_and_git_updates_follow_locked_stop_swap_reload_order(client: Tes
         "reload:test.demo:branch_update",
     ]
 
-    # 2) Git 目录更新：在 run_plugin_file_update 内先 unload，再 pull_repository，最后 reload
+    # 2) Git 目录更新：先无锁执行网络 fetch（插件保持在线），再进文件锁 unload -> 本地切换 -> reload
     events.clear()
     (non_git_dir / ".git").mkdir()
 
-    async def fake_pull(**kwargs):
+    async def fake_fetch(**kwargs):
+        assert not manager._plugin_file_update_lock.locked()
+        events.append("fetch:unlocked")
+        return "FETCH_HEAD"
+
+    async def fake_apply(**kwargs):
+        assert kwargs["target"] == "FETCH_HEAD"
         assert manager._plugin_file_update_lock.locked()
-        events.append("pull:locked")
+        events.append("apply:locked")
         return {"success": True, "manifest": {"id": "test.demo", "name": "Demo", "version": "3.0.0"}}
 
-    monkeypatch.setattr(management_module, "pull_repository", fake_pull)
+    monkeypatch.setattr(management_module, "fetch_repository_updates", fake_fetch)
+    monkeypatch.setattr(management_module, "apply_fetched_plugin_update", fake_apply)
     git_resp = client.post(
         "/api/webui/plugins/update",
         json={"plugin_id": "test.demo", "repository_url": "https://github.com/test/demo"},
     )
     assert git_resp.status_code == 200, git_resp.text
     assert events == [
+        "fetch:unlocked",
         "enter_file_update",
         "unload:test.demo:branch_update",
-        "pull:locked",
+        "apply:locked",
         "reload:test.demo:branch_update",
     ]
+
+    # 3) 客户端在网络 fetch 期间断连时直接取消，不进入卸载与文件更新锁
+    async def scenario_disconnect_during_fetch() -> None:
+        fetch_started = asyncio.Event()
+        fetch_cancelled = asyncio.Event()
+        unload_called = False
+
+        async def blocking_fetch(**kwargs):
+            del kwargs
+            fetch_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                fetch_cancelled.set()
+                raise
+
+        async def fail_unload(*args, **kwargs):
+            nonlocal unload_called
+            unload_called = True
+            return UnloadPluginsResultPayload(success=True, unloaded_plugins=[], failed_plugins={})
+
+        class DisconnectedRequest:
+            async def receive(self) -> Dict[str, Any]:
+                await fetch_started.wait()
+                return {"type": "http.disconnect"}
+
+        monkeypatch.setattr(management_module, "fetch_repository_updates", blocking_fetch)
+        monkeypatch.setattr(_FakeSupervisor, "unload_plugins", fail_unload)
+        request = management_module.UpdatePluginRequest.model_validate({
+            "plugin_id": "test.demo", "repository_url": "https://github.com/test/demo",
+        })
+        with pytest.raises(HTTPException) as exc_info:
+            await management_module.update_plugin(request, cast(Request, DisconnectedRequest()))
+        assert exc_info.value.status_code == 499
+        assert fetch_cancelled.is_set()
+        assert unload_called is False
+        assert not manager._plugin_file_update_lock.locked()
+
+    asyncio.run(asyncio.wait_for(scenario_disconnect_during_fetch(), timeout=5))

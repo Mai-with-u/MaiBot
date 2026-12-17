@@ -19,7 +19,7 @@ from src.chat.replyer.expression_vector_index import expression_vector_index, no
 from src.common.database.database import get_db_session
 from src.common.database.database_model import ChatSession, Expression, ModifiedBy
 from src.common.logger import get_logger
-from src.common.utils.utils_config import ChatConfigUtils, ExpressionConfigUtils
+from src.common.utils.utils_config import ExpressionConfigUtils
 from src.config.config import global_config
 from src.learners.expression_review_store import (
     append_manual_rescue_log,
@@ -147,13 +147,13 @@ def load_visible_expression_chat_sessions(
     """一次读取表达方式涉及的聊天流及其会话快照，避免重复查询。"""
 
     chat_ids = get_expression_session_ids(db_session)
+    if include_legacy:
+        return chat_ids, {}
+
     if not chat_ids:
         return set(), {}
 
     chat_sessions_by_id = load_chat_sessions(list(chat_ids), db_session)
-    if include_legacy:
-        return chat_ids, chat_sessions_by_id
-
     accounts = get_configured_platform_accounts()
     visible_ids = {
         chat_session.session_id
@@ -551,61 +551,6 @@ class ChatInfo(BaseModel):
     expression_count: Optional[int] = None
 
 
-def _resolve_expression_config_for_session(
-    chat_id: str,
-    chat_session: Optional[ChatSession],
-) -> Tuple[bool, bool]:
-    """基于已加载会话快照匹配表达配置，避免在持有外层事务时按冷会话回查数据库。"""
-    if ExpressionConfigUtils.get_expression_config_for_chat is not _DEFAULT_GET_EXPRESSION_CONFIG_FOR_CHAT:
-        return ExpressionConfigUtils.get_expression_config_for_chat(chat_id)
-
-    learning_list = global_config.expression.learning_list
-    if not learning_list:
-        return True, True
-
-    stream: Any = chat_session if chat_session is not None else _chat_manager.get_session_by_session_id(chat_id)
-    chat_type = ""
-    if stream is not None:
-        is_group_chat = bool(stream.group_id)
-        chat_type = "group" if is_group_chat else "private"
-        chat_platform = (stream.platform or "").strip()
-        chat_target_id = ((stream.group_id if is_group_chat else stream.user_id) or "").strip()
-
-        any_platform_item = None
-        platform_default_item = None
-        for config_item in learning_list:
-            platform, item_id, rule_type = ChatConfigUtils._learning_target_values(config_item)
-            if rule_type != chat_type:
-                continue
-            if item_id:
-                if item_id != chat_target_id:
-                    continue
-                if platform == chat_platform:
-                    return config_item.use, config_item.learn
-                if not platform and any_platform_item is None:
-                    any_platform_item = config_item
-            elif platform and platform == chat_platform and platform_default_item is None:
-                platform_default_item = config_item
-
-        matched_item = any_platform_item or platform_default_item
-        if matched_item is not None:
-            return matched_item.use, matched_item.learn
-
-    default_item = None
-    for config_item in learning_list:
-        platform, item_id, rule_type = ChatConfigUtils._learning_target_values(config_item)
-        if platform or item_id:
-            continue
-        if chat_type and rule_type == chat_type:
-            return config_item.use, config_item.learn
-        if default_item is None:
-            default_item = config_item
-
-    if default_item is None:
-        return True, True
-    return default_item.use, default_item.learn
-
-
 def build_chat_info(
     chat_id: str,
     db_session: Any,
@@ -617,7 +562,12 @@ def build_chat_info(
 ) -> ChatInfo:
     """根据聊天流 ID 构建 WebUI 展示用的聊天信息。"""
 
-    use_expression, enable_learning = _resolve_expression_config_for_session(chat_id, chat_session)
+    if ExpressionConfigUtils.get_expression_config_for_chat is _DEFAULT_GET_EXPRESSION_CONFIG_FOR_CHAT:
+        use_expression, enable_learning = ExpressionConfigUtils.get_expression_config_for_chat(
+            chat_id, chat_stream=chat_session
+        )
+    else:
+        use_expression, enable_learning = ExpressionConfigUtils.get_expression_config_for_chat(chat_id)
     # 旧记录缺少归属信息；归属完整但不在当前账号范围内的记录单独标记。
     is_legacy = not chat_session or not chat_session.platform.strip() or not (chat_session.account_id or "").strip()
     if chat_names is not None and chat_id in chat_names:
@@ -730,6 +680,8 @@ def get_chat_list(
     with get_db_session() as session:
         if get_visible_expression_chat_ids is _DEFAULT_GET_VISIBLE_EXPRESSION_CHAT_IDS:
             expression_chat_ids, chat_sessions_by_id = load_visible_expression_chat_sessions(session, include_legacy)
+            if expression_chat_ids and include_legacy:
+                chat_sessions_by_id = load_chat_sessions(list(expression_chat_ids), session)
         else:
             expression_chat_ids = get_visible_expression_chat_ids(session, include_legacy)
             chat_sessions_by_id = load_chat_sessions(list(expression_chat_ids), session) if expression_chat_ids else {}
@@ -812,6 +764,8 @@ def get_expression_groups(
             all_expression_chat_ids, chat_sessions_by_id = load_visible_expression_chat_sessions(
                 session, include_legacy
             )
+            if all_expression_chat_ids and include_legacy:
+                chat_sessions_by_id = load_chat_sessions(list(all_expression_chat_ids), session)
         else:
             all_expression_chat_ids = get_visible_expression_chat_ids(session, include_legacy)
             chat_sessions_by_id = (

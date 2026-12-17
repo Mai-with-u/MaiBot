@@ -2276,7 +2276,7 @@ def test_webui_memory_profile_search_and_query_support_alias_overrides_and_ranki
         store.close()
 
 
-def test_timeline_skips_other_chat_delete_items_and_bounds_unbounded_scan(
+def test_timeline_skips_other_chat_delete_items_and_scans_bounded_batches(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     memory_records,
@@ -2292,6 +2292,7 @@ def test_timeline_skips_other_chat_delete_items_and_bounds_unbounded_scan(
                 ("op-other-selector", "memory:chat-2", 250.0, "{}"),
                 ("op-other-2", "memory:chat-3", 240.0, "{}"),
                 ("op-other-3", "memory:chat-4", 230.0, "{}"),
+                ("op-mixed-empty-summary", "memory:chat-1", 150.0, '{"sources":["memory:chat-2", ""]}'),
                 ("op-mine-old", "memory:chat-1", 100.0, "{}"),
             ],
         )
@@ -2304,22 +2305,34 @@ def test_timeline_skips_other_chat_delete_items_and_bounds_unbounded_scan(
         return orig_query(sql, params)
 
     monkeypatch.setattr(store, "query", track)
-    monkeypatch.setattr(memory_router_module, "_MAX_UNBOUNDED_DELETE_SCAN_ROWS", 3)
+    monkeypatch.setattr(memory_router_module, "_DELETE_TIMELINE_SCAN_BATCH_SIZE", 2)
 
-    unbounded = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "delete", "limit": 1})
+    unbounded = client.get("/api/webui/memory/timeline", params={"chat_id": "chat-1", "types": "delete", "limit": 2})
     assert unbounded.status_code == 200, unbounded.text
-    # 前 3 行全是他群操作，受 _MAX_UNBOUNDED_DELETE_SCAN_ROWS=3 限制停止继续全表扫，且不读 delete_operation_items
-    assert unbounded.json()["items"] == []
+    # 即使前几批全是他群操作，仍按游标分批扫完并命中本群旧操作，且混合/空来源 summary 不会被跳过、他群行不查 delete_operation_items。
+    assert [item["key_id"] for item in unbounded.json()["items"]] == ["op-mixed-empty-summary", "op-mine-old"]
+    delete_batch_queries = [sql for sql in queries if "FROM (SELECT operation_id" in sql and "delete_operations" in sql]
+    assert len(delete_batch_queries) == 3
     assert not any("FROM delete_operation_items" in sql for sql in queries)
 
     queries.clear()
     bounded = client.get(
         "/api/webui/memory/timeline",
-        params={"chat_id": "chat-1", "types": "delete", "time_start": 50.0, "time_end": 150.0, "limit": 10},
+        params={"chat_id": "chat-1", "types": "delete", "time_start": 50.0, "time_end": 120.0, "limit": 10},
     )
     assert bounded.status_code == 200, bounded.text
     assert [item["key_id"] for item in bounded.json()["items"]] == ["op-mine-old"]
     assert not any("FROM delete_operation_items" in sql for sql in queries)
+
+
+def test_summary_belongs_to_other_chats_rejects_empty_and_mixed_sources() -> None:
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2"]}, "chat-1") is True
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2", ""]}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2", None]}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2"], "source": ""}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2", "global"]}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({"sources": ["memory:chat-2", "memory:chat-1"]}, "chat-1") is False
+    assert memory_router_module._summary_belongs_to_other_chats({}, "chat-1") is False
 
 
 def test_timeline_caches_target_paragraph_hashes_across_profile_and_relations(
@@ -2499,6 +2512,108 @@ def test_import_guide_preserves_backend_failure(
     response = client.get("/api/webui/memory/import/guide")
     assert response.status_code == 200
     assert response.json() == {"success": False, "error": "guide unavailable"}
+
+
+def test_profile_search_supports_non_ascii_casefold_and_chunks_identity_queries(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = MetadataStore(data_dir=tmp_path / "profile-non-ascii")
+    store.connect()
+    try:
+        conn = store.get_connection()
+        conn.execute(
+            """
+            INSERT INTO person_profile_snapshots (
+                person_id, profile_version, profile_text, evidence_ids_json,
+                fact_claim_ids_json, updated_at, source_note
+            ) VALUES ('p-cafe', 1, '常去 CAFÉ 与 АЛИСА 聚会', '[]', '[]', 100.0, 'seed')
+            """
+        )
+        conn.commit()
+        monkeypatch.setattr(memory_router_module, "_get_memory_metadata_store", lambda: store)
+
+        class _EmptySession:
+            def exec(self, _statement):
+                return []
+
+        monkeypatch.setattr(
+            memory_router_module,
+            "get_db_session",
+            lambda auto_commit=False: _FakeDbContext(_EmptySession()),
+        )
+
+        for query in ("café", "алиса"):
+            resp = client.get("/api/webui/memory/profiles/search", params={"person_keyword": query})
+            assert resp.status_code == 200, resp.text
+            assert [item["person_id"] for item in resp.json()["items"]] == ["p-cafe"]
+
+        # 超过 SQLite 999 绑定参数上限时应分批执行 PersonInfo IN 查询。
+        from sqlalchemy import create_engine
+        from sqlmodel import SQLModel, Session
+        from src.common.database.database_model import PersonInfo
+
+        person_engine = create_engine("sqlite:///:memory:")
+        SQLModel.metadata.tables["individuals"].create(person_engine)
+        SQLModel.metadata.tables["person_info"].create(person_engine)
+        with Session(person_engine) as session:
+            session.add(PersonInfo(person_id="p-0", platform="qq", user_id="u0", user_nickname="Zero", group_cardname="[]"))
+            session.add(PersonInfo(person_id="p-1050", platform="qq", user_id="u1050", user_nickname="Max", group_cardname="[]"))
+            session.commit()
+
+        monkeypatch.setattr(
+            memory_router_module,
+            "get_db_session",
+            lambda auto_commit=False: _FakeDbContext(Session(person_engine)),
+        )
+        identities = memory_router_module._get_person_identities([f"p-{idx}" for idx in range(1100)])
+        assert identities["p-0"]["user_nickname"] == "Zero"
+        assert identities["p-1050"]["user_nickname"] == "Max"
+        person_engine.dispose()
+    finally:
+        store.close()
+
+
+def test_import_upload_limits_and_bundle_upload_stream_without_arbitrary_cutoff(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_cfg = SimpleNamespace(
+        a_memorix=SimpleNamespace(
+            web=SimpleNamespace(
+                import_config=SimpleNamespace(max_files_per_task=10, max_file_size_mb=5)
+            )
+        )
+    )
+    monkeypatch.setattr(memory_router_module.config_manager, "global_config", fake_cfg)
+    assert memory_router_module._import_upload_limits() == (10, 5 * 1024 * 1024, 50 * 1024 * 1024)
+
+    monkeypatch.setattr(memory_router_module, "STAGING_ROOT", tmp_path)
+    seen_limits: list[tuple[Any, Any, Any]] = []
+    orig_stage = memory_router_module._stage_upload_files
+
+    async def spy_stage(files, *, max_files=None, max_file_bytes=None, max_total_bytes=None):
+        seen_limits.append((max_files, max_file_bytes, max_total_bytes))
+        return await orig_stage(
+            files,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+        )
+
+    monkeypatch.setattr(memory_router_module, "_stage_upload_files", spy_stage)
+    spy = _patch_admin(monkeypatch, "bundle_admin", [{"success": True, "imported": 1}])
+    resp = client.post(
+        "/api/webui/memory/bundles/import",
+        data={"payload_json": "{}", "preview": "false"},
+        files={"file": ("bundle.zip", b"zip-content", "application/zip")},
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen_limits == [(1, None, None)]
+    assert spy.calls[0][0] == "import"
+    assert list(tmp_path.iterdir()) == []
 
 
 

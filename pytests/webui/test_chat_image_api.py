@@ -329,20 +329,138 @@ def test_history_batches_media_and_reply_queries_and_exposes_errors(
         assert items[0]["segments"][2]["data"]["target_message_content"] == "text-old-1"
         assert items[1]["segments"][2]["data"]["target_message_content"] == "text-old-2"
 
-        # WBE-P3-08: 序列化异常和 reply 回查异常不再静默吞错。
+        # WBE-P3-08: 未预期异常（如 RuntimeError）继续上抛，而单条损坏媒体/引用（Scoped Error）降级隔离。
         monkeypatch.setattr(service, "serialize_message_sequence", Mock(side_effect=RuntimeError("serialize boom")))
         with pytest.raises(RuntimeError, match="serialize boom"):
             service.chat_history._message_to_dict(win_1)
 
-        monkeypatch.setattr("src.services.message_service.get_message_by_id", Mock(side_effect=OSError("db boom")))
-        with pytest.raises(OSError, match="db boom"):
+        monkeypatch.setattr("src.services.message_service.get_message_by_id", Mock(side_effect=RuntimeError("db boom")))
+        with pytest.raises(RuntimeError, match="db boom"):
             service.chat_history._enrich_reply_segments(
                 [{"type": "reply", "data": {"target_message_id": " missing-id "}}],
                 {},
                 "s-batch",
             )
+
+        monkeypatch.setattr("src.services.message_service.get_message_by_id", Mock(side_effect=OSError("io boom")))
+        reply_segments = [{"type": "reply", "data": {"target_message_id": " missing-id "}}]
+        service.chat_history._enrich_reply_segments(reply_segments, {}, "s-batch")
+        assert reply_segments == [{"type": "reply", "data": {"target_message_id": " missing-id "}}]
     finally:
         event.remove(engine, "before_cursor_execute", _record_sql)
+        engine.dispose()
+
+
+def test_history_isolates_corrupt_media_row_without_crashing(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlmodel import SQLModel, Session, create_engine
+
+    from src.chat.message_receive.message import SessionMessage
+    from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
+    from src.common.data_models.message_component_data_model import (
+        ImageComponent,
+        MessageSequence,
+        TextComponent,
+        VoiceComponent,
+    )
+    from src.common.database import database
+    from src.common.database.database_model import BinaryData, Images, ImageType
+    from src.webui.routers.chat import routes
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'corrupt_media.db'}")
+    SQLModel.metadata.create_all(engine)
+
+    @contextmanager
+    def db_ctx(auto_commit: bool = True):
+        with Session(engine, expire_on_commit=False, autoflush=False) as session:
+            yield session
+            if auto_commit:
+                session.commit()
+
+    monkeypatch.setattr(database, "initialize_database", lambda: None)
+    monkeypatch.setattr(service, "get_db_session", db_ctx)
+    monkeypatch.setattr(database, "get_db_session", db_ctx)
+    monkeypatch.setattr(service, "is_bot_self", lambda *_args: False)
+    monkeypatch.setenv("MAIBOT_INSTANCE_DIR", str(tmp_path))
+    monkeypatch.setattr("src.common.utils.image_path.PROJECT_ROOT", tmp_path.resolve())
+    monkeypatch.setattr("src.webui.routers.chat.serializers.get_instance_root", lambda: tmp_path.resolve())
+
+    img_dir = tmp_path / "data" / "images"
+    img_dir.mkdir(parents=True)
+    ok_img = img_dir / "ok.png"
+    ok_img.write_bytes(b"\x89PNG\r\n\x1a\nok")
+    corrupt_voice = img_dir / "bad.mp3"
+    corrupt_voice.write_bytes(b"corrupt-audio")
+
+    base_time = datetime(2026, 12, 16, 12, 0, 0)
+    with db_ctx() as session:
+        # 1 条越界损坏图片路径 + 1 条哈希不匹配的语音 + 1 条正常图片
+        session.add(
+            Images(
+                image_hash="bad-img",
+                image_type=ImageType.IMAGE,
+                description="bad",
+                full_path="/etc/passwd",
+            )
+        )
+        session.add(
+            Images(
+                image_hash="ok-img",
+                image_type=ImageType.IMAGE,
+                description="ok",
+                full_path=str(ok_img),
+            )
+        )
+        session.add(
+            BinaryData(
+                data_hash="bad-voice",
+                full_path="data/images/bad.mp3",
+            )
+        )
+
+    def make_msg(msg_id: str, sec: int, comps) -> SessionMessage:
+        m = SessionMessage(message_id=msg_id, timestamp=base_time + timedelta(seconds=sec), platform="internal")
+        m.session_id = "s-corrupt"
+        m.message_info = MessageInfo(UserInfo(user_id="u1", user_nickname="Alice"))
+        m.raw_message = MessageSequence(list(comps))
+        m.processed_plain_text = f"plain-{msg_id}"
+        return m
+
+    bad_msg = make_msg(
+        "m-bad",
+        1,
+        [
+            TextComponent("前文"),
+            ImageComponent(binary_hash="bad-img", content=""),
+            VoiceComponent(binary_hash="bad-voice", content="[语音占位]"),
+        ],
+    )
+    ok_msg = make_msg("m-ok", 2, [ImageComponent(binary_hash="ok-img")])
+    monkeypatch.setattr(service.chat_history, "_resolve_session_ids", lambda **_kw: {"s-corrupt"})
+    monkeypatch.setattr(service, "find_messages", lambda **_kw: [bad_msg, ok_msg])
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    client = TestClient(app)
+    try:
+        resp = client.get("/api/chat/history")
+        assert resp.status_code == 200, resp.text
+        messages = resp.json()["messages"]
+        assert len(messages) == 2
+        assert messages[0]["segments"] == [
+            {"type": "text", "data": "前文"},
+            {"type": "text", "data": "[图片]"},
+            {"type": "text", "data": "[语音占位]"},
+        ]
+        assert messages[1]["segments"][0]["type"] == "image"
+        assert messages[1]["segments"][0]["data"].startswith("data:image/png;base64,")
+    finally:
         engine.dispose()
 
 

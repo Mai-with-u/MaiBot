@@ -12,7 +12,12 @@ from src.common.runtime_loop import run_on_main_loop
 from src.plugin_market import service as market_service
 from src.plugin_market.errors import MarketError
 from src.plugin_market.releases import PluginRelease, PluginReleaseEntry
-from src.webui.services.git_mirror_service import clone_repository, finish_plugin_update, pull_repository
+from src.webui.services.git_mirror_service import (
+    apply_fetched_plugin_update,
+    clone_repository,
+    fetch_repository_updates,
+    finish_plugin_update,
+)
 from src.webui.services.plugin_config_service import collect_installed_plugins, get_installed_plugins_payload
 
 from .progress import update_progress
@@ -526,18 +531,25 @@ async def _update_from_branch(
         source_url = urls.get("repository") if isinstance(urls, dict) else None
         source_url = source_url or manifest.get("repository_url")
 
+    # 网络 git fetch 在插件保持在线且无文件锁的情况下执行，保留断连取消能力；
+    # 本地对象就绪后，再进入文件更新锁停运插件并执行短暂的工作树切换与重载。
+    target_ref = await fetch_repository_updates(
+        repository_path=plugin_path,
+        branch=request.branch,
+        remote_url=source_url,
+    )
+
     runtime_plugin_id = _require_manifest_plugin_id(manifest)
     resolved_paths = plugin_paths or [plugin_path]
     manager = get_plugin_runtime_manager()
     pull_result: Optional[Dict[str, Any]] = None
 
-    async def stop_pull_and_resume() -> None:
-        async def pull_only() -> None:
+    async def stop_swap_and_resume() -> None:
+        async def apply_only() -> None:
             nonlocal pull_result
-            pull_result = await pull_repository(
+            pull_result = await apply_fetched_plugin_update(
                 repository_path=plugin_path,
-                branch=request.branch,
-                remote_url=source_url,
+                target=target_ref,
                 force=request.force,
                 expected_commit=request.expected_commit,
             )
@@ -545,13 +557,13 @@ async def _update_from_branch(
         await run_stopped_plugin_update(
             runtime_plugin_id,
             reason="branch_update",
-            operation=pull_only,
+            operation=apply_only,
             manager=manager,
             failure_prefix="Git 更新失败",
         )
 
     refresh_warning = await finish_plugin_update(
-        _run_catalog_safe_file_update(manager, plugin_id, resolved_paths, stop_pull_and_resume)
+        _run_catalog_safe_file_update(manager, plugin_id, resolved_paths, stop_swap_and_resume)
     )
     assert pull_result is not None
 

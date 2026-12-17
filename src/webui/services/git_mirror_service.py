@@ -107,14 +107,12 @@ def _validate_git_repository(repository_path: Path) -> None:
         raise HTTPException(status_code=400, detail="插件目录不是 Git 仓库，无法通过 Git 更新")
 
 
-async def pull_repository(
+async def fetch_repository_updates(
     repository_path: Path,
     branch: Optional[str] = None,
     remote_url: Optional[str] = None,
-    force: bool = False,
-    expected_commit: Optional[str] = None,
-) -> Dict[str, Any]:
-    """在已安装插件目录内执行 Git 更新，保留配置文件、数据文件和未跟踪文件。"""
+) -> str:
+    """在插件保持在线且未持文件更新锁时执行远端 Git fetch，并返回待应用的本地引用。"""
     await asyncio.to_thread(_validate_git_repository, repository_path)
 
     if not remote_url:
@@ -134,7 +132,7 @@ async def pull_repository(
             raise HTTPException(status_code=400, detail="仓库 URL 不允许包含查询参数或片段")
         parts = parsed.path.strip("/").removesuffix(".git").split("/")
         if parsed.scheme == "https" and parsed.netloc.lower() == "github.com" and len(parts) == 2:
-            return await _pull_github_repository(repository_path, branch, parts[0], parts[1], force, expected_commit)
+            return await _fetch_github_repository(repository_path, branch, parts[0], parts[1])
 
     commands: List[List[str]] = []
     if remote_url:
@@ -158,7 +156,28 @@ async def pull_repository(
             error_output = process.stderr.strip() or process.stdout.strip()
             raise HTTPException(status_code=500, detail=f"Git 更新失败: {error_output}")
 
-    target = f"origin/{branch}" if branch else "@{upstream}"
+    return f"origin/{branch}" if branch else "@{upstream}"
+
+
+async def apply_fetched_plugin_update(
+    repository_path: Path,
+    target: str,
+    force: bool = False,
+    expected_commit: Optional[str] = None,
+) -> Dict[str, Any]:
+    """在已获取本地对象后执行快速工作树备份、校验与切换。"""
+    return await _apply_plugin_code(repository_path, target, force, expected_commit)
+
+
+async def pull_repository(
+    repository_path: Path,
+    branch: Optional[str] = None,
+    remote_url: Optional[str] = None,
+    force: bool = False,
+    expected_commit: Optional[str] = None,
+) -> Dict[str, Any]:
+    """在已安装插件目录内执行 Git 更新，保留配置文件、数据文件和未跟踪文件。"""
+    target = await fetch_repository_updates(repository_path, branch=branch, remote_url=remote_url)
     return await _apply_plugin_code(repository_path, target, force, expected_commit)
 
 
@@ -193,14 +212,12 @@ async def _apply_plugin_code(
     return await finish_plugin_update(asyncio.to_thread(apply))
 
 
-async def _pull_github_repository(
+async def _fetch_github_repository(
     repository_path: Path,
     branch: Optional[str],
     owner: str,
     repo: str,
-    force: bool = False,
-    expected_commit: Optional[str] = None,
-) -> Dict[str, Any]:
+) -> str:
     try:
         if branch is None:
             current = await _run_git_process(["git", "symbolic-ref", "--short", "HEAD"], cwd=repository_path)
@@ -227,9 +244,21 @@ async def _pull_github_repository(
                 detail=f"Git fetch 失败: {fetched.stderr.strip() or fetched.stdout.strip()}",
             )
         # FETCH_HEAD 是本次实际下载的分支；不改变 origin 身份或触碰用户配置文件。
-        return await _apply_plugin_code(repository_path, "FETCH_HEAD", force, expected_commit)
+        return "FETCH_HEAD"
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+async def _pull_github_repository(
+    repository_path: Path,
+    branch: Optional[str],
+    owner: str,
+    repo: str,
+    force: bool = False,
+    expected_commit: Optional[str] = None,
+) -> Dict[str, Any]:
+    target = await _fetch_github_repository(repository_path, branch, owner, repo)
+    return await _apply_plugin_code(repository_path, target, force, expected_commit)
 
 
 async def clone_repository(

@@ -1195,6 +1195,10 @@ def batch_upload_emoji(
                 results["details"].append(
                     {"filename": file.filename, "success": False, "status": exc.status_code, "error": exc.detail}
                 )
+            except Exception as exc:
+                logger.exception(f"批量上传表情失败: filename={file.filename}")
+                results["failed"] += 1
+                results["details"].append({"filename": file.filename, "success": False, "error": str(exc)})
     finally:
         if removed_hashes:
             _remove_emojis_from_memory(removed_hashes)

@@ -36,7 +36,12 @@ from src.common.database.database_model import (
     ModifiedBy,
     PersonInfo,
 )
-from src.common.database.sharing_models import SharingGroup, SharingGroupCapability, SharingGroupMember
+from src.common.database.sharing_models import (
+    SharingGroup,
+    SharingGroupCapability,
+    SharingGroupMember,
+    SharingGroupMigration,
+)
 from src.emoji_system import emoji_manager as emoji_manager_module
 from src.emoji_system.emoji_manager import EmojiManager, _normalize_emoji_tag_text
 from src.services import jargon_scope_service, sharing_group_service
@@ -997,7 +1002,7 @@ def test_emoji_registration_review_and_upload_invariants(
 
         asyncio.run(_run_async_checks())
 
-        # 4. batch_upload_emoji 对损坏 PNG 应通过 verify 拒绝（记入 failed），不应吞掉非预期的存储异常
+        # 4. batch_upload_emoji 对损坏 PNG 或单文件存储失败应记录到 failed/details，不因单文件异常中止整批上传
         bad_upload = UploadFile(
             filename="corrupt.png",
             file=BytesIO(b"\x89PNG\r\n\x1a\ncorrupt-payload"),
@@ -1007,23 +1012,36 @@ def test_emoji_registration_review_and_upload_invariants(
         assert batch_bad["failed"] == 1
         assert batch_bad["uploaded"] == 0
 
-        def boom_save(*_a: Any, **_k: Any) -> str:
-            raise OSError("disk full")
+        orig_save = emoji_routes._save_uploaded_emoji_file
+        save_calls = {"count": 0}
 
-        monkeypatch.setattr(emoji_routes, "_save_uploaded_emoji_file", boom_save)
-        good_upload = UploadFile(
-            filename="ok.png",
-            file=BytesIO(b"\x89PNG" + png_bytes[4:]),
-            headers={"content-type": "image/png"},
-        )
-        good_upload_real = UploadFile(
-            filename="ok2.png",
+        def fail_first_save(*args: Any, **kwargs: Any) -> str:
+            save_calls["count"] += 1
+            if save_calls["count"] == 1:
+                raise OSError("disk full")
+            return orig_save(*args, **kwargs)
+
+        monkeypatch.setattr(emoji_routes, "_save_uploaded_emoji_file", fail_first_save)
+        failing_upload = UploadFile(
+            filename="fail_save.png",
             file=BytesIO(_make_png_bytes() + b"\x00"),
             headers={"content-type": "image/png"},
         )
-        del good_upload
-        with pytest.raises(OSError, match="disk full"):
-            emoji_routes.batch_upload_emoji(files=[good_upload_real], emotion="开心", is_registered=True)
+        succeeding_upload = UploadFile(
+            filename="succeed_save.png",
+            file=BytesIO(_make_png_bytes() + b"\x01"),
+            headers={"content-type": "image/png"},
+        )
+        batch_partial = emoji_routes.batch_upload_emoji(
+            files=[failing_upload, succeeding_upload],
+            emotion="开心",
+            is_registered=True,
+        )
+        assert batch_partial["failed"] == 1
+        assert batch_partial["uploaded"] == 1
+        assert batch_partial["details"][0] == {"filename": "fail_save.png", "success": False, "error": "disk full"}
+        assert batch_partial["details"][1]["filename"] == "succeed_save.png"
+        assert batch_partial["details"][1]["success"] is True
     finally:
         main_loop.call_soon_threadsafe(main_loop.stop)
         thread.join(timeout=5)
@@ -1130,6 +1148,7 @@ def test_expression_chat_and_group_routes_reuse_session_and_snapshot(
         session.add(SharingGroupCapability(group_id="eg-1", capability="expression", enabled=True))
         session.add(SharingGroupMember(group_id="eg-1", session_id="expr-s1", created_at=now_ts))
         session.add(SharingGroupMember(group_id="eg-1", session_id="expr-s2", created_at=now_ts))
+        session.add(SharingGroupMigration(source="config-v1-complete", payload="{}", migrated_at=now_ts))
         session.commit()
 
     metrics["sessions"] = 0
@@ -1264,6 +1283,7 @@ def test_jargon_visibility_names_groups_and_chunked_import_invariants(
         session.add(SharingGroupCapability(group_id="jg-1", capability="jargon", enabled=True))
         session.add(SharingGroupMember(group_id="jg-1", session_id="chat-g1", created_at=now_ts))
         session.add(SharingGroupMember(group_id="jg-1", session_id="chat-g2", created_at=now_ts))
+        session.add(SharingGroupMigration(source="config-v1-complete", payload="{}", migrated_at=now_ts))
         session.add(
             Jargon(
                 id=1,

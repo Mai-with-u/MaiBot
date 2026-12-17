@@ -21,22 +21,33 @@ logger = get_logger("config_utils")
 
 class ExpressionConfigUtils:
     @staticmethod
-    def _find_expression_config_item(session_id: Optional[str] = None):
-        return ChatConfigUtils.find_learning_config_item(global_config.expression.learning_list, session_id)
+    def _find_expression_config_item(
+        session_id: Optional[str] = None,
+        chat_stream: Optional[Union["BotChatSession", "ChatSession"]] = None,
+    ):
+        return ChatConfigUtils.find_learning_config_item(
+            global_config.expression.learning_list,
+            session_id,
+            chat_stream=chat_stream,
+        )
 
     @staticmethod
-    def get_expression_config_for_chat(session_id: Optional[str] = None) -> tuple[bool, bool]:
+    def get_expression_config_for_chat(
+        session_id: Optional[str] = None,
+        chat_stream: Optional[Union["BotChatSession", "ChatSession"]] = None,
+    ) -> tuple[bool, bool]:
         # sourcery skip: use-next
         """
-        根据聊天会话 ID 获取表达配置。
+        根据聊天会话 ID 或已加载会话获取表达配置。
 
         Args:
             session_id: 聊天会话 ID，格式为哈希值
+            chat_stream: 可选的已加载聊天流或会话快照，传入时避免重复查库
 
         Returns:
             tuple: (是否使用表达, 是否学习表达)
         """
-        config_item = ExpressionConfigUtils._find_expression_config_item(session_id)
+        config_item = ExpressionConfigUtils._find_expression_config_item(session_id, chat_stream=chat_stream)
         if config_item is None:
             return True, True
 
@@ -139,7 +150,12 @@ class ChatConfigUtils:
         return bool(platform and not item_id)
 
     @staticmethod
-    def find_learning_config_item(learning_list, session_id: Optional[str] = None):
+    def find_learning_config_item(
+        learning_list,
+        session_id: Optional[str] = None,
+        *,
+        chat_stream: Optional[Union["BotChatSession", "ChatSession"]] = None,
+    ):
         """
         在 learning_list 中查找当前聊天流命中的规则，越具体越优先：
         指定聊天流 > 平台默认 > 全局默认。
@@ -148,11 +164,12 @@ class ChatConfigUtils:
             return None
 
         chat_type = ""
-        chat_stream = ChatConfigUtils._get_existing_chat_stream(session_id) if session_id else None
+        if chat_stream is None and session_id:
+            chat_stream = ChatConfigUtils._get_existing_chat_stream(session_id)
         if chat_stream is not None:
-            is_group_chat = chat_stream.is_group_session
+            is_group_chat = bool(chat_stream.group_id)
             chat_type = "group" if is_group_chat else "private"
-            chat_platform = chat_stream.platform.strip()
+            chat_platform = (chat_stream.platform or "").strip()
             chat_target_id = ((chat_stream.group_id if is_group_chat else chat_stream.user_id) or "").strip()
 
             any_platform_item = None

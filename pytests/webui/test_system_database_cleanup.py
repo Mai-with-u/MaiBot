@@ -15,16 +15,17 @@ from src.webui.routes import router as webui_router
 OLDER_THAN_DAYS_OLD_COUNTS = {
     "mai_messages": 2,
     "maisaka_monitor_events": 1,
+    "statistics_usage_hourly": 3,
     "model_task_usage": 1,
 }
 OLDER_THAN_DAYS_RECENT_COUNTS = {
     "mai_messages": 1,
     "maisaka_monitor_events": 1,
+    "statistics_usage_hourly": 1,
     "model_task_usage": 2,
 }
-STATISTICS_USAGE_HOURLY_COUNT = 4
 OLDER_THAN_DAYS_TABLES = list(OLDER_THAN_DAYS_OLD_COUNTS)
-ALL_TRACKED_TABLES = [*OLDER_THAN_DAYS_TABLES, "statistics_usage_hourly"]
+ALL_TRACKED_TABLES = list(OLDER_THAN_DAYS_OLD_COUNTS)
 
 
 def _create_cleanup_engine():
@@ -77,7 +78,7 @@ def _create_cleanup_engine():
             ),
             {"timestamp": very_old_stamp, "created_at": recent_time},
         )
-        for _index in range(STATISTICS_USAGE_HOURLY_COUNT - 1):
+        for _index in range(OLDER_THAN_DAYS_OLD_COUNTS["statistics_usage_hourly"]):
             connection.execute(
                 text("INSERT INTO statistics_usage_hourly (bucket_time) VALUES (:bucket_time)"),
                 {"bucket_time": old_time},
@@ -197,37 +198,7 @@ def test_cleanup_older_than_days_deletes_only_old_rows_and_reports_per_table(cle
     body = response.json()
     assert body["removed_records"] == sum(OLDER_THAN_DAYS_OLD_COUNTS.values())
     assert body["removed_by_table"] == OLDER_THAN_DAYS_OLD_COUNTS
-    assert _counts(engine) == {
-        **OLDER_THAN_DAYS_RECENT_COUNTS,
-        "statistics_usage_hourly": STATISTICS_USAGE_HOURLY_COUNT,
-    }
-
-
-def test_hourly_cumulative_tables_reject_older_than_days_cleanup(cleanup_db):
-    client, engine = cleanup_db
-    before = _counts(engine)
-    for hourly_table in sorted(system_module._HOURLY_CUMULATIVE_CLEANUP_TABLES):
-        preview = client.post(
-            "/api/webui/system/local-cache/database/cleanup-preview",
-            json={
-                "tables": [hourly_table],
-                "database_mode": "older_than_days",
-                "older_than_days": 90,
-            },
-        )
-        assert preview.status_code == 400
-        cleanup = client.post(
-            "/api/webui/system/local-cache/cleanup",
-            json={
-                "target": "database_logs",
-                "tables": [hourly_table],
-                "database_mode": "older_than_days",
-                "older_than_days": 90,
-                "vacuum_after_cleanup": False,
-            },
-        )
-        assert cleanup.status_code == 400
-    assert _counts(engine) == before
+    assert _counts(engine) == OLDER_THAN_DAYS_RECENT_COUNTS
 
 
 def _create_cursor_cleanup_engine():
@@ -270,6 +241,10 @@ def _create_cursor_cleanup_engine():
         connection.execute(
             text("INSERT INTO statistics_usage_hourly (id, bucket_time) VALUES (1, :bucket_time)"),
             {"bucket_time": old_time},
+        )
+        connection.execute(
+            text("INSERT INTO statistics_usage_hourly (id, bucket_time) VALUES (2, :bucket_time)"),
+            {"bucket_time": recent_time},
         )
         for source_name, last_id in (
             ("messages", 10),
@@ -317,6 +292,26 @@ def test_cleanup_syncs_and_clamps_statistics_aggregation_cursors(monkeypatch):
         # mai_messages 剩余 MAX(id)=5 -> 游标从 10 钳制为 5；
         # tool_records 按天数已全删空 -> 游标归 0；
         # llm_usage 剩余 MAX(id)=12，原游标 3/99 分别保持 3 与钳制为 12。
+        assert _cursor_map(engine) == {
+            "messages": 5,
+            "tool_records": 0,
+            "model_usage": 3,
+            "usage_hourly_v1": 12,
+        }
+
+        partial_hourly_resp = client.post(
+            "/api/webui/system/local-cache/cleanup",
+            json={
+                "target": "database_logs",
+                "tables": ["statistics_usage_hourly"],
+                "database_mode": "older_than_days",
+                "older_than_days": 90,
+                "vacuum_after_cleanup": False,
+            },
+        )
+        assert partial_hourly_resp.status_code == 200
+        assert partial_hourly_resp.json()["removed_by_table"] == {"statistics_usage_hourly": 1}
+        # 小时统计表按天删旧桶时，绝不回退或删除 usage_hourly_v1 增量游标。
         assert _cursor_map(engine) == {
             "messages": 5,
             "tool_records": 0,

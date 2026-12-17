@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Protocol, Tuple
@@ -1013,21 +1012,6 @@ def _delete_jump_targets_for_paragraphs(paragraph_hashes: set[str]) -> dict[str,
     return {token: target for token, (_, target) in resolved.items()}
 
 
-class _MetadataStoreReadLease:
-    """协调 WebUI 只读线程对同一 MetadataStore 连接池的租借与关库检查。"""
-
-    def __init__(self, connection_manager: Any = None) -> None:
-        self.connection_manager = connection_manager
-        self.condition = threading.Condition()
-        self.active_readers = 0
-        self.closed = False
-        self._thread_depths: dict[int, int] = {}
-
-
-_METADATA_READ_LEASES_LOCK = threading.Lock()
-_METADATA_READ_LEASES: WeakKeyDictionary[Any, _MetadataStoreReadLease] = WeakKeyDictionary()
-
-
 def _is_metadata_store_closed(metadata_store: Any) -> bool:
     if isinstance(metadata_store, MetadataStore):
         if metadata_store._connection_override is not None:
@@ -1046,62 +1030,8 @@ def _is_store_closed_error(exc: Exception) -> bool:
     return False
 
 
-def _get_metadata_store_lease(metadata_store: Any) -> Optional[_MetadataStoreReadLease]:
-    connection_manager = (
-        metadata_store._connection_manager if isinstance(metadata_store, MetadataStore) else None
-    )
-    with _METADATA_READ_LEASES_LOCK:
-        try:
-            lease = _METADATA_READ_LEASES.get(metadata_store)
-        except TypeError:
-            return None
-        if lease is None or lease.connection_manager is not connection_manager:
-            lease = _MetadataStoreReadLease(connection_manager)
-            _METADATA_READ_LEASES[metadata_store] = lease
-        return lease
-
-
-def _mark_metadata_store_lease_closed(metadata_store: Any) -> None:
-    lease = _get_metadata_store_lease(metadata_store)
-    if lease is None:
-        return
-    with lease.condition:
-        lease.closed = True
-        lease.condition.notify_all()
-
-
-@contextmanager
-def _metadata_read_lease(metadata_store: Any) -> Iterator[None]:
-    if _is_metadata_store_closed(metadata_store):
-        raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库尚未就绪")
-    lease = _get_metadata_store_lease(metadata_store)
-    if lease is None:
-        yield
-        return
-    tid = threading.get_ident()
-    with lease.condition:
-        depth = lease._thread_depths.get(tid, 0)
-        if depth == 0 and (lease.closed or _is_metadata_store_closed(metadata_store)):
-            raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库正在关闭或尚未就绪")
-        if depth == 0:
-            lease.active_readers += 1
-        lease._thread_depths[tid] = depth + 1
-    try:
-        yield
-    finally:
-        with lease.condition:
-            remaining = lease._thread_depths.get(tid, 1) - 1
-            if remaining <= 0:
-                lease._thread_depths.pop(tid, None)
-                lease.active_readers = max(0, lease.active_readers - 1)
-                if lease.active_readers == 0:
-                    lease.condition.notify_all()
-            else:
-                lease._thread_depths[tid] = remaining
-
-
 def _get_memory_metadata_store() -> Any:
-    if a_memorix_host_service._shutting_down:
+    if a_memorix_host_service._runtime_state == "stopping":
         return None
     kernel = get_runtime_kernel()
     if kernel is None:
@@ -1119,11 +1049,6 @@ def _require_memory_metadata_store() -> Any:
     metadata_store = _get_memory_metadata_store()
     if metadata_store is None or _is_metadata_store_closed(metadata_store):
         raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库尚未就绪")
-    lease = _get_metadata_store_lease(metadata_store)
-    if lease is not None:
-        with lease.condition:
-            if lease.closed:
-                raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库正在关闭或尚未就绪")
     return metadata_store
 
 
@@ -1131,17 +1056,15 @@ def _query_memory_records(sql: str, params: tuple[Any, ...] = ()) -> list[dict[s
     """执行 WebUI 权威记忆查询；查询错误需要完整暴露，不能伪装成空结果。"""
 
     metadata_store = _require_memory_metadata_store()
-    with _metadata_read_lease(metadata_store):
-        try:
-            return [dict(row) for row in metadata_store.query(sql, params)]
-        except HTTPException:
-            raise
-        except Exception as exc:
-            if _is_store_closed_error(exc):
-                _mark_metadata_store_lease_closed(metadata_store)
-                raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库正在关闭或尚未就绪") from exc
-            logger.exception("查询长期记忆 metadata 失败")
-            raise HTTPException(status_code=500, detail=f"查询长期记忆 metadata 失败: {exc}") from exc
+    try:
+        return [dict(row) for row in metadata_store.query(sql, params)]
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if _is_store_closed_error(exc):
+            raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库正在关闭或尚未就绪") from exc
+        logger.exception("查询长期记忆 metadata 失败")
+        raise HTTPException(status_code=500, detail=f"查询长期记忆 metadata 失败: {exc}") from exc
 
 
 def _memory_record_types(raw_types: str) -> list[str]:
@@ -1863,19 +1786,17 @@ def _ensure_timeline_indexes() -> None:
                 return
         except TypeError:
             pass
-        with _metadata_read_lease(metadata_store):
-            try:
-                # query 不负责提交，DDL 必须走显式事务边界。
-                with metadata_store.transaction() as connection:
-                    connection.execute(_PERSON_PROFILE_SNAPSHOT_COVERING_INDEX)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                if _is_store_closed_error(exc):
-                    _mark_metadata_store_lease_closed(metadata_store)
-                    raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库正在关闭或尚未就绪") from exc
-                logger.exception("创建长期记忆时间线索引失败")
-                raise HTTPException(status_code=500, detail=f"创建长期记忆时间线索引失败: {exc}") from exc
+        try:
+            # query 不负责提交，DDL 必须走显式事务边界。
+            with metadata_store.transaction() as connection:
+                connection.execute(_PERSON_PROFILE_SNAPSHOT_COVERING_INDEX)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if _is_store_closed_error(exc):
+                raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库正在关闭或尚未就绪") from exc
+            logger.exception("创建长期记忆时间线索引失败")
+            raise HTTPException(status_code=500, detail=f"创建长期记忆时间线索引失败: {exc}") from exc
         try:
             _TIMELINE_INDEXES_READY_STORES[metadata_store] = index_key
         except TypeError:
@@ -2178,8 +2099,8 @@ def _collect_item_hashes(items: list[dict[str, Any]], hashes: set[str]) -> None:
 
 # 单个 SQL 绑定参数上限（SQLite 默认 999），批量按哈希反查时需要分片
 _QUERY_TOKEN_CHUNK_SIZE = 300
-# 删除操作无时间边界时，单次时间线请求最多扫描的删除操作行数
-_MAX_UNBOUNDED_DELETE_SCAN_ROWS = 3000
+# 游标分页扫描 delete_operations 时的单批行数上限（与 _QUERY_TOKEN_CHUNK_SIZE 对齐）
+_DELETE_TIMELINE_SCAN_BATCH_SIZE = 300
 # 记忆对象哈希：段落/关系/实体哈希为 sha256（64 位），人物/来源哈希为 md5（32 位）
 _MEMORY_HASH_PATTERN = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{64})")
 # 遍历删除载荷时跳过的键：向量库标识不是归属依据，体量大
@@ -2403,11 +2324,18 @@ def _is_chat_scoped_source_for_other(token: Any, chat_id: str) -> bool:
 def _extract_source_tokens(payload: dict[str, Any]) -> list[str]:
     tokens: list[str] = []
     for key in ("sources", "matched_sources", "source"):
+        if key not in payload:
+            continue
         raw = payload.get(key)
+        if raw is None:
+            continue
         if isinstance(raw, (list, tuple, set)):
-            tokens.extend(str(item or "").strip() for item in raw if str(item or "").strip())
-        elif isinstance(raw, str) and raw.strip():
+            for item in raw:
+                tokens.append(str(item or "").strip())
+        elif isinstance(raw, str):
             tokens.append(raw.strip())
+        else:
+            tokens.append("")
     return tokens
 
 
@@ -2961,7 +2889,7 @@ async def _memory_timeline(
             key: str,
             event_times: Dict[str, Tuple[str, ...]],
             *,
-            max_scan_rows: Optional[int] = None,
+            scan_batch_size: Optional[int] = None,
             extra_kwargs: Optional[Dict[str, Any]] = None,
         ) -> None:
             columns = tuple(
@@ -2976,15 +2904,15 @@ async def _memory_timeline(
             upper = columns[0] if len(columns) == 1 else (
                 "MAX(" + ", ".join(f"COALESCE({column}, 0)" for column in columns) + ")"
             )
-            batch_size = min(max(32, safe_limit * 2), _QUERY_TOKEN_CHUNK_SIZE)
+            batch_size = (
+                max(1, min(scan_batch_size, max(32, safe_limit * 2)))
+                if scan_batch_size is not None
+                else min(max(32, safe_limit * 2), _QUERY_TOKEN_CHUNK_SIZE)
+            )
             cursor: Tuple[Any, ...] = ()
             selected: List[MemoryTimelineEvent] = []
-            scanned_rows = 0
             builder_kwargs = extra_kwargs or {}
             while True:
-                page_limit = batch_size if max_scan_rows is None else min(batch_size, max_scan_rows - scanned_rows)
-                if page_limit <= 0:
-                    break
                 seek = f" AND (page_time, {key}) < (?, ?)" if cursor else ""
                 rows = _query_memory_records(
                     f"""
@@ -2992,11 +2920,10 @@ async def _memory_timeline(
                     WHERE page_time IS NOT NULL{time_clause}{seek}
                     ORDER BY page_time DESC, {key} DESC LIMIT ?
                     """,
-                    (*params, *bounds, *cursor, page_limit),
+                    (*params, *bounds, *cursor, batch_size),
                 )
                 if not rows:
                     break
-                scanned_rows += len(rows)
                 selected.extend(build_events(
                     chat=chat,
                     time_start=time_start,
@@ -3008,9 +2935,7 @@ async def _memory_timeline(
                 selected = sorted(
                     _dedupe_timeline_events(selected), key=lambda event: event.occurred_at, reverse=True
                 )[:safe_limit]
-                if len(rows) < page_limit:
-                    break
-                if max_scan_rows is not None and scanned_rows >= max_scan_rows:
+                if len(rows) < batch_size:
                     break
                 cursor = (rows[-1]["page_time"], rows[-1][key])
                 if len(selected) == safe_limit and selected[-1].occurred_at >= cursor[0]:
@@ -3052,7 +2977,7 @@ async def _memory_timeline(
                FROM delete_operations""",
             (), "operation_id",
             {"created_at": ("delete", "delete_executed"), "restored_at": ("delete", "delete_restored")},
-            max_scan_rows=_MAX_UNBOUNDED_DELETE_SCAN_ROWS if (time_start is None and time_end is None) else None,
+            scan_batch_size=_DELETE_TIMELINE_SCAN_BATCH_SIZE,
             extra_kwargs={"resolved_cache": resolved_hash_cache, "paragraph_cache": paragraph_ownership_cache},
         )
         if not accepted_types or accepted_types.intersection({"profile", "profile_updated"}):
@@ -3476,36 +3401,46 @@ async def _profile_query(
     )
 
 
+_PERSON_IDENTITY_CHUNK_SIZE = 500
+
+
 def _iter_person_identities(
     person_ids: Optional[List[str]] = None, *, exclude_person_id: str = "",
 ) -> Iterator[Tuple[str, str, str, List[str]]]:
     """按需扫描人物身份，供画像展示、关键词检索和同名冲突核对共用。"""
-    statement = select(
+    base_statement = select(
         PersonInfo.person_id,
         PersonInfo.person_name,
         PersonInfo.user_nickname,
         PersonInfo.group_cardname,
     )
+    statements: List[Any]
     if person_ids is not None:
         clean_ids = list(dict.fromkeys(pid.strip() for pid in person_ids if pid.strip()))
         if not clean_ids:
             return
-        statement = statement.where(col(PersonInfo.person_id).in_(clean_ids))
+        statements = [
+            base_statement.where(col(PersonInfo.person_id).in_(clean_ids[start : start + _PERSON_IDENTITY_CHUNK_SIZE]))
+            for start in range(0, len(clean_ids), _PERSON_IDENTITY_CHUNK_SIZE)
+        ]
+    else:
+        statements = [base_statement]
 
     try:
         with get_db_session(auto_commit=False) as session:
-            for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
-                pid = person_id.strip()
-                if not pid or pid == exclude_person_id:
-                    continue
-                # 复用写入侧的群名片格式校验，确保身份匹配不会漏掉损坏的记录。
-                try:
-                    cardnames = parse_group_cardname_json(group_cardname, strict=True) or []
-                except (ValueError, TypeError) as exc:
-                    raise ValueError(f"人物 {pid} 的群名片解析失败") from exc
-                yield pid, (person_name or "").strip(), user_nickname.strip(), [
-                    item.group_cardname for item in cardnames
-                ]
+            for statement in statements:
+                for person_id, person_name, user_nickname, group_cardname in session.exec(statement):
+                    pid = person_id.strip()
+                    if not pid or pid == exclude_person_id:
+                        continue
+                    # 复用写入侧的群名片格式校验，确保身份匹配不会漏掉损坏的记录。
+                    try:
+                        cardnames = parse_group_cardname_json(group_cardname, strict=True) or []
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError(f"人物 {pid} 的群名片解析失败") from exc
+                    yield pid, (person_name or "").strip(), user_nickname.strip(), [
+                        item.group_cardname for item in cardnames
+                    ]
     except Exception as exc:
         logger.exception("查询记忆关联的人物身份失败")
         raise HTTPException(status_code=500, detail="查询记忆关联的人物身份失败") from exc
@@ -3717,9 +3652,7 @@ def _search_profile_search_items(keyword: str, limit: int) -> list[dict[str, Any
     manual_aliases_by_person = _get_person_profile_manual_aliases(None)
     matched_ids = _find_person_ids_by_identity_keyword(keyword, manual_aliases_by_person)
     matched_id_set = set(matched_ids)
-    pattern = _memory_like_pattern(keyword)
-    rows = _query_memory_records(
-        f"""
+    latest_profiles_cte = f"""
         WITH latest_profiles AS (
             SELECT {_PROFILE_SEARCH_SELECT_COLUMNS}
             FROM person_profile_snapshots s
@@ -3733,27 +3666,42 @@ def _search_profile_search_items(keyword: str, limit: int) -> list[dict[str, Any
             LEFT JOIN person_profile_overrides o
               ON o.person_id = s.person_id
         )
-        SELECT *
-        FROM latest_profiles
-        WHERE person_id IN (SELECT value FROM json_each(?))
-           OR LOWER(COALESCE(person_id, '')) LIKE ? ESCAPE '\\'
-           OR LOWER(COALESCE(profile_text, '')) LIKE ? ESCAPE '\\'
-           OR LOWER(COALESCE(source_note, '')) LIKE ? ESCAPE '\\'
-           OR EXISTS (
-               SELECT 1
-               FROM json_each(
-                   CASE
-                       WHEN json_valid(aliases_json) AND json_type(aliases_json) = 'array'
-                       THEN aliases_json
-                       ELSE '[]'
-                   END
-               ) ja
-               WHERE LOWER(CAST(ja.value AS TEXT)) LIKE ? ESCAPE '\\'
-           )
-           OR LOWER(COALESCE(override_text, '')) LIKE ? ESCAPE '\\'
-        """,
-        (json.dumps(matched_ids), pattern, pattern, pattern, pattern, pattern),
-    )
+    """
+    if keyword.isascii():
+        pattern = _memory_like_pattern(keyword)
+        rows = _query_memory_records(
+            f"""
+            {latest_profiles_cte}
+            SELECT *
+            FROM latest_profiles
+            WHERE person_id IN (SELECT value FROM json_each(?))
+               OR LOWER(COALESCE(person_id, '')) LIKE ? ESCAPE '\\'
+               OR LOWER(COALESCE(profile_text, '')) LIKE ? ESCAPE '\\'
+               OR LOWER(COALESCE(source_note, '')) LIKE ? ESCAPE '\\'
+               OR EXISTS (
+                   SELECT 1
+                   FROM json_each(
+                       CASE
+                           WHEN json_valid(aliases_json) AND json_type(aliases_json) = 'array'
+                           THEN aliases_json
+                           ELSE '[]'
+                       END
+                   ) ja
+                   WHERE LOWER(CAST(ja.value AS TEXT)) LIKE ? ESCAPE '\\'
+               )
+               OR LOWER(COALESCE(override_text, '')) LIKE ? ESCAPE '\\'
+            """,
+            (json.dumps(matched_ids), pattern, pattern, pattern, pattern, pattern),
+        )
+    else:
+        # SQLite LOWER() 不处理非 ASCII Unicode 大小写折叠，跳过 SQL 预筛并由下方 .casefold() 统一评分。
+        rows = _query_memory_records(
+            f"""
+            {latest_profiles_cte}
+            SELECT *
+            FROM latest_profiles
+            """
+        )
     candidates = _build_profile_search_items(rows)
     scored_items: list[tuple[int, float, int, dict[str, Any]]] = []
     for index, item in enumerate(candidates):
@@ -4214,19 +4162,21 @@ async def _parse_upload_payload(payload_json: str) -> Dict[str, Any]:
 _UPLOAD_STAGE_CHUNK_SIZE = 1024 * 1024
 _DEFAULT_MAX_IMPORT_FILES = 200
 _DEFAULT_MAX_IMPORT_FILE_BYTES = 20 * 1024 * 1024
-_DEFAULT_MAX_IMPORT_TOTAL_BYTES = 256 * 1024 * 1024
-_MAX_BUNDLE_UPLOAD_BYTES = 1024 * 1024 * 1024
 
 
 def _import_upload_limits() -> tuple[int, int, int]:
     """读取导入任务的文件数与单文件/总大小上限。"""
     global_cfg = config_manager.global_config
     if global_cfg is None:
-        return _DEFAULT_MAX_IMPORT_FILES, _DEFAULT_MAX_IMPORT_FILE_BYTES, _DEFAULT_MAX_IMPORT_TOTAL_BYTES
+        return (
+            _DEFAULT_MAX_IMPORT_FILES,
+            _DEFAULT_MAX_IMPORT_FILE_BYTES,
+            _DEFAULT_MAX_IMPORT_FILES * _DEFAULT_MAX_IMPORT_FILE_BYTES,
+        )
     import_cfg = global_cfg.a_memorix.web.import_config
     max_files = max(1, int(import_cfg.max_files_per_task))
     max_file_bytes = max(1, int(import_cfg.max_file_size_mb)) * 1024 * 1024
-    return max_files, max_file_bytes, max(_DEFAULT_MAX_IMPORT_TOTAL_BYTES, max_file_bytes)
+    return max_files, max_file_bytes, max_files * max_file_bytes
 
 
 def _safe_staged_filename(raw_filename: Optional[str], index: int) -> str:
@@ -4251,6 +4201,7 @@ async def _stage_upload_files(
     await asyncio.to_thread(staging_dir.mkdir, parents=True, exist_ok=True)
     staged_files: list[dict[str, Any]] = []
     total_size = 0
+    staging_cleaned = False
     try:
         for index, upload in enumerate(files):
             filename = _safe_staged_filename(upload.filename, index)
@@ -4284,10 +4235,9 @@ async def _stage_upload_files(
             )
         return staging_dir, staged_files
     except BaseException:
-        try:
+        if not staging_cleaned:
+            staging_cleaned = True
             await asyncio.shield(asyncio.to_thread(_cleanup_upload_staging, staging_dir))
-        except BaseException:
-            _cleanup_upload_staging(staging_dir)
         raise
     finally:
         for upload in files:
@@ -5092,11 +5042,14 @@ async def create_memory_import_upload(
         max_file_bytes=max_file_bytes,
         max_total_bytes=max_total_bytes,
     )
+    staging_cleaned = False
     try:
         payload["staged_files"] = staged_files
         return await memory_service.import_admin(action="create_upload", **payload)
     finally:
-        await asyncio.to_thread(_cleanup_upload_staging, staging_dir)
+        if not staging_cleaned:
+            staging_cleaned = True
+            await asyncio.shield(asyncio.to_thread(_cleanup_upload_staging, staging_dir))
 
 _register_endpoints(
     create_memory_import_upload,
@@ -5238,9 +5191,8 @@ async def import_memory_bundle(
     staging_dir, staged_files = await _stage_upload_files(
         [file],
         max_files=1,
-        max_file_bytes=_MAX_BUNDLE_UPLOAD_BYTES,
-        max_total_bytes=_MAX_BUNDLE_UPLOAD_BYTES,
     )
+    staging_cleaned = False
     try:
         staged_path = str(staged_files[0]["staged_path"])
         if preview:
@@ -5252,7 +5204,9 @@ async def import_memory_bundle(
             **payload,
         )
     finally:
-        await asyncio.to_thread(_cleanup_upload_staging, staging_dir)
+        if not staging_cleaned:
+            staging_cleaned = True
+            await asyncio.shield(asyncio.to_thread(_cleanup_upload_staging, staging_dir))
 
 @router.get("/bundles")
 async def list_memory_bundles(limit: int = Query(50, ge=1, le=200)):
@@ -5420,7 +5374,7 @@ async def search_image_memories(
 def get_image_memory_content(asset_id: str) -> FileResponse:
     """从内容寻址资产库返回已登记图片，不接受客户端提供文件路径。"""
 
-    if a_memorix_host_service._shutting_down:
+    if a_memorix_host_service._runtime_state == "stopping":
         raise HTTPException(status_code=503, detail="图片记忆正在关闭或重载")
     kernel = get_runtime_kernel()
     if kernel is None or kernel.image_memory_runtime is None:
@@ -5429,14 +5383,12 @@ def get_image_memory_content(asset_id: str) -> FileResponse:
     metadata_store = runtime.metadata_store
     if _is_metadata_store_closed(metadata_store):
         raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库尚未就绪")
-    with _metadata_read_lease(metadata_store):
-        try:
-            asset = metadata_store.get_image_asset(asset_id)
-        except Exception as exc:
-            if _is_store_closed_error(exc):
-                _mark_metadata_store_lease_closed(metadata_store)
-                raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库正在关闭或尚未就绪") from exc
-            raise
+    try:
+        asset = metadata_store.get_image_asset(asset_id)
+    except Exception as exc:
+        if _is_store_closed_error(exc):
+            raise HTTPException(status_code=503, detail="长期记忆 metadata 数据库尚未就绪") from exc
+        raise
     if asset is None or asset["status"] != "active":
         raise HTTPException(status_code=404, detail="图片不存在")
     try:

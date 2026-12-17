@@ -13,7 +13,7 @@ from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Sequ
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, inspect, text
+from sqlalchemy import func, inspect, or_, text
 from sqlmodel import col, select
 
 import asyncio
@@ -132,14 +132,6 @@ _DATABASE_CLEANUP_TABLES: dict[str, dict[str, str]] = {
         "date_column": "bucket_time",
     },
 }
-_HOURLY_CUMULATIVE_CLEANUP_TABLES = frozenset(
-    {
-        "statistics_message_hourly",
-        "statistics_tool_hourly",
-        "statistics_model_hourly",
-        "statistics_usage_hourly",
-    }
-)
 _CLEANUP_CURSOR_SOURCES: dict[str, tuple[str, ...]] = {
     "mai_messages": ("messages",),
     "statistics_message_hourly": ("messages",),
@@ -149,6 +141,7 @@ _CLEANUP_CURSOR_SOURCES: dict[str, tuple[str, ...]] = {
     "statistics_model_hourly": ("model_usage",),
     "statistics_usage_hourly": ("usage_hourly_v1",),
 }
+_SOURCE_CLEANUP_CURSOR_TABLES = frozenset({"mai_messages", "tool_records", "llm_usage"})
 _PROTECTED_DATA_PATHS = {
     _DATABASE_FILE.resolve(),
     *[Path(f"{_DATABASE_FILE}{suffix}").resolve() for suffix in _DATABASE_AUXILIARY_SUFFIXES],
@@ -660,16 +653,18 @@ class _ScannedImageEntry:
 
 
 def _candidate_stored_image_paths(resolved_path: Path) -> set[str]:
-    candidates = {str(resolved_path)}
-    try:
-        stored = serialize_stored_image_path(resolved_path)
-    except StoredImagePathError:
-        return candidates
-    candidates.add(stored)
-    candidates.add(f"./{stored}")
-    backslash = stored.replace("/", "\\")
-    candidates.add(backslash)
-    candidates.add(f".\\{backslash}")
+    resolved = resolved_path.resolve()
+    candidates = {str(resolved_path), resolved_path.as_posix(), str(resolved), resolved.as_posix()}
+    for candidate_path in (resolved_path, resolved):
+        try:
+            stored = serialize_stored_image_path(candidate_path)
+        except StoredImagePathError:
+            continue
+        candidates.add(stored)
+        candidates.add(f"./{stored}")
+        backslash = stored.replace("/", "\\")
+        candidates.add(backslash)
+        candidates.add(f".\\{backslash}")
     return candidates
 
 
@@ -743,39 +738,56 @@ def _load_page_image_records(
     if not page_paths:
         return {}
 
+    normalized_page_paths = {path.resolve() for path in page_paths}
     candidate_paths: set[str] = set()
-    for path in page_paths:
+    for path in normalized_page_paths:
         candidate_paths.update(_candidate_stored_image_paths(path))
 
     records_by_path: dict[Path, tuple[Optional[int], str, str, bool, bool, bool]] = {}
-    with get_db_session(auto_commit=False) as session:
-        rows = session.exec(
-            cast(
-                Any,
-                select(
-                    col(Images.id),
-                    col(Images.image_hash),
-                    col(Images.description),
-                    col(Images.is_registered),
-                    col(Images.is_banned),
-                    col(Images.no_file_flag),
-                    col(Images.full_path),
-                ),
-            ).where(
-                col(Images.image_type) == image_type,
-                col(Images.full_path).in_(candidate_paths),
-            )
-        ).all()
 
-    for row_id, image_hash, description, is_registered, is_banned, no_file_flag, full_path in rows:
-        try:
-            record_path = resolve_stored_image_path(full_path)
-        except (OSError, RuntimeError, StoredImagePathError):
-            continue
-        records_by_path.setdefault(
-            record_path,
-            (row_id, image_hash, description, is_registered, is_banned, no_file_flag),
-        )
+    def collect_rows(rows: Sequence[Any], target_paths: Optional[set[Path]] = None) -> None:
+        for row_id, image_hash, description, is_registered, is_banned, no_file_flag, full_path in rows:
+            try:
+                record_path = resolve_stored_image_path(full_path)
+            except (OSError, RuntimeError, StoredImagePathError):
+                continue
+            if target_paths is not None and record_path not in target_paths:
+                continue
+            records_by_path.setdefault(
+                record_path,
+                (row_id, image_hash, description, is_registered, is_banned, no_file_flag),
+            )
+
+    columns = (
+        col(Images.id),
+        col(Images.image_hash),
+        col(Images.description),
+        col(Images.is_registered),
+        col(Images.is_banned),
+        col(Images.no_file_flag),
+        col(Images.full_path),
+    )
+    with get_db_session(auto_commit=False) as session:
+        if candidate_paths and len(candidate_paths) <= 800:
+            rows = session.exec(
+                cast(Any, select(*columns)).where(
+                    col(Images.image_type) == image_type,
+                    col(Images.full_path).in_(candidate_paths),
+                )
+            ).all()
+            collect_rows(rows)
+            missing_paths = normalized_page_paths - set(records_by_path)
+            if missing_paths:
+                fallback_rows = session.exec(
+                    cast(Any, select(*columns)).where(col(Images.image_type) == image_type)
+                ).all()
+                collect_rows(fallback_rows, target_paths=missing_paths)
+        else:
+            fallback_rows = session.exec(
+                cast(Any, select(*columns)).where(col(Images.image_type) == image_type)
+            ).all()
+            collect_rows(fallback_rows, target_paths=normalized_page_paths)
+
     return records_by_path
 
 
@@ -1514,21 +1526,45 @@ def _delete_image_records(
     """一次查询、一次事务清理已无原件的记录，提交后同步主循环中的表情目录。"""
     root_dir, image_type, _ = _get_cache_image_target(target)
     root = root_dir.resolve()
+    selected_resolved = {selected_path.resolve() for selected_path in selected} if selected is not None else None
     removed_records = 0
     removed_hashes: Set[str] = set()
     with get_db_session() as session:
         statement = select(Images).where(col(Images.image_type) == image_type)
-        if selected is not None and len(selected) <= 200:
-            candidate_paths: set[str] = set()
-            for selected_path in selected:
-                candidate_paths.update(_candidate_stored_image_paths(selected_path.resolve()))
-            if not candidate_paths:
+        if selected_resolved is not None and len(selected_resolved) <= 200:
+            if not selected_resolved:
                 return 0, set()
-            statement = statement.where(col(Images.full_path).in_(candidate_paths))
+            candidate_paths: set[str] = set()
+            lower_candidates: set[str] = set()
+            name_filters: list[Any] = []
+            seen_names: set[str] = set()
+            for selected_path in selected_resolved:
+                variants = _candidate_stored_image_paths(selected_path)
+                candidate_paths.update(variants)
+                lower_candidates.update(variant.lower() for variant in variants)
+                lower_name = selected_path.name.lower()
+                if lower_name and lower_name not in seen_names:
+                    seen_names.add(lower_name)
+                    name_filters.extend(
+                        [
+                            func.lower(col(Images.full_path)) == lower_name,
+                            func.lower(col(Images.full_path)).endswith(f"/{lower_name}", autoescape=True, escape="!"),
+                            func.lower(col(Images.full_path)).endswith(f"\\{lower_name}", autoescape=True, escape="!"),
+                        ]
+                    )
+            total_params = len(candidate_paths) + len(lower_candidates) + len(name_filters)
+            if candidate_paths and total_params <= 800:
+                statement = statement.where(
+                    or_(
+                        col(Images.full_path).in_(candidate_paths),
+                        func.lower(col(Images.full_path)).in_(lower_candidates),
+                        *name_filters,
+                    )
+                )
         for record in session.exec(statement).all():
             try:
                 path = resolve_stored_image_path(record.full_path)
-                if not path.is_relative_to(root) or (selected is not None and path not in selected):
+                if not path.is_relative_to(root) or (selected_resolved is not None and path not in selected_resolved):
                     continue
                 try:
                     path.stat()
@@ -1599,12 +1635,6 @@ def _database_cleanup_cutoff(
         return None
     if older_than_days is None:
         raise HTTPException(status_code=400, detail="按时间清理时必须设置保留天数")
-    disallowed_hourly = sorted(set(table_names) & _HOURLY_CUMULATIVE_CLEANUP_TABLES)
-    if disallowed_hourly:
-        raise HTTPException(
-            status_code=400,
-            detail=f"累加统计表不支持按天数部分清理，请改用全表清空: {', '.join(disallowed_hourly)}",
-        )
     return datetime.now() - timedelta(days=older_than_days)
 
 
@@ -1657,7 +1687,9 @@ def _sync_cleanup_aggregation_cursors(
             )
         return
 
-    # 部分清理后若主键回缩或全表恰好清空，按最新最大 ID 钳制游标以免新写入 ID 被跳过。
+    # 仅源表按天数部分清理时需按最新最大 ID 钳制游标；小时统计表只删旧桶，不回退或删除游标。
+    if table_name not in _SOURCE_CLEANUP_CURSOR_TABLES:
+        return
     max_id = int(
         connection.execute(text(f"SELECT COALESCE(MAX(id), 0) FROM {quoted_table_name}")).scalar_one() or 0
     )
