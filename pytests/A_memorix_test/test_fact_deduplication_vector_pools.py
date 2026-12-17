@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 
 import json
 
-import jsonschema
 import numpy as np
 import pytest
 
@@ -15,11 +14,12 @@ from src.A_memorix.core.runtime.services.ingest_service import MemoryIngestServi
 from src.A_memorix.core.storage.metadata_store import MetadataStore
 from src.A_memorix.core.storage.vector_store import VectorStore
 from src.A_memorix.core.utils.fact_deduplication import FactDeduplicator
+from src.llm_models.payload_content.resp_format import RespFormatType
 from src.services import llm_service
 
 
 @pytest.fixture
-def kernel(tmp_path):
+def kernel(tmp_path, monkeypatch):
     value = SDKMemoryKernel(
         plugin_root=Path(__file__).resolve().parents[2],
         config={
@@ -33,7 +33,8 @@ def kernel(tmp_path):
     value.vector_store = VectorStore(4, data_dir=tmp_path / "vectors")
     value.paragraph_vector_store = VectorStore(4, data_dir=tmp_path / "vectors" / "paragraph")
     value.graph_vector_store = VectorStore(4, data_dir=tmp_path / "vectors" / "graph")
-    value.embedding_manager = SimpleNamespace(encode=AsyncMock(return_value=np.ones(4, dtype=np.float32)))
+    embedding = SimpleNamespace(encode=AsyncMock(return_value=np.ones(4, dtype=np.float32)))
+    monkeypatch.setattr(value, "embedding_manager", embedding)
     value._dual_vector_pools_ready = True
     yield value
     value.metadata_store.close()
@@ -115,11 +116,11 @@ async def test_person_dedup_reuses_history_in_the_paragraph_pool(kernel, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_model_schema_rejects_bare_fact_ids_and_other_facts_candidates(kernel, monkeypatch):
+@pytest.mark.parametrize("fact_index,target", [(1, "input:f1"), (1, "f1"), (1, "input:f2"), (2, "input:f1")])
+async def test_model_references_are_checked_locally(kernel, monkeypatch, fact_index: int, target: str):
     async def generate(request):
         payload = json.loads(request.prompt[request.prompt.index("{") :])
-        assert request.response_format is not None, "去重请求必须明确限制每条事实可引用的候选"
-        schema = request.response_format.get_schema_object()
+        assert request.response_format.format_type == RespFormatType.JSON_OBJ
         data = {
             "decisions": [
                 {"fact_id": "f1", "action": "keep", "target_id": None, "candidate_ids": []},
@@ -130,17 +131,11 @@ async def test_model_schema_rejects_bare_fact_ids_and_other_facts_candidates(ker
         }
         assert [row["id"] for row in payload["candidates"]["f2"]] == ["input:f1"]
         assert payload["candidates"]["f3"] == []
-        jsonschema.validate(data, schema)
-        # 全局可见的其他事实候选和缺失 input: 前缀的引用都必须被协议拒绝。
-        for fact_index, target in [(1, "f1"), (1, "input:f2"), (2, "input:f1")]:
-            invalid = json.loads(json.dumps(data))
-            invalid["decisions"][fact_index].update(action="reuse", target_id=target)
-            with pytest.raises(jsonschema.ValidationError):
-                jsonschema.validate(invalid, schema)
+        data["decisions"][fact_index].update(action="reuse", target_id=target)
         return SimpleNamespace(success=True, completion=SimpleNamespace(response=json.dumps(data)))
 
     monkeypatch.setattr(llm_service, "generate", generate)
-    plan = await FactDeduplicator(kernel.metadata_store).plan(
+    operation = FactDeduplicator(kernel.metadata_store).plan(
         scope_type="chat", scope_id="chat-a", source={},
         facts=[
             {"fact_id": "f1", "text": "甲喜欢绿茶。", "person_ids": ["qq:1"]},
@@ -148,6 +143,11 @@ async def test_model_schema_rejects_bare_fact_ids_and_other_facts_candidates(ker
             {"fact_id": "f3", "text": "乙住杭州。", "person_ids": ["qq:2"]},
         ],
     )
+    if (fact_index, target) != (1, "input:f1"):
+        with pytest.raises(ValueError, match="去重目标不属于当前候选"):
+            await operation
+        return
+    plan = await operation
     assert plan["decisions"][1]["target"]["input_fact_id"] == "f1"
 
 
