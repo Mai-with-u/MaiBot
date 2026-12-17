@@ -217,7 +217,9 @@ def test_a_memorix_visibility_policy_marks_and_filters_fields():
     """A_Memorix 配置按四类进入普通、高级或 TOML-only。"""
     schema = ConfigSchemaGenerator.generate_schema(AMemorixConfig)
 
-    assert "storage" not in _field_names(schema)
+    assert _field_names(schema["nested"]["storage"]) == {
+        "graph_snapshot_retention", "graph_snapshot_tmp_max_age_hours"
+    }
     assert "global_memory_sharing_enabled" not in _field_names(schema)
     assert "shared_memory_groups" not in _field_names(schema)
 
