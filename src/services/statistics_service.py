@@ -33,6 +33,7 @@ DEFAULT_DASHBOARD_CACHE_HOURS = (24, 168, 720)
 _SPARSE_TIME_SERIES_FIELDS = ("hourly_data", "daily_data")
 MODEL_USAGE_BATCH_SIZE = 1000
 _dashboard_cache_write_lock = Lock()
+_dashboard_inflight_lock = Lock()
 _dashboard_inflight_by_loop: WeakKeyDictionary[
     asyncio.AbstractEventLoop,
     Dict[Tuple[int, bool], asyncio.Task[DashboardData]],
@@ -133,20 +134,22 @@ async def get_dashboard_statistics(hours: int = 24, *, use_cache: bool = True) -
             return cached_data
 
     loop = asyncio.get_running_loop()
-    inflight = _dashboard_inflight_by_loop.setdefault(loop, {})
     key = (hours, use_cache)
-    task = inflight.get(key)
-    if task is None or task.done():
-        task = loop.create_task(_load_and_cache_dashboard_statistics(hours, use_cache=use_cache))
-        inflight[key] = task
+    with _dashboard_inflight_lock:
+        inflight = _dashboard_inflight_by_loop.setdefault(loop, {})
+        task = inflight.get(key)
+        if task is None or task.done():
+            task = loop.create_task(_load_and_cache_dashboard_statistics(hours, use_cache=use_cache))
+            inflight[key] = task
 
-        def _cleanup_inflight(completed: asyncio.Task[DashboardData]) -> None:
-            if inflight.get(key) is completed:
-                inflight.pop(key, None)
-            if not completed.cancelled():
-                completed.exception()
+            def _cleanup_inflight(completed: asyncio.Task[DashboardData]) -> None:
+                with _dashboard_inflight_lock:
+                    if inflight.get(key) is completed:
+                        inflight.pop(key, None)
+                if not completed.cancelled():
+                    completed.exception()
 
-        task.add_done_callback(_cleanup_inflight)
+            task.add_done_callback(_cleanup_inflight)
     return await asyncio.shield(task)
 
 
@@ -254,7 +257,7 @@ async def refresh_dashboard_statistics_cache(
     hours_values: tuple[int, ...] = DEFAULT_DASHBOARD_CACHE_HOURS, *, usage_hourly: Any = None,
 ) -> None:
     """刷新 WebUI 仪表盘统计数据快照。"""
-    if usage_hourly is None:
+    if usage_hourly is None and len(hours_values) > 1:
         from src.services.statistics_usage_hourly import refresh_usage_hourly
 
         usage_hourly = await asyncio.to_thread(refresh_usage_hourly)

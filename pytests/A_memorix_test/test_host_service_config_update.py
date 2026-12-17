@@ -602,3 +602,169 @@ async def test_real_config_manager_reload_suppression_across_worker_loop(
         assert reload_mock.await_count == 2
     finally:
         set_main_loop(previous_loop)
+
+
+@pytest.mark.asyncio
+async def test_drain_active_invokes_timeout_proceeds_to_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoke_entered = asyncio.Event()
+    release_invoke = asyncio.Event()
+    events: list[str] = []
+    warnings: list[str] = []
+
+    class _StuckKernel:
+        async def search_memory(self, request: Any) -> dict[str, Any]:
+            invoke_entered.set()
+            await release_invoke.wait()
+            return {"summary": "late", "hits": []}
+
+        async def shutdown(self) -> None:
+            events.append("kernel_shutdown")
+
+    service = AMemorixHostService()
+    service._kernel = _StuckKernel()  # type: ignore[assignment]
+    service._runtime_state = "ready"
+    monkeypatch.setattr(service, "is_enabled", lambda: True)
+    monkeypatch.setattr("src.A_memorix.host_service.resolve_scope", lambda chat_id, cap: ({chat_id}, False))
+    monkeypatch.setattr("src.A_memorix.host_service.logger.warning", warnings.append)
+
+    orig_drain = service._drain_active_invokes
+    monkeypatch.setattr(service, "_drain_active_invokes", lambda: orig_drain(timeout_s=0.02))
+
+    inflight = asyncio.create_task(service.invoke("search_memory", {"query": "stuck", "chat_id": "c1"}))
+    await invoke_entered.wait()
+
+    await service.stop()
+
+    assert events == ["kernel_shutdown"]
+    assert service._kernel is None
+    assert service._runtime_state == "stopped"
+    assert any("1" in msg for msg in warnings)
+
+    release_invoke.set()
+    await inflight
+    assert service._active_invoke_count == 0
+
+
+def test_is_stopping_distinguishes_stopping_from_stopped() -> None:
+    service = AMemorixHostService()
+    assert service._runtime_state == "stopped"
+    assert service.is_stopping() is False
+
+    service._runtime_state = "ready"
+    assert service.is_stopping() is False
+
+    service._shutting_down = True
+    assert service.is_stopping() is True
+
+    service._shutting_down = False
+    service._runtime_state = "stopping"
+    assert service.is_stopping() is True
+
+
+@pytest.mark.asyncio
+async def test_reload_clears_shutting_down_before_ensure_startup_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = AMemorixHostService()
+    observed_states: list[tuple[bool, bool]] = []
+
+    async def inspect_startup_task() -> None:
+        observed_states.append((service._shutting_down, service.is_stopping()))
+
+    monkeypatch.setattr(service, "_read_config", lambda: {"plugin": {"enabled": True}})
+    monkeypatch.setattr(service, "_ensure_startup_task", inspect_startup_task)
+
+    await service.reload()
+
+    assert observed_states == [(False, False)]
+    assert service._shutting_down is False
+
+
+@pytest.mark.asyncio
+async def test_startup_kernel_task_clears_queue_cache_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = AMemorixHostService()
+    service._startup_queue_pending_cache = [{"record_id": "stale"}]
+    service._startup_queue_cache_loaded = True
+    service._runtime_state = "starting"
+    monkeypatch.setattr(service, "_read_config", lambda: {"plugin": {"enabled": False}})
+
+    await service._startup_kernel_task()
+
+    assert service._startup_queue_pending_cache is None
+    assert service._startup_queue_cache_loaded is False
+    assert service._runtime_state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_startup_queue_json_decode_error_retries_and_empty_rewrite_skips_io(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class _DecodeErrorKernel:
+        async def ingest_text(self, **kwargs) -> dict[str, Any]:
+            ext_id = str(kwargs.get("external_id", ""))
+            if ext_id == "json-glitch":
+                raise json.JSONDecodeError("bad gateway html", "<html>502</html>", 0)
+            if ext_id == "missing-key":
+                raise KeyError("missing_field")
+            return {"success": True, "stored_ids": [ext_id]}
+
+    service = AMemorixHostService()
+    monkeypatch.setattr(service, "_read_config", lambda: {"storage": {"data_dir": str(tmp_path)}})
+    queue_path = tmp_path / "startup_write_queue.jsonl"
+    queue_path.write_text(
+        "\n".join(
+            json.dumps(record, ensure_ascii=False)
+            for record in (
+                {
+                    "record_id": "json-rec",
+                    "component_name": "ingest_text",
+                    "payload": {"external_id": "json-glitch"},
+                    "created_at": 1.0,
+                },
+                {
+                    "record_id": "key-rec",
+                    "component_name": "ingest_text",
+                    "payload": {"external_id": "missing-key"},
+                    "created_at": 2.0,
+                },
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    replace_calls: list[Tuple[Path, Path]] = []
+    from src.common.atomic_file import replace_file as real_replace_file
+
+    def tracked_replace_file(source: Path, target: Path) -> None:
+        replace_calls.append((source, target))
+        real_replace_file(source, target)
+
+    monkeypatch.setattr("src.A_memorix.host_service.replace_file", tracked_replace_file)
+
+    await service._replay_startup_write_queue(_DecodeErrorKernel())  # type: ignore[arg-type]
+
+    # json.JSONDecodeError 应按瞬时错误保留重试，KeyError 作为 LookupError 立即移入死信
+    active_rows = [json.loads(line) for line in queue_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [row["record_id"] for row in active_rows] == ["json-rec"]
+    assert active_rows[0]["attempts"] == 1
+
+    dead_rows = [
+        json.loads(line)
+        for line in (tmp_path / "startup_write_queue.dead_letter.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["record_id"] for row in dead_rows] == ["key-rec"]
+    assert dead_rows[0]["permanent"] is True
+    assert len(replace_calls) == 1
+
+    # 空文件再次空写应直接跳过，不触发文件替换与目录刷盘
+    empty_path = tmp_path / "empty_queue.jsonl"
+    empty_path.write_bytes(b"")
+    service._rewrite_jsonl_sync(empty_path, [])
+    assert len(replace_calls) == 1
+

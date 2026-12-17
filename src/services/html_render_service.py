@@ -190,17 +190,19 @@ class HTMLRenderService:
                     await self.reset_browser(restart_playwright=False)
                 raise
             finally:
-                if context is not None:
-                    with contextlib.suppress(Exception):
-                        await context.close()
-                self._active_renders -= 1
-                if self._active_renders == 0:
-                    try:
-                        if self._restart_pending:
-                            await self._maybe_restart_browser(config)
-                    finally:
-                        self._restart_pending = False
-                        self._renders_idle_event.set()
+                try:
+                    if context is not None:
+                        with contextlib.suppress(Exception):
+                            await context.close()
+                finally:
+                    self._active_renders -= 1
+                    if self._active_renders == 0:
+                        try:
+                            if self._restart_pending:
+                                await self._maybe_restart_browser(config)
+                        finally:
+                            self._restart_pending = False
+                            self._renders_idle_event.set()
 
     async def reset_browser(self, restart_playwright: bool = False) -> None:
         """关闭当前缓存的浏览器实例。
@@ -728,11 +730,16 @@ class HTMLRenderService:
         if self._active_renders > 0:
             self._restart_pending = True
             return
-        self._restart_pending = False
-        if self._browser is None:
-            return
-        await self.reset_browser(restart_playwright=False)
-        logger.info("HTML 渲染服务已按累计次数策略重建本地浏览器")
+        self._restart_pending = True
+        self._renders_idle_event.clear()
+        try:
+            if self._browser is None:
+                return
+            await self.reset_browser(restart_playwright=False)
+            logger.info("HTML 渲染服务已按累计次数策略重建本地浏览器")
+        finally:
+            self._restart_pending = False
+            self._renders_idle_event.set()
 
     @staticmethod
     def _normalize_request(

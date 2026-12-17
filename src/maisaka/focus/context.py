@@ -8,31 +8,35 @@ from datetime import datetime
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import json
 import os
 import uuid
 
-from src.config.config import PROJECT_ROOT
 from src.common.data_models.message_component_data_model import (
+    AtComponent,
     EmojiComponent,
+    FileComponent,
     ImageComponent,
     MessageSequence,
     TextComponent,
+    VoiceComponent,
 )
+from src.config.config import PROJECT_ROOT
 from src.llm_models.payload_content import context_item as items
+from src.maisaka.context.compaction import ContextSummaryMessage
 from src.maisaka.context.messages import (
+    ComplexSessionMessage,
     ContentContextMessage,
     LLMContextMessage,
     ModelOutputContextMessage,
     ReferenceMessage,
     ReferenceMessageType,
-    ToolResultMessage,
     ToolResultMediaMessage,
+    ToolResultMessage,
     build_context_items_from_history_entry,
 )
-from src.maisaka.context.compaction import ContextSummaryMessage
 
 CHECKPOINT_VERSION = 1
 _ITEM_TYPES = {
@@ -146,43 +150,70 @@ def _decode(value: Any) -> Any:
     return {key: _decode(item) for key, item in value.items()}
 
 
-def _checkpoint_image_refs(message: LLMContextMessage) -> List[Dict[str, str]]:
-    if not isinstance(message, ContentContextMessage):
-        return []
-    refs: List[Dict[str, str]] = []
+def _encode_content_context_message_for_checkpoint(message: ContentContextMessage) -> Optional[Dict[str, Any]]:
+    """按原始组件顺序原位编码文本与图片引用，避免检查点保存时读盘或 PIL 转码。"""
+    encoded_parts: List[Any] = []
     for component in message.raw_message.components:
-        if not isinstance(component, (ImageComponent, EmojiComponent)):
+        if isinstance(component, TextComponent):
+            if component.text.strip():
+                encoded_parts.append(_encode(items.ContextTextPart(component.text)))
             continue
-        image_hash = component.binary_hash
-        if not image_hash and component.binary_data:
-            image_hash = sha256(component.binary_data).hexdigest()
-        if not image_hash:
+        if isinstance(component, (ImageComponent, EmojiComponent)):
+            image_hash = component.binary_hash
+            if not image_hash and component.binary_data:
+                image_hash = sha256(component.binary_data).hexdigest()
+            if image_hash:
+                encoded_parts.append(
+                    {
+                        "kind": "image_ref",
+                        "hash": image_hash,
+                        "content": component.content.strip() or component.format_name,
+                    }
+                )
+            elif isinstance(component, EmojiComponent):
+                encoded_parts.append(_encode(items.ContextTextPart(component.content.strip() or "[表情包]")))
+            else:
+                encoded_parts.append(_encode(items.ContextTextPart(component.content.strip() or "[图片，识别中.....]")))
             continue
-        refs.append({
-            "kind": "image_ref",
-            "hash": image_hash,
-            "content": component.content.strip() or component.format_name,
-        })
-    return refs
+        if isinstance(component, VoiceComponent):
+            voice_text = component.content.strip() if component.content else "[语音消息]"
+            encoded_parts.append(_encode(items.ContextTextPart(voice_text)))
+            continue
+        if isinstance(component, FileComponent):
+            encoded_parts.append(_encode(items.ContextTextPart(component.to_plain_text())))
+            continue
+        if isinstance(component, AtComponent):
+            target_name = component.target_user_cardname or component.target_user_nickname or component.target_user_id
+            rendered_text = f"@{target_name}".strip()
+            if rendered_text:
+                encoded_parts.append(_encode(items.ContextTextPart(rendered_text)))
+            continue
+
+    if not encoded_parts and message.processed_plain_text.strip():
+        encoded_parts.append(_encode(items.ContextTextPart(message.processed_plain_text)))
+    if not encoded_parts:
+        return None
+    meta = items.ContextItemMeta.create(item_id=message.context_item_id, timestamp=message.timestamp)
+    return {
+        "$type": items.UserMessageItem.__name__,
+        "fields": {
+            "meta": _encode(meta),
+            "parts": {"$tuple": encoded_parts},
+        },
+    }
 
 
 def serialize_message(message: LLMContextMessage) -> Dict[str, Any]:
-    # 检查点保存时只序列化文本与图片引用哈希，避免对全量历史执行读盘与 PIL 转码。
-    context_items = build_context_items_from_history_entry(
-        message,
-        enable_visual_message=False,
-        limit_emoji_size=True,
-    )
-    encoded_item = _encode(context_items[0] if context_items else None)
-    image_refs = _checkpoint_image_refs(message)
-    if (
-        image_refs
-        and isinstance(encoded_item, dict)
-        and isinstance(fields_dict := encoded_item.get("fields"), dict)
-        and isinstance(parts_dict := fields_dict.get("parts"), dict)
-        and isinstance(parts_tuple := parts_dict.get("$tuple"), list)
-    ):
-        parts_tuple.extend(image_refs)
+    # 检查点保存时对普通图文消息按原位序列化文本与图片哈希引用，避免读盘与 PIL 转码。
+    if isinstance(message, ContentContextMessage) and not isinstance(message, ComplexSessionMessage):
+        encoded_item = _encode_content_context_message_for_checkpoint(message)
+    else:
+        context_items = build_context_items_from_history_entry(
+            message,
+            enable_visual_message=False,
+            limit_emoji_size=True,
+        )
+        encoded_item = _encode(context_items[0] if context_items else None)
     record = {
         "item": encoded_item,
         "text": message.processed_plain_text,

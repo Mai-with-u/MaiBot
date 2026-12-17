@@ -463,7 +463,7 @@ class ConfigManager:
             callback: 待检测的回调对象。
 
         Returns:
-            bool: 若回调可接收一个位置参数或可变位置参数，则返回 ``True``。
+            bool: 若回调可接收一个位置参数（且不与 ``suppression_token`` 冲突）或可变位置参数，则返回 ``True``。
         """
 
         try:
@@ -471,15 +471,16 @@ class ConfigManager:
         except (TypeError, ValueError):
             return False
 
-        positional_params = {
+        first_param = next(iter(parameters), None)
+        if first_param is None:
+            return False
+        if first_param.kind in {
+            inspect.Parameter.VAR_POSITIONAL,
             inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        }
-        for parameter in parameters:
-            if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
-                return True
-            if parameter.kind in positional_params:
-                return True
+        }:
+            return True
+        if first_param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+            return first_param.name != "suppression_token"
         return False
 
     @staticmethod

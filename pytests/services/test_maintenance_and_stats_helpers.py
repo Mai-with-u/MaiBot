@@ -281,6 +281,144 @@ async def test_html_render_waits_for_active_renders_to_drain_before_restart(monk
 
 
 @pytest.mark.asyncio
+async def test_html_render_cancellation_during_context_close_releases_active_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = HTMLRenderService()
+    config = SimpleNamespace(
+        enabled=True,
+        concurrency_limit=2,
+        render_timeout_sec=5.0,
+        restart_after_render_count=1,
+    )
+    monkeypatch.setattr(service, "_get_render_config", lambda: config)
+    monkeypatch.setattr(service, "_configure_page", AsyncMock())
+    monkeypatch.setattr(service, "_capture_image", AsyncMock(return_value=_png_bytes()))
+
+    close_entered = asyncio.Event()
+    close_gate = asyncio.Event()
+    close_calls = 0
+
+    class FakeContext:
+        async def new_page(self) -> SimpleNamespace:
+            return SimpleNamespace()
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            if close_calls == 1:
+                close_entered.set()
+                await close_gate.wait()
+
+    class FakeBrowser:
+        def is_connected(self) -> bool:
+            return True
+
+        async def new_context(self, **_kwargs: Any) -> FakeContext:
+            return FakeContext()
+
+    async def fake_ensure(_cfg: Any) -> FakeBrowser:
+        if service._browser is None:
+            service._browser = FakeBrowser()
+        return service._browser
+
+    async def fake_reset(restart_playwright: bool = False) -> None:
+        del restart_playwright
+        service._browser = None
+
+    monkeypatch.setattr(service, "_ensure_browser", fake_ensure)
+    monkeypatch.setattr(service, "reset_browser", fake_reset)
+
+    task1 = asyncio.create_task(service.render_html_to_png(HtmlRenderRequest(html="<p>cancel</p>")))
+    await asyncio.wait_for(close_entered.wait(), timeout=2.0)
+    assert service._active_renders == 1
+    assert not service._renders_idle_event.is_set()
+
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+
+    assert service._active_renders == 0
+    assert service._restart_pending is False
+    assert service._renders_idle_event.is_set()
+
+    # 取消后状态已恢复，后续渲染不会被死锁。
+    result = await asyncio.wait_for(service.render_html_to_png(HtmlRenderRequest(html="<p>next</p>")), timeout=2.0)
+    assert result.width == 2
+    assert result.height == 2
+
+
+@pytest.mark.asyncio
+async def test_html_render_waiter_blocks_until_reset_browser_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = HTMLRenderService()
+    config = SimpleNamespace(
+        enabled=True,
+        concurrency_limit=2,
+        render_timeout_sec=5.0,
+        restart_after_render_count=1,
+    )
+    monkeypatch.setattr(service, "_get_render_config", lambda: config)
+    monkeypatch.setattr(service, "_configure_page", AsyncMock())
+    monkeypatch.setattr(service, "_capture_image", AsyncMock(return_value=_png_bytes()))
+
+    reset_entered = asyncio.Event()
+    allow_reset_finish = asyncio.Event()
+    events: List[str] = []
+
+    class FakeContext:
+        async def new_page(self) -> SimpleNamespace:
+            return SimpleNamespace()
+
+        async def close(self) -> None:
+            return None
+
+    class FakeBrowser:
+        def is_connected(self) -> bool:
+            return True
+
+        async def new_context(self, **_kwargs: Any) -> FakeContext:
+            events.append("render_start")
+            return FakeContext()
+
+    async def fake_ensure(_cfg: Any) -> FakeBrowser:
+        if service._browser is None:
+            service._browser = FakeBrowser()
+        return service._browser
+
+    async def fake_reset(restart_playwright: bool = False) -> None:
+        del restart_playwright
+        events.append("reset_start")
+        reset_entered.set()
+        await allow_reset_finish.wait()
+        assert service._active_renders == 0
+        assert service._restart_pending is True
+        service._browser = None
+        events.append("reset_end")
+
+    monkeypatch.setattr(service, "_ensure_browser", fake_ensure)
+    monkeypatch.setattr(service, "reset_browser", fake_reset)
+
+    task1 = asyncio.create_task(service.render_html_to_png(HtmlRenderRequest(html="<p>1</p>")))
+    await asyncio.wait_for(reset_entered.wait(), timeout=2.0)
+    assert service._active_renders == 0
+    assert service._restart_pending is True
+    assert not service._renders_idle_event.is_set()
+
+    task2 = asyncio.create_task(service.render_html_to_png(HtmlRenderRequest(html="<p>2</p>")))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert service._active_renders == 0
+    assert events == ["render_start", "reset_start"]
+
+    allow_reset_finish.set()
+    await asyncio.wait_for(asyncio.gather(task1, task2), timeout=2.0)
+    assert events == ["render_start", "reset_start", "reset_end", "render_start", "reset_start", "reset_end"]
+    assert service._active_renders == 0
+    assert service._restart_pending is False
+    assert service._renders_idle_event.is_set()
+
+
+@pytest.mark.asyncio
 async def test_dashboard_statistics_single_flight_and_usage_hourly_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
     data = statistics_service.build_empty_dashboard_statistics()
     monkeypatch.setattr(statistics_service, "get_cached_dashboard_statistics", lambda _hours: None)

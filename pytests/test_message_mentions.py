@@ -161,10 +161,39 @@ def test_detect_text_mention_formats_and_avoids_redos() -> None:
         ),
         False,
     )
+    assert detect_text_mention(
+        MentionContext(
+            text="[回复 张三(12345)：[图片：一只猫]]，说：真可爱",
+            platform="qq",
+            current_accounts=["12345"],
+            keywords=[],
+        ),
+        False,
+    )
+    assert not detect_text_mention(
+        MentionContext(
+            text="[回复 李四(99999)：[图片：麦麦的立绘]]，说：好看",
+            platform="qq",
+            current_accounts=["12345"],
+            keywords=["麦麦"],
+        ),
+        False,
+    )
+    assert detect_text_mention(
+        MentionContext(
+            text="[回复 [Bot]麦麦(你)：今天去哪]，说：晚上好",
+            platform="qq",
+            current_accounts=[],
+            keywords=[],
+        ),
+        False,
+    )
 
     for payload in (
         "[回复 a(1)：" * 500,
-        "[回复 a(1)：" * 350 + "x]，y]，说：",
+        "[回复 a(2)：" * 350 + "x]，y]，说：",
+        "[回复 invalid " * 500 + "]，说：",
+        "[回复<" * 500 + "a:2>：x]，说：",
         "@<a:1" * 500,
         "@a" * 500,
     ):
@@ -179,3 +208,15 @@ def test_detect_text_mention_formats_and_avoids_redos() -> None:
             False,
         )
         assert time.perf_counter() - started < 0.2
+
+    started = time.perf_counter()
+    assert detect_text_mention(
+        MentionContext(
+            text="[回复 a(1)：" * 350 + "x]，y]，说：",
+            platform="qq",
+            current_accounts=["1", "999"],
+            keywords=["麦麦"],
+        ),
+        False,
+    )
+    assert time.perf_counter() - started < 0.2

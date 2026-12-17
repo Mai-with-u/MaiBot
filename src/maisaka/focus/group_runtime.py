@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set, Tuple
 
@@ -73,6 +73,32 @@ def _runtime_agent_state(state: str) -> _AgentState:
     if state == "running" or state == "wait" or state == "stop":
         return state
     raise ValueError(f"未知的 Focus 运行状态: {state}")
+
+
+def _is_timestamp_le(left: datetime, right: datetime) -> bool:
+    """安全比较可能混用朴素与带时区信息的 datetime。"""
+    if (left.tzinfo is None) == (right.tzinfo is None):
+        return left <= right
+    return left.astimezone(timezone.utc) <= right.astimezone(timezone.utc)
+
+
+def _max_timestamp(timestamps: List[datetime]) -> Optional[datetime]:
+    latest: Optional[datetime] = None
+    for ts in timestamps:
+        if latest is None or _is_timestamp_le(latest, ts):
+            latest = ts
+    return latest
+
+
+def _message_owner_sid(entry: FocusContextEntry, message: LLMContextMessage) -> Optional[str]:
+    """解析条目内消息明确归属的单个会话 ID，跨会话共享条目不归属到静默会话。"""
+    if isinstance(message, SessionBackedMessage):
+        return message.original_message.session_id
+    if isinstance(message, ToolResultMediaMessage) and message.session_id:
+        return message.session_id
+    if isinstance(message, InternalContextMessage) and len(entry.session_ids) == 1:
+        return next(iter(entry.session_ids))
+    return None
 
 
 class FocusChatLoopService(MaisakaChatLoopService):
@@ -510,9 +536,8 @@ class FocusGroupRuntime:
                         refreshed_by_session.setdefault(message.original_message.session_id, {})[
                             message.message_id
                         ] = message
-            for sid, member in self.members.items():
+            for sid, member in list(self.members.items()):
                 member_refreshed = refreshed_by_session.get(sid)
-                unmatched_indices: List[int] = []
                 unmatched_messages: List[LLMContextMessage] = []
                 for index, message in enumerate(member._chat_history):
                     if (
@@ -522,15 +547,31 @@ class FocusGroupRuntime:
                     ):
                         member._chat_history[index] = replacement
                     else:
-                        unmatched_indices.append(index)
                         unmatched_messages.append(message)
                 if unmatched_messages:
+                    original_unmatched = list(unmatched_messages)
                     extra_refreshed = await member._reasoning_engine._refresh_chat_history_visual_placeholders_once(
                         unmatched_messages
                     )
                     if extra_refreshed > 0:
-                        for index, updated_message in zip(unmatched_indices, unmatched_messages, strict=True):
-                            member._chat_history[index] = updated_message
+                        by_obj_id = {id(msg): idx for idx, msg in enumerate(member._chat_history)}
+                        by_msg_id = {
+                            msg.message_id: idx
+                            for idx, msg in enumerate(member._chat_history)
+                            if isinstance(msg, (SessionBackedMessage, InternalContextMessage)) and msg.message_id
+                        }
+                        for original_msg, updated_msg in zip(original_unmatched, unmatched_messages, strict=True):
+                            if updated_msg is original_msg:
+                                continue
+                            live_index = by_obj_id.get(id(original_msg))
+                            if (
+                                live_index is None
+                                and isinstance(original_msg, (SessionBackedMessage, InternalContextMessage))
+                                and original_msg.message_id
+                            ):
+                                live_index = by_msg_id.get(original_msg.message_id)
+                            if live_index is not None:
+                                member._chat_history[live_index] = updated_msg
             self._schedule_checkpoint()
         return refreshed_count
 
@@ -1093,26 +1134,34 @@ class FocusGroupRuntime:
                     f"压缩失败，已丢弃 {len(old)} 个旧片段，保留近期完整轮次并继续运行。"
                 ),
             )
-        trimmed_messages = [message for item in old for message in item.messages]
-        trimmed_obj_ids = {id(message) for message in trimmed_messages}
-        trimmed_message_ids = {
-            message.message_id
-            for message in trimmed_messages
-            if isinstance(message, (SessionBackedMessage, InternalContextMessage)) and message.message_id
-        }
-        cutoff_ts = max((message.timestamp for message in trimmed_messages), default=None)
-        kept_messages = [message for entry in self.entries for message in entry.messages]
-        kept_obj_ids = {id(message) for message in kept_messages}
-        kept_message_ids = {
-            message.message_id
-            for message in kept_messages
-            if isinstance(message, (SessionBackedMessage, InternalContextMessage)) and message.message_id
-        }
-        for entry in (*self._pending, *self._sent):
-            for message in entry.messages:
-                kept_obj_ids.add(id(message))
+        trimmed_obj_ids: Set[int] = set()
+        trimmed_message_ids_by_sid: Dict[str, Set[str]] = {}
+        trimmed_timestamps_by_sid: Dict[str, List[datetime]] = {}
+        for item in old:
+            for message in item.messages:
+                if isinstance(message, ContextSummaryMessage):
+                    continue
+                trimmed_obj_ids.add(id(message))
+                owner_sid = _message_owner_sid(item, message)
+                if owner_sid is None:
+                    continue
                 if isinstance(message, (SessionBackedMessage, InternalContextMessage)) and message.message_id:
-                    kept_message_ids.add(message.message_id)
+                    trimmed_message_ids_by_sid.setdefault(owner_sid, set()).add(message.message_id)
+                trimmed_timestamps_by_sid.setdefault(owner_sid, []).append(message.timestamp)
+
+        kept_obj_ids: Set[int] = set()
+        kept_message_ids_by_sid: Dict[str, Set[str]] = {}
+        for kept_entry in (*self.entries, *self._pending, *self._sent):
+            for message in kept_entry.messages:
+                kept_obj_ids.add(id(message))
+                owner_sid = _message_owner_sid(kept_entry, message)
+                if (
+                    owner_sid is not None
+                    and isinstance(message, (SessionBackedMessage, InternalContextMessage))
+                    and message.message_id
+                ):
+                    kept_message_ids_by_sid.setdefault(owner_sid, set()).add(message.message_id)
+
         for sid, runtime in self.members.items():
             own = [
                 message
@@ -1122,10 +1171,16 @@ class FocusGroupRuntime:
             ]
             if own:
                 await runtime._trigger_trimmed_history_learning(own)
-            # Focus 成员历史只保存本聊天材料；按对象、message_id 与时间水位同步清理全部类型。
+            # Focus 成员历史按各自会话隔离清理，静默会话与 Focus 前摘要不受其他会话压缩影响。
             if runtime._max_context_tokens is not None:
+                sid_trimmed_ids = trimmed_message_ids_by_sid.get(sid, set())
+                sid_kept_ids = kept_message_ids_by_sid.get(sid, set())
+                sid_cutoff_ts = _max_timestamp(trimmed_timestamps_by_sid.get(sid, []))
                 filtered_history: List[LLMContextMessage] = []
                 for message in runtime._chat_history:
+                    if isinstance(message, ContextSummaryMessage):
+                        filtered_history.append(message)
+                        continue
                     if id(message) in kept_obj_ids:
                         filtered_history.append(message)
                         continue
@@ -1134,13 +1189,13 @@ class FocusGroupRuntime:
                         if isinstance(message, (SessionBackedMessage, InternalContextMessage))
                         else None
                     )
-                    if msg_id and msg_id in kept_message_ids:
+                    if msg_id and msg_id in sid_kept_ids:
                         filtered_history.append(message)
                         continue
                     is_trimmed = (
                         id(message) in trimmed_obj_ids
-                        or bool(msg_id and msg_id in trimmed_message_ids)
-                        or (cutoff_ts is not None and message.timestamp <= cutoff_ts)
+                        or bool(msg_id and msg_id in sid_trimmed_ids)
+                        or (sid_cutoff_ts is not None and _is_timestamp_le(message.timestamp, sid_cutoff_ts))
                     )
                     if not is_trimmed:
                         filtered_history.append(message)

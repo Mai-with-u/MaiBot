@@ -518,7 +518,7 @@ class SessionMessage(MaiMessage):
         if not enable_voice_transcription:
             component.content = "[语音消息]"
             return component.content
-        if not voice_bytes:
+        if not voice_bytes and component.binary_hash:
             await component.load_voice_binary()
             voice_bytes = component.binary_data
             component.binary_data = b""

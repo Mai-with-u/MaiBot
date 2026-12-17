@@ -161,16 +161,22 @@ class FocusModeManager:
             await asyncio.wrap_future(future)
             return
         for group in list(self.groups.values()):
-            if session_id in group.members:
-                runtime = group.members[session_id]
+            runtime = group.members.get(session_id)
+            if runtime is not None:
                 async with runtime._message_ingest_lock:
                     await self.detach(runtime, clear_context=True)
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
             for group in list(self.groups.values()):
+                if session_id in group.members:
+                    # 释放入站锁后该会话已重新接入共享组，跳过避免破坏有效归属。
+                    continue
                 if any(session_id in entry.session_ids for entry in group.entries):
                     await group.remove_member(session_id, clear_context=True)
+                    if not group.members:
+                        await group.stop()
+                        self.groups.pop(group.scope_id, None)
             excluded = {group._store.path for group in self.groups.values()}
             await asyncio.to_thread(FocusCheckpointStore.purge_session, session_id, excluded)
 

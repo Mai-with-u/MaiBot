@@ -14,7 +14,7 @@ import uuid
 
 import tomlkit
 
-from src.common.atomic_file import sync_directory
+from src.common.atomic_file import replace_file, sync_directory
 from src.common.logger import get_logger
 from src.common.runtime_loop import run_on_main_loop
 from src.config.image_memory import is_image_embedding_configured
@@ -42,7 +42,7 @@ _STARTUP_QUEUE_MAX_ATTEMPTS = 3
 _VALID_STARTUP_QUEUE_COMPONENTS = frozenset(
     {"ingest_summary", "ingest_text", "image_memory", "memory_profile_admin"}
 )
-_PERMANENT_STARTUP_QUEUE_ERRORS = (ValueError, TypeError, KeyError, LookupError)
+_PERMANENT_STARTUP_QUEUE_ERRORS = (ValueError, TypeError, LookupError)
 
 
 def _get_config_manager():
@@ -160,6 +160,7 @@ class AMemorixHostService:
                 await self._drain_active_invokes()
                 async with self._lock:
                     await self._shutdown_locked()
+                    self._shutting_down = False
                     self._config_cache = None
                     config = self._read_config()
 
@@ -179,9 +180,16 @@ class AMemorixHostService:
         if self._active_invoke_count == 0:
             self._invokes_drained_event.set()
 
-    async def _drain_active_invokes(self) -> None:
-        if self._active_invoke_count > 0:
-            await self._invokes_drained_event.wait()
+    async def _drain_active_invokes(self, timeout_s: float = 5.0) -> None:
+        if self._active_invoke_count <= 0:
+            return
+        try:
+            await asyncio.wait_for(self._invokes_drained_event.wait(), timeout=timeout_s)
+        except TimeoutError:
+            logger.warning(
+                f"A_Memorix 等待在途调用排空超时（{timeout_s:.1f}s），"
+                f"仍有 {self._active_invoke_count} 个在途调用未结束，继续执行关闭"
+            )
 
     def get_config_path(self) -> Path:
         return _get_bot_config_path()
@@ -215,6 +223,9 @@ class AMemorixHostService:
 
     def is_enabled(self) -> bool:
         return self._is_enabled_config(self._read_config())
+
+    def is_stopping(self) -> bool:
+        return self._shutting_down or self._runtime_state == "stopping"
 
     @staticmethod
     def _is_enabled_config(config: Dict[str, Any]) -> bool:
@@ -476,7 +487,9 @@ class AMemorixHostService:
         try:
             config = self._read_config()
             if not self._is_enabled_config(config):
-                async with self._lock:
+                async with self._queue_lock, self._lock:
+                    self._startup_queue_pending_cache = None
+                    self._startup_queue_cache_loaded = False
                     self._runtime_state = "stopped"
                     self._startup_finished_at = time.time()
                 return
@@ -599,7 +612,7 @@ class AMemorixHostService:
 
     @staticmethod
     def _rewrite_jsonl_sync(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
-        if not rows and not path.exists():
+        if not rows and (not path.exists() or path.stat().st_size == 0):
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         content = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows).encode("utf-8")
@@ -610,7 +623,7 @@ class AMemorixHostService:
                 handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temp_path, path)
+            replace_file(temp_path, path)
             sync_directory(path.parent)
         finally:
             temp_path.unlink(missing_ok=True)
@@ -766,7 +779,7 @@ class AMemorixHostService:
 
     async def _unavailable_response(self, component_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         status = self._startup_status_payload()
-        stopping = self._shutting_down or self._runtime_state == "stopping"
+        stopping = self.is_stopping()
         initializing = (not stopping) and bool(status.get("initializing"))
         failed = (not stopping) and bool(status.get("initialization_failed"))
         image_write = component_name == "image_memory" and str(payload.get("action") or "").strip().lower() in {
@@ -921,7 +934,9 @@ class AMemorixHostService:
                 self._startup_queue_pending_count = max(0, self._startup_queue_pending_count - 1)
             except Exception as exc:
                 attempts = int(record.get("attempts", 0) or 0) + 1
-                is_permanent = isinstance(exc, _PERMANENT_STARTUP_QUEUE_ERRORS)
+                is_permanent = isinstance(exc, _PERMANENT_STARTUP_QUEUE_ERRORS) and not isinstance(
+                    exc, json.JSONDecodeError
+                )
                 dead_lettered = is_permanent or attempts >= _STARTUP_QUEUE_MAX_ATTEMPTS
                 error = str(exc)
                 now = time.time()

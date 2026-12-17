@@ -349,6 +349,99 @@ def test_chat_manager_state_lock_is_not_blocked_by_db_creation(monkeypatch: pyte
         creator.join(timeout=3.0)
 
 
+def test_get_or_create_session_reuses_concurrently_registered_instance(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.common.data_models.mai_message_data_model import GroupInfo, MessageInfo, UserInfo
+    from src.common.utils.utils_session import SessionUtils
+
+    chat_manager_module = sys.modules["src.chat.message_receive.chat_manager"]
+    manager = ChatManager()
+    monkeypatch.setattr(chat_manager_module, "chat_manager", manager)
+
+    session_id = SessionUtils.calculate_session_id("qq", user_id="u1", group_id="g-race", account_id="bot-1")
+    stale_row = ChatSession(
+        session_id=session_id,
+        platform="qq",
+        user_id=None,
+        group_id="g-race",
+        group_name="旧群",
+        account_id=None,
+        created_timestamp=datetime.now(),
+        last_active_timestamp=datetime.now(),
+    )
+    registered_holder: List[BotChatSession] = []
+
+    class _RaceOnExitDbContext:
+        def __init__(self, rows: List[ChatSession], *, mutate_after_register: bool = False) -> None:
+            self._db = _RecordingDatabase(rows)
+            self._mutate_after_register = mutate_after_register
+
+        def __enter__(self) -> _RecordingDatabase:
+            return self._db
+
+        def __exit__(self, *_args: object) -> bool:
+            if not registered_holder:
+                loaded = manager._register_loaded_session(stale_row, manager._revision_seq)
+                assert loaded is not None
+                if self._mutate_after_register:
+                    loaded.group_name = "并发改名"
+                registered_holder.append(loaded)
+            return False
+
+    monkeypatch.setattr(
+        chat_manager_module,
+        "get_db_session",
+        lambda auto_commit=True: _RaceOnExitDbContext([stale_row]),
+    )
+
+    msg = SessionMessage(message_id="m-race", timestamp=datetime.now(), platform="qq")
+    msg.message_info = MessageInfo(
+        user_info=UserInfo(user_id="u1", user_nickname="U1"),
+        group_info=GroupInfo(group_id="g-race", group_name="新群"),
+    )
+    with manager._session_creation_lock:
+        created = manager._get_or_create_session("qq", "u1", group_id="g-race", account_id="bot-1", message=msg)
+
+    assert len(registered_holder) == 1
+    canonical = registered_holder[0]
+    assert created is canonical
+    assert manager.sessions[session_id] is canonical
+    assert canonical.account_id == "bot-1"
+    assert canonical.group_name == "新群"
+    assert session_id not in manager._dirty_session_ids
+
+    canonical.group_name = "再改名"
+    assert session_id in manager._dirty_session_ids
+    manager._save_session(canonical)
+    assert session_id not in manager._dirty_session_ids
+
+    # 并发登记后立即被修改成脏对象时，仍复用同一实例且不覆盖并发修改。
+    dirty_manager = ChatManager()
+    monkeypatch.setattr(chat_manager_module, "chat_manager", dirty_manager)
+    registered_holder.clear()
+    manager = dirty_manager
+    monkeypatch.setattr(
+        chat_manager_module,
+        "get_db_session",
+        lambda auto_commit=True: _RaceOnExitDbContext([stale_row], mutate_after_register=True),
+    )
+
+    msg_without_name = SessionMessage(message_id="m-race-dirty", timestamp=datetime.now(), platform="qq")
+    msg_without_name.message_info = MessageInfo(
+        user_info=UserInfo(user_id="u1", user_nickname="U1"),
+        group_info=GroupInfo(group_id="g-race", group_name=""),
+    )
+    with dirty_manager._session_creation_lock:
+        dirty_created = dirty_manager._get_or_create_session(
+            "qq", "u1", group_id="g-race", account_id="bot-1", message=msg_without_name
+        )
+
+    assert dirty_created is registered_holder[0]
+    assert dirty_manager.sessions[session_id] is dirty_created
+    assert dirty_created.group_name == "并发改名"
+    assert dirty_created.account_id == "bot-1"
+    assert session_id in dirty_manager._dirty_session_ids
+
+
 @pytest.mark.asyncio
 async def test_heartflow_sweep_isolates_errors_and_shutdown_does_not_rethrow_sweep_failure() -> None:
     class _BrokenChat(_FakeRuntime):
@@ -507,6 +600,23 @@ async def test_voice_retry_reloads_binary_after_store_clears_it(monkeypatch: pyt
     assert result == "[语音: 转写成功]"
     assert seen_audio == [voice_bytes, voice_bytes]
     assert voice.binary_data == b""
+
+
+@pytest.mark.asyncio
+async def test_empty_voice_payload_with_asr_disabled_falls_back_without_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.common.data_models.message_component_data_model import VoiceComponent
+    from src.config.config import global_config
+
+    monkeypatch.setattr(global_config.voice, "enable_asr", False)
+
+    voice = VoiceComponent(binary_hash="", binary_data=b"")
+    msg = SessionMessage(message_id="voice-empty", timestamp=datetime.now(), platform="qq")
+
+    result = await msg.process_voice_component(voice)
+    assert result == "[语音消息，转录失败]"
+    assert voice.content == "[语音消息，转录失败]"
 
 
 def test_statistic_stat_period_is_readonly_across_cache_hit_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1390,7 +1390,7 @@ class MaisakaChatLoopService:
                 if len(tool_provider_types) != len(all_tools):
                     raise ValueError("tool_provider_types 与 tool_definitions 长度不一致")
                 resolved_tool_provider_types = list(tool_provider_types)
-            elif self._tool_registry is not None:
+            elif all_tools and self._tool_registry is not None:
                 registry_provider_by_name = {
                     spec.name: spec.provider_type
                     for spec in await self._tool_registry.list_tools(availability_context)

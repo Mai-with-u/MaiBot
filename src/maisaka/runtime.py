@@ -551,27 +551,35 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._message_turn_scheduler.close()
         # 先向普通推理循环发出取消并等待其收尾退出，再等待 Focus、学习器或子代理的清理。
         # 否则后台服务退出期间仍可能继续规划和调用即将销毁的插件，或新建孤儿后台任务。
-        if self._internal_loop_task is not None:
-            self._internal_loop_task.cancel()
-            try:
-                await self._internal_loop_task
-            except asyncio.CancelledError:
-                pass
-            finally:
-                self._internal_loop_task = None
-        await focus_mode_manager.detach(self)
-        self._fixed_message_debouncer.consume()
-        self._mark_message_turn_unscheduled()
-        self._cancel_deferred_message_turn_task()
-        self._cancel_wait_timeout_task()
-        await self._cancel_trimmed_history_learning_task()
-        await self._stop_background_subagents()
-        while not self._internal_turn_queue.empty():
-            _ = self._internal_turn_queue.get_nowait()
+        loop_error: Optional[Exception] = None
+        try:
+            if self._internal_loop_task is not None:
+                self._internal_loop_task.cancel()
+                try:
+                    await self._internal_loop_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    loop_error = exc
+                finally:
+                    self._internal_loop_task = None
+        finally:
+            await focus_mode_manager.detach(self)
+            self._fixed_message_debouncer.consume()
+            self._mark_message_turn_unscheduled()
+            self._cancel_deferred_message_turn_task()
+            self._cancel_wait_timeout_task()
+            await self._cancel_trimmed_history_learning_task()
+            await self._stop_background_subagents()
+            while not self._internal_turn_queue.empty():
+                _ = self._internal_turn_queue.get_nowait()
 
-        await self._tool_registry.close()
-        remove_stage_status(self.session_id)
-        self.stop_pending = False
+            await self._tool_registry.close()
+            remove_stage_status(self.session_id)
+            self.stop_pending = False
+
+        if loop_error is not None:
+            raise loop_error
 
         logger.debug(f"{self.log_prefix} Maisaka 运行时已停止")
 

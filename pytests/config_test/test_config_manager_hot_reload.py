@@ -454,3 +454,41 @@ def test_write_config_to_file_exposes_a_memorix_web_import_error(
     monkeypatch.setattr("src.config.config.recursive_parse_item_to_table", broken_table)
     with pytest.raises(KeyError):
         write_config_to_file(cfg, target, CONFIG_VERSION)
+
+
+@pytest.mark.asyncio
+async def test_suppression_token_only_callback_does_not_collide_with_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.config.config import Config
+
+    manager = _make_reload_test_manager(monkeypatch, Config())
+    seen: list[tuple[str, object]] = []
+
+    def cb_token_positional_or_kw(suppression_token=None):
+        seen.append(("pos_or_kw", suppression_token))
+
+    def cb_token_kw_only(*, suppression_token=None):
+        seen.append(("kw_only", suppression_token))
+
+    def cb_scopes_and_token(scopes, suppression_token=None):
+        seen.append(("both", (tuple(scopes), suppression_token)))
+
+    assert ConfigManager._callback_accepts_scopes(cb_token_positional_or_kw) is False
+    assert ConfigManager._callback_accepts_suppression_token(cb_token_positional_or_kw) is True
+    assert ConfigManager._callback_accepts_scopes(cb_token_kw_only) is False
+    assert ConfigManager._callback_accepts_suppression_token(cb_token_kw_only) is True
+    assert ConfigManager._callback_accepts_scopes(cb_scopes_and_token) is True
+    assert ConfigManager._callback_accepts_suppression_token(cb_scopes_and_token) is True
+
+    manager.register_reload_callback(cb_token_positional_or_kw)
+    manager.register_reload_callback(cb_token_kw_only)
+    manager.register_reload_callback(cb_scopes_and_token)
+
+    assert await manager.reload_config(["bot"], suppression_token="tok-xyz") is True
+    assert seen == [
+        ("pos_or_kw", "tok-xyz"),
+        ("kw_only", "tok-xyz"),
+        ("both", (("bot",), "tok-xyz")),
+    ]
+

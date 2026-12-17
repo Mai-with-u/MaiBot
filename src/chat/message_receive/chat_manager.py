@@ -310,8 +310,23 @@ class ChatManager:
                     logger.exception(f"登记聊天流失败: session_id={session_id}")
                     raise
                 with self._state_lock:
+                    if existing := self.sessions.get(session_id):
+                        if session_id in self._dirty_session_ids:
+                            self._apply_route_metadata(existing, account_id=account_id, scope=scope)
+                            if last_message is not None:
+                                self._update_session_identity(existing, last_message)
+                            if session.last_active_timestamp is not None and (
+                                existing.last_active_timestamp is None
+                                or session.last_active_timestamp > existing.last_active_timestamp
+                            ):
+                                existing.last_active_timestamp = session.last_active_timestamp
+                        else:
+                            self._sync_session_state(existing, session)
+                            self._dirty_session_ids.discard(session_id)
+                        session = existing
+                    else:
+                        self.sessions[session_id] = session
                     self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
-                    self.sessions[session_id] = session
 
         if message is not None:
             self._remember_last_message(session_id, message)
@@ -869,6 +884,19 @@ class ChatManager:
                     db_session.add(result)
                 else:
                     db_session.add(snapshot)
+
+    @staticmethod
+    def _sync_session_state(target: BotChatSession, source: BotChatSession) -> None:
+        target.created_timestamp = source.created_timestamp
+        target.last_active_timestamp = source.last_active_timestamp
+        target.user_id = source.user_id
+        target.user_nickname = source.user_nickname
+        target.user_cardname = source.user_cardname
+        target.group_id = source.group_id
+        target.group_name = source.group_name
+        target.account_id = source.account_id
+        target.scope = source.scope
+        target.is_group_session = source.is_group_session
 
     @staticmethod
     def _copy_session_columns(result: ChatSession, snapshot: ChatSession) -> None:

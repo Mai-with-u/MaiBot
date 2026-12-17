@@ -1,7 +1,7 @@
 """Maisaka 主循环上下文、视觉水合、工具表与监控落盘的性能回归。"""
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator, cast
@@ -23,6 +23,8 @@ from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.data_models.message_component_data_model import (
     EmojiComponent,
+    ForwardComponent,
+    ForwardNodeComponent,
     ImageComponent,
     MessageSequence,
     TextComponent,
@@ -52,6 +54,7 @@ from src.maisaka.context import compaction, messages as context_messages
 from src.maisaka.context.compaction import ContextSummaryMessage, PlannerRequestSnapshot, build_context_summary, save_compaction_prompt_preview
 from src.maisaka.context.history import normalize_tool_result_order
 from src.maisaka.context.messages import (
+    ComplexSessionMessage,
     ContentContextMessage,
     InternalContextMessage,
     ModelOutputContextMessage,
@@ -781,7 +784,7 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
         target_message=target,
     )
     assert rep_res.success is False
-    assert send_service._send_to_target_with_message.await_args.kwargs["raise_on_hook_abort"] is False
+    assert send_service._send_to_target_with_message.await_args.kwargs["raise_on_hook_abort"] is True
 
     partial_send = SimpleNamespace(
         _send_to_target_with_message=AsyncMock(
@@ -830,3 +833,211 @@ async def test_reply_any_sent_and_query_memory_no_fallback_and_tool_flags_and_pr
     router.routes = {"search": SimpleNamespace(spec=spec_mcp, variants={})}  # type: ignore[dict-item]
     assert router.provider_types() == ["mcp"]
     assert len(router.definitions()) == 1
+
+
+@pytest.mark.asyncio
+async def test_focus_compact_preserves_quiet_session_and_handles_mixed_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    ts_old_aware = datetime(2026, 12, 6, 10, 0, 0, tzinfo=timezone.utc)
+    ts_old_naive = datetime(2026, 12, 6, 9, 0, 0)
+    ts_new_naive = datetime(2026, 12, 6, 20, 0, 0)
+
+    def make_backed(sid: str, msg_id: str, ts: datetime, text: str) -> SessionBackedMessage:
+        orig = SessionMessage(message_id=msg_id, timestamp=ts, platform="qq")
+        orig.session_id = sid
+        return SessionBackedMessage(
+            raw_message=MessageSequence([TextComponent(text)]),
+            visible_text=text,
+            timestamp=ts,
+            message_id=msg_id,
+            original_message=orig,
+            source_kind="user",
+        )
+
+    active_old = make_backed("s-active", "m-shared-id", ts_old_aware, "old active")
+    active_pre_summary = ContextSummaryMessage(content="active pre-focus summary", timestamp=ts_old_naive)
+    active_kept = make_backed("s-active", "m-active-new", ts_new_naive, "new active")
+
+    quiet_pre_summary = ContextSummaryMessage(content="quiet pre-focus summary", timestamp=ts_old_naive)
+    quiet_pre_msg = make_backed("s-quiet", "m-shared-id", ts_old_naive, "quiet pre-focus")
+    quiet_pre_internal = InternalContextMessage(
+        raw_message=MessageSequence([TextComponent("quiet internal")]),
+        visible_text="quiet internal",
+        timestamp=ts_old_naive,
+        source_kind="internal",
+    )
+
+    def make_member(sid: str, history: list[Any]) -> MaisakaHeartFlowChatting:
+        member = object.__new__(MaisakaHeartFlowChatting)
+        member.session_id = sid
+        member.session_name = sid
+        member._chat_history = list(history)
+        member._trigger_trimmed_history_learning = AsyncMock()  # type: ignore[method-assign]
+        return member
+
+    monkeypatch.setattr(MaisakaHeartFlowChatting, "_max_context_tokens", property(lambda _self: 1000))
+    monkeypatch.setattr(MaisakaHeartFlowChatting, "_max_context_size", property(lambda _self: 20))
+    active_member = make_member("s-active", [active_pre_summary, active_old, active_kept])
+    quiet_member = make_member("s-quiet", [quiet_pre_summary, quiet_pre_msg, quiet_pre_internal])
+
+    batch_output = ModelOutputContextMessage(
+        output_item=AssistantMessageItem(meta=ContextItemMeta.create(timestamp=ts_old_aware), parts=(ContextTextPart("ok"),))
+    )
+    group = object.__new__(FocusGroupRuntime)
+    group.scope_id = "scope-quiet-isolation"
+    group._generation = 1
+    group._closed = False
+    group._cycle = 1
+    group._run_id = "run-quiet"
+    group._considered = {}
+    group._pending = []
+    group._sent = []
+    group._store = FocusCheckpointStore(group.scope_id, tmp_path)
+    group._set_stage = Mock()  # type: ignore[method-assign]
+    group.members = {"s-active": active_member, "s-quiet": quiet_member}
+    group.entries = [
+        FocusContextEntry([active_old], {"s-active"}, 1),
+        FocusContextEntry([batch_output], {"s-active", "s-quiet"}, 2),
+        FocusContextEntry([active_kept], {"s-active"}, 3),
+    ]
+    group._service = SimpleNamespace(
+        planner_request_snapshot=PlannerRequestSnapshot(
+            ResponseRequest(model_info=cast(Any, SimpleNamespace(name="m")), context_items=[]), ()
+        ),
+        last_planner_prompt_tokens=9999,
+    )
+    monkeypatch.setattr(
+        "src.maisaka.focus.group_runtime.process_chat_history_after_cycle",
+        lambda *_a, **_kw: SimpleNamespace(removed_messages=[active_old, batch_output]),
+    )
+    monkeypatch.setattr(
+        "src.maisaka.focus.group_runtime.build_context_summary",
+        AsyncMock(return_value=ContextSummaryMessage(content="focus summary", timestamp=ts_old_aware)),
+    )
+    monkeypatch.setattr("src.maisaka.focus.group_runtime.emit_flow_step", AsyncMock())
+
+    await group._compact()
+
+    assert active_member._chat_history == [active_pre_summary, active_kept]
+    assert quiet_member._chat_history == [quiet_pre_summary, quiet_pre_msg, quiet_pre_internal]
+
+
+@pytest.mark.asyncio
+async def test_stop_runtime_runs_all_cleanup_and_reraises_loop_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing_loop() -> None:
+        raise RuntimeError("planner loop exploded")
+
+    failed_task = asyncio.create_task(failing_loop())
+    await asyncio.sleep(0)
+
+    runtime = object.__new__(MaisakaHeartFlowChatting)
+    runtime.session_id = "s-stop-crash"
+    runtime.log_prefix = "[test]"
+    runtime._running = True
+    runtime.stop_pending = False
+    runtime._message_turn_scheduler = SimpleNamespace(close=Mock())
+    runtime._internal_loop_task = failed_task
+    runtime._fixed_message_debouncer = SimpleNamespace(consume=Mock())
+    runtime._mark_message_turn_unscheduled = Mock()  # type: ignore[method-assign]
+    runtime._cancel_deferred_message_turn_task = Mock()  # type: ignore[method-assign]
+    runtime._cancel_wait_timeout_task = Mock()  # type: ignore[method-assign]
+    runtime._cancel_trimmed_history_learning_task = AsyncMock()  # type: ignore[method-assign]
+    runtime._stop_background_subagents = AsyncMock()  # type: ignore[method-assign]
+    runtime._internal_turn_queue = asyncio.Queue()
+    runtime._internal_turn_queue.put_nowait("message")
+    runtime._tool_registry = SimpleNamespace(close=AsyncMock())
+
+    detach_mock = AsyncMock()
+    remove_stage_mock = Mock()
+    monkeypatch.setattr("src.maisaka.runtime.focus_mode_manager.detach", detach_mock)
+    monkeypatch.setattr("src.maisaka.runtime.remove_stage_status", remove_stage_mock)
+
+    with pytest.raises(RuntimeError, match="planner loop exploded"):
+        await runtime._stop_runtime()
+
+    assert runtime._internal_loop_task is None
+    assert runtime.stop_pending is False
+    assert runtime._internal_turn_queue.empty()
+    detach_mock.assert_awaited_once_with(runtime)
+    runtime._fixed_message_debouncer.consume.assert_called_once()
+    runtime._mark_message_turn_unscheduled.assert_called_once()
+    runtime._cancel_deferred_message_turn_task.assert_called_once()
+    runtime._cancel_wait_timeout_task.assert_called_once()
+    runtime._cancel_trimmed_history_learning_task.assert_awaited_once()
+    runtime._stop_background_subagents.assert_awaited_once()
+    runtime._tool_registry.close.assert_awaited_once()
+    remove_stage_mock.assert_called_once_with("s-stop-crash")
+
+
+def test_focus_checkpoint_preserves_part_order_and_skips_complex_raw_refs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        context_messages,
+        "_guess_image_format",
+        lambda *_a, **_kw: pytest.fail("checkpoint save must not decode image bytes"),
+    )
+    monkeypatch.setattr(
+        context_messages,
+        "_encode_image_for_context",
+        lambda *_a, **_kw: pytest.fail("checkpoint save must not transcode image bytes"),
+    )
+    ts = datetime(2026, 12, 6, 12, 0, 0)
+    mixed = ContentContextMessage(
+        raw_message=MessageSequence([
+            TextComponent("前面文字"),
+            ImageComponent(binary_hash="hash-cat", content="橘猫", binary_data=b"raw-cat"),
+            TextComponent("后面文字"),
+            ImageComponent(binary_hash="hash-raw", content="", binary_data=b"raw-unrecognized"),
+        ]),
+        visible_text="前面文字 橘猫 后面文字",
+        timestamp=ts,
+        source_kind="user",
+    )
+    orig_complex = SessionMessage(message_id="m-complex", timestamp=ts, platform="qq")
+    orig_complex.raw_message = MessageSequence([
+        ImageComponent(binary_hash="hash-should-not-leak", content="隐藏图", binary_data=b"secret-img"),
+        ForwardNodeComponent([ForwardComponent("张三", "m-node", [TextComponent("转发正文")])]),
+    ])
+    complex_msg = ComplexSessionMessage.from_complex_session_message(
+        orig_complex,
+        planner_prefix="[张三]: ",
+        visible_text="[合并转发]",
+        source_kind="user",
+    )
+    assert complex_msg is not None
+
+    store = FocusCheckpointStore("scope-order", tmp_path)
+    store.save(
+        [FocusContextEntry([mixed, complex_msg], {"s1"}, 1)],
+        {
+            "sequence": 1,
+            "considered": {},
+            "seen": [],
+            "wait_until": None,
+            "wait_session_id": None,
+            "consecutive_waits": 0,
+        },
+    )
+    raw_json = store.path.read_text(encoding="utf-8")
+    assert "[图片，识别中.....]" not in raw_json
+    assert "hash-should-not-leak" not in raw_json
+
+    loaded = store.load()
+    restored_mixed, restored_complex = loaded["entries"][0].messages
+    mixed_texts = [part.text for part in restored_mixed.to_context_item().parts]
+    assert mixed_texts == [
+        "前面文字",
+        "[图片 hash-cat] 橘猫",
+        "后面文字",
+        "[图片 hash-raw] image",
+    ]
+    complex_texts = [part.text for part in restored_complex.to_context_item().parts]
+    assert len(complex_texts) == 1
+    assert "hash-should-not-leak" not in complex_texts[0]
+    assert "转发正文" in complex_texts[0]

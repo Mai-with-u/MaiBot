@@ -119,7 +119,7 @@ def refresh_usage_hourly(
 
     acquired = _refresh_lock.acquire() if wait_for_lock else _refresh_lock.acquire(blocking=True, timeout=0.05)
     if not acquired:
-        return UsageHourlyState(ready=False, cursor=_safe_read_cursor())
+        return UsageHourlyState(ready=False, cursor=0)
     try:
         if time.monotonic() < _retry_state.next_attempt_at:
             return UsageHourlyState(ready=False, cursor=_safe_read_cursor())
