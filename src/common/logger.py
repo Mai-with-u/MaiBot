@@ -1,10 +1,11 @@
 # 使用基于时间戳的文件处理器，简单的轮转份数限制
 
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, Optional, Set, TextIO
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, TextIO
 
 import asyncio
 import json
@@ -32,6 +33,8 @@ _ws_handler = None
 # 全局标志，防止重复初始化
 _logging_initialized = False
 _cleanup_task_started = False
+_ws_http_loop: Optional[asyncio.AbstractEventLoop] = None
+_ws_http_loop_lock = threading.Lock()
 
 DEFAULT_LIBRARY_LOG_LEVELS: Dict[str, str] = {
     "aiohttp": "WARNING",
@@ -105,6 +108,27 @@ def get_ws_handler():
     return _ws_handler
 
 
+def bind_ws_http_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """将 WebSocket 日志广播绑定到 HTTP 专用事件循环。"""
+    global _ws_http_loop
+    with _ws_http_loop_lock:
+        _ws_http_loop = loop
+        handler = _ws_handler
+    if handler is not None:
+        handler.set_loop(loop)
+
+
+async def unbind_ws_http_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """在 HTTP 专用循环退出前解绑并停止 WebSocket 日志消费者。"""
+    global _ws_http_loop
+    with _ws_http_loop_lock:
+        if _ws_http_loop is loop:
+            _ws_http_loop = None
+        handler = _ws_handler
+    if handler is not None and handler.loop is loop:
+        await handler.stop()
+
+
 def initialize_ws_handler(loop):
     """初始化 WebSocket handler 的事件循环
 
@@ -112,10 +136,10 @@ def initialize_ws_handler(loop):
         loop: asyncio 事件循环
     """
     handler = get_ws_handler()
-    handler.set_loop(loop)
-
-    # 为 WebSocket handler 设置 JSON 格式化器（与文件格式相同）
-    handler.setFormatter(file_formatter)
+    with _ws_http_loop_lock:
+        http_loop = _ws_http_loop
+    target_loop = http_loop if http_loop is not None and not http_loop.is_closed() else loop
+    handler.set_loop(target_loop)
 
     # 添加到根日志记录器
     root_logger = logging.getLogger()
@@ -141,10 +165,26 @@ class TimestampedFileHandler(logging.Handler):
         self.current_stream = None
         self._init_current_file()
 
+    def _next_log_file_path(self) -> Path:
+        """生成不与当前文件或同秒已存在文件冲突的日志文件路径。"""
+        now = datetime.now()
+        timestamp = now.strftime("%Y%m%d_%H%M%S")
+        candidate = self.log_dir / f"app_{timestamp}.log.jsonl"
+        if candidate != self.current_file and not candidate.exists():
+            return candidate
+
+        micro_timestamp = f"{timestamp}_{now.microsecond:06d}"
+        seq = 0
+        while True:
+            suffix = "" if seq == 0 else f"_{seq:04d}"
+            candidate = self.log_dir / f"app_{micro_timestamp}{suffix}.log.jsonl"
+            if candidate != self.current_file and not candidate.exists():
+                return candidate
+            seq += 1
+
     def _init_current_file(self):
         """初始化当前日志文件"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.current_file = self.log_dir / f"app_{timestamp}.log.jsonl"
+        self.current_file = self._next_log_file_path()
         self.current_stream = open(self.current_file, "a", encoding=self.encoding)
         # 追加模式下流位置就是文件已有字节数；后续由 emit 累加写入量，
         # 避免每条日志都去文件系统确认一次大小。
@@ -158,6 +198,7 @@ class TimestampedFileHandler(logging.Handler):
         """执行轮转：关闭当前文件，创建新文件"""
         if self.current_stream:
             self.current_stream.close()
+            self.current_stream = None
 
         # 清理旧文件
         self._cleanup_old_files()
@@ -171,8 +212,8 @@ class TimestampedFileHandler(logging.Handler):
             # 获取所有日志文件
             log_files = list(self.log_dir.glob("app_*.log.jsonl"))
 
-            # 按修改时间排序
-            log_files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+            # 按修改时间排序，同时间按文件名倒序确保同秒轮转文件稳定排序
+            log_files.sort(key=lambda f: (f.stat().st_mtime_ns, f.name), reverse=True)
 
             # 删除超出数量限制的文件
             for old_file in log_files[self.backup_count :]:
@@ -219,10 +260,7 @@ def _has_log_subscribers() -> bool:
     manager_module = sys.modules.get("src.webui.routers.websocket.manager")
     if manager_module is None:
         return False
-    for connection in manager_module.websocket_manager.connections.values():
-        if "logs:main" in connection.subscriptions:
-            return True
-    return False
+    return manager_module.websocket_manager.has_log_subscribers()
 
 
 async def stop_ws_broadcasts() -> None:
@@ -232,24 +270,75 @@ async def stop_ws_broadcasts() -> None:
 
 
 class WebSocketLogHandler(logging.Handler):
-    """WebSocket 日志处理器 - 将日志实时推送到前端"""
+    """WebSocket 日志处理器 - 通过有界队列向 HTTP 循环单消费者批量推送日志"""
 
     _log_counter = 0  # 类级别计数器,确保 ID 唯一性
+    _MAX_QUEUE_SIZE = 2048
+    _BATCH_SIZE = 64
 
     def __init__(self, loop=None):
         super().__init__()
         self.loop = loop
         self._initialized = False
-        self._broadcast_tasks: Set[asyncio.Task] = set()
+        self._queue_lock = threading.Lock()
+        self._pending_logs: Deque[Dict[str, Any]] = deque(maxlen=self._MAX_QUEUE_SIZE)
+        self._flush_scheduled = False
+        self._consumer_task: Optional[asyncio.Task[None]] = None
 
     def set_loop(self, loop):
-        """设置事件循环"""
-        self.loop = loop
-        self._initialized = True
+        """设置用于单消费者批刷日志的事件循环。"""
+        old_loop: Optional[asyncio.AbstractEventLoop] = None
+        old_task: Optional[asyncio.Task[None]] = None
+        should_wake = False
+        with self._queue_lock:
+            if self.loop is loop and self._initialized:
+                return
+            old_loop = self.loop
+            old_task = self._consumer_task
+            self._consumer_task = None
+            self._flush_scheduled = False
+            self.loop = loop
+            self._initialized = True
+            if self._pending_logs and loop is not None and not loop.is_closed() and loop.is_running():
+                self._flush_scheduled = True
+                should_wake = True
 
-    def _consume_broadcast_result(self, task: asyncio.Task) -> None:
-        """消费日志广播任务异常，避免后台任务异常泄漏到事件循环。"""
-        self._broadcast_tasks.discard(task)
+        if old_task is not None and not old_task.done() and old_loop is not None and not old_loop.is_closed():
+            try:
+                if old_loop.is_running():
+                    old_loop.call_soon_threadsafe(old_task.cancel)
+                else:
+                    old_task.cancel()
+            except RuntimeError:
+                pass
+
+        if should_wake:
+            try:
+                loop.call_soon_threadsafe(self._start_or_wake_consumer, loop)
+            except Exception:
+                with self._queue_lock:
+                    if self.loop is loop and self._consumer_task is None:
+                        self._flush_scheduled = False
+
+    def _on_consumer_done(self, task: asyncio.Task[None]) -> None:
+        """消费日志消费者任务结果，若仍有积压日志则按需续调。"""
+        reschedule_loop: Optional[asyncio.AbstractEventLoop] = None
+        with self._queue_lock:
+            if self._consumer_task is task:
+                self._consumer_task = None
+                self._flush_scheduled = False
+            if (
+                self._consumer_task is None
+                and self._pending_logs
+                and self._initialized
+                and self.loop is not None
+                and not self.loop.is_closed()
+                and self.loop.is_running()
+                and not self._flush_scheduled
+            ):
+                self._flush_scheduled = True
+                reschedule_loop = self.loop
+
         try:
             task.result()
         except asyncio.CancelledError:
@@ -257,38 +346,103 @@ class WebSocketLogHandler(logging.Handler):
         except Exception:
             pass
 
-    def _schedule_broadcast(self, log_data: dict, target_loop: asyncio.AbstractEventLoop) -> None:
-        """在目标事件循环内创建日志广播任务。"""
-        if not self._initialized or self.loop is not target_loop or target_loop.is_closed():
-            return
-
-        try:
-            from src.webui.logs_ws import broadcast_log
-
-            broadcast_coro = broadcast_log(log_data)
+        if reschedule_loop is not None:
             try:
-                task = target_loop.create_task(broadcast_coro)
+                reschedule_loop.call_soon_threadsafe(self._start_or_wake_consumer, reschedule_loop)
             except Exception:
-                broadcast_coro.close()
-                raise
-            self._broadcast_tasks.add(task)
-            task.add_done_callback(self._consume_broadcast_result)
-        except RuntimeError:
-            pass
-        except Exception:
-            pass
+                with self._queue_lock:
+                    if self.loop is reschedule_loop and self._consumer_task is None:
+                        self._flush_scheduled = False
+
+    def _start_or_wake_consumer(self, target_loop: asyncio.AbstractEventLoop) -> None:
+        """在目标事件循环内确保单消费者任务运行。"""
+        with self._queue_lock:
+            if (
+                not self._initialized
+                or self.loop is not target_loop
+                or target_loop.is_closed()
+                or not self._pending_logs
+            ):
+                self._flush_scheduled = False
+                return
+            if self._consumer_task is not None and not self._consumer_task.done():
+                return
+
+            coro = self._consume_logs(target_loop)
+            try:
+                task = target_loop.create_task(coro)
+            except Exception:
+                coro.close()
+                self._flush_scheduled = False
+                return
+            self._consumer_task = task
+            task.add_done_callback(self._on_consumer_done)
+
+    async def _flush_batch(self, batch: List[Dict[str, Any]]) -> None:
+        """在目标事件循环内批量广播一组日志。"""
+        if not batch or not _has_log_subscribers():
+            return
+        from src.webui.logs_ws import broadcast_log
+
+        for log_data in batch:
+            if not _has_log_subscribers():
+                break
+            try:
+                await broadcast_log(log_data)
+            except Exception:
+                pass
+
+    async def _consume_logs(self, target_loop: asyncio.AbstractEventLoop) -> None:
+        """单消费者按批从有界队列取日志并刷入 WebSocket。"""
+        current_task = asyncio.current_task()
+        try:
+            while True:
+                if not _has_log_subscribers():
+                    with self._queue_lock:
+                        self._pending_logs.clear()
+                        self._flush_scheduled = False
+                        if self._consumer_task is current_task:
+                            self._consumer_task = None
+                    return
+
+                with self._queue_lock:
+                    if not self._initialized or self.loop is not target_loop:
+                        self._flush_scheduled = False
+                        if self._consumer_task is current_task:
+                            self._consumer_task = None
+                        return
+                    if not self._pending_logs:
+                        self._flush_scheduled = False
+                        if self._consumer_task is current_task:
+                            self._consumer_task = None
+                        return
+                    batch: List[Dict[str, Any]] = []
+                    for _ in range(self._BATCH_SIZE):
+                        if not self._pending_logs:
+                            break
+                        batch.append(self._pending_logs.popleft())
+
+                await self._flush_batch(batch)
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            with self._queue_lock:
+                if self._consumer_task is current_task:
+                    self._consumer_task = None
+                    self._flush_scheduled = False
 
     def emit(self, record):
-        """发送日志到 WebSocket 客户端"""
-        if not _has_log_subscribers():
-            return
-        target_loop = self.loop
-        if not self._initialized or target_loop is None:
-            return
-        if target_loop.is_closed() or not target_loop.is_running():
-            return
-
+        """发送日志到有界队列并唤醒 HTTP 循环单消费者"""
         try:
+            if not _has_log_subscribers():
+                return
+            target_loop = self.loop
+            if not self._initialized or target_loop is None:
+                return
+            if target_loop.is_closed() or not target_loop.is_running():
+                return
+
             event_dict = record.msg if isinstance(record.msg, dict) else None
             if event_dict is not None:
                 message = event_dict.get("event", "")
@@ -304,45 +458,112 @@ class WebSocketLogHandler(logging.Handler):
                 module_name = record.name
                 level_name = record.levelname
 
-            # 生成唯一 ID: 时间戳毫秒 + 自增计数器
-            WebSocketLogHandler._log_counter += 1
-            log_id = f"{int(record.created * 1000)}_{WebSocketLogHandler._log_counter}"
+            with self._queue_lock:
+                if not self._initialized or self.loop is not target_loop:
+                    return
+                # 生成唯一 ID: 时间戳毫秒 + 自增计数器
+                WebSocketLogHandler._log_counter += 1
+                log_id = f"{int(record.created * 1000)}_{WebSocketLogHandler._log_counter}"
 
-            # 直接使用结构化事件，避免 JSON 渲染后再解析回来。
-            log_data = {
-                "id": log_id,
-                "timestamp": datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S"),
-                "level": level_name,
-                "module": module_name,
-                "moduleDisplayName": MODULE_ALIASES.get(module_name, module_name),
-                "message": message,
-            }
+                # 直接使用结构化事件，避免 JSON 渲染后再解析回来。
+                log_data = {
+                    "id": log_id,
+                    "timestamp": datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S"),
+                    "level": level_name,
+                    "module": module_name,
+                    "moduleDisplayName": MODULE_ALIASES.get(module_name, module_name),
+                    "message": message,
+                }
+                self._pending_logs.append(log_data)
+                should_schedule = not self._flush_scheduled
+                if should_schedule:
+                    self._flush_scheduled = True
 
-            # 异步广播日志(不阻塞日志记录)
-            try:
-                target_loop.call_soon_threadsafe(self._schedule_broadcast, log_data, target_loop)
-            except Exception:
-                # WebSocket 推送失败不影响日志记录
-                pass
+            # 仅在空闲态切换为活跃态时唤醒目标循环一次，避免每条日志都投递回调
+            if should_schedule:
+                try:
+                    target_loop.call_soon_threadsafe(self._start_or_wake_consumer, target_loop)
+                except Exception:
+                    with self._queue_lock:
+                        if self.loop is target_loop and self._consumer_task is None:
+                            self._flush_scheduled = False
 
         except Exception:
             # 不要让 WebSocket 错误影响日志系统
             self.handleError(record)
 
     async def stop(self) -> None:
-        """在所属事件循环中关闭调度入口，并等待已有广播取消完成。"""
-        self._initialized = False
-        self.loop = None
-        tasks = list(self._broadcast_tasks)
-        for task in tasks:
+        """在所属事件循环中关闭调度入口，并等待单消费者任务取消完成。"""
+        with self._queue_lock:
+            target_loop = self.loop
+            task = self._consumer_task
+            self._initialized = False
+            self.loop = None
+            self._flush_scheduled = False
+            self._pending_logs.clear()
+            if target_loop is None:
+                self._consumer_task = None
+        if task is None or task.done():
+            return
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        if target_loop is None or target_loop is current_loop:
+            with self._queue_lock:
+                if self._consumer_task is task:
+                    self._consumer_task = None
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            return
+
+        if target_loop.is_closed() or not target_loop.is_running():
+            return
+
+        async def _cancel_and_wait() -> None:
+            with self._queue_lock:
+                if self._consumer_task is task:
+                    self._consumer_task = None
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(_cancel_and_wait(), target_loop)
+            await asyncio.wrap_future(future)
+        except (RuntimeError, asyncio.CancelledError):
+            pass
 
     def close(self):
         """关闭 WebSocket 日志推送。"""
-        self._initialized = False
-        self.loop = None
+        with self._queue_lock:
+            target_loop = self.loop
+            task = self._consumer_task
+            self._initialized = False
+            self.loop = None
+            self._consumer_task = None
+            self._flush_scheduled = False
+            self._pending_logs.clear()
+        if task is not None and not task.done() and target_loop is not None and not target_loop.is_closed():
+            try:
+                if target_loop.is_running():
+                    target_loop.call_soon_threadsafe(task.cancel)
+                else:
+                    task.cancel()
+            except RuntimeError:
+                pass
         super().close()
 
 
@@ -818,8 +1039,6 @@ def _apply_logging_config() -> None:
         root_logger.addHandler(file_handler)
     if console_handler not in root_logger.handlers:
         root_logger.addHandler(console_handler)
-    if _ws_handler is not None:
-        _ws_handler.setFormatter(file_formatter)
 
     # maim_message 导入时会给同名 stdlib logger 挂默认 handler，这里统一收口。
     adopt_library_logger("maim_message", handler_names={"maim_message_default_handler"})
