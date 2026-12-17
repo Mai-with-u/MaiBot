@@ -119,6 +119,11 @@ def _resolve_window_usage_items(start_time: datetime, end_time: datetime, end_in
 
 
 async def _load_and_cache_dashboard_statistics(hours: int, *, use_cache: bool) -> DashboardData:
+    if use_cache:
+        cached_data = await asyncio.to_thread(get_cached_dashboard_statistics, hours)
+        if cached_data is not None:
+            return cached_data
+
     generated_at = datetime.now()
     data = await compute_dashboard_statistics(hours=hours, generated_at=generated_at)
     if use_cache:
@@ -128,11 +133,6 @@ async def _load_and_cache_dashboard_statistics(hours: int, *, use_cache: bool) -
 
 async def get_dashboard_statistics(hours: int = 24, *, use_cache: bool = True) -> DashboardData:
     """获取 WebUI 仪表盘统计数据。"""
-    if use_cache:
-        cached_data = await asyncio.to_thread(get_cached_dashboard_statistics, hours)
-        if cached_data is not None:
-            return cached_data
-
     loop = asyncio.get_running_loop()
     key = (hours, use_cache)
     with _dashboard_inflight_lock:

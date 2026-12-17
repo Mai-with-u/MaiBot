@@ -67,7 +67,7 @@ class AvatarService:
         self._client: Optional[AsyncClient] = None
         self._client_lock = asyncio.Lock()
         self._cleanup_lock = threading.Lock()
-        self._remote_cleanup_at = 0.0
+        self._remote_cleanup_at: Optional[float] = None
 
     async def get_avatar(
         self,
@@ -228,12 +228,14 @@ class AvatarService:
         return bytes(image_bytes)
 
     def _cleanup_remote_cache(self) -> List[str]:
-        if time.monotonic() - self._remote_cleanup_at < _REMOTE_CLEANUP_SECONDS:
+        last_cleanup_at = self._remote_cleanup_at
+        if last_cleanup_at is not None and time.monotonic() - last_cleanup_at < _REMOTE_CLEANUP_SECONDS:
             return []
         if not self._cleanup_lock.acquire(blocking=False):
             return []
         try:
-            if time.monotonic() - self._remote_cleanup_at < _REMOTE_CLEANUP_SECONDS:
+            last_cleanup_at = self._remote_cleanup_at
+            if last_cleanup_at is not None and time.monotonic() - last_cleanup_at < _REMOTE_CLEANUP_SECONDS:
                 return []
             cache_dir = AVATAR_CACHE_ROOT / "remote"
             if not cache_dir.is_dir():

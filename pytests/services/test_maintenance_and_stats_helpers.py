@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any, List
 from unittest.mock import AsyncMock
@@ -446,6 +447,68 @@ async def test_dashboard_statistics_single_flight_and_usage_hourly_reuse(monkeyp
         await first
     release.set()
     assert await second is data
+    assert compute_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_dashboard_statistics_coalesces_across_cache_lookup_thread_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = statistics_service.build_empty_dashboard_statistics()
+    cache_entered = Event()
+    cache_release = Event()
+    cache_return: Any = None
+    cache_calls = 0
+    compute_calls = 0
+
+    def blocking_cache_lookup(hours: int) -> Any:
+        nonlocal cache_calls
+        cache_calls += 1
+        assert hours == 24
+        cache_entered.set()
+        assert cache_release.wait(timeout=2.0)
+        return cache_return
+
+    async def fake_compute(hours: int = 24, **_kwargs: Any) -> Any:
+        nonlocal compute_calls
+        compute_calls += 1
+        assert hours == 24
+        return data
+
+    monkeypatch.setattr(statistics_service, "get_cached_dashboard_statistics", blocking_cache_lookup)
+    monkeypatch.setattr(statistics_service, "compute_dashboard_statistics", fake_compute)
+    monkeypatch.setattr(statistics_service, "store_dashboard_statistics_cache", lambda *_args, **_kwargs: None)
+
+    first = asyncio.create_task(statistics_service.get_dashboard_statistics(24))
+    second = asyncio.create_task(statistics_service.get_dashboard_statistics(24))
+    await asyncio.wait_for(asyncio.to_thread(cache_entered.wait, 2.0), timeout=3.0)
+    assert cache_entered.is_set()
+
+    # 即使首个调用在缓存读线程阻塞期间被取消，并发调用仍复用同一个单飞任务，不会触发第二次查缓存或计算。
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    cache_release.set()
+    assert await asyncio.wait_for(second, timeout=2.0) is data
+    assert cache_calls == 1
+    assert compute_calls == 1
+
+    # 命中缓存时并发调用同样合并为一次线程查缓存，并在完成后清理单飞表。
+    cache_return = data
+    cache_entered.clear()
+    cache_release.clear()
+
+    third = asyncio.create_task(statistics_service.get_dashboard_statistics(24))
+    fourth = asyncio.create_task(statistics_service.get_dashboard_statistics(24))
+    await asyncio.wait_for(asyncio.to_thread(cache_entered.wait, 2.0), timeout=3.0)
+    assert cache_entered.is_set()
+
+    cache_release.set()
+    third_result, fourth_result = await asyncio.wait_for(asyncio.gather(third, fourth), timeout=2.0)
+    assert third_result is data
+    assert fourth_result is data
+    assert cache_calls == 2
     assert compute_calls == 1
 
 

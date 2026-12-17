@@ -132,11 +132,11 @@ async def test_cleanup_handles_bad_json_and_toctou_and_aclose_cancels_pending(
     assert len(warnings) == 2
 
     # 锁占用时非阻塞直接跳过，不阻塞也不更新清理时间戳。
-    instance._remote_cleanup_at = 0.0
+    instance._remote_cleanup_at = None
     assert instance._cleanup_lock.acquire(blocking=False)
     try:
         assert instance._cleanup_remote_cache() == []
-        assert instance._remote_cleanup_at == 0.0
+        assert instance._remote_cleanup_at is None
     finally:
         instance._cleanup_lock.release()
 
@@ -170,3 +170,24 @@ async def test_cleanup_handles_bad_json_and_toctou_and_aclose_cancels_pending(
     fake_client.aclose.assert_awaited_once()
     with pytest.raises(asyncio.CancelledError):
         await req_task
+
+
+def test_cleanup_runs_on_first_call_with_low_monotonic_uptime(service, monkeypatch: pytest.MonkeyPatch) -> None:
+    instance, _query, _download = service
+    remote_dir = avatar.AVATAR_CACHE_ROOT / "remote"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    first_bad = remote_dir / "cold_boot.json"
+    first_bad.write_text("{broken", encoding="utf-8")
+
+    monkeypatch.setattr(avatar.time, "monotonic", lambda: 10.0)
+
+    assert instance._remote_cleanup_at is None
+    assert instance._cleanup_remote_cache() == ["cold_boot"]
+    assert not first_bad.exists()
+    assert instance._remote_cleanup_at == 10.0
+
+    second_bad = remote_dir / "within_cooldown.json"
+    second_bad.write_text("{broken", encoding="utf-8")
+    assert instance._cleanup_remote_cache() == []
+    assert second_bad.exists()
+    assert instance._remote_cleanup_at == 10.0
