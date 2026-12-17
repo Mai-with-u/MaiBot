@@ -63,7 +63,8 @@ def test_recent_chat_memory_reuses_retriever_and_trims_window() -> None:
     graph_vectors = object()
     metadata_store = SimpleNamespace(get_paragraphs_by_hashes=lambda hashes: {})
 
-    def _resolve_scope(chat_id: str, shared_chat_ids: Any) -> SimpleNamespace:
+    def _resolve_scope(chat_id: str, shared_chat_ids: Any, *, paragraphs_only: bool) -> SimpleNamespace:
+        assert paragraphs_only
         del chat_id, shared_chat_ids
         return SimpleNamespace(paragraph_ids={"paragraph-1"})
 
@@ -73,6 +74,7 @@ def test_recent_chat_memory_reuses_retriever_and_trims_window() -> None:
             "available_channels": {"embedding", "vector_read", "graph", "metadata"}
         },
         _get_search_hit_service=lambda: SimpleNamespace(_resolve_retrieval_scope=_resolve_scope),
+        _cfg=lambda key, default: default,
         _dual_vector_pools_enabled=lambda: True,
         paragraph_vector_store=paragraphs,
         graph_vector_store=graph_vectors,
