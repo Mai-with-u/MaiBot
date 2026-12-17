@@ -820,7 +820,8 @@ def _parse_config(
             settings = tomllib.loads(shared.decode("utf-8")) if shared is not None else None
             effective_data = merge_shared_settings(config_data, settings)
         target_config = config_class.from_dict(attribute_data, effective_data)
-        if isinstance(target_config, ModelConfig):
+        # 宿主首次创建公共目录前保留任务分工，缺失引用由启动警告及 WebUI 展示。
+        if isinstance(target_config, ModelConfig) and (shared_models_path() is None or shared is not None):
             validate_model_references(target_config)
         legacy_typo = config_data.get("chinese_typo") if config_class is Config else None
         if legacy_typo is not None:
