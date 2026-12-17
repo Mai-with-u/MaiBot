@@ -106,7 +106,7 @@ const DIFF_ADDED_CLASS = 'cm-prompt-diff-added'
 const DIFF_REMOVED_CLASS = 'cm-prompt-diff-removed'
 const DIFF_ADDED_TEXT_CLASS = 'cm-prompt-diff-added-text'
 const DIFF_REMOVED_TEXT_CLASS = 'cm-prompt-diff-removed-text'
-const MAX_INLINE_DIFF_CELLS = 40_000
+const MAX_INLINE_DIFF_CELLS = 250_000
 const MAX_LINE_DIFF_CELLS = 250_000
 const EMPTY_PROMPT_DIFF: PromptDiffState = {
   defaultLineClasses: {},
@@ -341,6 +341,9 @@ function buildPromptDiff(defaultContent: string, currentContent: string): Prompt
     for (let k = 0; k < paired; k += 1) {
       const defIdx = prefixLines + k
       const curIdx = prefixLines + k
+      if (defaultLines[defIdx] === currentLines[curIdx]) {
+        continue
+      }
       defaultLineClasses[defIdx + 1] = DIFF_REMOVED_CLASS
       currentLineClasses[curIdx + 1] = DIFF_ADDED_CLASS
       addInlineDiffRanges(

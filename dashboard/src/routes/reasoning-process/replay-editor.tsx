@@ -610,16 +610,19 @@ export const ReasoningReplayPanel = memo(function ReasoningReplayPanel({
         if (!mountedRef.current || controller.signal.aborted) break
         setRunningReplayIndex(index)
         try {
-          const replayResult = await replayReasoningPrompt({
-            source_path: selected?.json_path ?? null,
-            stage: selected?.stage ?? structuredPrompt.request?.kind ?? '',
-            model_name: normalizedModelName,
-            item_schema_version: 1,
-            request_items: requestItems,
-            tool_definitions: toolDefinitions,
-            temperature: temperature.trim() ? Number(temperature) : null,
-            max_tokens: maxTokens.trim() ? Number(maxTokens) : null,
-          })
+          const replayResult = await replayReasoningPrompt(
+            {
+              source_path: selected?.json_path ?? null,
+              stage: selected?.stage ?? structuredPrompt.request?.kind ?? '',
+              model_name: normalizedModelName,
+              item_schema_version: 1,
+              request_items: requestItems,
+              tool_definitions: toolDefinitions,
+              temperature: temperature.trim() ? Number(temperature) : null,
+              max_tokens: maxTokens.trim() ? Number(maxTokens) : null,
+            },
+            { signal: controller.signal }
+          )
           if (!mountedRef.current || controller.signal.aborted) break
           if (replayResult.success) {
             successCount += 1

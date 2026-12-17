@@ -72,10 +72,7 @@ const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
     const [isScrolling, setIsScrolling] = React.useState(false)
     React.useEffect(() => () => clearTimeout(scrollTimer.current), [])
     const hasFixedHeight = Boolean(
-      className &&
-        /(?:^|[\s:])(h-\d+|h-\[[\d.]+(?:px|rem|em)\]|min-h-\[[\d.]+(?:px|rem|em)\])(?=$|\s)/.test(
-          className
-        )
+      className && /(?:^|[\s:])(h-\d+|h-\[[\d.]+(?:px|rem|em)\])(?=$|\s)/.test(className)
     )
 
     // 合并 ref

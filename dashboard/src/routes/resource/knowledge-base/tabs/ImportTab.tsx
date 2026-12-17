@@ -323,8 +323,18 @@ const ImportTabContent = memo(function ImportTabContent({
 
   // 点队列卡片即选中该任务并打开详情弹窗（详情不再常驻页面）
   const openTaskDetail = (taskId: string) => {
+    const isAlreadySelected = taskId === selectedImportTaskId
     setTaskDetailOpen(true)
     void selectImportTask(taskId)
+    if (isAlreadySelected) {
+      const detailState = queryClient.getQueryState(['memory-import', 'task', taskId])
+      if (detailState && detailState.dataUpdatedAt > 0) {
+        void Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', taskId] }),
+          queryClient.invalidateQueries({ queryKey: ['memory-import', 'task-chunks', taskId] }),
+        ])
+      }
+    }
   }
   const queryClient = useQueryClient()
   const { toast } = useToast()

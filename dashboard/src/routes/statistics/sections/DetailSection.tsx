@@ -458,6 +458,51 @@ function MiniBar({ ratio, alert = false }: { ratio: number; alert?: boolean }) {
   )
 }
 
+function ExpandedDetailRowContent({
+  row,
+  locale,
+}: {
+  row: DetailedStatisticsBreakdown
+  locale: string
+}) {
+  const { t } = useTranslation()
+  return (
+    <div className="px-4 py-3">
+      <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
+        {[
+          [t('statisticsPage.table.inputTokens'), formatNumber(row.input_tokens, locale)],
+          [t('statisticsPage.table.outputTokens'), formatNumber(row.output_tokens, locale)],
+          [
+            t('statisticsPage.table.cacheHitTokens'),
+            formatNumber(row.cache_hit_tokens, locale),
+          ],
+          [
+            t('statisticsPage.table.cacheMissTokens'),
+            formatNumber(row.cache_miss_tokens, locale),
+          ],
+          [
+            t('statisticsPage.table.tokensPerCall'),
+            row.avg_tokens_per_call === null
+              ? 'N/A'
+              : formatNumber(row.avg_tokens_per_call, locale),
+          ],
+          [
+            t('statisticsPage.detail.attemptsFailures'),
+            row.attempt_count === null
+              ? 'N/A'
+              : `${formatNumber(row.failure_count ?? 0, locale)} / ${formatNumber(row.attempt_count, locale)}`,
+          ],
+        ].map(([label, value]) => (
+          <div key={label}>
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="mt-0.5 text-sm font-medium whitespace-nowrap tabular-nums">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  )
+}
+
 const DetailRow = memo(function DetailRow({
   rowKey,
   row,
@@ -604,49 +649,13 @@ const DetailRow = memo(function DetailRow({
           </TableCell>
         ))}
       </TableRow>
-      {open && (
-        <tr className="border-border/60 bg-muted/20 border-b">
-          <td colSpan={columns.length} className="p-0">
-            <MotionCollapse open>
-              <div className="px-4 py-3">
-                <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
-                  {[
-                    [t('statisticsPage.table.inputTokens'), formatNumber(row.input_tokens, locale)],
-                    [t('statisticsPage.table.outputTokens'), formatNumber(row.output_tokens, locale)],
-                    [
-                      t('statisticsPage.table.cacheHitTokens'),
-                      formatNumber(row.cache_hit_tokens, locale),
-                    ],
-                    [
-                      t('statisticsPage.table.cacheMissTokens'),
-                      formatNumber(row.cache_miss_tokens, locale),
-                    ],
-                    [
-                      t('statisticsPage.table.tokensPerCall'),
-                      row.avg_tokens_per_call === null
-                        ? 'N/A'
-                        : formatNumber(row.avg_tokens_per_call, locale),
-                    ],
-                    [
-                      t('statisticsPage.detail.attemptsFailures'),
-                      row.attempt_count === null
-                        ? 'N/A'
-                        : `${formatNumber(row.failure_count ?? 0, locale)} / ${formatNumber(row.attempt_count, locale)}`,
-                    ],
-                  ].map(([label, value]) => (
-                    <div key={label}>
-                      <dt className="text-muted-foreground">{label}</dt>
-                      <dd className="mt-0.5 text-sm font-medium whitespace-nowrap tabular-nums">
-                        {value}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
-            </MotionCollapse>
-          </td>
-        </tr>
-      )}
+      <tr aria-hidden={!open} className={cn('border-border/60 bg-muted/20', open && 'border-b')}>
+        <td colSpan={columns.length} className="p-0">
+          <MotionCollapse open={open}>
+            <ExpandedDetailRowContent row={row} locale={locale} />
+          </MotionCollapse>
+        </td>
+      </tr>
     </>
   )
 })

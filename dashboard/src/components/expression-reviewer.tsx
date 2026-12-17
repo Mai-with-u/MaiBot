@@ -61,6 +61,7 @@ interface ExpressionReviewerProps {
 }
 
 const MAX_RECENT_QUICK_EXCLUDED_IDS = 60
+const QUICK_PAGE_SIZE = 20
 
 function appendBoundedIds(existing: number[], incoming: number[], limit: number): number[] {
   if (incoming.length === 0) return existing.slice(-limit)
@@ -214,6 +215,8 @@ export function ExpressionReviewer({
   const [quickExpressions, setQuickExpressions] = useState<Expression[]>([])
   const quickExpressionsRef = useRef<Expression[]>([])
   const quickExcludedIdsRef = useRef<number[]>([])
+  const quickReviewedIdsRef = useRef<Set<number>>(new Set())
+  const quickPageRef = useRef(1)
   const [quickCurrentIndex, setQuickCurrentIndex] = useState(0)
   const [quickLoading, setQuickLoading] = useState(false)
   const quickLoadingRef = useRef(false)
@@ -386,47 +389,72 @@ export function ExpressionReviewer({
       if (append && quickLoadingRef.current) return
 
       const requestId = ++quickRequestIdRef.current
+      const isPassedMode = quickFilterType === 'passed'
+      const requestPage = isPassedMode ? (append ? quickPageRef.current + 1 : 1) : 1
       try {
         quickLoadingRef.current = true
         setQuickLoading(true)
-        const excludedIds = append
-          ? appendBoundedIds(
-              quickExcludedIdsRef.current,
-              quickExpressionsRef.current.map((e) => e.id),
-              MAX_RECENT_QUICK_EXCLUDED_IDS
-            )
-          : []
+        const excludedIds = isPassedMode
+          ? []
+          : append
+            ? appendBoundedIds(
+                quickExcludedIdsRef.current,
+                quickExpressionsRef.current.map((e) => e.id),
+                MAX_RECENT_QUICK_EXCLUDED_IDS
+              )
+            : []
         const result = await getReviewList({
-          page: 1,
-          page_size: 20,
+          page: requestPage,
+          page_size: QUICK_PAGE_SIZE,
           filter_type: quickFilterType,
-          order: quickFilterType === 'unchecked' ? 'random' : 'latest',
+          order: isPassedMode ? 'latest' : 'random',
           exclude_ids: excludedIds.length > 0 ? excludedIds : undefined,
         })
         if (!mountedRef.current || quickRequestIdRef.current !== requestId) return
 
+        if (isPassedMode) {
+          quickPageRef.current = requestPage
+        }
+
         if (append) {
-          const loadedCount = quickExpressionsRef.current.length
           const existingIds = new Set(quickExpressionsRef.current.map((e) => e.id))
-          const newItems = result.data.filter((e: Expression) => !existingIds.has(e.id))
-          quickExcludedIdsRef.current = appendBoundedIds(
-            quickExcludedIdsRef.current,
-            newItems.map((expr: Expression) => expr.id),
-            MAX_RECENT_QUICK_EXCLUDED_IDS
+          const newItems = result.data.filter(
+            (e: Expression) => !existingIds.has(e.id) && !quickReviewedIdsRef.current.has(e.id)
           )
 
           setQuickExpressions((prev) => [...prev, ...newItems])
-          setQuickTotal(loadedCount + result.total)
-          setQuickHasMore(newItems.length > 0 && result.total > newItems.length)
+          if (isPassedMode) {
+            setQuickTotal(result.total)
+            setQuickHasMore(result.data.length > 0 && requestPage * QUICK_PAGE_SIZE < result.total)
+          } else {
+            quickExcludedIdsRef.current = appendBoundedIds(
+              quickExcludedIdsRef.current,
+              newItems.map((expr: Expression) => expr.id),
+              MAX_RECENT_QUICK_EXCLUDED_IDS
+            )
+            const excludedSet = new Set(excludedIds)
+            const excludedLoadedCount = quickExpressionsRef.current.filter((e) =>
+              excludedSet.has(e.id)
+            ).length
+            setQuickTotal(excludedLoadedCount + result.total)
+            setQuickHasMore(newItems.length > 0 && result.total > newItems.length)
+          }
         } else {
-          quickExcludedIdsRef.current = appendBoundedIds(
-            [],
-            result.data.map((expr: Expression) => expr.id),
-            MAX_RECENT_QUICK_EXCLUDED_IDS
-          )
+          quickReviewedIdsRef.current.clear()
+          quickExcludedIdsRef.current = isPassedMode
+            ? []
+            : appendBoundedIds(
+                [],
+                result.data.map((expr: Expression) => expr.id),
+                MAX_RECENT_QUICK_EXCLUDED_IDS
+              )
           setQuickExpressions(result.data)
           setQuickTotal(result.total)
-          setQuickHasMore(result.total > result.data.length)
+          setQuickHasMore(
+            isPassedMode
+              ? result.data.length > 0 && requestPage * QUICK_PAGE_SIZE < result.total
+              : result.total > result.data.length
+          )
         }
 
         if (resetIndex) {
@@ -449,18 +477,24 @@ export function ExpressionReviewer({
     [quickFilterType]
   )
 
-  // 快速审核模式 - 切换筛选时重置
+  // 快速审核模式 - 切换筛选或审核模式时重置并清理定时器
   useEffect(() => {
+    clearAllTimers()
+    setAnimatingState(false)
+    setCardTransformImmediate(0, 0, 1)
+    setConflictId(null)
     if (reviewMode === 'quick') {
       quickRequestIdRef.current += 1
       quickLoadingRef.current = false
       setQuickLoading(false)
+      quickPageRef.current = 1
       quickExcludedIdsRef.current = []
+      quickReviewedIdsRef.current.clear()
       setQuickCurrentIndex(0)
       setQuickHasMore(true)
       setQuickExpressions([])
     }
-  }, [quickFilterType, reviewMode])
+  }, [clearAllTimers, quickFilterType, reviewMode, setAnimatingState, setCardTransformImmediate])
 
   // 快速审核模式 - 加载数据
   useEffect(() => {
@@ -495,6 +529,8 @@ export function ExpressionReviewer({
         return
       }
 
+      const requestIdAtStart = quickRequestIdRef.current
+      const filterAtStart = quickFilterType
       setAnimatingState(true)
       animateCardTransform(approved ? 400 : -400, approved ? 20 : -20, 0)
 
@@ -503,10 +539,10 @@ export function ExpressionReviewer({
           {
             id: currentExpr.id,
             approved,
-            require_unchecked: quickFilterType === 'unchecked',
+            require_unchecked: filterAtStart === 'unchecked',
           },
         ])
-        if (!mountedRef.current) return
+        if (!mountedRef.current || quickRequestIdRef.current !== requestIdAtStart) return
 
         if (result.results[0]?.success) {
           toast({
@@ -516,17 +552,21 @@ export function ExpressionReviewer({
 
           // 从列表中移除当前项
           const finishRemoval = () => {
+            if (quickRequestIdRef.current !== requestIdAtStart) return
             setCardTransformImmediate(0, 0, 1)
             setAnimatingState(false)
 
             const stillExists = quickExpressionsRef.current.some((e) => e.id === currentExpr.id)
             if (!stillExists) return
 
-            quickExcludedIdsRef.current = appendBoundedIds(
-              quickExcludedIdsRef.current,
-              [currentExpr.id],
-              MAX_RECENT_QUICK_EXCLUDED_IDS
-            )
+            quickReviewedIdsRef.current.add(currentExpr.id)
+            if (filterAtStart === 'unchecked') {
+              quickExcludedIdsRef.current = appendBoundedIds(
+                quickExcludedIdsRef.current,
+                [currentExpr.id],
+                MAX_RECENT_QUICK_EXCLUDED_IDS
+              )
+            }
             setQuickExpressions((prev) => prev.filter((e) => e.id !== currentExpr.id))
             setQuickTotal((prev) => Math.max(0, prev - 1))
 
@@ -789,7 +829,7 @@ export function ExpressionReviewer({
     // 距离末尾还有5个或更少时，且还有更多数据时，自动加载
     const remaining = quickExpressions.length - quickCurrentIndex - 1
 
-    if (remaining <= 5 && quickHasMore) {
+    if (quickExpressions.length > 0 && remaining <= 5 && quickHasMore) {
       loadQuickList(false, true) // 追加模式
     }
   }, [

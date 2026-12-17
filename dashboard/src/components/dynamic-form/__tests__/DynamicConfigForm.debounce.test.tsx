@@ -86,8 +86,7 @@ describe('DynamicConfigForm debounce lock', () => {
     expect(onChange).toHaveBeenCalledWith('private_message_debounce_mode', 'fast')
   })
 
-  it('按 x-collapsed-by-default 启用折叠，未声明的节保持不可折叠', async () => {
-    const user = userEvent.setup()
+  it('恢复 section 默认不可折叠，忽略 x-collapsed-by-default 并始终展开显示字段', () => {
     const collapsibleSchema: ConfigSchema = {
       className: 'RootConfig',
       classDoc: '',
@@ -138,7 +137,7 @@ describe('DynamicConfigForm debounce lock', () => {
       },
     }
 
-    const { getByRole, queryByText, getByText } = render(
+    const { getByText, queryByRole } = render(
       <DynamicConfigForm
         schema={collapsibleSchema}
         values={{ collapsed_sec: { hidden_flag: false }, normal_sec: { visible_flag: true } }}
@@ -147,9 +146,8 @@ describe('DynamicConfigForm debounce lock', () => {
     )
 
     expect(getByText('展开内开关')).toBeInTheDocument()
-    expect(queryByText('折叠内开关')).not.toBeInTheDocument()
-
-    await user.click(getByRole('button', { name: '展开' }))
     expect(getByText('折叠内开关')).toBeInTheDocument()
+    expect(queryByRole('button', { name: '展开' })).not.toBeInTheDocument()
+    expect(queryByRole('button', { name: '收起' })).not.toBeInTheDocument()
   })
 })

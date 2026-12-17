@@ -3048,9 +3048,7 @@ export const MaisakaMonitor = memo(function MaisakaMonitor({
     if (previousSelectedSessionRef.current !== selectedSession) {
       previousSelectedSessionRef.current = selectedSession
       setRoundExpansion((current) =>
-        current.all && Object.keys(current.entries).length === 0
-          ? current
-          : { all: true, entries: {} }
+        Object.keys(current.entries).length === 0 ? current : { ...current, entries: {} }
       )
       messageNavigationRef.current = null
       userScrollingRef.current = false

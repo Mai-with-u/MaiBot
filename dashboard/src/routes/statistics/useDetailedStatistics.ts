@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import i18n from '@/i18n'
 import { backendApi } from '@/lib/http'
 
 import type { DetailedStatisticsData } from './types'
 
-export const DEFAULT_STATISTICS_ERROR_MESSAGE = '加载详细统计失败，请稍后重试'
+export const DEFAULT_STATISTICS_ERROR_MESSAGE = i18n.t('statisticsPage.error.description')
 
 let detailedStatisticsCache: DetailedStatisticsData | null = null
 
@@ -12,7 +13,7 @@ function getErrorMessage(error: unknown): string {
   if (error instanceof Error && error.message.trim()) {
     return error.message
   }
-  return DEFAULT_STATISTICS_ERROR_MESSAGE
+  return i18n.t('statisticsPage.error.description')
 }
 
 export function useDetailedStatistics() {

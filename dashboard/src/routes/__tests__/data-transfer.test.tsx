@@ -130,8 +130,14 @@ describe('DataTransferPage LocalCacheTab 懒挂载', () => {
     // 展开 details 后才挂载 LocalCacheTab
     details.open = true
     fireEvent(details, new Event('toggle'))
-    expect(screen.getByTestId('local-cache-tab-stub')).toBeInTheDocument()
+    const mountedNode = screen.getByTestId('local-cache-tab-stub')
+    expect(mountedNode).toBeInTheDocument()
     expect(localCacheMountSpy).toHaveBeenCalledTimes(1)
+
+    // 折叠 details 后仍保持同一实例挂载，保留用户筛选与状态
+    details.open = false
+    fireEvent(details, new Event('toggle'))
+    expect(screen.getByTestId('local-cache-tab-stub')).toBe(mountedNode)
 
     // 切换到 files 页签后立即卸载
     routerState.search = { tab: 'files' }

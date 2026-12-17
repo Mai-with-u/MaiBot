@@ -581,7 +581,8 @@ describe('ReasoningReplayPanel', () => {
         temperature: 0.2,
         max_tokens: 64,
         tool_definitions: [{ name: 'lookup' }],
-      })
+      }),
+      { signal: expect.any(AbortSignal) }
     )
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -636,7 +637,8 @@ describe('ReasoningReplayPanel', () => {
           stage: 'replyer',
           temperature: null,
           max_tokens: null,
-        })
+        }),
+        { signal: expect.any(AbortSignal) }
       )
     })
   })

@@ -204,6 +204,23 @@ describe('MaisakaMonitor roundExpansion 清理与非消息事件稳定性', () =
     expect(screen.getByText('第 1 轮').closest('button')).toHaveAttribute('aria-expanded', 'true')
   })
 
+  it('切会话后保留全局全部收起/展开偏好，仅清理单条折叠覆盖', () => {
+    const entryA = makePlannerEntry('evt_pref_a', 1, 'session-a')
+    mocks.sessionState.timeline = [entryA]
+
+    renderMonitor()
+
+    fireEvent.click(screen.getByRole('button', { name: '全部收起' }))
+    expect(screen.getByText('第 1 轮').closest('button')).toHaveAttribute('aria-expanded', 'false')
+
+    setSessionState({
+      selectedSession: 'session-b',
+      timeline: [makePlannerEntry('evt_pref_b', 1, 'session-b')],
+    })
+    expect(screen.getByText('第 1 轮').closest('button')).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: '全部展开' })).toBeInTheDocument()
+  })
+
   it('非消息事件追加不重建 handleJumpToMessage 与 monitorMessages，不击穿已有消息节点 memo', () => {
     const msgEntry: TimelineEntry = {
       id: 'evt_msg_1',

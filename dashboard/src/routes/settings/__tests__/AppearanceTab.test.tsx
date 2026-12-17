@@ -479,6 +479,28 @@ describe('AppearanceTab 主题导入/导出与重置', () => {
     }
   })
 
+  it('导入主题成功后立即卸载组件，1 秒后仍能触发 location.reload', () => {
+    vi.useFakeTimers()
+    const reloadSpy = vi.fn()
+    vi.stubGlobal('location', { ...window.location, reload: reloadSpy })
+    try {
+      vi.stubGlobal('FileReader', MockFileReader)
+      mockFileText = '{"version":1}'
+      vi.mocked(importThemeJSON).mockReturnValue({ success: true, errors: [] })
+
+      const { container, unmount } = render(<AppearanceTab />)
+      uploadThemeFile(container)
+      unmount()
+
+      expect(reloadSpy).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1000)
+      expect(reloadSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
   it('导入主题失败：toast 以 destructive 形式拼接错误详情', () => {
     vi.stubGlobal('FileReader', MockFileReader)
     mockFileText = '{"broken":true}'

@@ -260,10 +260,9 @@ const publishedSessionTimelines = new Map<string, TimelineEntry[]>()
 const publishedSubagentTasks = new Map<string, SubagentTaskInfo[]>()
 let subagentTasksHookSnapshot: SubagentTaskInfo[] = emptySubagentTasks
 
-/** 仅对最近打开/活跃的 N 个会话保留详单与索引，避免后台群消息长时无界膨胀。 */
-const MAX_DETAIL_SESSIONS = 3
+/** 仅对最近打开的 N 个会话保留详单与索引，未打开的后台会话只更新概览，避免长时无界膨胀。 */
+const MAX_DETAIL_SESSIONS = 10
 const openedDetailSessions: string[] = []
-const backgroundDetailSessions: string[] = []
 
 function removeFromOrder(order: string[], sessionId: string) {
   const index = order.indexOf(sessionId)
@@ -297,11 +296,8 @@ function evictSessionDetail(sessionId: string) {
 }
 
 function evictOverflowDetailSessions(limit: number) {
-  while (openedDetailSessions.length + backgroundDetailSessions.length > limit) {
-    const evicted =
-      backgroundDetailSessions.length > 0
-        ? backgroundDetailSessions.shift()
-        : openedDetailSessions.shift()
+  while (openedDetailSessions.length > limit) {
+    const evicted = openedDetailSessions.shift()
     if (!evicted) break
     evictSessionDetail(evicted)
   }
@@ -309,30 +305,13 @@ function evictOverflowDetailSessions(limit: number) {
 
 function ensureDetailSession(sessionId: string, opened: boolean): boolean {
   if (opened) {
-    removeFromOrder(backgroundDetailSessions, sessionId)
     removeFromOrder(openedDetailSessions, sessionId)
     openedDetailSessions.push(sessionId)
     evictOverflowDetailSessions(MAX_DETAIL_SESSIONS)
     return true
   }
 
-  if (openedDetailSessions.includes(sessionId)) {
-    return true
-  }
-
-  if (backgroundDetailSessions.includes(sessionId)) {
-    removeFromOrder(backgroundDetailSessions, sessionId)
-    backgroundDetailSessions.push(sessionId)
-    return true
-  }
-
-  if (openedDetailSessions.length >= MAX_DETAIL_SESSIONS) {
-    return false
-  }
-
-  evictOverflowDetailSessions(MAX_DETAIL_SESSIONS - 1)
-  backgroundDetailSessions.push(sessionId)
-  return true
+  return openedDetailSessions.includes(sessionId)
 }
 
 function filterInPlace<T>(items: T[], keep: (item: T) => boolean) {
@@ -1484,7 +1463,6 @@ export function removeDeletedChatFromMonitor(sessionId: string) {
         data.source_session_id === sessionId))
 
   removeFromOrder(openedDetailSessions, sessionId)
-  removeFromOrder(backgroundDetailSessions, sessionId)
   evictSessionDetail(sessionId)
   for (const id of timelinesBySession.keys()) {
     if (id.startsWith('focus:')) removeTimelineEntries(id, (entry) => belongsToChat(entry.data))
@@ -1516,7 +1494,6 @@ export function removeDeletedChatFromMonitor(sessionId: string) {
 
 function clearTimeline() {
   openedDetailSessions.length = 0
-  backgroundDetailSessions.length = 0
   timelinesBySession.clear()
   entriesById.clear()
   messageEntryIds.clear()

@@ -485,16 +485,16 @@ const HISTORY_REQUEST_TIMEOUT_MS = 30000
 
 class MaisakaMonitorClient {
   private readonly plannerDecoder = new PlannerDeltaDecoder()
-  private initialized = false
-  private listener: MaisakaEventListener | null = null
+  private removeWsEventListener: (() => void) | null = null
+  private readonly subscribers: Map<symbol, MaisakaEventListener> = new Map()
 
-  private initialize(): void {
-    if (this.initialized) {
+  private ensureListening(): void {
+    if (this.removeWsEventListener !== null) {
       return
     }
 
-    unifiedWsClient.addEventListener((message: WsEventEnvelope) => {
-      if (message.domain !== 'maisaka_monitor' || !this.listener) {
+    this.removeWsEventListener = unifiedWsClient.addEventListener((message: WsEventEnvelope) => {
+      if (message.domain !== 'maisaka_monitor' || this.subscribers.size === 0) {
         return
       }
 
@@ -515,35 +515,49 @@ class MaisakaMonitorClient {
         ? { type: decoded.event as MaisakaMonitorEvent['type'], data: decoded.data as never }
         : { type: 'replay.started', data: {} }
 
-      try {
-        this.listener(event)
-      } catch (error) {
-        console.error('MaiSaka 监控事件监听器执行失败:', error)
+      for (const subscriber of this.subscribers.values()) {
+        try {
+          subscriber(event)
+        } catch (error) {
+          console.error('MaiSaka 监控事件监听器执行失败:', error)
+        }
       }
     })
+  }
 
-    this.initialized = true
+  private stopListeningIfIdle(): void {
+    if (this.subscribers.size > 0 || this.removeWsEventListener === null) {
+      return
+    }
+
+    this.removeWsEventListener()
+    this.removeWsEventListener = null
+    this.plannerDecoder.reset()
   }
 
   async subscribe(listener: MaisakaEventListener): Promise<() => Promise<void>> {
-    this.initialize()
-    this.listener = listener
+    const subscriberToken = Symbol('maisaka-monitor')
+    this.subscribers.set(subscriberToken, listener)
+    this.ensureListening()
 
     try {
       // 订阅只同步各聊天流概要与当前阶段，时间线由 loadHistory 按聊天流分页拉取。
-      await unifiedWsClient.subscribe('maisaka_monitor', 'main', { mode: 'paged' })
+      await unifiedWsClient.subscribe('maisaka_monitor', 'main', { mode: 'paged' }, subscriberToken)
     } catch (error) {
-      if (this.listener === listener) {
-        this.listener = null
-      }
+      this.subscribers.delete(subscriberToken)
+      this.stopListeningIfIdle()
       throw error
     }
 
+    let unsubscribed = false
     return async () => {
-      if (this.listener === listener) {
-        this.listener = null
-        await unifiedWsClient.unsubscribe('maisaka_monitor', 'main')
+      if (unsubscribed) {
+        return
       }
+      unsubscribed = true
+      this.subscribers.delete(subscriberToken)
+      this.stopListeningIfIdle()
+      await unifiedWsClient.unsubscribe('maisaka_monitor', 'main', subscriberToken)
     }
   }
 

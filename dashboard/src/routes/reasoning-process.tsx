@@ -1092,8 +1092,11 @@ export function ReasoningProcessPage({
       refreshKey,
     })
     if (satisfiedQuerySignatureRef.current === requestSignature) {
+      satisfiedQuerySignatureRef.current = null
+      setLoading(false)
       return
     }
+    satisfiedQuerySignatureRef.current = null
 
     const controller = new AbortController()
     let ignore = false
@@ -1127,8 +1130,7 @@ export function ReasoningProcessPage({
             : session
         const nextPage = data.page !== page ? data.page : page
         const nextTargetStem = targetItem ? '' : targetStem
-        // 回写规范化后的 session/page/targetStem 时跳过下一次相同查询的自激重拉。
-        satisfiedQuerySignatureRef.current = buildFilesQuerySignature({
+        const nextSignature = buildFilesQuerySignature({
           stage,
           session: nextSession,
           action: debouncedActionFilter,
@@ -1137,6 +1139,9 @@ export function ReasoningProcessPage({
           page: nextPage,
           refreshKey,
         })
+        // 仅当后端回写规范化后的 session/page/targetStem 改变了查询签名时，跳过下一次相同查询的自激重拉。
+        satisfiedQuerySignatureRef.current =
+          nextSignature !== requestSignature ? nextSignature : null
         setItems(data.items)
         setStages(data.stages)
         setStageInfos(data.stage_infos ?? [])

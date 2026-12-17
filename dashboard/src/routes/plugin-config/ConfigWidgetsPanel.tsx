@@ -81,6 +81,7 @@ export function ConfigWidgetsPanel({ pluginId }: { pluginId: string }) {
   }, [snapshot.data, snapshot.isError, now])
 
   useEffect(() => {
+    const subscriberToken = Symbol(`ConfigWidgetsPanel:${pluginId}`)
     let cancelled = false
     let subscribed = false
     const stopStatus = unifiedWsClient.onConnectionChange(setWsConnected)
@@ -90,14 +91,16 @@ export function ConfigWidgetsPanel({ pluginId }: { pluginId: string }) {
       }
     })
     void unifiedWsClient
-      .subscribe('plugin_runtime', 'main')
+      .subscribe('plugin_runtime', 'main', undefined, subscriberToken)
       .then(() => {
         subscribed = true
         if (cancelled) {
           subscribed = false
-          void unifiedWsClient.unsubscribe('plugin_runtime', 'main').catch((error: unknown) => {
-            console.error('退订插件运行状态失败:', error)
-          })
+          void unifiedWsClient
+            .unsubscribe('plugin_runtime', 'main', subscriberToken)
+            .catch((error: unknown) => {
+              console.error('退订插件运行状态失败:', error)
+            })
         }
       })
       .catch((error: unknown) => {
@@ -109,9 +112,11 @@ export function ConfigWidgetsPanel({ pluginId }: { pluginId: string }) {
       stopEvents()
       if (subscribed) {
         subscribed = false
-        void unifiedWsClient.unsubscribe('plugin_runtime', 'main').catch((error: unknown) => {
-          console.error('退订插件运行状态失败:', error)
-        })
+        void unifiedWsClient
+          .unsubscribe('plugin_runtime', 'main', subscriberToken)
+          .catch((error: unknown) => {
+            console.error('退订插件运行状态失败:', error)
+          })
       }
     }
   }, [pluginId, queryClient])

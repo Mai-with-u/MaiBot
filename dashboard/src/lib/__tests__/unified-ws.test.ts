@@ -705,31 +705,41 @@ describe('unifiedWsClient', () => {
     expect(client.getStatus()).toBe('connected')
   })
 
-  it('subscribe 与 unsubscribe 对同一 topic 维护引用计数，最后一个消费者退出才退订', async () => {
+  it('subscribe 与 unsubscribe 对同一 topic 维护独立订阅者令牌，新订阅重发 snapshot 且最后一个退出才退订', async () => {
     const { client, socket } = await connectAndOpen()
+    const token1 = Symbol('sub-1')
+    const token2 = Symbol('sub-2')
 
-    const sub1 = client.subscribe('plugin_runtime', 'main')
-    const sub2 = client.subscribe('plugin_runtime', 'main')
+    const sub1 = client.subscribe('plugin_runtime', 'main', undefined, token1)
     await flushMicrotasks()
     expect(socket.sent).toHaveLength(1)
-    const subPayload = socket.lastSent()
-    expect(subPayload).toMatchObject({ op: 'subscribe', domain: 'plugin_runtime', topic: 'main' })
-    socket.serverMessage({ op: 'response', id: subPayload.id, ok: true, data: { ok: 1 } })
-    await expect(Promise.all([sub1, sub2])).resolves.toEqual([{ ok: 1 }, { ok: 1 }])
+    const subPayload1 = socket.lastSent()
+    expect(subPayload1).toMatchObject({ op: 'subscribe', domain: 'plugin_runtime', topic: 'main' })
+    socket.serverMessage({ op: 'response', id: subPayload1.id, ok: true, data: { ok: 1 } })
+    await expect(sub1).resolves.toEqual({ ok: 1 })
 
-    // 重复相同订阅不重复发包
-    await expect(client.subscribe('plugin_runtime', 'main')).resolves.toEqual({})
-    expect(socket.sent).toHaveLength(1)
-
-    // 仍有剩余订阅者时不退订
-    await expect(client.unsubscribe('plugin_runtime', 'main')).resolves.toBeNull()
-    await expect(client.unsubscribe('plugin_runtime', 'main')).resolves.toBeNull()
-    expect(socket.sent).toHaveLength(1)
-
-    // 最后一个订阅者退出才发送 unsubscribe
-    const unsubPromise = client.unsubscribe('plugin_runtime', 'main')
+    // 第二个订阅者加入时必须重发 subscribe，确保后端重新下发初始 snapshot
+    const sub2 = client.subscribe('plugin_runtime', 'main', undefined, token2)
     await flushMicrotasks()
     expect(socket.sent).toHaveLength(2)
+    const subPayload2 = socket.lastSent()
+    expect(subPayload2).toMatchObject({ op: 'subscribe', domain: 'plugin_runtime', topic: 'main' })
+    socket.serverMessage({ op: 'response', id: subPayload2.id, ok: true, data: { ok: 2 } })
+    await expect(sub2).resolves.toEqual({ ok: 2 })
+
+    // token1 重复退订具有幂等性，不会扣减 token2 的订阅
+    await expect(client.unsubscribe('plugin_runtime', 'main', token1)).resolves.toBeNull()
+    await expect(client.unsubscribe('plugin_runtime', 'main', token1)).resolves.toBeNull()
+    expect(socket.sent).toHaveLength(2)
+
+    // 未带 token 的兼容退订也不能误杀已注册的 token2
+    await expect(client.unsubscribe('plugin_runtime', 'main')).resolves.toBeNull()
+    expect(socket.sent).toHaveLength(2)
+
+    // 最后一个订阅者 token2 退出才发送 unsubscribe
+    const unsubPromise = client.unsubscribe('plugin_runtime', 'main', token2)
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(3)
     const unsubPayload = socket.lastSent()
     expect(unsubPayload).toMatchObject({
       op: 'unsubscribe',

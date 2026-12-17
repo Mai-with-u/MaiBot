@@ -120,7 +120,13 @@ describe('配置页运行时控件', () => {
     )
 
     const { unmount } = mount()
-    expect(unifiedWsClient.subscribe).toHaveBeenCalledWith('plugin_runtime', 'main')
+    expect(unifiedWsClient.subscribe).toHaveBeenCalledWith(
+      'plugin_runtime',
+      'main',
+      undefined,
+      expect.any(Symbol)
+    )
+    const firstToken = vi.mocked(unifiedWsClient.subscribe).mock.calls[0][3]
 
     unmount()
     expect(unifiedWsClient.unsubscribe).not.toHaveBeenCalled()
@@ -129,7 +135,7 @@ describe('配置页运行时控件', () => {
       resolveSubscribe({})
       await Promise.resolve()
     })
-    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledWith('plugin_runtime', 'main')
+    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledWith('plugin_runtime', 'main', firstToken)
 
     vi.clearAllMocks()
     vi.mocked(getConfigWidgets).mockResolvedValue(snapshot())
@@ -138,8 +144,10 @@ describe('配置页运行时控件', () => {
     await act(async () => {
       await Promise.resolve()
     })
+    const secondToken = vi.mocked(unifiedWsClient.subscribe).mock.calls[0][3]
+    expect(secondToken).not.toBe(firstToken)
     second.unmount()
-    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledWith('plugin_runtime', 'main')
+    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledWith('plugin_runtime', 'main', secondToken)
   })
 
   it('按最近到期时间设单次 setTimeout，不在未过期期间每秒重渲染', async () => {

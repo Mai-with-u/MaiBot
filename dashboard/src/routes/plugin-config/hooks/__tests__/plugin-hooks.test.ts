@@ -22,6 +22,7 @@ import type {
   PluginLoadProgress,
 } from '@/lib/plugin-api'
 import type { PluginInfo } from '@/types/plugin'
+import { unifiedWsClient } from '@/lib/unified-ws'
 
 import { usePluginConfigEditor } from '../usePluginConfigEditor'
 import { usePluginLifecycle } from '../usePluginLifecycle'
@@ -863,6 +864,37 @@ describe('usePluginList', () => {
     expect(result.current.getPluginUpdateState(marketRepoOnly).hasUpdate).toBe(true)
     expect(result.current.isPluginDisabled(noMarket)).toBe(false)
     expect(result.current.isPluginLoadFailed(noMarket)).toBe(false)
+  })
+
+  it('订阅尚未完成即卸载时只发送一次带同一令牌的 unsubscribe', async () => {
+    const deferredSubscribe = createDeferred<Record<string, unknown>>()
+    vi.mocked(unifiedWsClient.subscribe).mockImplementationOnce(() => deferredSubscribe.promise)
+    vi.mocked(getInstalledPlugins).mockResolvedValue([makePlugin('test.emoji')])
+
+    const { unmount } = renderHook(() => usePluginList())
+    expect(unifiedWsClient.subscribe).toHaveBeenCalledTimes(1)
+    expect(unifiedWsClient.subscribe).toHaveBeenCalledWith(
+      'plugin_runtime',
+      'main',
+      undefined,
+      expect.any(Symbol)
+    )
+    const subscriberToken = vi.mocked(unifiedWsClient.subscribe).mock.calls[0][3]
+
+    unmount()
+    expect(unifiedWsClient.unsubscribe).not.toHaveBeenCalled()
+
+    await act(async () => {
+      deferredSubscribe.resolve({})
+      await Promise.resolve()
+    })
+
+    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledWith(
+      'plugin_runtime',
+      'main',
+      subscriberToken
+    )
   })
 })
 

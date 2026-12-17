@@ -97,4 +97,81 @@ describe('HostUpdateSection', () => {
     expect(screen.queryByText('hostOperations.restarting')).not.toBeInTheDocument()
     expect(screen.getByText('hostOperations.updated')).toBeInTheDocument()
   })
+
+  it('重试先前失败的目标版本时，若 finished_at 与 previousFinishedAt 相同则不提前误判完成', async () => {
+    const failedFinishedAt = 1_700_000_000
+    const retryFinishedAt = 1_700_000_045
+
+    getHostUpdateMock.mockResolvedValue({
+      busy: false,
+      local: { version: '1.0.0', commit: 'commit-old' },
+      last_result: {
+        success: false,
+        error: 'git merge conflict',
+        rollback_error: '',
+        started_at: failedFinishedAt - 15,
+        finished_at: failedFinishedAt,
+        to_version: '1.0.1',
+        to_commit: 'commit-new',
+      },
+    })
+    checkHostUpdateMock.mockResolvedValue({
+      local: { version: '1.0.0', commit: 'commit-old' },
+      latest_commit: 'commit-new',
+      latest_version: '1.0.1',
+      can_apply: true,
+      blocker_messages: [],
+    })
+    applyHostUpdateMock.mockResolvedValue({})
+
+    render(<HostUpdateSection />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'hostOperations.check' }))
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'hostOperations.apply' }))
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(screen.getByText('hostOperations.restarting')).toBeInTheDocument()
+    expect(screen.queryByText('hostOperations.updated')).not.toBeInTheDocument()
+
+    // 即使 first poll 命中了旧的 failed last_result（to_commit 与 targetCommit 相同但 finished_at 未变），仍应继续等待
+    await act(async () => {
+      vi.advanceTimersByTime(5000)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByText('hostOperations.restarting')).toBeInTheDocument()
+    expect(screen.queryByText('hostOperations.updated')).not.toBeInTheDocument()
+
+    // 当服务端写入新 finished_at 后才判定更新完成
+    getHostUpdateMock.mockResolvedValue({
+      busy: false,
+      local: { version: '1.0.1', commit: 'commit-new' },
+      last_result: {
+        success: true,
+        error: '',
+        rollback_error: '',
+        started_at: retryFinishedAt - 10,
+        finished_at: retryFinishedAt,
+        to_version: '1.0.1',
+        to_commit: 'commit-new',
+      },
+    })
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.queryByText('hostOperations.restarting')).not.toBeInTheDocument()
+    expect(screen.getByText('hostOperations.updated')).toBeInTheDocument()
+  })
 })

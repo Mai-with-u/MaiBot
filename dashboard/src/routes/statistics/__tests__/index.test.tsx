@@ -38,7 +38,10 @@ vi.mock('react-i18next', () => {
     }
     return key
   }
-  return { useTranslation: () => ({ t, i18n: i18nState }) }
+  return {
+    useTranslation: () => ({ t, i18n: i18nState }),
+    initReactI18next: { type: '3rdParty', init: () => {} },
+  }
 })
 
 vi.mock('recharts', async () => {

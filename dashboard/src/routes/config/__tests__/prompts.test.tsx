@@ -20,14 +20,20 @@ vi.mock('@/components/CodeEditor', () => ({
     value,
     onChange,
     readOnly,
+    lineClassNames,
+    rangeClassNames,
   }: {
     value: string
     onChange?: (value: string) => void
     readOnly?: boolean
+    lineClassNames?: Record<number, string>
+    rangeClassNames?: unknown[]
   }) => (
     <textarea
       aria-label={readOnly ? '只读编辑器' : '可编辑编辑器'}
       data-testid={readOnly ? 'readonly-code-editor' : 'editable-code-editor'}
+      data-line-diff-count={Object.keys(lineClassNames ?? {}).length}
+      data-range-diff-count={rangeClassNames?.length ?? 0}
       readOnly={readOnly}
       value={value}
       onChange={(event) => onChange?.(event.target.value)}
@@ -1160,5 +1166,48 @@ describe('PromptManagementPage', () => {
     await user.click(screen.getByRole('button', { name: /退出对比/ }))
     expect(screen.queryByTestId('readonly-code-editor')).not.toBeInTheDocument()
     expect(screen.queryByText(/新增/)).not.toBeInTheDocument()
+  })
+
+  it('超过 250_000 格的行级 diff 降级分支会跳过相同行，不将未改行误报为修改', async () => {
+    const defaultLines = Array.from({ length: 520 }, (_, i) => `line-${i}`)
+    const currentLines = [...defaultLines]
+    currentLines[0] = 'changed-first'
+    currentLines[519] = 'changed-last'
+
+    vi.mocked(promptApi.getDefaultPromptFile).mockResolvedValue(
+      makePromptContent('first.prompt', defaultLines.join('\n'))
+    )
+    const { user } = await renderReady('first.prompt current')
+    setEditorValue(currentLines.join('\n'))
+
+    await user.click(screen.getByRole('button', { name: /对比默认/ }))
+    await screen.findByText('退出对比')
+    expect(screen.getByText(/修改 2/)).toBeInTheDocument()
+  })
+
+  it('超长单行仅局部修改时仍保留行内字符高亮', async () => {
+    const prefix = '上下文背景信息_'.repeat(160) // > 1280 chars
+    const suffix = '_结尾约束规则'.repeat(40)
+    const defaultText = `${prefix}旧参数值${suffix}`
+    const currentText = `${prefix}新参数值${suffix}`
+
+    vi.mocked(promptApi.getDefaultPromptFile).mockResolvedValue(
+      makePromptContent('first.prompt', defaultText)
+    )
+    const { user } = await renderReady('first.prompt current')
+    setEditorValue(currentText)
+
+    await user.click(screen.getByRole('button', { name: /对比默认/ }))
+    await screen.findByText('退出对比')
+    expect(screen.getByText(/修改 1/)).toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(
+        Number(screen.getByTestId('readonly-code-editor').getAttribute('data-range-diff-count'))
+      ).toBeGreaterThan(0)
+      expect(
+        Number(screen.getByTestId('editable-code-editor').getAttribute('data-range-diff-count'))
+      ).toBeGreaterThan(0)
+    })
   })
 })

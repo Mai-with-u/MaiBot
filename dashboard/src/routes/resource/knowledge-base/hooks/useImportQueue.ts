@@ -102,15 +102,31 @@ export function useImportQueue({
   ])
   const hasCachedActiveTasks = (cachedTasksData?.items ?? []).some(isImportTaskActive)
 
-  // 导入任务列表：仅在面板激活且队列中存在活跃任务时轮询刷新任务进度。
+  // 导入任务列表：队列存在活跃任务时按 poll_interval_ms 轮询；空闲时仅在窗口聚焦/页面重现时自动补刷外部任务。
   const tasksQuery = useQuery({
     queryKey: ['memory-import', 'tasks'],
     queryFn: () => getMemoryImportTasks(20),
     enabled: active,
     refetchInterval: active && hasCachedActiveTasks ? importPollInterval : false,
+    refetchOnWindowFocus: active ? 'always' : false,
   })
   const { refetch: refetchTasks } = tasksQuery
   const importTasks = useMemo(() => tasksQuery.data?.items ?? [], [tasksQuery.data?.items])
+
+  useEffect(() => {
+    if (!active || typeof document === 'undefined') {
+      return
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refetchTasks()
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }, [active, refetchTasks])
 
   const invalidate = useCallback(() => {
     void refetchTasks()
@@ -125,8 +141,12 @@ export function useImportQueue({
   const silentDetailToastRef = useRef(false)
   const lastHandledDetailErrorAtRef = useRef(0)
   const lastHandledChunksErrorAtRef = useRef(0)
+  const detailOpenRef = useRef(detailOpen)
+  detailOpenRef.current = detailOpen
+  const pendingDetailInvalidateTaskIdRef = useRef('')
+  const lastActiveTaskRef = useRef<{ taskId: string; active: boolean } | null>(null)
 
-  // 选中任务摘要与活跃态：用于在弹窗打开时决定是否继续轮询详情与分块
+  // 选中任务摘要与活跃态：统一列表摘要与详情的活跃状态判定，避免任一侧切终态后详情冻结或分块继续轮询
   const selectedImportTaskSummary = useMemo(() => {
     if (!selectedImportTaskId) {
       return null
@@ -138,6 +158,20 @@ export function useImportQueue({
   const selectedTaskSummaryActive = selectedImportTaskSummary
     ? isImportTaskActive(selectedImportTaskSummary)
     : false
+  const cachedDetailTask = selectedImportTaskId
+    ? queryClient.getQueryData<MemoryImportTaskPayload>([
+        'memory-import',
+        'task',
+        selectedImportTaskId,
+      ])
+    : undefined
+  const selectedTaskDetailActive = cachedDetailTask
+    ? isImportTaskActive(cachedDetailTask)
+    : selectedTaskSummaryActive
+  const selectedTaskActive =
+    selectedImportTaskSummary && cachedDetailTask
+      ? selectedTaskSummaryActive && selectedTaskDetailActive
+      : selectedTaskSummaryActive || selectedTaskDetailActive
 
   const detailQuery = useQuery({
     queryKey: ['memory-import', 'task', selectedImportTaskId],
@@ -149,8 +183,7 @@ export function useImportQueue({
       return payload.task
     },
     enabled: detailEnabled,
-    refetchInterval:
-      detailEnabled && selectedTaskSummaryActive ? importPollInterval : false,
+    refetchInterval: detailEnabled && selectedTaskActive ? importPollInterval : false,
   })
   const { refetch: refetchDetail } = detailQuery
 
@@ -173,9 +206,6 @@ export function useImportQueue({
   }, [detailEnabled, selectedImportFileId, selectedImportFiles])
 
   const chunksEnabled = detailEnabled && Boolean(effectiveImportFileId)
-  const selectedTaskActive = selectedImportTask
-    ? isImportTaskActive(selectedImportTask)
-    : selectedTaskSummaryActive
 
   const chunksQuery = useQuery({
     queryKey: [
@@ -202,6 +232,58 @@ export function useImportQueue({
     refetchInterval: chunksEnabled && selectedTaskActive ? importPollInterval : false,
   })
   const { refetch: refetchChunks } = chunksQuery
+
+  // 选中任务由活跃态进入终态时，强制对详情与分块做最后一次补拉，保证弹窗与分块停在最终状态
+  useEffect(() => {
+    if (!active || !selectedImportTaskId) {
+      lastActiveTaskRef.current = null
+      return
+    }
+    const previous = lastActiveTaskRef.current
+    lastActiveTaskRef.current = { taskId: selectedImportTaskId, active: selectedTaskActive }
+    if (previous?.taskId !== selectedImportTaskId || !previous.active || selectedTaskActive) {
+      return
+    }
+    if (detailEnabled) {
+      void refetchDetail()
+      if (chunksEnabled) {
+        void refetchChunks()
+      }
+    }
+    if (selectedTaskSummaryActive) {
+      void refetchTasks()
+    }
+  }, [
+    active,
+    chunksEnabled,
+    detailEnabled,
+    refetchChunks,
+    refetchDetail,
+    refetchTasks,
+    selectedImportTaskId,
+    selectedTaskActive,
+    selectedTaskSummaryActive,
+  ])
+
+  // 当通过 openTaskDetail 打开已选中的任务详情弹窗时，在 detailOpen 真正生效后刷新缓存
+  useEffect(() => {
+    if (!active || !detailOpen || !selectedImportTaskId) {
+      return
+    }
+    if (pendingDetailInvalidateTaskIdRef.current !== selectedImportTaskId) {
+      return
+    }
+    pendingDetailInvalidateTaskIdRef.current = ''
+    const detailState = queryClient.getQueryState(['memory-import', 'task', selectedImportTaskId])
+    if (detailState && detailState.dataUpdatedAt > 0) {
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', selectedImportTaskId] }),
+        queryClient.invalidateQueries({
+          queryKey: ['memory-import', 'task-chunks', selectedImportTaskId],
+        }),
+      ])
+    }
+  }, [active, detailOpen, queryClient, selectedImportTaskId])
 
   // 任务列表查询失败时同步到局部错误文案；恢复成功后清除
   const tasksError = tasksQuery.error
@@ -354,11 +436,20 @@ export function useImportQueue({
       setSelectedImportTaskId(taskId)
       setSelectedImportFileId('')
       setImportChunkOffset(0)
-      if (active && detailOpen && taskId && taskId === selectedImportTaskId) {
-        await queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', taskId] })
+      if (active && taskId && taskId === selectedImportTaskId) {
+        if (detailOpenRef.current) {
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', taskId] }),
+            queryClient.invalidateQueries({
+              queryKey: ['memory-import', 'task-chunks', taskId],
+            }),
+          ])
+        } else {
+          pendingDetailInvalidateTaskIdRef.current = taskId
+        }
       }
     },
-    [active, detailOpen, queryClient, selectedImportTaskId]
+    [active, queryClient, selectedImportTaskId]
   )
 
   const selectImportFile = useCallback(

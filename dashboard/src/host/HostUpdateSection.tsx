@@ -22,12 +22,11 @@ function isHostUpdateCompleted(
   result: HostUpdateStatus,
   restarting: RestartingUpdate
 ): boolean {
-  if (
-    restarting.previousFinishedAt !== undefined &&
-    result.last_result !== null &&
-    result.last_result.finished_at !== restarting.previousFinishedAt
-  ) {
-    return true
+  if (restarting.previousFinishedAt !== undefined) {
+    return (
+      result.last_result !== null &&
+      result.last_result.finished_at !== restarting.previousFinishedAt
+    )
   }
   if (!restarting.targetCommit) {
     return false

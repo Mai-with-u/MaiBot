@@ -1,6 +1,5 @@
 import { getWsBaseUrl } from '@/lib/api-base'
 
-import { isDeepEqual } from './deep-equal'
 import { getSetting } from './settings-manager'
 
 export type ConnectionStatus = 'idle' | 'connecting' | 'connected'
@@ -64,9 +63,9 @@ class UnifiedWebSocketClient {
   private connectPromise: Promise<void> | null = null
   private connectionListeners: Set<ConnectionListener> = new Set()
   private eventListeners: Set<EventListener> = new Set()
+  private readonly defaultSubscriberTokens: Map<string, symbol> = new Map()
   private hasConnectedOnce = false
   private heartbeatIntervalId: number | null = null
-  private inflightSubscribes: Map<string, Promise<Record<string, unknown>>> = new Map()
   private lastInboundAt = 0
   private manualDisconnect = false
   private pendingRequests: Map<string, PendingRequest> = new Map()
@@ -76,7 +75,7 @@ class UnifiedWebSocketClient {
   private recoveryWatchEnabled = false
   private requestCounter = 0
   private status: ConnectionStatus = 'idle'
-  private subscriptionCounts: Map<string, number> = new Map()
+  private subscribersByChannel: Map<string, Map<unknown, SubscriptionDefinition>> = new Map()
   private subscriptions: Map<string, SubscriptionDefinition> = new Map()
   private ws: WebSocket | null = null
 
@@ -91,6 +90,18 @@ class UnifiedWebSocketClient {
 
   private getSubscriptionKey(domain: string, topic: string): string {
     return `${domain}:${topic}`
+  }
+
+  private resolveSubscriberToken(key: string, subscriberToken?: unknown): unknown {
+    if (subscriberToken !== undefined) {
+      return subscriberToken
+    }
+    let token = this.defaultSubscriberTokens.get(key)
+    if (!token) {
+      token = Symbol(`default-subscriber:${key}`)
+      this.defaultSubscriberTokens.set(key, token)
+    }
+    return token
   }
 
   private nextRequestId(): string {
@@ -502,75 +513,106 @@ class UnifiedWebSocketClient {
   async subscribe(
     domain: string,
     topic: string,
-    data?: Record<string, unknown>
+    data?: Record<string, unknown>,
+    subscriberToken?: unknown
   ): Promise<Record<string, unknown>> {
     await this.connect()
     const key = this.getSubscriptionKey(domain, topic)
-    const existing = this.subscriptions.get(key)
-    const previousCount = this.subscriptionCounts.get(key) ?? 0
-
-    if (existing && previousCount > 0 && isDeepEqual(existing.data ?? {}, data ?? {})) {
-      this.subscriptionCounts.set(key, previousCount + 1)
-      const inflight = this.inflightSubscribes.get(key)
-      if (inflight) {
-        return await inflight
-      }
-      return {}
-    }
-
+    const token = this.resolveSubscriberToken(key, subscriberToken)
     const subscription: SubscriptionDefinition = {
       domain,
       topic,
       data,
     }
-    this.subscriptions.set(key, subscription)
-    this.subscriptionCounts.set(key, previousCount + 1)
 
-    const request = this.sendRequest({
-      op: 'subscribe',
-      id: this.nextRequestId(),
-      domain,
-      topic,
-      data: data ?? {},
-    })
-      .catch((error: unknown) => {
-        if (this.subscriptions.get(key) === subscription) {
-          if (existing && previousCount > 0) {
-            const remaining = (this.subscriptionCounts.get(key) ?? 1) - 1
-            if (remaining > 0) {
-              this.subscriptions.set(key, existing)
-              this.subscriptionCounts.set(key, remaining)
-            } else {
-              this.subscriptions.delete(key)
-              this.subscriptionCounts.delete(key)
-            }
-          } else {
-            this.subscriptions.delete(key)
-            this.subscriptionCounts.delete(key)
+    let channelMap = this.subscribersByChannel.get(key)
+    if (!channelMap) {
+      channelMap = new Map()
+      this.subscribersByChannel.set(key, channelMap)
+    }
+    const previousChannelSubscription = this.subscriptions.get(key)
+    const previousTokenSubscription = channelMap.get(token)
+    channelMap.set(token, subscription)
+    this.subscriptions.set(key, subscription)
+
+    try {
+      return await this.sendRequest({
+        op: 'subscribe',
+        id: this.nextRequestId(),
+        domain,
+        topic,
+        data: data ?? {},
+      })
+    } catch (error) {
+      const currentMap = this.subscribersByChannel.get(key)
+      if (currentMap && currentMap.get(token) === subscription) {
+        if (previousTokenSubscription) {
+          currentMap.set(token, previousTokenSubscription)
+        } else {
+          currentMap.delete(token)
+        }
+        if (currentMap.size === 0) {
+          this.subscribersByChannel.delete(key)
+          this.subscriptions.delete(key)
+        } else if (this.subscriptions.get(key) === subscription) {
+          const fallback = previousChannelSubscription ?? Array.from(currentMap.values()).at(-1)
+          if (fallback) {
+            this.subscriptions.set(key, fallback)
           }
         }
-        throw error
-      })
-      .finally(() => {
-        if (this.inflightSubscribes.get(key) === request) {
-          this.inflightSubscribes.delete(key)
-        }
-      })
-
-    this.inflightSubscribes.set(key, request)
-    return await request
+      }
+      throw error
+    }
   }
 
-  async unsubscribe(domain: string, topic: string): Promise<Record<string, unknown> | null> {
+  async unsubscribe(
+    domain: string,
+    topic: string,
+    subscriberToken?: unknown
+  ): Promise<Record<string, unknown> | null> {
     const key = this.getSubscriptionKey(domain, topic)
-    const currentCount = this.subscriptionCounts.get(key) ?? 0
-    if (currentCount > 1) {
-      this.subscriptionCounts.set(key, currentCount - 1)
-      return null
+    const channelMap = this.subscribersByChannel.get(key)
+
+    if (subscriberToken !== undefined) {
+      if (!channelMap || !channelMap.has(subscriberToken)) {
+        return null
+      }
+      const removed = channelMap.get(subscriberToken)
+      channelMap.delete(subscriberToken)
+      if (channelMap.size > 0) {
+        if (this.subscriptions.get(key) === removed) {
+          const nextActive = Array.from(channelMap.values()).at(-1)
+          if (nextActive) {
+            this.subscriptions.set(key, nextActive)
+          }
+        }
+        return null
+      }
+      this.subscribersByChannel.delete(key)
+      this.subscriptions.delete(key)
+    } else if (channelMap) {
+      const defaultToken = this.defaultSubscriberTokens.get(key)
+      if (defaultToken !== undefined && channelMap.has(defaultToken)) {
+        const removed = channelMap.get(defaultToken)
+        channelMap.delete(defaultToken)
+        if (channelMap.size > 0) {
+          if (this.subscriptions.get(key) === removed) {
+            const nextActive = Array.from(channelMap.values()).at(-1)
+            if (nextActive) {
+              this.subscriptions.set(key, nextActive)
+            }
+          }
+          return null
+        }
+      } else if (channelMap.size > 0) {
+        return null
+      }
+      this.subscribersByChannel.delete(key)
+      this.subscriptions.delete(key)
+    } else {
+      this.subscriptions.delete(key)
     }
 
-    this.subscriptions.delete(key)
-    this.subscriptionCounts.delete(key)
     if (this.ws?.readyState !== WebSocket.OPEN) {
       return null
     }

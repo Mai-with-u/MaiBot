@@ -477,10 +477,6 @@ export function AppearanceTab() {
     const candidateObsoleteIds = candidateObsoleteAssetIdsRef.current
     return () => {
       cancelPendingDebounces()
-      if (reloadTimerRef.current) {
-        clearTimeout(reloadTimerRef.current)
-        reloadTimerRef.current = null
-      }
       if (dirtyPreviewRef.current) {
         applyThemePipeline(
           latestThemeConfigRef.current,

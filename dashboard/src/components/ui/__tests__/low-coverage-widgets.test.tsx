@@ -856,15 +856,16 @@ describe('KeyValueEditor', () => {
 })
 
 describe('Textarea', () => {
-  it('带 min-h-[...] 或 h-[...] 时首帧即识别为固定高度且不锁死 overflowY: hidden', () => {
+  it('带 min-h-[...] 时仍保持 autoResize，仅显式 h-[...] 或 autoResize=false 时禁用', () => {
     const { container, rerender } = render(<Textarea className="min-h-[120px]" value="hello" readOnly />)
     const textarea = container.querySelector('textarea')!
-    expect(textarea.style.overflowY).toBe('')
-    expect(textarea.style.height).toBe('')
+    expect(textarea.style.overflowY).toBe('hidden')
+    expect(textarea.style.minHeight).toBe('60px')
 
-    rerender(<Textarea className="h-[200px]" value="hello" readOnly />)
+    rerender(<Textarea className="h-[120px]" value="hello" readOnly />)
     expect(textarea.style.overflowY).toBe('')
     expect(textarea.style.height).toBe('')
+    expect(textarea.style.minHeight).toBe('')
 
     rerender(<Textarea value="hello" readOnly />)
     expect(textarea.style.overflowY).toBe('hidden')

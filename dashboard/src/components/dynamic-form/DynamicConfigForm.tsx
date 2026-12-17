@@ -621,13 +621,12 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
                   )
 
                   if (nestedField?.['x-display-as-section']) {
-                    const collapsedByDefault = Boolean(nestedField['x-collapsed-by-default'])
                     return (
                       <DynamicConfigSection
                         key={key}
                         advancedVisible={resolvedAdvancedVisible}
-                        collapsedByDefault={collapsedByDefault}
-                        collapsible={collapsedByDefault}
+                        collapsedByDefault={Boolean(nestedField['x-collapsed-by-default'])}
+                        collapsible={false}
                         nestedSchema={{
                           ...nestedSchema,
                           classDoc: resolveFieldSectionTitle(nestedField),
@@ -685,13 +684,12 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
               }
 
               if (level === 0) {
-                const collapsedByDefault = Boolean(nestedField?.['x-collapsed-by-default'])
                 return (
                   <DynamicConfigSection
                     key={key}
                     advancedVisible={resolvedAdvancedVisible}
-                    collapsedByDefault={collapsedByDefault}
-                    collapsible={collapsedByDefault}
+                    collapsedByDefault={Boolean(nestedField?.['x-collapsed-by-default'])}
+                    collapsible={false}
                     nestedSchema={nestedSchema}
                     values={(values[key] as Record<string, unknown>) || {}}
                     onChange={onChange}
@@ -707,14 +705,13 @@ export const DynamicConfigForm: React.FC<DynamicConfigFormProps> = ({
                 )
               }
 
-              const collapsedByDefault = Boolean(nestedField?.['x-collapsed-by-default'])
               return (
                 <NestedDynamicConfigSection
                   key={key}
                   advancedVisible={resolvedAdvancedVisible}
                   basePath={nestedFieldPath}
-                  collapsedByDefault={collapsedByDefault}
-                  collapsible={collapsedByDefault}
+                  collapsedByDefault={Boolean(nestedField?.['x-collapsed-by-default'])}
+                  collapsible={false}
                   hooks={hooks}
                   level={level + 1}
                   nestedSchema={nestedSchema}
