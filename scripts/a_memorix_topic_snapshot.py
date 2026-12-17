@@ -21,6 +21,7 @@ def main() -> None:
     # 导入宿主模块时会初始化实例配置，离线任务不能触碰正在使用的机器人实例。
     with TemporaryDirectory(prefix="maibot-topic-") as instance, redirect_stdout(sys.stderr):
         os.environ["MAIBOT_INSTANCE_DIR"] = instance
+        from src.common.logger import shutdown_logging
         from src.common.database.database import engine
 
         try:
@@ -32,7 +33,10 @@ def main() -> None:
             )
         finally:
             # Windows 需要在删除临时实例之前释放 SQLite 连接池中的句柄。
-            engine.dispose()
+            try:
+                engine.dispose()
+            finally:
+                shutdown_logging()
     print(json.dumps(result, ensure_ascii=False))
 
 
