@@ -1010,7 +1010,9 @@ class ImageMemoryWritebackService:
                 if not result.get("success"):
                     raise RuntimeError(str(result.get("error") or "图片记忆写入失败"))
 
-                cached_description = image_manager.get_cached_image_description(component.binary_hash)
+                cached_description = await asyncio.to_thread(
+                    image_manager.get_cached_image_description, component.binary_hash
+                )
                 description = (
                     f"[图片：{cached_description}]" if cached_description else str(component.content or "").strip()
                 )
