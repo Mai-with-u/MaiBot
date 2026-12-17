@@ -12,6 +12,7 @@ from PIL import Image
 from sqlalchemy import event
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, Session, create_engine, select
+from starlette.datastructures import Headers
 
 import asyncio
 import json
@@ -957,7 +958,7 @@ def test_emoji_registration_review_and_upload_invariants(
             upload_file_1 = UploadFile(
                 filename="a.png",
                 file=BytesIO(png_bytes),
-                headers={"content-type": "image/png"},
+                headers=Headers({"content-type": "image/png"}),
             )
             resp_unreg = await emoji_routes.upload_emoji(
                 file=upload_file_1,
@@ -988,7 +989,7 @@ def test_emoji_registration_review_and_upload_invariants(
             upload_file_2 = UploadFile(
                 filename="a.png",
                 file=BytesIO(png_bytes),
-                headers={"content-type": "image/png"},
+                headers=Headers({"content-type": "image/png"}),
             )
             resp_overwrite_unreg = await emoji_routes.upload_emoji(
                 file=upload_file_2,
@@ -1006,7 +1007,7 @@ def test_emoji_registration_review_and_upload_invariants(
         bad_upload = UploadFile(
             filename="corrupt.png",
             file=BytesIO(b"\x89PNG\r\n\x1a\ncorrupt-payload"),
-            headers={"content-type": "image/png"},
+            headers=Headers({"content-type": "image/png"}),
         )
         batch_bad = emoji_routes.batch_upload_emoji(files=[bad_upload], emotion="困惑", is_registered=False)
         assert batch_bad["failed"] == 1
@@ -1025,12 +1026,12 @@ def test_emoji_registration_review_and_upload_invariants(
         failing_upload = UploadFile(
             filename="fail_save.png",
             file=BytesIO(_make_png_bytes() + b"\x00"),
-            headers={"content-type": "image/png"},
+            headers=Headers({"content-type": "image/png"}),
         )
         succeeding_upload = UploadFile(
             filename="succeed_save.png",
             file=BytesIO(_make_png_bytes() + b"\x01"),
-            headers={"content-type": "image/png"},
+            headers=Headers({"content-type": "image/png"}),
         )
         batch_partial = emoji_routes.batch_upload_emoji(
             files=[failing_upload, succeeding_upload],
@@ -1107,6 +1108,7 @@ def test_expression_chat_and_group_routes_reuse_session_and_snapshot(
                 session_id="expr-s1",
                 platform="qq",
                 account_id="bot-1",
+                user_id=None,
                 group_id="g-101",
                 group_name="测试群 101",
                 created_timestamp=now_dt,
@@ -1242,6 +1244,7 @@ def test_jargon_visibility_names_groups_and_chunked_import_invariants(
                 session_id="chat-g1",
                 platform="qq",
                 account_id="acc-1",
+                user_id=None,
                 group_id="1001",
                 group_name="黑话群1",
                 created_timestamp=now,
@@ -1253,6 +1256,7 @@ def test_jargon_visibility_names_groups_and_chunked_import_invariants(
                 session_id="chat-g2",
                 platform="qq",
                 account_id="acc-1",
+                user_id=None,
                 group_id="1002",
                 group_name="黑话群2",
                 created_timestamp=now,
@@ -1381,7 +1385,13 @@ def test_jargon_visibility_names_groups_and_chunked_import_invariants(
     metrics["sessions"] = 0
     metrics["nested_sessions"] = 0
     created = jargon_routes.create_jargon(
-        jargon_routes.JargonCreateRequest(content="锁外构名", meaning="解释", session_id="chat-u1")
+        jargon_routes.JargonCreateRequest(
+            content="锁外构名",
+            meaning="解释",
+            session_id="chat-u1",
+            session_ids=None,
+            is_global=False,
+        )
     )
     assert metrics["sessions"] == 2
     assert metrics["nested_sessions"] == 0

@@ -6,7 +6,7 @@
 
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, Dict, List, TypeVar
+from typing import Any, Dict, List, TypeVar, cast
 from unittest.mock import AsyncMock, Mock
 
 import base64
@@ -610,7 +610,7 @@ async def test_test_configured_model_runs_plugin_provider_on_main_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """WBE-P1-01：插件注册的 LLM Client 必须在主循环上创建、调用与关闭。"""
-    from src.llm_models.model_client.base_client import APIResponse, ClientProviderRegistration
+    from src.llm_models.model_client.base_client import APIResponse, ClientFactory, ClientProviderRegistration
     from src.llm_models.payload_content.context_item import build_portable_output_items
 
     model_routes = load_model_routes(monkeypatch)
@@ -645,7 +645,7 @@ async def test_test_configured_model_runs_plugin_provider_on_main_loop(
 
     plugin_registration = ClientProviderRegistration(
         client_type="plugin.custom_llm",
-        factory=lambda provider: fake_client,
+        factory=cast(ClientFactory, lambda provider: fake_client),
         owner_plugin_id="plugin.provider",
     )
     monkeypatch.setattr(model_routes, "is_client_type_loaded", lambda ct: True)

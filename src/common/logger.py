@@ -312,7 +312,7 @@ class WebSocketLogHandler(logging.Handler):
             except RuntimeError:
                 pass
 
-        if should_wake:
+        if should_wake and loop is not None:
             try:
                 loop.call_soon_threadsafe(self._start_or_wake_consumer, loop)
             except Exception:

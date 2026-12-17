@@ -758,7 +758,7 @@ def _load_page_image_records(
                 (row_id, image_hash, description, is_registered, is_banned, no_file_flag),
             )
 
-    columns = (
+    base_stmt = cast(Any, select)(
         col(Images.id),
         col(Images.image_hash),
         col(Images.description),
@@ -766,26 +766,19 @@ def _load_page_image_records(
         col(Images.is_banned),
         col(Images.no_file_flag),
         col(Images.full_path),
-    )
+    ).where(col(Images.image_type) == image_type)
     with get_db_session(auto_commit=False) as session:
         if candidate_paths and len(candidate_paths) <= 800:
             rows = session.exec(
-                cast(Any, select(*columns)).where(
-                    col(Images.image_type) == image_type,
-                    col(Images.full_path).in_(candidate_paths),
-                )
+                base_stmt.where(col(Images.full_path).in_(candidate_paths))
             ).all()
             collect_rows(rows)
             missing_paths = normalized_page_paths - set(records_by_path)
             if missing_paths:
-                fallback_rows = session.exec(
-                    cast(Any, select(*columns)).where(col(Images.image_type) == image_type)
-                ).all()
+                fallback_rows = session.exec(base_stmt).all()
                 collect_rows(fallback_rows, target_paths=missing_paths)
         else:
-            fallback_rows = session.exec(
-                cast(Any, select(*columns)).where(col(Images.image_type) == image_type)
-            ).all()
+            fallback_rows = session.exec(base_stmt).all()
             collect_rows(fallback_rows, target_paths=normalized_page_paths)
 
     return records_by_path

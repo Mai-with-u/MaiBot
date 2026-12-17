@@ -1,4 +1,5 @@
 from base64 import b64encode
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
@@ -675,7 +676,7 @@ async def test_desktop_pet_remote_chat_releases_payload_and_peer_on_failure(monk
     monkeypatch.setattr(remote_server, "get_main_loop", lambda: asyncio.get_running_loop())
 
     with pytest.raises(HTTPException) as exc_info:
-        await desktop_pet_remote.remote_chat("a" * 32, _FakeRequest())
+        await desktop_pet_remote.remote_chat("a" * 32, cast(Any, _FakeRequest()))
     assert exc_info.value.status_code == 422
 
     peer.mark_disconnected()

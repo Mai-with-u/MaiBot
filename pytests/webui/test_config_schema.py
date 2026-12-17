@@ -260,7 +260,7 @@ def test_a_memorix_visibility_policy_classifies_all_official_fields():
         _iter_config_leaf_paths(
             AMemorixConfig,
             "a_memorix",
-            skip_fields={"shared_memory_groups", "global_memory_sharing_enabled"},
+            skip_fields=frozenset({"shared_memory_groups", "global_memory_sharing_enabled"}),
         )
     )
 

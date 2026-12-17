@@ -430,7 +430,7 @@ def test_system_stats_cache_single_flight_and_generation_invalidation(
     assert len(results) == 2
     assert build_calls["count"] == 2
     # 再次读取：由于第二个等待者拿到的是被标记过期或重建的结果，此时若 generation 未再变更仅命中最新缓存
-    cached = system_routes.get_local_cache_database_stats()
+    cached: Any = system_routes.get_local_cache_database_stats()
     assert cached.tag == results[1].tag
     assert build_calls["count"] == 2
 

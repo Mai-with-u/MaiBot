@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import List
+from typing import Any, List, cast
 
 from sqlalchemy import create_engine, event
 from sqlmodel import SQLModel, Session
@@ -87,32 +87,35 @@ def test_chat_manager_and_resolver_share_private_name_priority_and_global_rule()
     assert RESOLVER_GLOBAL_SHARING_RULE is SERVICE_GLOBAL_SHARING_RULE
 
     manager = object.__new__(ChatManager)
-    manager.sessions = {
-        "p-card": SimpleNamespace(
-            is_group_session=False,
-            user_cardname="群名片",
-            user_nickname="昵称",
-            context=None,
-        ),
-        "p-nick": SimpleNamespace(
-            is_group_session=False,
-            user_cardname=None,
-            user_nickname="昵称",
-            context=None,
-        ),
-        "p-msg": SimpleNamespace(
-            is_group_session=False,
-            user_cardname="",
-            user_nickname="",
-            context=SimpleNamespace(
-                message=SimpleNamespace(
-                    message_info=SimpleNamespace(
-                        user_info=SimpleNamespace(user_cardname="消息名片", user_nickname="消息昵称")
-                    )
-                )
+    manager.sessions = cast(
+        Any,
+        {
+            "p-card": SimpleNamespace(
+                is_group_session=False,
+                user_cardname="群名片",
+                user_nickname="昵称",
+                context=None,
             ),
-        ),
-    }
+            "p-nick": SimpleNamespace(
+                is_group_session=False,
+                user_cardname=None,
+                user_nickname="昵称",
+                context=None,
+            ),
+            "p-msg": SimpleNamespace(
+                is_group_session=False,
+                user_cardname="",
+                user_nickname="",
+                context=SimpleNamespace(
+                    message=SimpleNamespace(
+                        message_info=SimpleNamespace(
+                            user_info=SimpleNamespace(user_cardname="消息名片", user_nickname="消息昵称")
+                        )
+                    )
+                ),
+            ),
+        },
+    )
 
     assert manager.get_session_name("p-card") == "群名片的私聊"
     assert manager.get_session_name("p-nick") == "昵称的私聊"
