@@ -29,7 +29,12 @@ from src.llm_models.model_client.base_client import (
     RequestTraceContext,
     ResponseRequest,
 )
-from src.llm_models.generation_diagnostics import sanitize_diagnostic_url, sanitize_generation_diagnostic
+from src.llm_models.exceptions import RespNotOkException
+from src.llm_models.generation_diagnostics import (
+    format_upstream_error_detail,
+    sanitize_diagnostic_url,
+    sanitize_generation_diagnostic,
+)
 from src.llm_models.payload_content.context_item import (
     CONTEXT_ITEM_SCHEMA_VERSION,
     ContextItem,
@@ -658,6 +663,16 @@ def record_failed_generation_attempt(
 
     attempt_number = trace_context.attempt or len(trace_context.generation_attempts) + 1
     started_timestamp = trace_context.current_attempt_started_at or time.time()
+    error_payload: dict[str, Any] = {
+        "message": str(error),
+        "status_code": error.status_code if isinstance(error, RespNotOkException) else getattr(error, "status_code", None),
+        "type": type(error).__name__,
+    }
+    if isinstance(error, RespNotOkException):
+        upstream_detail = format_upstream_error_detail(error.message, max_chars=4000)
+        if upstream_detail and upstream_detail != str(error):
+            error_payload["upstream_message"] = upstream_detail
+
     attempt = GenerationAttempt(
         attempt_id=f"{trace_context.request_id}:{attempt_number}",
         workflow_purpose=trace_context.request_type or trace_context.task_name,
@@ -673,11 +688,7 @@ def record_failed_generation_attempt(
         client_type=client_type,
         operation=operation,
         wire_protocol=client_type,
-        error={
-            "message": str(error),
-            "status_code": getattr(error, "status_code", None),
-            "type": type(error).__name__,
-        },
+        error=error_payload,
     )
     for index, existing_attempt in enumerate(trace_context.generation_attempts):
         if existing_attempt.provider_attempt == attempt_number:

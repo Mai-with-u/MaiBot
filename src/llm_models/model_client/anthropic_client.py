@@ -1,4 +1,5 @@
-from typing import Any, AsyncIterator, Dict, List, Tuple
+from hashlib import sha256
+from typing import Any, AsyncIterator, Dict, List, Sequence, Tuple
 
 import asyncio
 import httpx
@@ -102,30 +103,87 @@ def resolve_anthropic_model_list_url(base_url: str, endpoint: str) -> httpx.URL:
     return build_anthropic_endpoint(base_url, normalized_endpoint)
 
 
+def _strip_cache_control(value: Any) -> Any:
+    """移除不影响 Anthropic thinking 前缀校验语义的 cache_control 标记。"""
+    if isinstance(value, dict):
+        return {key: _strip_cache_control(item) for key, item in value.items() if key != "cache_control"}
+    if isinstance(value, list):
+        return [_strip_cache_control(item) for item in value]
+    if isinstance(value, tuple):
+        return [_strip_cache_control(item) for item in value]
+    return value
+
+
+def _compute_prefix_sha256(
+    system_prefix: Sequence[WireObject],
+    tools_prefix: Sequence[WireObject],
+    messages: Sequence[WireObject],
+) -> str:
+    """计算 Anthropic thinking block 前置 system/tools/messages 的规范摘要。"""
+    serialized = json.dumps(
+        {
+            "system": list(system_prefix),
+            "tools": list(tools_prefix),
+            "messages": _strip_cache_control(messages),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return sha256(serialized).hexdigest()
+
+
+def _append_wire_blocks(messages: List[WireObject], role: str, blocks: List[WireObject]) -> None:
+    if not blocks:
+        return
+    if not messages or messages[-1]["role"] != role:
+        messages.append({"role": role, "content": []})
+    content = messages[-1]["content"]
+    if blocks[0]["type"] == "tool_result":
+        # Anthropic requires tool results before regular content in the user turn.
+        index = next((i for i, block in enumerate(content) if block["type"] != "tool_result"), len(content))
+        content[index:index] = blocks
+    else:
+        content.extend(blocks)
+
+
 def _build_payload(request: ResponseRequest, scope: ProviderScope) -> WireObject:
     messages: List[WireObject] = []
     system: List[WireObject] = []
+    for item in request.context_items:
+        if not isinstance(item, SystemMessageItem):
+            continue
+        blocks = [{"type": "text", "text": part.text} for part in item.parts if isinstance(part, ContextTextPart)]
+        if len(blocks) != len(item.parts):
+            raise LLMRequestError("Anthropic 系统消息仅支持文本")
+        system.extend(blocks)
 
-    def append(role: str, blocks: List[WireObject]) -> None:
-        if not blocks:
-            return
-        if not messages or messages[-1]["role"] != role:
-            messages.append({"role": role, "content": []})
-        content = messages[-1]["content"]
-        if blocks[0]["type"] == "tool_result":
-            # Anthropic requires tool results before regular content in the user turn.
-            index = next((i for i, block in enumerate(content) if block["type"] != "tool_result"), len(content))
-            content[index:index] = blocks
-        else:
-            content.extend(blocks)
+    json_schema_output: WireObject | None = None
+    if request.response_format is not None:
+        schema = request.response_format.get_schema_object()
+        if schema is not None:
+            _close_object_schemas(schema)
+            json_schema_output = {"format": {"type": "json_schema", "schema": schema}}
+        elif request.response_format.format_type == RespFormatType.JSON_OBJ:
+            system.append({"type": "text", "text": "Respond with a valid JSON object only."})
+
+    tools: List[WireObject] = []
+    if request.tool_options:
+        tools = [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters_schema or {"type": "object", "properties": {}},
+            }
+            for tool in request.tool_options
+        ]
+
+    prefix_static: Tuple[List[WireObject], List[WireObject]] | None = None
 
     for item in request.context_items:
         if isinstance(item, SystemMessageItem):
-            blocks = [{"type": "text", "text": part.text} for part in item.parts if isinstance(part, ContextTextPart)]
-            if len(blocks) != len(item.parts):
-                raise LLMRequestError("Anthropic 系统消息仅支持文本")
-            system.extend(blocks)
-        elif isinstance(item, (UserMessageItem, AssistantMessageItem)):
+            continue
+        if isinstance(item, (UserMessageItem, AssistantMessageItem)):
             blocks = []
             for part in item.parts:
                 if isinstance(part, ContextTextPart):
@@ -147,10 +205,11 @@ def _build_payload(request: ResponseRequest, scope: ProviderScope) -> WireObject
                     )
                 else:
                     raise LLMRequestError("Anthropic assistant 消息仅支持文本")
-            append(item.role.value, blocks)
+            _append_wire_blocks(messages, item.role.value, blocks)
         elif isinstance(item, FunctionCallItem):
             call = item.tool_call
-            append(
+            _append_wire_blocks(
+                messages,
                 "assistant",
                 [
                     {
@@ -162,7 +221,8 @@ def _build_payload(request: ResponseRequest, scope: ProviderScope) -> WireObject
                 ],
             )
         elif isinstance(item, FunctionCallOutputItem):
-            append(
+            _append_wire_blocks(
+                messages,
                 "user",
                 [
                     {
@@ -174,7 +234,14 @@ def _build_payload(request: ResponseRequest, scope: ProviderScope) -> WireObject
                 ],
             )
         elif isinstance(item, ReasoningItem) and item.replay is not None and item.replay.scope == scope:
-            append("assistant", [item.replay.materialize()])
+            if item.replay.prefix_sha256 is not None:
+                if prefix_static is None:
+                    prefix_static = (_strip_cache_control(system), _strip_cache_control(tools))
+                current_prefix = _compute_prefix_sha256(prefix_static[0], prefix_static[1], messages)
+                if current_prefix != item.replay.prefix_sha256:
+                    logger.debug("跳过前缀已变化的 Anthropic thinking block 回放")
+                    continue
+            _append_wire_blocks(messages, "assistant", [item.replay.materialize()])
 
     payload = {key: request.extra_params[key] for key in NATIVE_PARAMS if key in request.extra_params}
     payload.update(
@@ -191,28 +258,15 @@ def _build_payload(request: ResponseRequest, scope: ProviderScope) -> WireObject
         and (payload.get("thinking") or {}).get("type") not in {"adaptive", "enabled"}
     ):
         payload["temperature"] = request.temperature
-    if request.tool_options:
-        payload["tools"] = [
-            {
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.parameters_schema or {"type": "object", "properties": {}},
-            }
-            for tool in request.tool_options
-        ]
+    if tools:
+        payload["tools"] = tools
         if request.tool_choice == "none":
             payload["tool_choice"] = {"type": "none"}
-    if request.response_format is not None:
-        schema = request.response_format.get_schema_object()
-        if schema is not None:
-            _close_object_schemas(schema)
-            payload["output_config"] = {
-                **payload.get("output_config", {}),
-                "format": {"type": "json_schema", "schema": schema},
-            }
-        elif request.response_format.format_type == RespFormatType.JSON_OBJ:
-            system.append({"type": "text", "text": "Respond with a valid JSON object only."})
-            payload["system"] = system
+    if json_schema_output is not None:
+        payload["output_config"] = {
+            **payload.get("output_config", {}),
+            **json_schema_output,
+        }
     return payload
 
 
@@ -247,6 +301,8 @@ def _parse_response(
     response: WireObject,
     request: ResponseRequest,
     scope: ProviderScope,
+    *,
+    request_payload: WireObject | None = None,
 ) -> Tuple[APIResponse, UsageTuple]:
     items: List[ModelOutputItem] = []
     truncation_reason = None
@@ -257,7 +313,22 @@ def _parse_response(
         usage_record = _extract_usage_record(response["usage"])
         if request.trace_context is not None:
             request.trace_context.reported_usage = usage_record
-        for block in response["content"]:
+        content_blocks = response["content"]
+        prefix_system: Sequence[WireObject] = ()
+        prefix_tools: Sequence[WireObject] = ()
+        prefix_messages: List[WireObject] = []
+        track_prefix = request_payload is not None and any(
+            isinstance(block, dict) and block.get("type") in {"thinking", "redacted_thinking"}
+            for block in content_blocks
+        )
+        if track_prefix and request_payload is not None:
+            prefix_system = _strip_cache_control(request_payload.get("system", ()))
+            prefix_tools = _strip_cache_control(request_payload.get("tools", ()))
+            prefix_messages = [
+                {"role": message["role"], "content": list(message["content"])}
+                for message in request_payload.get("messages", ())
+            ]
+        for block in content_blocks:
             kind = block["type"]
             meta = ContextItemMeta.create(logical_turn_id=request.logical_turn_id)
             if kind == "text" and block["text"]:
@@ -267,16 +338,25 @@ def _parse_response(
                     else ContextTextPart(block["text"])
                 )
                 items.append(AssistantMessageItem(meta=meta, parts=(part,)))
+                if track_prefix:
+                    _append_wire_blocks(prefix_messages, "assistant", [{"type": "text", "text": block["text"]}])
             elif kind in {"thinking", "redacted_thinking"}:
                 summary = block.get("thinking")
+                block_prefix_sha256 = (
+                    _compute_prefix_sha256(prefix_system, prefix_tools, prefix_messages) if track_prefix else None
+                )
                 items.append(
                     ReasoningItem(
                         meta=meta,
                         summary_parts=(summary,) if summary else (),
                         representation=ReasoningRepresentation.SUMMARY if summary else ReasoningRepresentation.OPAQUE,
-                        replay=ProviderReplayFragment.from_payload(scope, block),
+                        replay=ProviderReplayFragment.from_payload(
+                            scope, block, prefix_sha256=block_prefix_sha256
+                        ),
                     )
                 )
+                if track_prefix:
+                    _append_wire_blocks(prefix_messages, "assistant", [block])
             elif kind == "tool_use":
                 if truncation_reason:
                     raise RespParseException(response, truncation_reason)
@@ -288,6 +368,19 @@ def _parse_response(
                         ),
                     )
                 )
+                if track_prefix:
+                    _append_wire_blocks(
+                        prefix_messages,
+                        "assistant",
+                        [
+                            {
+                                "type": "tool_use",
+                                "id": block["id"],
+                                "name": block["name"],
+                                "input": block["input"],
+                            }
+                        ],
+                    )
     except (KeyError, TypeError, ValueError) as error:
         raise RespParseException(message=f"Anthropic Messages 响应格式错误: {error}") from error
 
@@ -434,9 +527,10 @@ class AnthropicClient(AdapterClient):
                         await _collect_stream(_stream_events(response), request.trace_context),
                         request,
                         scope,
+                        request_payload=payload,
                     )
                 await response.aread()
-                return _parse_response(response.json(), request, scope)
+                return _parse_response(response.json(), request, scope, request_payload=payload)
 
         try:
             response, usage = await await_task_with_interrupt(asyncio.create_task(execute()), request.interrupt_flag)
