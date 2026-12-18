@@ -89,9 +89,28 @@ export function EmojiBrowser({
   const pages = Math.ceil(total / pageSize)
   useEffect(() => {
     function turnPage(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]')) return
-      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"], [role="tablist"], [role="combobox"], [role="slider"]')) return
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey
+      )
+        return
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]'
+        )
+      )
+        return
+      if (
+        event.target instanceof Element &&
+        event.target.closest(
+          'input, textarea, select, [contenteditable="true"], [role="tablist"], [role="combobox"], [role="slider"]'
+        )
+      )
+        return
       const direction = { ArrowLeft: -1, PageUp: -1, ArrowRight: 1, PageDown: 1 }[event.key]
       if (!direction || listProps.loading || error) return
       event.preventDefault()
@@ -133,8 +152,7 @@ export function EmojiBrowser({
           { label: '总数量', value: stats?.total.toLocaleString() ?? '—' },
           {
             label: '近 7 天新增',
-            value:
-              stats?.recent_count == null ? '—' : `+${stats.recent_count.toLocaleString()}`,
+            value: stats?.recent_count == null ? '—' : `+${stats.recent_count.toLocaleString()}`,
             positive: true,
           },
         ]}
@@ -145,7 +163,7 @@ export function EmojiBrowser({
           status={stats.collecting_enabled ? 'on' : 'off'}
           title="是否自动将候选表情注册为可发送的表情。关闭后，聊天表情仍会为识别而缓存。"
         >
-          <span className="whitespace-nowrap text-xs">
+          <span className="text-xs whitespace-nowrap">
             {stats.collecting_enabled ? '自动注册开' : '自动注册关'}
           </span>
         </StatusIndicator>
@@ -158,7 +176,11 @@ export function EmojiBrowser({
       <DataBrowserLayout
         tabs={browserTabs?.(summary)}
         sidebar={
-          <PageFrame role="region" aria-label="表情包筛选" className="min-h-0 space-y-5 overflow-y-auto p-3">
+          <PageFrame
+            role="region"
+            aria-label="表情包筛选"
+            className="min-h-0 space-y-5 overflow-y-auto p-3"
+          >
             <section className="space-y-2" aria-label="表情包状态">
               <h3 className="text-muted-foreground text-xs">状态</h3>
               <DataPanel padding="list">
@@ -235,10 +257,24 @@ export function EmojiBrowser({
             placeholder="搜索标签、描述或哈希..."
             actions={
               <>
-                <Button size="sm" variant="outline" disabled={!listProps.emojiList.length || selectionBusy} onClick={onSelectPage}>
-                  {listProps.emojiList.length > 0 && listProps.emojiList.every((item) => listProps.selectedIds.has(item.id)) ? '取消本页选择' : '选择本页'}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!listProps.emojiList.length || selectionBusy}
+                  onClick={onSelectPage}
+                >
+                  {listProps.emojiList.length > 0 &&
+                  listProps.emojiList.every((item) => listProps.selectedIds.has(item.id))
+                    ? '取消本页选择'
+                    : '选择本页'}
                 </Button>
-                <Button size="sm" variant="outline" title="选择当前搜索和筛选下的所有表情" disabled={!total || selectionBusy} onClick={onSelectAll}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  title="选择当前搜索和筛选下的所有表情"
+                  disabled={!total || selectionBusy}
+                  onClick={onSelectAll}
+                >
                   选择全部
                 </Button>
                 <DropdownMenu>

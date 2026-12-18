@@ -50,10 +50,10 @@ class RestoredContextMessage(LLMContextMessage):
     source_kind: str
     counted: bool
     message_role: str
+    timestamp: datetime = field(init=False)
 
-    @property
-    def timestamp(self) -> datetime:
-        return self.item.meta.timestamp
+    def __post_init__(self) -> None:
+        self.timestamp = self.item.meta.timestamp
 
     @property
     def processed_plain_text(self) -> str:
@@ -93,6 +93,9 @@ class FocusContextEntry:
 def _encode(value: Any) -> Any:
     if isinstance(value, datetime):
         return {"$datetime": value.isoformat()}
+    if isinstance(value, items.ContextImagePart):
+        raw = b64decode(value.image_base64)
+        return {"kind": "image_ref", "hash": sha256(raw).hexdigest(), "content": value.image_format}
     if isinstance(value, Enum):
         return {"$enum": value.value, "$enum_type": type(value).__name__}
     if isinstance(value, bytes):
@@ -116,6 +119,11 @@ def _decode(value: Any) -> Any:
         return [_decode(item) for item in value]
     if not isinstance(value, dict):
         return value
+    if value.get("kind") == "image_ref":
+        image_hash = str(value.get("hash") or "")
+        label = str(value.get("content") or "").strip()
+        text = f"[图片 {image_hash}]" if not label else f"[图片 {image_hash}] {label}"
+        return items.ContextTextPart(text)
     if "$datetime" in value:
         return datetime.fromisoformat(value["$datetime"])
     if "$bytes" in value:

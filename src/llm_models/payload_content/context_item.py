@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from hashlib import sha256
-from typing import Any, Dict, List, Mapping, Sequence, Tuple, TypeAlias
+from typing import Any, Dict, List, Mapping, Sequence, Tuple, TypeAlias, cast
 
 import json
 import uuid
@@ -608,7 +608,10 @@ def replace_output_projection(
             template_meta = output[assistant_indexes[0]].meta
         else:
             template_meta = replace(template_meta, item_id=uuid.uuid4().hex)
-        output = [item for item in output if not isinstance(item, AssistantMessageItem)]
+        output = cast(
+            List[ModelOutputItem],
+            [item for item in output if not isinstance(item, AssistantMessageItem)],
+        )
         normalized_content = str(content or "").strip()
         if normalized_content:
             output.insert(
@@ -625,7 +628,10 @@ def replace_output_projection(
         insert_index = call_indexes[0] if call_indexes else len(output)
         if call_indexes:
             template_meta = output[call_indexes[0]].meta
-        output = [item for item in output if not isinstance(item, FunctionCallItem)]
+        output = cast(
+            List[ModelOutputItem],
+            [item for item in output if not isinstance(item, FunctionCallItem)],
+        )
         for offset, tool_call in enumerate(tool_calls):
             output.insert(
                 min(insert_index + offset, len(output)),

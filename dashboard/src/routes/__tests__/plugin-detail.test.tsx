@@ -14,15 +14,6 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
 if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {}
 }
@@ -46,25 +37,32 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('@/lib/http', () => ({
   backendApi: { get: vi.fn(), post: vi.fn() },
 }))
-vi.mock('@/lib/plugin-api', () => ({
-  checkGitStatus: vi.fn(),
-  checkPluginInstalled: vi.fn(),
-  fetchPluginList: vi.fn(),
-  fetchPluginDetail: vi.fn(),
-  fetchPluginDocument: vi.fn(),
-  getCachedPluginList: vi.fn(),
-  getInstalledPluginVersion: vi.fn(),
-  getInstalledPlugins: vi.fn(),
-  getMaimaiVersion: vi.fn(),
-  installPlugin: vi.fn(),
-  isPluginCompatibilityMode: vi.fn(),
-  isPluginCompatible: vi.fn(),
-  uninstallPlugin: vi.fn(),
-  updatePlugin: vi.fn(),
-}))
-vi.mock('@/lib/plugin-progress-client', () => ({
-  pluginProgressClient: { subscribe: vi.fn(async () => async () => undefined) },
-}))
+vi.mock('@/lib/plugin-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-api')>()
+  return {
+    ...actual,
+    checkGitStatus: vi.fn(),
+    checkPluginInstalled: vi.fn(),
+    fetchPluginList: vi.fn(),
+    fetchPluginDetail: vi.fn(),
+    fetchPluginDocument: vi.fn(),
+    getCachedPluginList: vi.fn(),
+    getInstalledPluginVersion: vi.fn(),
+    getInstalledPlugins: vi.fn(),
+    getMaimaiVersion: vi.fn(),
+    installPlugin: vi.fn(),
+    isPluginCompatibilityMode: vi.fn(),
+    uninstallPlugin: vi.fn(),
+    updatePlugin: vi.fn(),
+  }
+})
+vi.mock('@/lib/plugin-progress-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-progress-client')>()
+  return {
+    ...actual,
+    pluginProgressClient: { subscribe: vi.fn(async () => async () => undefined) },
+  }
+})
 vi.mock('@/lib/plugin-stats', () => ({ recordPluginDownload: vi.fn() }))
 // 展示型子组件打桩：只透出关键内容，避免引入 markdown 渲染与统计请求链路
 vi.mock('@/components/markdown-renderer', () => ({
@@ -158,7 +156,6 @@ beforeEach(() => {
     version_patch: 0,
   })
   vi.mocked(pluginApi.isPluginCompatibilityMode).mockReturnValue(false)
-  vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(true)
   vi.mocked(pluginApi.checkPluginInstalled).mockReturnValue(false)
   vi.mocked(pluginApi.getInstalledPluginVersion).mockReturnValue(undefined)
   vi.mocked(pluginApi.installPlugin).mockResolvedValue(undefined as never)
@@ -182,12 +179,24 @@ async function waitDetailReady() {
 function makeReleasePlugin(): PluginInfo {
   const plugin = makePlugin()
   plugin.releases = {
-    id: 'plug-1', manifest_id: 'plug-1', repositoryUrl: 'https://github.com/owner/repo',
-    mode: 'releases', recommended_version: '2.0.0',
+    id: 'plug-1',
+    manifest_id: 'plug-1',
+    repositoryUrl: 'https://github.com/owner/repo',
+    mode: 'releases',
+    recommended_version: '2.0.0',
     versions: ['2.0.0', '1.0.0'].map((version) => ({
-      version, tag: `v${version}`, commit: version.startsWith('2') ? 'a'.repeat(40) : 'b'.repeat(40),
-      prerelease: false, yanked: false, compatible: true, reasons: [],
-      manifest: { ...plugin.manifest, version, sdk: { min_version: '2.0.0', max_version: '2.99.99' } },
+      version,
+      tag: `v${version}`,
+      commit: version.startsWith('2') ? 'a'.repeat(40) : 'b'.repeat(40),
+      prerelease: false,
+      yanked: false,
+      compatible: true,
+      reasons: [],
+      manifest: {
+        ...plugin.manifest,
+        version,
+        sdk: { min_version: '2.0.0', max_version: '2.99.99' },
+      },
       release_notes: `${version} 发布说明`,
     })),
   }
@@ -203,27 +212,45 @@ describe('插件发布版本选择', () => {
     await user.click(screen.getByRole('combobox', { name: '选择发布版本' }))
     await user.click(await screen.findByRole('option', { name: /v1\.0\.0/ }))
     fireEvent.click(screen.getByRole('button', { name: '安装' }))
-    await waitFor(() => expect(pluginApi.installPlugin).toHaveBeenCalledWith(
-      'plug-1', 'https://github.com/owner/repo.git', 'main', { version: '1.0.0' }
-    ))
-    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), { button: 0, ctrlKey: false })
+    await waitFor(() =>
+      expect(pluginApi.installPlugin).toHaveBeenCalledWith(
+        'plug-1',
+        'https://github.com/owner/repo.git',
+        'main',
+        { version: '1.0.0' }
+      )
+    )
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), {
+      button: 0,
+      ctrlKey: false,
+    })
     expect(screen.getByText('1.0.0 发布说明')).toBeInTheDocument()
-    expect(pluginApi.fetchPluginDocument).toHaveBeenCalledWith('plug-1', 'readme', expect.objectContaining({
-      branch: 'b'.repeat(40), signal: expect.any(AbortSignal),
-    }))
+    expect(pluginApi.fetchPluginDocument).toHaveBeenCalledWith(
+      'plug-1',
+      'readme',
+      expect.objectContaining({
+        branch: 'b'.repeat(40),
+        signal: expect.any(AbortSignal),
+      })
+    )
   })
 
   it('没有兼容版本时禁止安装并显示具体原因', async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 })
     const plugin = makeReleasePlugin()
     plugin.releases!.recommended_version = null
-    plugin.releases!.versions.forEach((release) => { release.compatible = false; release.reasons = ['SDK 版本不兼容'] })
+    plugin.releases!.versions.forEach((release) => {
+      release.compatible = false
+      release.reasons = ['SDK 版本不兼容']
+    })
     vi.mocked(pluginApi.fetchPluginList).mockResolvedValue([plugin])
     renderPage()
     await waitDetailReady()
     expect(screen.getByRole('button', { name: '安装' })).toBeDisabled()
     await user.click(screen.getByRole('combobox', { name: '选择发布版本' }))
-    const incompatibleOption = await screen.findByRole('option', { name: /v2\.0\.0.*SDK 版本不兼容/ })
+    const incompatibleOption = await screen.findByRole('option', {
+      name: /v2\.0\.0.*SDK 版本不兼容/,
+    })
     expect(incompatibleOption).toHaveAttribute('aria-disabled', 'true')
     expect(pluginApi.installPlugin).not.toHaveBeenCalled()
   })
@@ -296,7 +323,12 @@ describe('PluginDetailPage 详情渲染', () => {
   })
 
   it('版本不兼容时展示不兼容徽标并禁用安装', async () => {
-    vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(false)
+    vi.mocked(pluginApi.getMaimaiVersion).mockResolvedValue({
+      version: '0.9.0',
+      version_major: 0,
+      version_minor: 9,
+      version_patch: 0,
+    })
     renderPage()
     await waitDetailReady()
 
@@ -340,6 +372,30 @@ describe('PluginDetailPage 安装/更新/卸载', () => {
       'main'
     )
     expect(pluginStatsLib.recordPluginDownload).toHaveBeenCalledWith('plug-1')
+  })
+
+  it('安装成功但列表刷新失败时保留详情，重试只刷新安装状态', async () => {
+    vi.mocked(pluginApi.getInstalledPlugins)
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('获取列表超时'))
+      .mockResolvedValueOnce([makeInstalledPlugin()])
+    vi.mocked(pluginApi.checkPluginInstalled).mockImplementation(
+      (_, installed) => installed.length > 0
+    )
+    renderPage()
+    await waitDetailReady()
+
+    fireEvent.click(screen.getByRole('button', { name: '安装' }))
+    expect(await screen.findByText(/刷新已安装插件列表失败.*获取列表超时/)).toBeInTheDocument()
+    expect(screen.getByText('插件描述文本')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '安装' })).not.toBeInTheDocument()
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '安装成功' }))
+    expect(screen.queryByText('安装失败')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByRole('button', { name: '卸载' })).toBeEnabled()
+    expect(pluginApi.installPlugin).toHaveBeenCalledTimes(1)
+    expect(pluginApi.getInstalledPlugins).toHaveBeenCalledTimes(3)
   })
 
   it('已安装且版本落后时提供更新按钮，成功后提示新旧版本', async () => {
@@ -460,7 +516,12 @@ describe('PluginDetailPage 配置信息卡与交互', () => {
   })
 
   it('不兼容且声明 max_version 时安装按钮 title 含版本区间', async () => {
-    vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(false)
+    vi.mocked(pluginApi.getMaimaiVersion).mockResolvedValue({
+      version: '0.9.0',
+      version_major: 0,
+      version_minor: 9,
+      version_patch: 0,
+    })
     vi.mocked(pluginApi.fetchPluginList).mockResolvedValue([
       makePlugin({
         manifest: {
@@ -474,20 +535,16 @@ describe('PluginDetailPage 配置信息卡与交互', () => {
 
     const installButton = screen.getByRole('button', { name: '安装' })
     expect(installButton).toBeDisabled()
-    expect(installButton).toHaveAttribute(
-      'title',
-      expect.stringContaining('需要 0.10.0 - 0.12.0')
-    )
+    expect(installButton).toHaveAttribute('title', expect.stringContaining('需要 0.10.0 - 0.12.0'))
   })
 
-  it('麦麦版本未就绪时不展示不兼容徽标', async () => {
+  it('麦麦版本未就绪时暂停需要版本检查的安装，不展示不兼容徽标', async () => {
     vi.mocked(pluginApi.getMaimaiVersion).mockReturnValue(new Promise(() => {}))
-    vi.mocked(pluginApi.isPluginCompatible).mockReturnValue(false)
     renderPage()
     await waitDetailReady()
 
     expect(screen.queryByText('不兼容')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '安装' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '安装' })).toBeDisabled()
   })
 
   it('无 manifest.id 时不渲染统计组件，安装成功也不记录下载', async () => {
@@ -605,7 +662,8 @@ describe('PluginDetailPage 配置信息卡与交互', () => {
     vi.mocked(pluginApi.checkPluginInstalled).mockReturnValue(true)
     vi.mocked(pluginApi.getInstalledPluginVersion).mockReturnValue('1.5.0')
     vi.mocked(pluginApi.fetchPluginDocument).mockImplementation(async (_id, kind) =>
-      kind === 'changelog' ? '- 本地条目' : '')
+      kind === 'changelog' ? '- 本地条目' : ''
+    )
     renderPage()
 
     await waitFor(() => {
@@ -621,7 +679,10 @@ describe('PluginDetailPage 配置信息卡与交互', () => {
       'href',
       'https://github.com/local/repo.git'
     )
-    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), { button: 0, ctrlKey: false })
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), {
+      button: 0,
+      ctrlKey: false,
+    })
     await waitFor(() => {
       expect(
         screen.getAllByTestId('markdown').some((node) => node.textContent === '- 本地条目')
@@ -638,20 +699,27 @@ describe('PluginDetailPage 配置信息卡与交互', () => {
   })
 })
 
-
-
 describe('公共插件文档展示', () => {
   it('README 与更新日志都委托公共服务，展示返回内容', async () => {
     vi.mocked(pluginApi.fetchPluginDocument).mockImplementation(async (_id, kind) =>
-      kind === 'readme' ? '# 公共服务 README' : '# 公共服务更新日志')
+      kind === 'readme' ? '# 公共服务 README' : '# 公共服务更新日志'
+    )
     renderPage()
     await waitDetailReady()
     await waitFor(() => expect(screen.getByText('# 公共服务 README')).toBeInTheDocument())
-    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), { button: 0, ctrlKey: false })
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), {
+      button: 0,
+      ctrlKey: false,
+    })
     await waitFor(() => expect(screen.getByText('# 公共服务更新日志')).toBeInTheDocument())
-    expect(pluginApi.fetchPluginDocument).toHaveBeenCalledWith('plug-1', 'readme', expect.objectContaining({
-      preferLocal: false, signal: expect.any(AbortSignal),
-    }))
+    expect(pluginApi.fetchPluginDocument).toHaveBeenCalledWith(
+      'plug-1',
+      'readme',
+      expect.objectContaining({
+        preferLocal: false,
+        signal: expect.any(AbortSignal),
+      })
+    )
   })
 
   it('服务错误在文档区域显示，未声明文档显示空态', async () => {
@@ -659,7 +727,34 @@ describe('公共插件文档展示', () => {
     renderPage()
     await waitDetailReady()
     await waitFor(() => expect(screen.getByText('加载 README 失败')).toBeInTheDocument())
-    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), { button: 0, ctrlKey: false })
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), {
+      button: 0,
+      ctrlKey: false,
+    })
     await waitFor(() => expect(screen.getByText('加载更新日志失败')).toBeInTheDocument())
+  })
+
+  it('Release 模式选中版本直取 release_notes，不再请求 /changelog 文档', async () => {
+    const releasePlugin = makeReleasePlugin()
+    vi.mocked(pluginApi.fetchPluginList).mockResolvedValue([releasePlugin])
+    vi.mocked(pluginApi.fetchPluginDocument).mockImplementation(async (_id, kind) =>
+      kind === 'readme' ? '# Release README' : '# 不应被请求的 Changelog'
+    )
+
+    renderPage()
+    await waitDetailReady()
+    await waitFor(() => expect(screen.getByText('# Release README')).toBeInTheDocument())
+
+    fireEvent.mouseDown(screen.getByRole('tab', { name: '更新日志' }), {
+      button: 0,
+      ctrlKey: false,
+    })
+    await waitFor(() => expect(screen.getByText('2.0.0 发布说明')).toBeInTheDocument())
+
+    expect(
+      vi
+        .mocked(pluginApi.fetchPluginDocument)
+        .mock.calls.filter(([, kind]) => kind === 'changelog')
+    ).toHaveLength(0)
   })
 })

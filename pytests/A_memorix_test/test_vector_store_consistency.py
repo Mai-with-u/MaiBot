@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 import json
 import os
 import shutil
@@ -19,6 +19,20 @@ from src.A_memorix.core.storage.vector_store import (
 
 
 pytestmark = pytest.mark.skipif(not HAS_FAISS, reason="Faiss 未安装")
+
+
+def _require_fallback_index(store: VectorStore):
+    index = store._fallback_index
+    if index is None:
+        raise AssertionError("fallback index 未初始化")
+    return index
+
+
+def _require_primary_index(store: VectorStore):
+    index = store._index
+    if index is None:
+        raise AssertionError("index 未初始化")
+    return index
 
 
 class _SimulatedProcessExit(BaseException):
@@ -448,11 +462,11 @@ def test_untrained_search_flushes_each_vector_to_fallback_once(tmp_path: Path) -
     ids = ["vector-1", "vector-2", "vector-3", "vector-4"]
 
     assert store.add(_orthogonal_vectors(), ids) == 4
-    assert store._fallback_index.ntotal == 0
+    assert _require_fallback_index(store).ntotal == 0
 
     _assert_unique_search_results(store, expected_count=4)
 
-    assert store._fallback_index.ntotal == 4
+    assert _require_fallback_index(store).ntotal == 4
     assert store._bin_count == 4
 
 
@@ -462,13 +476,13 @@ def test_untrained_save_and_repeated_search_do_not_grow_fallback(tmp_path: Path)
     store.add(_orthogonal_vectors(), ids)
 
     store.save()
-    assert store._fallback_index.ntotal == 4
+    assert _require_fallback_index(store).ntotal == 4
     assert store._bin_count == 4
 
     store.save()
     _assert_unique_search_results(store, expected_count=4)
 
-    assert store._fallback_index.ntotal == 4
+    assert _require_fallback_index(store).ntotal == 4
     assert store._bin_count == 4
 
 
@@ -476,12 +490,12 @@ def test_buffer_threshold_and_search_do_not_duplicate_untrained_vector(tmp_path:
     store = VectorStore(dimension=2, data_dir=tmp_path / "vectors", buffer_size=1)
 
     assert store.add(_vector(), ["vector-1"]) == 1
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
 
     ids, _scores = store.search(_vector()[0], k=1)
 
     assert ids == ["vector-1"]
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
     assert store._bin_count == 1
 
 
@@ -498,7 +512,7 @@ def test_training_transition_keeps_one_index_entry_per_vector(tmp_path: Path) ->
     assert summary["index_ntotal"] == 4
     assert summary["fallback_ntotal"] == 0
     _assert_unique_search_results(store, expected_count=4)
-    assert store._index.ntotal == 4
+    assert _require_primary_index(store).ntotal == 4
 
 
 def test_runtime_training_threshold_respects_store_minimum(tmp_path: Path) -> None:
@@ -533,7 +547,7 @@ def test_add_rejects_tombstoned_id_without_mutating_store(tmp_path: Path) -> Non
     assert store._deleted_ids == deleted_before
     assert store._known_hashes == known_before
     assert store._bin_count == 1
-    assert store._fallback_index.ntotal == 0
+    assert _require_fallback_index(store).ntotal == 0
     assert "relation-1" not in store
 
 
@@ -550,7 +564,7 @@ def test_restore_reuses_persisted_vector_without_duplicate_or_disk_growth(tmp_pa
     assert store._bin_count == 1
     assert store._bin_path.stat().st_size == bin_size_before
     assert store._ids_bin_path.stat().st_size == ids_size_before
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
     ids, _scores = store.search(_vector()[0], k=2)
     assert ids == ["relation-1"]
     np.testing.assert_allclose(store.get_vectors(["relation-1"])["relation-1"], _vector()[0])
@@ -558,7 +572,7 @@ def test_restore_reuses_persisted_vector_without_duplicate_or_disk_growth(tmp_pa
     # 已恢复 ID 再次执行 restore 是无副作用的幂等操作。
     assert store.restore(["relation-1", "relation-1"]) == 0
     assert store._bin_count == 1
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
 
 
 def test_restored_vector_survives_save_and_reload_without_duplicate(tmp_path: Path) -> None:
@@ -617,7 +631,10 @@ def test_restore_index_failure_keeps_tombstone_and_removes_partial_entry(tmp_pat
     store = VectorStore(dimension=2, data_dir=tmp_path / "vectors", buffer_size=1)
     store.add(_vector(), ["relation-1"])
     store.delete(["relation-1"])
-    store._fallback_index = FailAfterWriteIndex(store._fallback_index)
+    fallback_index = store._fallback_index
+    if fallback_index is None:
+        raise AssertionError("fallback index 未初始化")
+    store._fallback_index = cast(Any, FailAfterWriteIndex(fallback_index))
 
     with pytest.raises(RuntimeError, match="injected restore failure"):
         store.restore(["relation-1"])
@@ -625,7 +642,7 @@ def test_restore_index_failure_keeps_tombstone_and_removes_partial_entry(tmp_pat
     assert "relation-1" not in store
     assert store.num_vectors == 0
     assert store._generate_id("relation-1") in store._deleted_ids
-    assert store._fallback_index.ntotal == 0
+    assert _require_fallback_index(store).ntotal == 0
     assert store._bin_count == 1
 
 
@@ -803,7 +820,7 @@ def test_consecutive_flushes_share_transaction_and_second_failure_keeps_first_ba
     assert after_failure["target_vector_bytes"] == first_journal["target_vector_bytes"]
     assert after_failure["target_id_bytes"] == first_journal["target_id_bytes"]
     assert store._vector_pair_matches(store._bin_path, store._ids_bin_path, expected_count=1)
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
     assert store._write_buffer_ids == [store._generate_id("vector-2")]
 
     monkeypatch.setattr(store, "_sync_append", original_sync_append)
@@ -811,7 +828,7 @@ def test_consecutive_flushes_share_transaction_and_second_failure_keeps_first_ba
 
     assert not store._append_journal_path.exists()
     assert store._vector_pair_matches(store._bin_path, store._ids_bin_path, expected_count=2)
-    assert store._fallback_index.ntotal == 2
+    assert _require_fallback_index(store).ntotal == 2
     reloaded = VectorStore(dimension=2, data_dir=data_dir, buffer_size=1)
     reloaded.load()
     reloaded.warmup_index(force_train=False)

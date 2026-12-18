@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { useState, type ReactNode } from 'react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ListFieldEditor } from '@/components/ListFieldEditor'
 
@@ -33,13 +33,7 @@ vi.mock('@dnd-kit/sortable', async (importOriginal) => {
 
   return {
     ...actual,
-    SortableContext: ({
-      children,
-      items,
-    }: {
-      children: ReactNode
-      items: string[]
-    }) => {
+    SortableContext: ({ children, items }: { children: ReactNode; items: string[] }) => {
       dndState.sortableItems = [...items]
       return <div>{children}</div>
     },
@@ -54,22 +48,22 @@ vi.mock('@dnd-kit/sortable', async (importOriginal) => {
   }
 })
 
-// jsdom 未实现 Pointer Capture，Radix Select 打开选项时会调用这些方法
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
-
 describe('ListFieldEditor', () => {
+  const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+
   beforeEach(() => {
     Element.prototype.scrollIntoView = vi.fn()
     dndState.onDragEnd = undefined
     dndState.sortableItems = []
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    if (originalClipboardDescriptor) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor)
+    } else {
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
   })
 
   it('将 multiple=true 的 select 子字段渲染为多选下拉', async () => {
@@ -185,13 +179,7 @@ describe('ListFieldEditor', () => {
     const ControlledListFieldEditor = () => {
       const [items, setItems] = useState<unknown[]>([1, 2])
 
-      return (
-        <ListFieldEditor
-          value={items}
-          onChange={setItems}
-          itemType="number"
-        />
-      )
+      return <ListFieldEditor value={items} onChange={setItems} itemType="number" />
     }
 
     render(<ControlledListFieldEditor />)
@@ -208,7 +196,9 @@ describe('ListFieldEditor', () => {
       })
     })
 
-    expect(screen.getAllByRole('spinbutton').map((input) => (input as HTMLInputElement).value)).toEqual(['2', '10'])
+    expect(
+      screen.getAllByRole('spinbutton').map((input) => (input as HTMLInputElement).value)
+    ).toEqual(['2', '10'])
   })
 
   it('空数组显示占位提示，添加字符串项后可编辑并删除', () => {
@@ -273,9 +263,7 @@ describe('ListFieldEditor', () => {
   it('达到 maxItems 时禁用添加按钮并显示计数，点击不会追加', () => {
     const handleChange = vi.fn()
 
-    render(
-      <ListFieldEditor value={['a', 'b']} onChange={handleChange} maxItems={2} />
-    )
+    render(<ListFieldEditor value={['a', 'b']} onChange={handleChange} maxItems={2} />)
 
     const addButton = screen.getByRole('button', { name: /添加项目/ })
     expect(addButton).toBeDisabled()
@@ -289,9 +277,7 @@ describe('ListFieldEditor', () => {
   it('达到 minItems 时禁用删除，点击删除按钮不会减少项', () => {
     const handleChange = vi.fn()
 
-    render(
-      <ListFieldEditor value={['keep']} onChange={handleChange} minItems={1} />
-    )
+    render(<ListFieldEditor value={['keep']} onChange={handleChange} minItems={1} />)
 
     expect(screen.getByText('至少 1 项')).toBeInTheDocument()
     const removeButton = getRemoveButtons()[0]
@@ -302,9 +288,7 @@ describe('ListFieldEditor', () => {
   })
 
   it('同时配置最小和最大项数时展示区间提示', () => {
-    render(
-      <ListFieldEditor value={['a']} onChange={vi.fn()} minItems={1} maxItems={4} />
-    )
+    render(<ListFieldEditor value={['a']} onChange={vi.fn()} minItems={1} maxItems={4} />)
 
     expect(screen.getByText('允许 1 - 4 项')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /添加项目/ })).toHaveTextContent('(1/4)')
@@ -326,9 +310,7 @@ describe('ListFieldEditor', () => {
   })
 
   it('逗号分隔字符串会被拆成列表，非数组且非有效字符串则显示空状态', () => {
-    const { rerender } = render(
-      <ListFieldEditor value="foo, bar, baz" onChange={vi.fn()} />
-    )
+    const { rerender } = render(<ListFieldEditor value="foo, bar, baz" onChange={vi.fn()} />)
 
     expect(screen.getByDisplayValue('foo')).toBeInTheDocument()
     expect(screen.getByDisplayValue('bar')).toBeInTheDocument()
@@ -352,9 +334,7 @@ describe('ListFieldEditor', () => {
     fireEvent.click(screen.getByRole('button', { name: /添加项目/ }))
     expect(handleChange).toHaveBeenCalledWith(['legacy', ''])
 
-    rerender(
-      <ListFieldEditor value={['legacy', '']} onChange={handleChange} itemType="object" />
-    )
+    rerender(<ListFieldEditor value={['legacy', '']} onChange={handleChange} itemType="object" />)
     fireEvent.change(screen.getAllByRole('textbox')[1], { target: { value: 'new' } })
     expect(handleChange).toHaveBeenLastCalledWith(['legacy', 'new'])
   })
@@ -391,9 +371,7 @@ describe('ListFieldEditor', () => {
   })
 
   it('disabled 时禁用添加、删除和输入', () => {
-    render(
-      <ListFieldEditor value={['locked']} onChange={vi.fn()} disabled minItems={0} />
-    )
+    render(<ListFieldEditor value={['locked']} onChange={vi.fn()} disabled minItems={0} />)
 
     expect(screen.getByRole('button', { name: /添加项目/ })).toBeDisabled()
     expect(getRemoveButtons()[0]).toBeDisabled()
@@ -565,6 +543,138 @@ describe('ListFieldEditor', () => {
     )
 
     expect(screen.getByDisplayValue('fallback-title')).toBeInTheDocument()
+  })
+
+  it('对象子字段按策略 1 保留短单行内联提示，并将多行长路径自动收进可交互 ⓘ 浮层', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const longRulePath =
+      '/Users/example/Applications/MaiBot/data/plugins/custom_rules/extremely_long_segment_without_spaces/rules.json'
+    const multilineHint = `文件目录\n${longRulePath}\n支持保存后热重载`
+
+    render(
+      <ListFieldEditor
+        value={[{}]}
+        onChange={vi.fn()}
+        itemType="object"
+        itemFields={{
+          enabled: { type: 'boolean', label: '启用规则', hint: '控制该条规则是否参与匹配' },
+          weight: { type: 'slider', label: '优先级权重', min: 1, max: 10, hint: '数值越大越优先' },
+          mode: { type: 'select', label: '匹配模式', choices: ['exact', 'regex'], hint: '选择匹配算法' },
+          retries: { type: 'integer', label: '重试次数', hint: '失败后最多重试次数' },
+          tags: { type: 'array', label: '命中标签', item_type: 'string', hint: '输入标签后按回车确认' },
+          rule_path: { type: 'string', label: '规则路径', hint: multilineHint },
+        }}
+      />
+    )
+
+    for (const labelText of ['启用规则', '优先级权重', '匹配模式', '重试次数', '命中标签', '规则路径']) {
+      const labelEl = screen.getByText(labelText)
+      expect(labelEl).toHaveClass('text-sm', 'font-medium', 'leading-snug', '[overflow-wrap:anywhere]')
+      expect(labelEl).not.toHaveClass('text-muted-foreground')
+      expect(labelEl).not.toHaveClass('text-xs')
+    }
+
+    for (const hintText of [
+      '控制该条规则是否参与匹配',
+      '数值越大越优先',
+      '选择匹配算法',
+      '失败后最多重试次数',
+      '输入标签后按回车确认',
+    ]) {
+      const hintEl = screen.getByText(hintText)
+      expect(hintEl).toHaveClass(
+        'text-muted-foreground',
+        'text-xs',
+        'leading-relaxed',
+        'whitespace-pre-line',
+        '[overflow-wrap:anywhere]'
+      )
+    }
+
+    // 多行与路径提示默认不内联铺在卡片里，而是收进标题旁的 ⓘ 浮层按钮
+    expect(screen.queryByText(longRulePath)).not.toBeInTheDocument()
+    const trigger = screen.getByRole('button', { name: '规则路径说明' })
+    expect(trigger).toHaveAttribute('data-dashboard-info-trigger', 'true')
+
+    fireEvent.click(trigger)
+    expect(screen.getByText('文件目录')).toBeInTheDocument()
+    expect(screen.getByText('支持保存后热重载')).toBeInTheDocument()
+
+    const copyBtn = screen.getByRole('button', { name: `复制 ${longRulePath}` })
+    expect(copyBtn).toHaveTextContent('点击路径复制')
+
+    await act(async () => {
+      fireEvent.click(copyBtn)
+      await Promise.resolve()
+    })
+    expect(writeText).toHaveBeenCalledWith(longRulePath)
+    expect(copyBtn).toHaveTextContent('已复制')
+    expect(screen.getByRole('switch')).toHaveClass('shrink-0')
+  })
+
+  it('支持显式 hint_display 覆盖与 copy_text/copy_label 及超长单行自动切换为浮层', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const longSingleLine = '这是一条长度超过三十六个字符阈值而且没有换行符的对象数组子字段说明文本内容验证'
+    const forcedInlinePath = 'D:\\MaiBot\\plugins\\demo_guard\\media'
+    const explicitCopyDir = '/opt/maibot/plugins/demo_guard/media'
+
+    render(
+      <ListFieldEditor
+        value={[{}]}
+        onChange={vi.fn()}
+        itemType="object"
+        itemFields={{
+          media_file: {
+            type: 'string',
+            label: '固定回复图片文件',
+            hint: '将图片放到插件目录 media 文件夹后填入文件名。',
+            copy_text: explicitCopyDir,
+            copy_label: '点击复制插件媒体目录',
+          },
+          verbose_option: {
+            type: 'string',
+            label: '长单行开关',
+            hint: longSingleLine,
+          },
+          inline_path_field: {
+            type: 'string',
+            label: '强制内联路径',
+            hint: `说明：\n${forcedInlinePath}`,
+            hint_display: 'inline',
+          },
+        }}
+      />
+    )
+
+    expect(screen.queryByText(longSingleLine)).not.toBeInTheDocument()
+    expect(screen.queryByText(explicitCopyDir)).not.toBeInTheDocument()
+
+    // 显式 hint_display: 'inline' 时保持内联且路径块可点击复制
+    expect(screen.getByText(forcedInlinePath)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '强制内联路径说明' })).not.toBeInTheDocument()
+
+    // 显式 copy_text 与超长单行均出现 ⓘ 浮层触发器
+    expect(screen.getByRole('button', { name: '长单行开关说明' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '固定回复图片文件说明' }))
+
+    const copyBtn = screen.getByRole('button', { name: `复制 ${explicitCopyDir}` })
+    expect(copyBtn).toHaveTextContent('点击复制插件媒体目录')
+    await act(async () => {
+      fireEvent.click(copyBtn)
+      await Promise.resolve()
+    })
+    expect(writeText).toHaveBeenCalledWith(explicitCopyDir)
+    expect(copyBtn).toHaveTextContent('已复制')
   })
 })
 

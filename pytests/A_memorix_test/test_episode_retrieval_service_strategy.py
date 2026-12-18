@@ -1,5 +1,8 @@
+from typing import cast
+
 import pytest
 
+from src.A_memorix.core.retrieval import DualPathRetriever
 from src.A_memorix.core.utils.episode_retrieval_service import EpisodeRetrievalService
 
 
@@ -50,7 +53,10 @@ async def test_episode_relation_evidence_is_conditionally_projected() -> None:
         [{"episode_id": "e-1", "updated_at": 1.0}],
     )
     retriever = _FakeRetriever()
-    service = EpisodeRetrievalService(metadata_store=metadata_store, retriever=retriever)
+    service = EpisodeRetrievalService(
+        metadata_store=metadata_store,
+        retriever=cast(DualPathRetriever, retriever),
+    )
 
     await service.query(query="普通聊天回忆", top_k=1)
 

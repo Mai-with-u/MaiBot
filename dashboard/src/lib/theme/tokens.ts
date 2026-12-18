@@ -542,8 +542,7 @@ export const futureRetroDarkTokens: Partial<ThemeTokens> = {
 // ============================================================================
 
 const millenniumBaseTypography = {
-  'font-family-base':
-    'var(--mil-font-pixel), system-ui, sans-serif',
+  'font-family-base': 'var(--mil-font-pixel), system-ui, sans-serif',
   'font-family-code': '"JetBrains Mono", "Cascadia Mono", Consolas, monospace',
   'font-weight-normal': 500,
   'font-weight-medium': 700,

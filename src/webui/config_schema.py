@@ -1,6 +1,7 @@
 from functools import lru_cache
-from typing import Any, Dict, List, get_args, get_origin
+from typing import Any, Dict, List, Literal, get_args, get_origin
 
+from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
 import inspect
@@ -12,7 +13,6 @@ AMEMORIX_BASIC_FIELD_PATHS: set[str] = {
     "a_memorix.filter.chats",
     "a_memorix.filter.enabled",
     "a_memorix.filter.mode",
-    "a_memorix.global_memory_sharing_enabled",
     "a_memorix.image_memory.candidate_limit",
     "a_memorix.image_memory.enabled",
     "a_memorix.image_memory.similarity_threshold",
@@ -23,11 +23,6 @@ AMEMORIX_BASIC_FIELD_PATHS: set[str] = {
     "a_memorix.integration.memory_query_default_limit",
     "a_memorix.person_profile.enabled",
     "a_memorix.plugin.enabled",
-    "a_memorix.shared_memory_groups",
-    "a_memorix.shared_memory_groups[].targets",
-    "a_memorix.shared_memory_groups[].targets[].item_id",
-    "a_memorix.shared_memory_groups[].targets[].platform",
-    "a_memorix.shared_memory_groups[].targets[].rule_type",
 }
 
 AMEMORIX_ADVANCED_FIELD_PATHS: set[str] = {
@@ -83,6 +78,9 @@ AMEMORIX_ADVANCED_FIELD_PATHS: set[str] = {
     "a_memorix.integration.feedback_correction_window_hours",
     "a_memorix.integration.fuzzy_modify_candidate_limit",
     "a_memorix.integration.fuzzy_modify_enabled",
+    "a_memorix.integration.heuristic_memory_cross_chat_enabled",
+    "a_memorix.integration.heuristic_memory_group_to_private_enabled",
+    "a_memorix.integration.heuristic_memory_private_to_group_enabled",
     "a_memorix.integration.heuristic_memory_recall_cache_ttl_seconds",
     "a_memorix.integration.heuristic_memory_recall_limit",
     "a_memorix.integration.heuristic_memory_recall_max_chars",
@@ -163,9 +161,6 @@ AMEMORIX_EXCLUDED_FIELD_PATHS: set[str] = {
     "a_memorix.integration.fuzzy_modify_auto_execute_enabled",
     "a_memorix.integration.fuzzy_modify_confirm_threshold",
     "a_memorix.integration.fuzzy_modify_max_targets",
-    "a_memorix.integration.heuristic_memory_cross_chat_enabled",
-    "a_memorix.integration.heuristic_memory_group_to_private_enabled",
-    "a_memorix.integration.heuristic_memory_private_to_group_enabled",
     "a_memorix.person_profile.evidence_classification_max_tokens",
     "a_memorix.person_profile.max_retry",
     "a_memorix.person_profile.refresh_debounce_seconds",
@@ -216,6 +211,7 @@ AMEMORIX_CLASS_PATH_PREFIX: Dict[str, str] = {
     "AMemorixEpisodeConfig": "a_memorix.episode",
     "AMemorixFilterConfig": "a_memorix.filter",
     "AMemorixFusionRetrievalConfig": "a_memorix.retrieval.fusion",
+    "AMemorixImageMemoryConfig": "a_memorix.image_memory",
     "AMemorixIntegrationConfig": "a_memorix.integration",
     "AMemorixMemoryEvolutionConfig": "a_memorix.memory",
     "AMemorixParagraphVectorBackfillConfig": "a_memorix.embedding.paragraph_vector_backfill",
@@ -273,8 +269,6 @@ class ConfigSchemaGenerator:
                 "WebUIConfig": {"webui_style", "enforce_public_outbound_url"}, "EmojiConfig": {"cache_cleanup"}, "LogConfig": set(RETENTION_DEFAULTS["logs"])}
             if shared_settings_path() is not None and field_name in shared_fields.get(config_class.__name__, set()):
                 continue
-            if field_name in {"field_docs", "_validate_any", "suppress_any_warning"}:
-                continue
             if field_info.deprecated:
                 continue
 
@@ -315,28 +309,21 @@ class ConfigSchemaGenerator:
         }
 
         # 将 UI 分组元数据写入 schema
-        ui_parent = getattr(config_class, "__ui_parent__", "")
-        ui_label = getattr(config_class, "__ui_label__", "")
-        ui_advanced = bool(getattr(config_class, "__ui_advanced__", False))
-        ui_order = int(getattr(config_class, "__ui_order__", 0))
-        ui_use_subtabs = bool(getattr(config_class, "__ui_use_subtabs__", False))
-        ui_sub_label = getattr(config_class, "__ui_sub_label__", "")
-        ui_root_sub_label = getattr(config_class, "__ui_root_sub_label__", "")
-        if ui_parent:
-            schema["uiParent"] = ui_parent
-        if ui_label:
-            schema["uiLabel"] = ui_label
+        if config_class.__ui_parent__:
+            schema["uiParent"] = config_class.__ui_parent__
+        if config_class.__ui_label__:
+            schema["uiLabel"] = config_class.__ui_label__
         if config_class.__ui_section_label__:
             schema["uiSectionLabel"] = config_class.__ui_section_label__
-        if ui_use_subtabs:
-            schema["uiUseSubTabs"] = ui_use_subtabs
-        if ui_sub_label:
-            schema["uiSubLabel"] = ui_sub_label
-        if ui_root_sub_label:
-            schema["uiRootSubLabel"] = ui_root_sub_label
-        schema["uiAdvanced"] = ui_advanced
-        if ui_order:
-            schema["uiOrder"] = ui_order
+        if config_class.__ui_use_subtabs__:
+            schema["uiUseSubTabs"] = config_class.__ui_use_subtabs__
+        if config_class.__ui_sub_label__:
+            schema["uiSubLabel"] = config_class.__ui_sub_label__
+        if config_class.__ui_root_sub_label__:
+            schema["uiRootSubLabel"] = config_class.__ui_root_sub_label__
+        schema["uiAdvanced"] = config_class.__ui_advanced__
+        if config_class.__ui_order__:
+            schema["uiOrder"] = config_class.__ui_order__
 
         return schema
 
@@ -361,7 +348,7 @@ class ConfigSchemaGenerator:
         config_class: type[ConfigBase],
         field_name: str,
         annotation: Any,
-        field_info: Any,
+        field_info: FieldInfo,
         field_docs: Dict[str, str],
         field_path: str,
         visibility: str | None,
@@ -392,11 +379,11 @@ class ConfigSchemaGenerator:
             schema["options"] = options
 
         # 合并 json_schema_extra（x-widget、step 等）
-        if hasattr(field_info, "json_schema_extra") and field_info.json_schema_extra:
+        if isinstance(field_info.json_schema_extra, dict) and field_info.json_schema_extra:
             schema.update(field_info.json_schema_extra)
 
         # Task 1d: Map Pydantic constraints to minValue/maxValue (frontend naming convention)
-        if hasattr(field_info, "metadata") and field_info.metadata:
+        if field_info.metadata:
             for constraint in field_info.metadata:
                 if hasattr(constraint, "ge"):
                     schema["minValue"] = constraint.ge
@@ -455,9 +442,7 @@ class ConfigSchemaGenerator:
     @staticmethod
     def _extract_options(annotation: Any) -> List[str] | None:
         origin = get_origin(annotation)
-        if origin is None:
-            return None
-        if str(origin) != "typing.Literal":
+        if origin is not Literal:
             return None
 
         args = get_args(annotation)
@@ -467,7 +452,6 @@ class ConfigSchemaGenerator:
     @classmethod
     def _map_field_type(cls, annotation: Any) -> str:
         origin = get_origin(annotation)
-        args = get_args(annotation)
 
         if origin in {list, set, tuple}:
             return "array"
@@ -481,14 +465,9 @@ class ConfigSchemaGenerator:
             return "number"
         if annotation is str:
             return "string"
-
-        if origin in {list, set, tuple} and args:
-            return "array"
-
-        if origin in {dict}:
+        if origin is dict:
             return "object"
-
-        if origin is not None and str(origin) == "typing.Literal":
+        if origin is Literal:
             return "select"
 
         return "string"

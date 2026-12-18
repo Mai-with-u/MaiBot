@@ -1,13 +1,14 @@
 """插件运行时与主程序的集成层
 
 提供 PluginRuntimeManager 单例，负责：
-1. 管理双 PluginSupervisor 的生命周期（内置插件 / 第三方插件各一个子进程）
+1. 管理双 PluginSupervisor 的生命周期（内置插件和适配器共用核心进程，第三方扩展使用独立进程）
 2. 将 EventType 桥接到运行时的 event dispatch
 3. 触发跨 Supervisor 的命名 Hook 调用
 4. 在运行时的 ComponentRegistry 中查找命令
 5. 提供统一的能力实现注册接口，使插件可以调用主程序功能
 """
 
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,6 @@ from typing import (
     Any,
     Awaitable,
     Callable,
-    Coroutine,
     Dict,
     Iterable,
     List,
@@ -27,11 +27,9 @@ from typing import (
 )
 
 import asyncio
-import inspect
 import shutil
 import stat
-
-import tomlkit
+import tomllib
 
 from src.common.logger import get_logger
 from src.common.paths import (
@@ -45,12 +43,10 @@ from src.common.shutdown import is_shutdown_requested
 from src.common.startup_diagnostics import diagnostic_stage
 from src.config.config import config_manager
 from src.config.file_watcher import FileChange, FileWatcher
-from src.platform_io import DeliveryBatch, InboundMessageEnvelope, get_platform_io_manager
+from src.platform_io import InboundMessageEnvelope, get_platform_io_manager
 from src.plugin_runtime.capabilities import (
     RuntimeComponentCapabilityMixin,
-    RuntimeCoreCapabilityMixin,
     RuntimeDataCapabilityMixin,
-    RuntimeRenderCapabilityMixin,
 )
 from src.plugin_runtime.capabilities.registry import register_capability_impls
 from src.plugin_runtime.compat_policy import is_force_plugin_compatibility_enabled
@@ -59,7 +55,7 @@ from src.plugin_runtime.hook_catalog import register_builtin_hook_specs
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult, HookDispatcher
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.plugin_runtime.protocol.envelope import InspectPluginConfigResultPayload
-from src.plugin_runtime.runner.manifest_validator import ManifestValidator, is_reserved_plugin_directory
+from src.plugin_runtime.runner.manifest_validator import ManifestValidator, PluginManifest, is_reserved_plugin_directory
 from src.plugin_runtime.runner.plugin_enabled import is_plugin_disabled
 from src.plugin_runtime.usage_tracker import PluginUsageTracker
 
@@ -70,28 +66,14 @@ from .builtin_adapter_migration import (
     migrate_qq_official_adapter,
     migrate_telegram_adapter,
 )
-from .plugin_catalog import PluginCatalog
+from .plugin_catalog import PluginCatalog, PluginCatalogEntry, plugin_runtime_group
 
 if TYPE_CHECKING:
-    from src.chat.message_receive.message import SessionMessage
+    from src.core.tooling import ToolAvailabilityContext
     from src.plugin_runtime.host.message_utils import MessageDict
     from src.plugin_runtime.host.supervisor import PluginSupervisor
 
 logger = get_logger("plugin_runtime.integration")
-
-# 旧系统 EventType -> 新系统 event_type 字符串映射
-_EVENT_TYPE_MAP: Dict[str, str] = {
-    "on_start": "on_start",
-    "on_stop": "on_stop",
-    "on_message_pre_process": "on_message_pre_process",
-    "on_message": "on_message",
-    "on_plan": "on_plan",
-    "post_llm": "post_llm",
-    "after_llm": "after_llm",
-    "post_send_pre_process": "post_send_pre_process",
-    "post_send": "post_send",
-    "after_send": "after_send",
-}
 
 _RUNTIME_GROUP_DESCRIPTIONS: Dict[str, str] = {
     "builtin": "核心插件（内置插件与适配器）",
@@ -118,22 +100,24 @@ class AdapterRuntimeTransitionResult:
 
 
 class PluginRuntimeManager(
-    RuntimeCoreCapabilityMixin,
     RuntimeDataCapabilityMixin,
     RuntimeComponentCapabilityMixin,
-    RuntimeRenderCapabilityMixin,
 ):
     """插件运行时管理器（单例）
 
-    内置插件与第三方插件分别运行在各自的 Supervisor / Runner 子进程中。
+    内置插件与所有适配器共用核心 Runner，第三方扩展在独立 Runner 中运行。
     """
 
     def __init__(self) -> None:
         """初始化插件运行时管理器。"""
         self._builtin_supervisor: Optional[PluginSupervisor] = None
         self._third_party_supervisor: Optional[PluginSupervisor] = None
+        self._start_lock = asyncio.Lock()
+        # 管理器在分组热重启失败后继续监听源码变更，Runner 可用性由 is_running 实时判断。
         self._started: bool = False
+        self._stop_pending = False
         self._plugin_file_watcher: Optional[FileWatcher] = None
+        self._owns_plugin_file_watcher: bool = False
         self._plugin_source_watcher_subscription_id: Optional[str] = None
         self._plugin_config_watcher_subscriptions: Dict[str, Tuple[Path, str]] = {}
         self._plugin_path_cache: Dict[str, Path] = {}
@@ -254,10 +238,7 @@ class PluginRuntimeManager(
             except asyncio.CancelledError:
                 pass
         if self._plugin_usage_tracker is not None:
-            try:
-                await self._plugin_usage_tracker.save()
-            except Exception:
-                logger.exception("停止插件运行时保存累计使用时长失败")
+            await self._plugin_usage_tracker.save()
 
     async def get_plugin_state_snapshot(self) -> Dict[str, Any]:
         """在主循环读取索引与运行状态的同一份内存快照，不扫描目录。"""
@@ -286,7 +267,7 @@ class PluginRuntimeManager(
         }
         return {"statuses": statuses, "failure_reasons": reasons,
                 "status_badges": status_badges,
-                "circuit_statuses": self.get_plugin_circuit_statuses(), "running": self._started,
+                "circuit_statuses": self.get_plugin_circuit_statuses(), "running": self.is_running,
                 "usage_seconds": None if self._plugin_usage_error is not None else self.get_plugin_usage_seconds(),
                 "plugins": tuple(entries)}
 
@@ -381,7 +362,10 @@ class PluginRuntimeManager(
             return
 
         try:
-            dependency_state = await self._sync_plugin_dependencies(list(self._iter_plugin_dirs()))
+            plugin_dirs = list(self._iter_plugin_dirs())
+            if self._plugin_catalog.entries_for_roots(plugin_dirs) is not None:
+                await self._plugin_catalog.refresh()
+            dependency_state = await self._sync_plugin_dependencies(plugin_dirs)
             if plugin_id in dependency_state.pending_plugin_ids:
                 return
             if dependency_state.blocked_changed_plugin_ids:
@@ -420,7 +404,10 @@ class PluginRuntimeManager(
         from src.platform_io import get_platform_io_manager
         from src.common.data_models.message_component_data_model import FileComponent
 
-        descriptor = get_platform_io_manager().driver_registry.get(envelope.driver_id).descriptor
+        driver = get_platform_io_manager().driver_registry.get(envelope.driver_id)
+        if driver is None:
+            raise RuntimeError(f"未登记的入站驱动: {envelope.driver_id}")
+        descriptor = driver.descriptor
         group = session_message.message_info.group_info
         session_message.file_source = {
             "driver_id": envelope.driver_id, "plugin_id": descriptor.plugin_id or "",
@@ -450,43 +437,61 @@ class PluginRuntimeManager(
         candidate = third_party_plugin_root()
         return [candidate] if candidate.is_dir() else []
 
-    @classmethod
-    def _discover_plugin_dependency_map(cls, plugin_dirs: Iterable[Path]) -> Dict[str, List[str]]:
-        """扫描指定插件目录集合，返回 ``plugin_id -> dependencies`` 映射。"""
+    @staticmethod
+    def _analyze_plugin_manifests(
+        plugin_dirs: Sequence[Path],
+        catalog_entries: Optional[Sequence[PluginCatalogEntry]] = None,
+    ) -> Tuple[Dict[str, str], Dict[str, PluginManifest]]:
+        """单次消费目录索引快照或扫描目录，产出重复 ID 隔离原因与已启用插件 Manifest。"""
         validator = ManifestValidator(
             validate_python_package_dependencies=False,
             log_errors=False,
             log_compat_warnings=False,
             force_plugin_compatibility=is_force_plugin_compatibility_enabled(),
         )
-        return validator.build_plugin_dependency_map(plugin_dirs, enabled_only=True)
+        plugin_locations: Dict[str, List[Path]] = {}
+        enabled_manifests: Dict[str, PluginManifest] = {}
 
-    @classmethod
-    def _discover_llm_provider_conflicts(
-        cls,
-        plugin_dirs: Iterable[Path],
+        if catalog_entries is not None:
+            for entry in catalog_entries:
+                if not entry.has_entrypoint:
+                    continue
+                disabled = entry.enabled is False
+                manifest = validator.parse_manifest(
+                    entry.manifest,
+                    source=entry.plugin_id,
+                    skip_runtime_validation=disabled,
+                )
+                if manifest is None:
+                    continue
+                plugin_locations.setdefault(manifest.id, []).append(entry.path)
+                if not disabled:
+                    enabled_manifests[manifest.id] = manifest
+        else:
+            for plugin_path, manifest in validator.iter_plugin_manifests(plugin_dirs):
+                plugin_locations.setdefault(manifest.id, []).append(plugin_path)
+                if not is_plugin_disabled(plugin_path):
+                    enabled_manifests[manifest.id] = manifest
+
+        duplicate_reasons = {
+            plugin_id: (
+                f"插件 ID 重复，已阻止加载；冲突目录: "
+                f"{', '.join(str(path) for path in sorted(dict.fromkeys(paths), key=str))}"
+            )
+            for plugin_id, paths in sorted(plugin_locations.items())
+            if len(set(paths)) > 1
+        }
+        return duplicate_reasons, enabled_manifests
+
+    @staticmethod
+    def _find_llm_provider_conflicts(
+        manifests: Dict[str, PluginManifest],
         excluded_plugin_ids: Optional[Set[str]] = None,
     ) -> Dict[str, str]:
-        """扫描插件 Manifest，发现 LLM Provider client_type 冲突。
-
-        Args:
-            plugin_dirs: 需要扫描的插件根目录集合。
-            excluded_plugin_ids: 已因其他原因被隔离、不参与 Provider 冲突判定的插件 ID。
-
-        Returns:
-            Dict[str, str]: 需要阻止加载的插件 ID 与原因映射。
-        """
-        validator = ManifestValidator(
-            validate_python_package_dependencies=False,
-            log_errors=False,
-            log_compat_warnings=False,
-            force_plugin_compatibility=is_force_plugin_compatibility_enabled(),
-        )
+        """根据已解析 Manifest 发现 LLM Provider client_type 冲突。"""
         excluded_ids = excluded_plugin_ids or set()
         provider_owners: Dict[str, List[str]] = {}
-        for _plugin_path, manifest in validator.iter_plugin_manifests(
-            plugin_dirs, require_entrypoint=True, enabled_only=True
-        ):
+        for manifest in manifests.values():
             if manifest.id in excluded_ids:
                 continue
             for client_type in manifest.llm_provider_client_types:
@@ -505,111 +510,58 @@ class PluginRuntimeManager(
                 blocked_reasons[plugin_id] = reason
         return blocked_reasons
 
-    @classmethod
-    def _discover_plugin_ids_by_type(cls, plugin_dirs: Iterable[Path], plugin_type: str) -> Set[str]:
-        """扫描指定目录集合，返回匹配 manifest plugin_type 的插件 ID。"""
-
+    @staticmethod
+    def _get_group_dependency_flags(
+        builtin_dirs: Sequence[Path],
+        third_party_dirs: Sequence[Path],
+        excluded_plugin_ids: Optional[Set[str]] = None,
+        catalog_entries: Optional[Sequence[PluginCatalogEntry]] = None,
+    ) -> Tuple[bool, bool]:
+        """按 Runner 实际归属判断两个方向的依赖，两个端点都必须启用且未被隔离。"""
         validator = ManifestValidator(
             validate_python_package_dependencies=False,
             log_errors=False,
             log_compat_warnings=False,
             force_plugin_compatibility=is_force_plugin_compatibility_enabled(),
         )
-        normalized_plugin_type = str(plugin_type or "").strip().lower()
-        plugin_ids: Set[str] = set()
-        for _plugin_path, manifest in validator.iter_plugin_manifests(plugin_dirs, require_entrypoint=True):
-            if str(manifest.plugin_type or "extension").strip().lower() == normalized_plugin_type:
-                plugin_ids.add(manifest.id)
-        return plugin_ids
+        groups: Dict[str, Dict[str, List[str]]] = {"builtin": {}, "third_party": {}}
+        if catalog_entries is not None:
+            for entry in catalog_entries:
+                if not entry.has_entrypoint or entry.enabled is False:
+                    continue
+                if excluded_plugin_ids is not None and entry.plugin_id in excluded_plugin_ids:
+                    continue
+                manifest = validator.parse_manifest(entry.manifest, source=entry.plugin_id)
+                if manifest is None:
+                    continue
+                group = plugin_runtime_group(entry.builtin, manifest.plugin_type)
+                groups[group][manifest.id] = manifest.plugin_dependency_ids
+        else:
+            trusted_roots = {root.resolve() for root in builtin_dirs}
+            roots = dict.fromkeys([*builtin_dirs, *third_party_dirs])
+            for path, manifest in validator.iter_plugin_manifests(roots, enabled_only=True):
+                if excluded_plugin_ids is not None and manifest.id in excluded_plugin_ids:
+                    continue
+                builtin = any(path.is_relative_to(root) for root in trusted_roots)
+                group = plugin_runtime_group(builtin, manifest.plugin_type)
+                groups[group][manifest.id] = manifest.plugin_dependency_ids
 
-    @classmethod
-    def _get_group_dependency_flags(
-        cls,
-        builtin_dirs: Sequence[Path],
-        third_party_dirs: Sequence[Path],
-        excluded_plugin_ids: Optional[Set[str]] = None,
-    ) -> tuple[bool, bool]:
-        """返回内置组与第三方组之间的跨 Supervisor 依赖关系。"""
+        def depends_on(source: str, target: str) -> bool:
+            return any(dep in groups[target] for dependencies in groups[source].values() for dep in dependencies)
 
-        builtin_dependencies = cls._discover_plugin_dependency_map(builtin_dirs)
-        third_party_dependencies = cls._discover_plugin_dependency_map(third_party_dirs)
-        adapter_plugin_ids = cls._discover_plugin_ids_by_type(third_party_dirs, "adapter")
-        excluded_ids = excluded_plugin_ids or set()
-        builtin_dependencies = {
-            plugin_id: dependencies
-            for plugin_id, dependencies in builtin_dependencies.items()
-            if plugin_id not in excluded_ids
-        }
-        third_party_dependencies = {
-            plugin_id: dependencies
-            for plugin_id, dependencies in third_party_dependencies.items()
-            if plugin_id not in excluded_ids
-        }
-        adapter_plugin_ids.difference_update(excluded_ids)
-        builtin_plugin_ids = set(builtin_dependencies)
-        third_party_plugin_ids = set(third_party_dependencies)
+        return depends_on("builtin", "third_party"), depends_on("third_party", "builtin")
 
-        builtin_needs_third_party = any(
-            dependency in third_party_plugin_ids
-            and dependency not in adapter_plugin_ids
-            for dependencies in builtin_dependencies.values()
-            for dependency in dependencies
-        )
-        third_party_needs_builtin = any(
-            dependency in builtin_plugin_ids or dependency in adapter_plugin_ids
-            for dependencies in third_party_dependencies.values()
-            for dependency in dependencies
-        )
-
-        return builtin_needs_third_party, third_party_needs_builtin
-
-    @classmethod
+    @staticmethod
     def _build_group_start_order(
-        cls,
-        builtin_dirs: Sequence[Path],
-        third_party_dirs: Sequence[Path],
-        excluded_plugin_ids: Optional[Set[str]] = None,
+        builtin_needs_third_party: bool, third_party_needs_builtin: bool,
     ) -> List[str]:
         """根据跨 Supervisor 依赖关系决定 Runner 启动顺序。"""
-
-        builtin_needs_third_party, third_party_needs_builtin = cls._get_group_dependency_flags(
-            builtin_dirs,
-            third_party_dirs,
-            excluded_plugin_ids=excluded_plugin_ids,
-        )
 
         if builtin_needs_third_party and third_party_needs_builtin:
             raise RuntimeError("检测到跨 Supervisor 循环依赖，当前无法安全启动独立 Runner")
         if builtin_needs_third_party:
             return ["third_party", "builtin"]
         return ["builtin", "third_party"]
-
-    @staticmethod
-    def _instantiate_supervisor(supervisor_cls: Any, **kwargs: Any) -> Any:
-        """兼容不同构造签名地实例化 Supervisor。
-
-        Args:
-            supervisor_cls: 目标 Supervisor 类。
-            **kwargs: 期望传入的构造参数。
-
-        Returns:
-            Any: 实例化后的 Supervisor。
-        """
-
-        signature = inspect.signature(supervisor_cls)
-        accepts_var_keyword = any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in signature.parameters.values()
-        )
-        if accepts_var_keyword:
-            return supervisor_cls(**kwargs)
-
-        supported_kwargs = {
-            key: value
-            for key, value in kwargs.items()
-            if key in signature.parameters
-        }
-        return supervisor_cls(**supported_kwargs)
 
     def _resolve_runtime_plugin_dirs(self) -> Tuple[List[Path], List[Path]]:
         """解析当前运行时应管理的插件根目录。
@@ -638,9 +590,7 @@ class PluginRuntimeManager(
         """将当前阻止加载插件列表同步到全部 Supervisor。"""
 
         for supervisor in self.supervisors:
-            set_blocked_plugin_reasons = getattr(supervisor, "set_blocked_plugin_reasons", None)
-            if callable(set_blocked_plugin_reasons):
-                set_blocked_plugin_reasons(self._blocked_plugin_reasons)
+            supervisor.set_blocked_plugin_reasons(self._blocked_plugin_reasons)
 
     def _set_blocked_plugin_reasons(self, blocked_plugin_reasons: Dict[str, str]) -> Set[str]:
         """更新 Host 侧维护的阻止加载插件列表。
@@ -677,7 +627,13 @@ class PluginRuntimeManager(
             DependencySyncState: 阻止列表变化集合与等待宿主准备的插件列表。
         """
 
-        duplicate_plugin_reasons = await asyncio.to_thread(self._build_duplicate_plugin_block_reasons, plugin_dirs)
+        catalog_entries = self._plugin_catalog.entries_for_roots(plugin_dirs)
+        if catalog_entries is not None:
+            duplicate_plugin_reasons, enabled_manifests = self._analyze_plugin_manifests(plugin_dirs, catalog_entries)
+        else:
+            duplicate_plugin_reasons, enabled_manifests = await asyncio.to_thread(
+                self._analyze_plugin_manifests, plugin_dirs
+            )
         if duplicate_plugin_reasons:
             details = "; ".join(
                 f"{plugin_id}: {reason}" for plugin_id, reason in sorted(duplicate_plugin_reasons.items())
@@ -685,8 +641,7 @@ class PluginRuntimeManager(
             logger.error(f"检测到重复插件 ID，冲突插件将被隔离，其余插件继续加载: {details}")
 
         # 桌宠已经内置；保留旧插件源码和数据，但不能再启动第二个窗口。
-        known_plugins = await asyncio.to_thread(self._discover_plugin_dependency_map, plugin_dirs)
-        if "sengokucola.desktop-pet" in known_plugins:
+        if "sengokucola.desktop-pet" in enabled_manifests:
             duplicate_plugin_reasons["sengokucola.desktop-pet"] = (
                 "桌宠已合并到主程序，请在主程序配置中启用 desktop_pet.enabled；旧待办和窗口位置继续沿用。"
             )
@@ -694,10 +649,11 @@ class PluginRuntimeManager(
         result = await self._plugin_dependency_pipeline.execute(
             plugin_dirs,
             initial_blocked_plugin_reasons=duplicate_plugin_reasons,
+            manifests=enabled_manifests,
         )
         blocked_plugin_reasons = dict(result.blocked_plugin_reasons)
-        llm_provider_conflicts = await asyncio.to_thread(
-            self._discover_llm_provider_conflicts, plugin_dirs,
+        llm_provider_conflicts = self._find_llm_provider_conflicts(
+            enabled_manifests,
             excluded_plugin_ids=set(blocked_plugin_reasons),
         )
         for plugin_id, reason in llm_provider_conflicts.items():
@@ -724,8 +680,7 @@ class PluginRuntimeManager(
         self._third_party_supervisor = None
 
         if builtin_dirs or third_party_dirs:
-            builtin_supervisor = self._instantiate_supervisor(
-                PluginSupervisor,
+            builtin_supervisor = PluginSupervisor(
                 plugin_dirs=list(builtin_dirs) + list(third_party_dirs),
                 group_name="builtin",
                 hook_spec_registry=self._hook_spec_registry,
@@ -738,8 +693,7 @@ class PluginRuntimeManager(
             self._register_capability_impls(builtin_supervisor)
 
         if third_party_dirs:
-            third_party_supervisor = self._instantiate_supervisor(
-                PluginSupervisor,
+            third_party_supervisor = PluginSupervisor(
                 plugin_dirs=list(third_party_dirs),
                 group_name="third_party",
                 hook_spec_registry=self._hook_spec_registry,
@@ -821,17 +775,22 @@ class PluginRuntimeManager(
             "builtin": self._builtin_supervisor,
             "third_party": self._third_party_supervisor,
         }
-        excluded_plugin_ids = set(self._blocked_plugin_reasons)
-        start_order = self._build_group_start_order(
-            builtin_dirs,
-            third_party_dirs,
-            excluded_plugin_ids=excluded_plugin_ids,
-        )
-        builtin_needs_third_party, third_party_needs_builtin = self._get_group_dependency_flags(
-            builtin_dirs,
-            third_party_dirs,
-            excluded_plugin_ids=excluded_plugin_ids,
-        )
+        catalog_entries = self._plugin_catalog.entries_for_roots([*builtin_dirs, *third_party_dirs])
+        if catalog_entries is not None:
+            builtin_needs_third_party, third_party_needs_builtin = self._get_group_dependency_flags(
+                builtin_dirs,
+                third_party_dirs,
+                excluded_plugin_ids=set(self._blocked_plugin_reasons),
+                catalog_entries=catalog_entries,
+            )
+        else:
+            builtin_needs_third_party, third_party_needs_builtin = await asyncio.to_thread(
+                self._get_group_dependency_flags,
+                builtin_dirs,
+                third_party_dirs,
+                excluded_plugin_ids=set(self._blocked_plugin_reasons),
+            )
+        start_order = self._build_group_start_order(builtin_needs_third_party, third_party_needs_builtin)
 
         try:
             if not builtin_needs_third_party and not third_party_needs_builtin:
@@ -842,15 +801,12 @@ class PluginRuntimeManager(
                 ]
                 for supervisor in independent_supervisors:
                     supervisor.set_external_available_plugins({})
-                    set_blocked_plugin_reasons = getattr(supervisor, "set_blocked_plugin_reasons", None)
-                    if callable(set_blocked_plugin_reasons):
-                        set_blocked_plugin_reasons(self._blocked_plugin_reasons)
 
                 results = await asyncio.gather(
                     *(supervisor.start() for supervisor in independent_supervisors),
                     return_exceptions=True,
                 )
-                for supervisor, result in zip(independent_supervisors, results, strict=False):
+                for supervisor, result in zip(independent_supervisors, results, strict=True):
                     if isinstance(result, asyncio.CancelledError):
                         raise result
                     if isinstance(result, Exception):
@@ -875,9 +831,6 @@ class PluginRuntimeManager(
                     for plugin_id, plugin_version in started_supervisor.get_loaded_plugin_versions().items()
                 }
                 supervisor.set_external_available_plugins(external_plugin_versions)
-                set_blocked_plugin_reasons = getattr(supervisor, "set_blocked_plugin_reasons", None)
-                if callable(set_blocked_plugin_reasons):
-                    set_blocked_plugin_reasons(self._blocked_plugin_reasons)
                 try:
                     await supervisor.start()
                 except Exception as exc:
@@ -888,21 +841,35 @@ class PluginRuntimeManager(
             if not started_supervisors:
                 raise RuntimeError("所有插件运行时分组均启动失败")
         except (Exception, asyncio.CancelledError):
-            await asyncio.gather(*(supervisor.stop() for supervisor in self.supervisors), return_exceptions=True)
+            await self._stop_supervisors(keep_status=True)
             raise
 
         return started_supervisors
 
-    async def _stop_supervisors(self) -> None:
-        """停止当前全部 Supervisor。"""
+    async def _stop_supervisors(self, *, keep_status: bool = False) -> None:
+        """并行停止各组，保留停止失败的分组供重试。启动失败时还需保留分组诊断。"""
 
         supervisors = self.supervisors
         if not supervisors:
             return
 
-        await asyncio.gather(*(supervisor.stop() for supervisor in supervisors), return_exceptions=True)
-        self._builtin_supervisor = None
-        self._third_party_supervisor = None
+        results = await asyncio.gather(*(supervisor.stop() for supervisor in supervisors), return_exceptions=True)
+        failures: Dict[str, Exception] = {}
+        for supervisor, result in zip(supervisors, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
+                error = RuntimeError(f"插件运行时分组 {supervisor.group_name} 停止被取消")
+                error.__cause__ = result
+                failures[supervisor.group_name] = error
+            elif isinstance(result, Exception):
+                result.add_note(f"插件运行时分组 {supervisor.group_name} 停止失败")
+                failures[supervisor.group_name] = result
+            elif not keep_status:
+                if supervisor is self._builtin_supervisor:
+                    self._builtin_supervisor = None
+                elif supervisor is self._third_party_supervisor:
+                    self._third_party_supervisor = None
+        if failures:
+            raise ExceptionGroup(f"插件运行时分组停止失败: {', '.join(failures)}", list(failures.values()))
 
     async def _restart_supervisors(self, reason: str) -> bool:
         """重启当前全部 Supervisor。
@@ -915,18 +882,20 @@ class PluginRuntimeManager(
         """
 
         builtin_dirs, third_party_dirs = self._resolve_runtime_plugin_dirs()
-        self._applied_plugin_configs.clear()
-        self._cleanup_plugin_load_residue_dirs(third_party_dirs)
         logger.info(f"开始重启插件运行时 Supervisor: {reason}")
-        await self._stop_supervisors()
-        self._build_supervisors(builtin_dirs, third_party_dirs)
 
         try:
+            await self._stop_supervisors()
+            self._applied_plugin_configs.clear()
+            await asyncio.to_thread(self._cleanup_plugin_load_residue_dirs, third_party_dirs)
+            if not self._started:
+                logger.info(f"插件运行时正在关停，取消重建分组: {reason}")
+                return False
+            self._build_supervisors(builtin_dirs, third_party_dirs)
             await self._start_supervisors(builtin_dirs, third_party_dirs)
         except Exception as exc:
             logger.error(f"重启插件运行时 Supervisor 失败: {exc}", exc_info=True)
-            # 失败状态保留给 WebUI；下一次重启会重建分组。
-            await asyncio.gather(*(supervisor.stop() for supervisor in self.supervisors), return_exceptions=True)
+            self._notify_status_changed()
             return False
 
         await self._refresh_plugin_config_watch_subscriptions()
@@ -936,14 +905,31 @@ class PluginRuntimeManager(
     # ─── 生命周期 ─────────────────────────────────────────────
 
     async def start(self) -> None:
-        """启动双子进程插件运行时"""
-        if self._started:
-            logger.warning("PluginRuntimeManager 已在运行中，跳过重复启动")
-            return
+        """启动管理器。热重启失败时只恢复分组，复用已有监听器和计时任务。"""
+        async with self._start_lock:
+            if not self._started:
+                await self._start_runtime()
+                return
+
+            async with self._plugin_file_update_lock:
+                if not self._started:
+                    raise RuntimeError("插件运行时正在停止，无法恢复分组")
+                if self.is_running or self.is_loading:
+                    logger.info("插件运行时已就绪或正在加载，跳过重复启动")
+                    return
+                if not await self._restart_supervisors(reason="manual_start"):
+                    raise RuntimeError("恢复插件运行时分组失败")
+
+    async def _start_runtime(self) -> None:
+        """启动双子进程插件运行时。"""
+        if self._stop_pending or self.supervisors:
+            await self.stop()
 
         # 元数据索引独立于插件激活；运行时禁用或仍在加载时也能查看已安装插件。
         plugin_root = third_party_plugin_root()
+        config_root = builtin_plugin_config_root()
         await asyncio.to_thread(plugin_root.mkdir, parents=True, exist_ok=True)
+        await asyncio.to_thread(config_root.mkdir, parents=True, exist_ok=True)
         self._adapter_migration_errors.clear()
         for plugin_ids, migrate in (
             ((QQ_OFFICIAL_PLUGIN_ID,), migrate_qq_official_adapter),
@@ -955,7 +941,7 @@ class PluginRuntimeManager(
                 reason = f"适配器迁移失败，请修复后重启 Bot：{exc}"
                 logger.exception(f"{plugin_ids[0]} {reason}")
                 self._adapter_migration_errors.update(dict.fromkeys(plugin_ids, reason))
-        await self._plugin_catalog.start(self._get_builtin_plugin_dirs(), [plugin_root])
+        await self._plugin_catalog.start(self._get_builtin_plugin_dirs(), [plugin_root], [config_root])
 
         _cfg = config_manager.get_global_config().plugin_runtime
         if not _cfg.enabled:
@@ -965,7 +951,7 @@ class PluginRuntimeManager(
         self._offline_adapter_plugin_ids.clear()
 
         builtin_dirs, third_party_dirs = self._resolve_runtime_plugin_dirs()
-        self._cleanup_plugin_load_residue_dirs(third_party_dirs)
+        await asyncio.to_thread(self._cleanup_plugin_load_residue_dirs, third_party_dirs)
 
         if not builtin_dirs and not third_party_dirs:
             logger.info("未找到任何插件目录，跳过插件运行时启动")
@@ -979,7 +965,6 @@ class PluginRuntimeManager(
         with diagnostic_stage("plugin_runtime.build_supervisors"):
             self._build_supervisors(builtin_dirs, third_party_dirs)
 
-        started_supervisors: List["PluginSupervisor"] = []
         try:
             await self._start_plugin_usage_tracking()
             platform_io_manager.set_inbound_dispatcher(self._dispatch_platform_inbound)
@@ -1002,37 +987,51 @@ class PluginRuntimeManager(
             logger.info(
                 f"已启动 {len(started_supervisors)} 个独立插件运行时：{'；'.join(runtime_descriptions)}"
             )
-        except asyncio.CancelledError:
-            await self._stop_plugin_usage_tracking()
+        except (Exception, asyncio.CancelledError):
+            await self._stop_runtime(keep_status=True)
             raise
-        except Exception as e:
-            await self._stop_plugin_usage_tracking()
-            logger.error(f"插件运行时启动失败: {e}", exc_info=True)
-            await self._stop_plugin_file_watcher()
-            if self._config_reload_callback_registered:
-                config_manager.unregister_reload_callback(self._config_reload_callback)
-                self._config_reload_callback_registered = False
-            await asyncio.gather(*(sv.stop() for sv in started_supervisors), return_exceptions=True)
-            platform_io_manager.clear_inbound_dispatcher()
-            try:
-                await platform_io_manager.stop()
-            except Exception as platform_io_exc:
-                logger.warning(f"Platform IO 停止失败: {platform_io_exc}")
-            await self._hook_dispatcher.stop()
-            self._started = False
-            self._notify_status_changed()
-            # 保留失败分组的状态供 WebUI 展示，显式 stop 或下一次 start 再清理。
 
     async def stop(self) -> None:
         """停止所有插件运行时"""
-        await self._plugin_catalog.stop()
-        if not self._started and not self.supervisors:
+        if not self._started and not self.supervisors and not self._stop_pending:
+            await self._plugin_catalog.stop()
             return
+        await self._stop_runtime(keep_status=False)
+        logger.info("插件运行时已停止")
 
-        # 进入关停即结算；后续 watcher / 插件清理异常也不会遗留周期保存任务。
-        await self._stop_plugin_usage_tracking()
+    async def _stop_runtime(self, *, keep_status: bool) -> None:
+        """停止接收变更，再按依赖顺序释放资源，将清理错误交给宿主。"""
+        self._started = False
+        self._stop_pending = True
         platform_io_manager = get_platform_io_manager()
-        await self._stop_plugin_file_watcher()
+
+        async def stop_after_updates() -> None:
+            # 安装和配置变更可能正在重建分组，等更新事务结束后再接管剩余分组。
+            async with self._plugin_file_update_lock:
+                await self._stop_supervisors(keep_status=keep_status)
+
+        shutting_down = is_shutdown_requested()
+        try:
+            async with AsyncExitStack() as cleanup:
+                # 宿主退出时先取消观察任务，运行中重启时保留插件停止阶段的 Hook。
+                if not shutting_down:
+                    cleanup.push_async_callback(self._hook_dispatcher.stop)
+                cleanup.push_async_callback(platform_io_manager.stop)
+                cleanup.callback(platform_io_manager.clear_inbound_dispatcher)
+                cleanup.push_async_callback(stop_after_updates)
+                if shutting_down:
+                    cleanup.push_async_callback(self._hook_dispatcher.stop)
+                cleanup.push_async_callback(self._stop_plugin_updates)
+                cleanup.push_async_callback(self._stop_plugin_file_watcher)
+                cleanup.push_async_callback(self._stop_plugin_usage_tracking)
+                await self._plugin_catalog.stop()
+            self._stop_pending = False
+        finally:
+            self._offline_adapter_plugin_ids.clear()
+            self._plugin_path_cache.clear()
+            self._notify_status_changed()
+
+    async def _stop_plugin_updates(self) -> None:
         if self._config_reload_callback_registered:
             config_manager.unregister_reload_callback(self._config_reload_callback)
             self._config_reload_callback_registered = False
@@ -1056,45 +1055,11 @@ class PluginRuntimeManager(
                 pass
         self._config_broadcast_task = None
         self._pending_config_broadcast_scopes.clear()
-        if is_shutdown_requested():
-            await self._hook_dispatcher.stop()
-
-        coroutines: List[Coroutine[Any, Any, None]] = []
-        if self._builtin_supervisor:
-            coroutines.append(self._builtin_supervisor.stop())
-        if self._third_party_supervisor:
-            coroutines.append(self._third_party_supervisor.stop())
-
-        stop_errors: List[str] = []
-        try:
-            results = await asyncio.gather(*coroutines, return_exceptions=True)
-            for result in results:
-                if isinstance(result, Exception):
-                    stop_errors.append(str(result))
-
-            platform_io_manager.clear_inbound_dispatcher()
-            try:
-                await platform_io_manager.stop()
-            except Exception as exc:
-                stop_errors.append(f"Platform IO: {exc}")
-
-            if stop_errors:
-                logger.error(f"插件运行时停止过程中存在错误: {'; '.join(stop_errors)}")
-            else:
-                logger.info("插件运行时已停止")
-        finally:
-            await self._hook_dispatcher.stop()
-            self._started = False
-            self._notify_status_changed()
-            self._offline_adapter_plugin_ids.clear()
-            self._builtin_supervisor = None
-            self._third_party_supervisor = None
-            self._plugin_path_cache.clear()
 
     @property
     def is_running(self) -> bool:
-        """返回插件运行时是否处于启动状态。"""
-        return self._started
+        """管理器启动完毕且至少有一个分组就绪。"""
+        return self._started and any(supervisor.is_ready for supervisor in self.supervisors)
 
     @property
     def hook_dispatcher(self) -> HookDispatcher:
@@ -1103,15 +1068,29 @@ class PluginRuntimeManager(
         return self._hook_dispatcher
 
     @property
-    def invoke_dispatcher(self) -> HookDispatcher:
-        """返回命名 Hook 分发器的兼容别名。"""
-
-        return self._hook_dispatcher
-
-    @property
     def supervisors(self) -> List["PluginSupervisor"]:
         """获取所有活跃的 Supervisor"""
         return [s for s in (self._builtin_supervisor, self._third_party_supervisor) if s is not None]
+
+    async def wait_for_runners_spawned(
+        self,
+        start_task: asyncio.Task[None],
+        timeout: float = 1.0,
+    ) -> None:
+        """等待全部插件 Runner 子进程拉起，以便与后续宿主初始化并行。"""
+
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not start_task.done():
+            supervisors = self.supervisors
+            if supervisors and all(supervisor.is_runner_spawned for supervisor in supervisors):
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                return
+            await asyncio.sleep(0.02)
+
+    def get_blocked_builtin_tools(self, context: Optional["ToolAvailabilityContext"]) -> Set[str]:
+        """合并所有 Runner 对当前会话生效的内置工具禁用规则。"""
+        return {name for supervisor in self.supervisors for name in supervisor.get_blocked_builtin_tools(context)}
 
     def register_hook_spec(self, spec: HookSpec) -> None:
         """注册单个命名 Hook 规格。
@@ -1225,9 +1204,7 @@ class PluginRuntimeManager(
 
         reasons: Dict[str, str] = dict(self._blocked_plugin_reasons)
         for supervisor in self.supervisors:
-            get_reasons = getattr(supervisor, "get_plugin_load_failure_reasons", None)
-            if callable(get_reasons):
-                reasons.update(get_reasons())
+            reasons.update(supervisor.get_plugin_load_failure_reasons())
         return reasons
 
     def get_plugin_circuit_statuses(self) -> Dict[str, Dict[str, Any]]:
@@ -1241,7 +1218,7 @@ class PluginRuntimeManager(
     def is_loading(self) -> bool:
         """返回插件运行时是否仍有 Supervisor 处于加载阶段。"""
 
-        return any(bool(getattr(supervisor, "is_loading", False)) for supervisor in self.supervisors)
+        return any(supervisor.is_loading for supervisor in self.supervisors)
 
     def _build_external_available_plugins_for_supervisor(self, target_supervisor: "PluginSupervisor") -> Dict[str, str]:
         """收集某个 Supervisor 可用的外部插件版本映射。"""
@@ -1343,7 +1320,7 @@ class PluginRuntimeManager(
             if supervisor is not None:
                 requested_loaded_plugin_ids.add(plugin_id)
             else:
-                supervisor = self._find_supervisor_by_plugin_directory(plugin_id)
+                supervisor = await asyncio.to_thread(self._find_supervisor_by_plugin_directory, plugin_id)
 
             if supervisor is None:
                 missing_plugin_ids.append(plugin_id)
@@ -1500,7 +1477,9 @@ class PluginRuntimeManager(
             return False
 
         config_payload = (
-            config_data if config_data is not None else self._load_plugin_config_for_supervisor(sv, plugin_id)
+            config_data
+            if config_data is not None
+            else await asyncio.to_thread(self._load_plugin_config_for_supervisor, sv, plugin_id)
         )
         return await sv.notify_plugin_config_updated(
             plugin_id=plugin_id,
@@ -1534,7 +1513,7 @@ class PluginRuntimeManager(
             return None
 
         if supervisor is None:
-            supervisor = self._find_supervisor_by_plugin_directory(plugin_id)
+            supervisor = await asyncio.to_thread(self._find_supervisor_by_plugin_directory, plugin_id)
         if supervisor is None:
             return None
 
@@ -1608,7 +1587,7 @@ class PluginRuntimeManager(
             return None
 
         if supervisor is None:
-            supervisor = self._find_supervisor_by_plugin_directory(plugin_id)
+            supervisor = await asyncio.to_thread(self._find_supervisor_by_plugin_directory, plugin_id)
         if supervisor is None:
             return None
 
@@ -1718,35 +1697,23 @@ class PluginRuntimeManager(
         if not self._started:
             return True, None
 
-        new_event_type: str = _EVENT_TYPE_MAP.get(event_type_value, event_type_value)
-
         modified: Optional["MessageDict"] = None
-        plugin_message_utils: Any | None = None
-        current_message: Optional["SessionMessage"] = None
-        if message_dict is not None:
-            from src.plugin_runtime.host.message_utils import PluginMessageUtils
-
-            plugin_message_utils = PluginMessageUtils
-            current_message = plugin_message_utils._build_session_message_from_dict(dict(message_dict))
+        current_message: Optional["MessageDict"] = message_dict.copy() if message_dict is not None else None
 
         for sv in self.supervisors:
             try:
                 cont, mod = await sv.dispatch_event(
-                    event_type=new_event_type,
+                    event_type=event_type_value,
                     message=current_message,
                     extra_args=extra_args,
                 )
                 if mod is not None:
-                    if plugin_message_utils is None:
-                        from src.plugin_runtime.host.message_utils import PluginMessageUtils
-
-                        plugin_message_utils = PluginMessageUtils
                     current_message = mod
-                    modified = plugin_message_utils._session_message_to_dict(mod)
+                    modified = mod
                 if not cont:
                     return False, modified
             except Exception as e:
-                logger.error(f"事件 {new_event_type} 分发失败: {e}", exc_info=True)
+                logger.error(f"事件 {event_type_value} 分发失败: {e}", exc_info=True)
 
         return True, modified
 
@@ -1763,27 +1730,10 @@ class PluginRuntimeManager(
 
         return await self._hook_dispatcher.invoke_hook(hook_name, **kwargs)
 
-    # ─── 命令查找 ──────────────────────────────────────────────
+    def has_hook_handlers(self, hook_name: str) -> bool:
+        """聚合各 Supervisor，判断是否存在启用中的命名 Hook 处理器。"""
 
-    def find_command_by_text(self, text: str) -> Optional[Dict[str, Any]]:
-        """在所有 Supervisor 的 ComponentRegistry 中查找命令"""
-        if not self._started:
-            return None
-
-        for sv in self.supervisors:
-            match_result = sv.component_registry.find_command_by_text(text)
-            if match_result is not None:
-                comp, matched_groups = match_result
-                return {
-                    "name": comp.name,
-                    "full_name": comp.full_name,
-                    "component_type": comp.component_type,
-                    "plugin_id": comp.plugin_id,
-                    "metadata": comp.metadata,
-                    "enabled": comp.enabled,
-                    "matched_groups": matched_groups,
-                }
-        return None
+        return self._hook_dispatcher.has_hook_handlers(hook_name)
 
     async def invoke_plugin(
         self,
@@ -1804,37 +1754,6 @@ class PluginRuntimeManager(
             args=args,
             timeout_ms=timeout_ms,
         )
-
-    async def try_send_message_via_platform_io(
-        self,
-        message: "SessionMessage",
-    ) -> Optional[DeliveryBatch]:
-        """尝试通过 Platform IO 中间层发送消息。
-
-        Args:
-            message: 待发送的内部会话消息。
-
-        Returns:
-            Optional[DeliveryBatch]: 若当前消息命中了至少一条发送路由，则返回
-            实际发送结果；若没有可用路由或 Platform IO 尚未启动，则返回 ``None``。
-        """
-        if not self._started:
-            return None
-
-        platform_io_manager = get_platform_io_manager()
-        if not platform_io_manager.is_started:
-            return None
-
-        try:
-            route_key = platform_io_manager.build_route_key_from_message(message)
-        except Exception as exc:
-            logger.warning(f"根据消息构造 Platform IO 路由键失败: {exc}")
-            return None
-
-        if not platform_io_manager.resolve_drivers(route_key):
-            return None
-
-        return await platform_io_manager.send_message(message, route_key)
 
     def _get_supervisors_for_plugin(self, plugin_id: str) -> List["PluginSupervisor"]:
         """返回当前持有指定插件的所有 Supervisor。
@@ -1884,7 +1803,7 @@ class PluginRuntimeManager(
         if registered_supervisor is not None:
             return await self.reload_plugins_globally([normalized_plugin_id], reason=reason)
 
-        supervisor = self._find_supervisor_by_plugin_directory(normalized_plugin_id)
+        supervisor = await asyncio.to_thread(self._find_supervisor_by_plugin_directory, normalized_plugin_id)
         if supervisor is None:
             return False
 
@@ -1895,37 +1814,8 @@ class PluginRuntimeManager(
         )
         return reloaded and normalized_plugin_id in supervisor.get_loaded_plugin_ids()
 
-    @classmethod
-    def _find_duplicate_plugin_ids(cls, plugin_dirs: List[Path]) -> Dict[str, List[Path]]:
-        """扫描插件目录，找出被多个目录重复声明的插件 ID。"""
-        plugin_locations: Dict[str, List[Path]] = {}
-        validator = ManifestValidator(
-            validate_python_package_dependencies=False,
-            log_errors=False,
-            log_compat_warnings=False,
-            force_plugin_compatibility=is_force_plugin_compatibility_enabled(),
-        )
-        for plugin_path, manifest in validator.iter_plugin_manifests(plugin_dirs):
-            plugin_locations.setdefault(manifest.id, []).append(plugin_path)
-
-        return {
-            plugin_id: sorted(dict.fromkeys(paths), key=lambda p: str(p))
-            for plugin_id, paths in plugin_locations.items()
-            if len(set(paths)) > 1
-        }
-
-    @classmethod
-    def _build_duplicate_plugin_block_reasons(cls, plugin_dirs: Sequence[Path]) -> Dict[str, str]:
-        """为每个重复插件 ID 构建可直接展示给 WebUI 的隔离原因。"""
-
-        duplicate_plugin_ids = cls._find_duplicate_plugin_ids(list(plugin_dirs))
-        return {
-            plugin_id: f"插件 ID 重复，已阻止加载；冲突目录: {', '.join(str(path) for path in paths)}"
-            for plugin_id, paths in sorted(duplicate_plugin_ids.items())
-        }
-
     async def _start_plugin_file_watcher(self) -> None:
-        """启动插件文件监视器，并建立源码与配置两类订阅。"""
+        """启动插件文件监视器，并建立源码与配置两类订阅；优先复用 PluginCatalog 共享监视器。"""
         if self._plugin_file_watcher is not None and self._plugin_file_watcher.running:
             return
 
@@ -1934,19 +1824,31 @@ class PluginRuntimeManager(
             return
         source_paths = list(watch_paths)
         # 内置插件共享代码，但配置在 Bot 目录，必须单独纳入监听根。
-        config_root = builtin_plugin_config_root()
+        config_root = builtin_plugin_config_root().resolve()
         await asyncio.to_thread(config_root.mkdir, parents=True, exist_ok=True)
         watch_paths.append(config_root)
 
-        watcher = FileWatcher(
-            paths=watch_paths,
-            debounce_ms=600,
-            callback_timeout_s=15.0,
-            callback_failure_threshold=3,
-            callback_cooldown_s=30.0,
-        )
-        subscription_id = watcher.subscribe(self._handle_plugin_source_changes, paths=source_paths)
-        await watcher.start()
+        catalog_watcher = self._plugin_catalog.watcher
+        if (
+            catalog_watcher is not None
+            and catalog_watcher.running
+            and set(watch_paths).issubset(self._plugin_catalog.watched_paths)
+        ):
+            watcher = catalog_watcher
+            self._owns_plugin_file_watcher = False
+            subscription_id = watcher.subscribe(self._handle_plugin_source_changes, paths=source_paths)
+        else:
+            watcher = FileWatcher(
+                paths=watch_paths,
+                debounce_ms=600,
+                callback_timeout_s=15.0,
+                callback_failure_threshold=3,
+                callback_cooldown_s=30.0,
+            )
+            self._owns_plugin_file_watcher = True
+            subscription_id = watcher.subscribe(self._handle_plugin_source_changes, paths=source_paths)
+            await watcher.start()
+
         self._plugin_file_watcher = watcher
         self._plugin_source_watcher_subscription_id = subscription_id
         await self._refresh_plugin_config_watch_subscriptions()
@@ -1955,6 +1857,7 @@ class PluginRuntimeManager(
         """停止插件文件监视器，并清理所有已注册订阅。"""
         if self._plugin_file_watcher is None:
             self._plugin_path_cache.clear()
+            self._owns_plugin_file_watcher = False
             return
         for _plugin_id, (_config_path, subscription_id) in list(self._plugin_config_watcher_subscriptions.items()):
             self._plugin_file_watcher.unsubscribe(subscription_id)
@@ -1962,14 +1865,15 @@ class PluginRuntimeManager(
         if self._plugin_source_watcher_subscription_id is not None:
             self._plugin_file_watcher.unsubscribe(self._plugin_source_watcher_subscription_id)
             self._plugin_source_watcher_subscription_id = None
-        await self._plugin_file_watcher.stop()
+        if self._owns_plugin_file_watcher:
+            await self._plugin_file_watcher.stop()
         self._plugin_file_watcher = None
+        self._owns_plugin_file_watcher = False
         self._plugin_path_cache.clear()
 
     def _iter_plugin_dirs(self) -> Iterable[Path]:
-        """迭代所有 Supervisor 当前管理的插件根目录。"""
-        for supervisor in self.supervisors:
-            yield from getattr(supervisor, "_plugin_dirs", [])
+        """两个 Runner 共用第三方插件根目录，按注册顺序只扫描一次。"""
+        yield from dict.fromkeys(path for supervisor in self.supervisors for path in supervisor._plugin_dirs)
 
     @staticmethod
     def _iter_candidate_plugin_paths(plugin_dirs: Iterable[Path]) -> Iterable[Path]:
@@ -2014,14 +1918,14 @@ class PluginRuntimeManager(
                 yield plugin_id, plugin_path
 
     def _get_plugin_path_for_supervisor(
-        self, supervisor: Any, plugin_id: str, path_cache: Optional[Dict[str, Path]] = None,
+        self, supervisor: "PluginSupervisor", plugin_id: str, path_cache: Optional[Dict[str, Path]] = None,
     ) -> Optional[Path]:
         """为指定 Supervisor 定位某个插件的实际目录。
 
         Args:
             supervisor: 目标 Supervisor。
             plugin_id: 插件 ID。
-            path_cache: 路径缓存；后台扫描应传入主循环取得的缓存副本。
+            path_cache: 监听器刷新时传入的路径快照，仅在快照内查询。
 
         Returns:
             Optional[Path]: 插件目录路径；未找到时返回 ``None``。
@@ -2029,16 +1933,17 @@ class PluginRuntimeManager(
         cache = self._plugin_path_cache if path_cache is None else path_cache
         cached_path = cache.get(plugin_id)
         if cached_path is not None:
-            for plugin_dir in getattr(supervisor, "_plugin_dirs", []):
-                if self._plugin_dir_matches(cached_path, Path(plugin_dir)) and self._supervisor_accepts_plugin_path(
+            for plugin_dir in supervisor._plugin_dirs:
+                if self._plugin_dir_matches(cached_path, plugin_dir) and self._supervisor_accepts_plugin_path(
                     supervisor,
                     cached_path,
                 ):
                     return cached_path
 
-        for candidate_plugin_id, plugin_path in self._iter_discovered_plugin_paths(
-            getattr(supervisor, "_plugin_dirs", [])
-        ):
+        if path_cache is not None:
+            return None
+
+        for candidate_plugin_id, plugin_path in self._iter_discovered_plugin_paths(supervisor._plugin_dirs):
             if candidate_plugin_id != plugin_id:
                 continue
             if not self._supervisor_accepts_plugin_path(supervisor, plugin_path):
@@ -2048,18 +1953,16 @@ class PluginRuntimeManager(
 
         return None
 
-    def _supervisor_accepts_plugin_path(self, supervisor: Any, plugin_path: Path) -> bool:
+    def _supervisor_accepts_plugin_path(self, supervisor: "PluginSupervisor", plugin_path: Path) -> bool:
         """按 Supervisor 的 manifest 类型过滤配置判断插件目录是否归其管理。"""
 
-        plugin_type_filter = str(getattr(supervisor, "_plugin_type_filter", "") or "").strip().lower()
+        plugin_type_filter = supervisor._plugin_type_filter.lower()
         if not plugin_type_filter:
             return True
 
         resolved_plugin_path = plugin_path.resolve()
-        trusted_plugin_dirs = [Path(path).resolve() for path in getattr(supervisor, "_trusted_plugin_dirs", [])]
         if plugin_type_filter == "trusted_or_adapter" and any(
-            self._plugin_dir_matches(resolved_plugin_path, trusted_dir)
-            for trusted_dir in trusted_plugin_dirs
+            self._plugin_dir_matches(resolved_plugin_path, trusted_dir) for trusted_dir in supervisor._trusted_plugin_dirs
         ):
             return True
 
@@ -2067,7 +1970,7 @@ class PluginRuntimeManager(
         if manifest is None:
             return False
 
-        plugin_type = str(manifest.plugin_type or "extension").strip().lower() or "extension"
+        plugin_type = manifest.plugin_type.strip().lower() or "extension"
         if plugin_type_filter == "trusted_or_adapter":
             return plugin_type == "adapter"
         if plugin_type_filter == "not_adapter":
@@ -2089,14 +1992,14 @@ class PluginRuntimeManager(
         plugin_dirs = list(self._iter_plugin_dirs())
         registered_plugin_ids = [(supervisor, supervisor.get_loaded_plugin_ids()) for supervisor in self.supervisors]
         path_cache = self._plugin_path_cache.copy()
-        desired_plugin_paths = await asyncio.to_thread(
-            lambda: dict(self._iter_watchable_plugin_paths(plugin_dirs, registered_plugin_ids, path_cache))
-        )
-        self._plugin_path_cache = desired_plugin_paths.copy()
-        desired_config_paths = {
-            plugin_id: self._resolve_plugin_config_path(plugin_id, plugin_path)
-            for plugin_id, plugin_path in desired_plugin_paths.items()
-        }
+        catalog_entries = self._plugin_catalog.entries_for_roots(plugin_dirs)
+
+        def scan_paths() -> Tuple[Dict[str, Path], Dict[str, Path]]:
+            paths = dict(self._iter_watchable_plugin_paths(plugin_dirs, registered_plugin_ids, path_cache, catalog_entries))
+            configs = {plugin_id: self._resolve_plugin_config_path(plugin_id, path) for plugin_id, path in paths.items()}
+            return paths, configs
+
+        self._plugin_path_cache, desired_config_paths = await asyncio.to_thread(scan_paths)
 
         for plugin_id, (_old_path, subscription_id) in list(self._plugin_config_watcher_subscriptions.items()):
             if desired_config_paths.get(plugin_id) == self._plugin_config_watcher_subscriptions[plugin_id][0]:
@@ -2131,22 +2034,12 @@ class PluginRuntimeManager(
 
         return _callback
 
-    def _iter_registered_plugin_paths(
-        self,
-        registered_plugin_ids: Sequence[Tuple["PluginSupervisor", List[str]]],
-        path_cache: Dict[str, Path],
-    ) -> Iterable[Tuple[str, Path]]:
-        """基于主循环提供的插件名单快照迭代实际目录路径。"""
-        for supervisor, plugin_ids in registered_plugin_ids:
-            for plugin_id in plugin_ids:
-                if plugin_path := self._get_plugin_path_for_supervisor(supervisor, plugin_id, path_cache):
-                    yield plugin_id, plugin_path
-
     def _iter_watchable_plugin_paths(
         self,
         plugin_dirs: Sequence[Path],
         registered_plugin_ids: Sequence[Tuple["PluginSupervisor", List[str]]],
         path_cache: Dict[str, Path],
+        catalog_entries: Optional[Sequence[PluginCatalogEntry]] = None,
     ) -> Iterable[Tuple[str, Path]]:
         """迭代应被配置监听器追踪的插件目录。
 
@@ -2154,9 +2047,17 @@ class PluginRuntimeManager(
             Iterable[Tuple[str, Path]]: ``(plugin_id, plugin_path)`` 迭代器。
         """
 
-        watchable_plugin_paths = dict(self._iter_discovered_plugin_paths(plugin_dirs))
-        for plugin_id, plugin_path in self._iter_registered_plugin_paths(registered_plugin_ids, path_cache):
-            watchable_plugin_paths.setdefault(plugin_id, plugin_path)
+        if catalog_entries is not None:
+            watchable_plugin_paths = {entry.plugin_id: entry.path for entry in catalog_entries}
+        else:
+            watchable_plugin_paths = dict(self._iter_discovered_plugin_paths(plugin_dirs))
+        # 新扫描结果优先。只为本轮未发现的已注册插件保留仍归该组管理的路径。
+        for supervisor, plugin_ids in registered_plugin_ids:
+            for plugin_id in plugin_ids:
+                if plugin_id in watchable_plugin_paths:
+                    continue
+                if path := self._get_plugin_path_for_supervisor(supervisor, plugin_id, path_cache):
+                    watchable_plugin_paths[plugin_id] = path
         yield from watchable_plugin_paths.items()
 
     @staticmethod
@@ -2233,6 +2134,8 @@ class PluginRuntimeManager(
         plugin_dirs = list(self._iter_plugin_dirs())
         # 下载和备份不参与监听；真实源码变化必须等版本替换及运行时恢复完成后再处理。
         async with self._plugin_file_update_lock:
+            if self._plugin_catalog.entries_for_roots(plugin_dirs) is not None:
+                await self._plugin_catalog.refresh()
             dependency_sync_state = await self._sync_plugin_dependencies(plugin_dirs)
             restart_reason = "file_watcher"
             if dependency_sync_state.blocked_changed_plugin_ids:
@@ -2258,8 +2161,8 @@ class PluginRuntimeManager(
         if not config_path.exists():
             return {}
 
-        with open(config_path, "r", encoding="utf-8") as handle:
-            return tomlkit.load(handle).unwrap()
+        with open(config_path, "rb") as handle:
+            return tomllib.load(handle)
 
     # ─── 能力实现注册 ──────────────────────────────────────────
 

@@ -108,3 +108,35 @@ def test_validate_dashboard_json_locales_rejects_i18next_placeholder_drift(tmp_p
     errors = I18N_VALIDATE.validate_dashboard_json_locales(locales_root)
 
     assert any("dashboard:ko" in error and "status.checkingDesc" in error and "占位符集合与 source 不一致" in error for error in errors)
+
+
+def test_validate_dashboard_json_locales_allows_shared_han_text_in_traditional_chinese(tmp_path: Path) -> None:
+    locales_root = tmp_path / "dashboard-locales"
+    write_dashboard_locale_file(locales_root, "zh", {"common": {"cancel": "取消", "save": "保存"}})
+    write_dashboard_locale_file(locales_root, "zh-TW", {"common": {"cancel": "取消", "save": "儲存"}})
+
+    errors = I18N_VALIDATE.validate_dashboard_json_locales(locales_root)
+
+    assert errors == []
+
+
+def test_validate_dashboard_json_locales_still_checks_placeholders_in_traditional_chinese(tmp_path: Path) -> None:
+    locales_root = tmp_path / "dashboard-locales"
+    write_dashboard_locale_file(locales_root, "zh", {"status": {"checkingDesc": "等待服务恢复... ({{current}}/{{max}})"}})
+    write_dashboard_locale_file(
+        locales_root, "zh-TW", {"status": {"checkingDesc": "等待服務恢復... ({{current}}/{{limit}})"}}
+    )
+
+    errors = I18N_VALIDATE.validate_dashboard_json_locales(locales_root)
+
+    assert any("dashboard:zh-TW" in error and "status.checkingDesc" in error and "占位符集合与 source 不一致" in error for error in errors)
+
+
+def test_validate_json_locales_rejects_untranslated_han_source_in_zh_hans_subtag(tmp_path: Path) -> None:
+    locales_root = tmp_path / "locales"
+    write_locale_file(locales_root, "zh-CN", "core.json", {"greeting": "你好，世界"})
+    write_locale_file(locales_root, "zh-Hans-TW", "core.json", {"greeting": "你好，世界"})
+
+    errors = I18N_VALIDATE.validate_json_locales(locales_root)
+
+    assert any("zh-Hans-TW" in error and "greeting" in error and "直接保留了包含中文字符的 source 文案" in error for error in errors)

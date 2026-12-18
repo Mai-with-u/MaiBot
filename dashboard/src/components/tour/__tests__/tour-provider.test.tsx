@@ -189,7 +189,9 @@ describe('TourProvider Joyride 回调处理', () => {
       result.current.goToStep(1)
     })
     act(() => {
-      result.current.handleJoyrideCallback(makeCallback({ action: 'close', type: 'step:after', index: 1 }))
+      result.current.handleJoyrideCallback(
+        makeCallback({ action: 'close', type: 'step:after', index: 1 })
+      )
     })
     expect(result.current.state).toEqual({ activeTourId: 'demo', stepIndex: 0, isRunning: false })
   })
@@ -231,7 +233,9 @@ describe('TourProvider Joyride 回调处理', () => {
   it('step:after 且 action=next 时步骤索引前进到 index + 1', () => {
     const { result } = setupRunning()
     act(() => {
-      result.current.handleJoyrideCallback(makeCallback({ action: 'next', type: 'step:after', index: 0 }))
+      result.current.handleJoyrideCallback(
+        makeCallback({ action: 'next', type: 'step:after', index: 0 })
+      )
     })
     expect(result.current.state.stepIndex).toBe(1)
     expect(result.current.state.isRunning).toBe(true)
@@ -243,7 +247,9 @@ describe('TourProvider Joyride 回调处理', () => {
       result.current.goToStep(1)
     })
     act(() => {
-      result.current.handleJoyrideCallback(makeCallback({ action: 'prev', type: 'step:after', index: 1 }))
+      result.current.handleJoyrideCallback(
+        makeCallback({ action: 'prev', type: 'step:after', index: 1 })
+      )
     })
     expect(result.current.state.stepIndex).toBe(0)
   })
@@ -251,7 +257,9 @@ describe('TourProvider Joyride 回调处理', () => {
   it('普通事件（如 step:before）不改变任何状态', () => {
     const { result } = setupRunning()
     act(() => {
-      result.current.handleJoyrideCallback(makeCallback({ action: 'update', type: 'step:before', index: 0 }))
+      result.current.handleJoyrideCallback(
+        makeCallback({ action: 'update', type: 'step:before', index: 0 })
+      )
     })
     expect(result.current.state).toEqual({ activeTourId: 'demo', stepIndex: 0, isRunning: true })
   })

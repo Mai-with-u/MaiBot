@@ -31,7 +31,14 @@ const makeProvider = (overrides: Partial<APIProvider> = {}): APIProvider => ({
 
 /** 空白提供商，对应父组件「添加提供商」时传入的初始对象 */
 const emptyProvider = (): APIProvider =>
-  makeProvider({ name: '', base_url: '', api_key: '', max_retry: null, timeout: null, retry_interval: null })
+  makeProvider({
+    name: '',
+    base_url: '',
+    api_key: '',
+    max_retry: null,
+    timeout: null,
+    retry_interval: null,
+  })
 
 interface RenderOptions {
   editingProvider?: APIProvider | null
@@ -47,7 +54,9 @@ function renderForm(options: RenderOptions = {}) {
     <ProviderForm
       open
       onOpenChange={onOpenChange}
-      editingProvider={options.editingProvider === undefined ? emptyProvider() : options.editingProvider}
+      editingProvider={
+        options.editingProvider === undefined ? emptyProvider() : options.editingProvider
+      }
       editingIndex={options.editingIndex ?? null}
       providers={options.providers ?? []}
       onSave={onSave}
@@ -68,16 +77,6 @@ beforeEach(() => {
   // mockReset 会清空实现，这里每个用例前恢复默认返回
   vi.mocked(configApi.fetchModelClientTypes).mockResolvedValue([])
 
-  // Radix Select / Popover 在 jsdom 下依赖 PointerCapture API，按需补桩
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = vi.fn()
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = vi.fn()
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = vi.fn()
-  }
 })
 
 afterEach(() => {

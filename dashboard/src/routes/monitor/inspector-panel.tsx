@@ -4,9 +4,10 @@
  * 「上下文统计」「子代理」「事项」共用一个右侧栏：卡片标题条 + 一块数据屏，
  * 屏里只有分节标题和虚线分隔的行，不再嵌套卡片。
  */
+import { useQuery } from '@tanstack/react-query'
 import { Activity, Bot, ChevronRight, ListTodo, X } from 'lucide-react'
 import { motion } from 'motion/react'
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { PixelIcon } from '@/components/ui/pixel-icon'
@@ -24,7 +25,7 @@ import {
 import { InspectorRow, InspectorSection } from './inspector-rows'
 import { SubagentInspectorView } from './subagent-panel'
 import { ScheduleInspectorView } from './schedule-panel'
-import { useMaisakaMonitorSession } from './use-maisaka-monitor'
+import { useSubagentTasks } from './use-maisaka-monitor'
 
 /** 上下文文本分段的字符数及其占可测文本的比例。 */
 export interface MonitorContextSection {
@@ -97,7 +98,9 @@ function StatsView({ stats }: { stats: MonitorStats }) {
     <>
       <InspectorSection
         title="上下文容量"
-        meta={stats.contextTokens > 0 ? `${formatTokenCount(stats.contextTokens)} tokens` : '暂无数据'}
+        meta={
+          stats.contextTokens > 0 ? `${formatTokenCount(stats.contextTokens)} tokens` : '暂无数据'
+        }
       />
       {hasContext ? (
         <>
@@ -129,21 +132,29 @@ function StatsView({ stats }: { stats: MonitorStats }) {
                   style={{ backgroundColor: sectionMeta.color }}
                 />
                 <span className="min-w-0 flex-1 truncate">{sectionMeta.label}</span>
-                <span className="text-muted-foreground tabular-nums">{section.percent.toFixed(1)}%</span>
+                <span className="text-muted-foreground tabular-nums">
+                  {section.percent.toFixed(1)}%
+                </span>
                 <span className="text-right tabular-nums">
-                  {showChars ? `${section.chars.toLocaleString()} 字符` : formatTokenCount(stats.contextTokens * section.percent / 100)}
+                  {showChars
+                    ? `${section.chars.toLocaleString()} 字符`
+                    : formatTokenCount((stats.contextTokens * section.percent) / 100)}
                 </span>
               </InspectorRow>
             )
           })}
         </>
       ) : stats.messageImages ? null : (
-        <InspectorRow className="text-muted-foreground">尚无 planner 请求数据，产生一次推理后展示上下文构成。</InspectorRow>
+        <InspectorRow className="text-muted-foreground">
+          尚无 planner 请求数据，产生一次推理后展示上下文构成。
+        </InspectorRow>
       )}
       {stats.messageImages !== null && (
         <InspectorRow>
           <span className="flex-1">消息（图片）</span>
-          {stats.messageImages > 0 && <span className="text-muted-foreground text-xs">无独立 token 数据</span>}
+          {stats.messageImages > 0 && (
+            <span className="text-muted-foreground text-xs">无独立 token 数据</span>
+          )}
           <span className="tabular-nums">{stats.messageImages} 张</span>
         </InspectorRow>
       )}
@@ -172,41 +183,23 @@ interface ChatActiveContext {
 const TOOL_PREVIEW_COUNT = 8
 
 function ContextView({ sessionId }: { sessionId: string | null }) {
-  const [context, setContext] = useState<ChatActiveContext | null>(null)
-  const [error, setError] = useState(false)
   const [openJargon, setOpenJargon] = useState<string | null>(null)
   const [showAllTools, setShowAllTools] = useState(false)
+  const { data: context, error } = useQuery({
+    queryKey: ['monitor', 'active-context', sessionId],
+    queryFn: ({ signal }) =>
+      backendApi.get<ChatActiveContext>('/api/webui/reasoning-process/active-context', {
+        query: { session_id: sessionId },
+        signal,
+      }),
+    enabled: () => Boolean(sessionId) && document.visibilityState === 'visible',
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: 'always',
+    gcTime: 0,
+  })
 
-  useEffect(() => {
-    if (!sessionId) return
-    const controller = new AbortController()
-    const load = () => {
-      backendApi
-        .get<ChatActiveContext>('/api/webui/reasoning-process/active-context', {
-          query: { session_id: sessionId },
-          signal: controller.signal,
-        })
-        .then((result) => {
-          if (!controller.signal.aborted) {
-            setContext(result)
-            setError(false)
-          }
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setError(true)
-        })
-    }
-    setContext(null)
-    setError(false)
-    load()
-    const timer = window.setInterval(load, 10000)
-    return () => {
-      controller.abort()
-      window.clearInterval(timer)
-    }
-  }, [sessionId])
-
-  if (!sessionId) return <InspectorRow className="text-muted-foreground">请先选择一个聊天流</InspectorRow>
+  if (!sessionId)
+    return <InspectorRow className="text-muted-foreground">请先选择一个聊天流</InspectorRow>
   if (error) return <InspectorRow className="text-muted-foreground">读取上下文失败</InspectorRow>
   if (!context) return <InspectorRow className="text-muted-foreground">正在读取…</InspectorRow>
 
@@ -218,13 +211,18 @@ function ContextView({ sessionId }: { sessionId: string | null }) {
 
   return (
     <>
-      {!context.runtime_active && <InspectorRow className="text-muted-foreground">当前聊天流未运行</InspectorRow>}
+      {!context.runtime_active && (
+        <InspectorRow className="text-muted-foreground">当前聊天流未运行</InspectorRow>
+      )}
       {textSections.map((section) => (
         <Fragment key={section.title}>
           <InspectorSection title={section.title} meta={section.items.length} />
           {section.items.length ? (
             section.items.map((item, index) => (
-              <InspectorRow key={`${section.title}-${index}`} className="leading-relaxed whitespace-pre-wrap break-words">
+              <InspectorRow
+                key={`${section.title}-${index}`}
+                className="leading-relaxed break-words whitespace-pre-wrap"
+              >
                 {item}
               </InspectorRow>
             ))
@@ -249,10 +247,15 @@ function ContextView({ sessionId }: { sessionId: string | null }) {
                 className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-xs font-semibold"
               >
                 <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-                <ChevronRight className={cn('h-3.5 w-3.5 shrink-0 transition-transform', expanded && 'rotate-90')} />
+                <ChevronRight
+                  className={cn(
+                    'h-3.5 w-3.5 shrink-0 transition-transform',
+                    expanded && 'rotate-90'
+                  )}
+                />
               </button>
               {expanded && (
-                <p className="px-3 pt-1 pb-3 text-xs leading-relaxed whitespace-pre-wrap break-words">
+                <p className="px-3 pt-1 pb-3 text-xs leading-relaxed break-words whitespace-pre-wrap">
                   {entry.meaning || '暂无释义'}
                 </p>
               )}
@@ -267,11 +270,17 @@ function ContextView({ sessionId }: { sessionId: string | null }) {
       {context.tools.length ? (
         <>
           {visibleTools.map((tool) => (
-            <InspectorRow key={tool} className="font-mono">{tool}</InspectorRow>
+            <InspectorRow key={tool} className="font-mono">
+              {tool}
+            </InspectorRow>
           ))}
           {context.tools.length > TOOL_PREVIEW_COUNT && (
             <div className="px-3 py-2">
-              <Button variant="outline" size="xs" onClick={() => setShowAllTools((current) => !current)}>
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => setShowAllTools((current) => !current)}
+              >
                 {showAllTools ? '收起' : `再显示 ${context.tools.length - TOOL_PREVIEW_COUNT} 个`}
               </Button>
             </div>
@@ -282,7 +291,9 @@ function ContextView({ sessionId }: { sessionId: string | null }) {
       )}
       <p className="text-muted-foreground px-3 py-2 text-xs">
         表达方式来自最近一次 Replyer 请求：
-        {context.replyer_timestamp ? new Date(context.replyer_timestamp).toLocaleString() : '无记录'}
+        {context.replyer_timestamp
+          ? new Date(context.replyer_timestamp).toLocaleString()
+          : '无记录'}
       </p>
     </>
   )
@@ -308,7 +319,7 @@ const INSPECTOR_SEGMENT_SLOT_CLASSES: Record<InspectorView, string> = {
 /** 时间线工具栏上的检查器开关；各视图共用一个右侧栏，选中项是按下的键。 */
 export function InspectorToggleButton({ view }: { view: InspectorView }) {
   const { open, view: activeView } = useSubagentPanelState()
-  const { subagentTasks } = useMaisakaMonitorSession()
+  const subagentTasks = useSubagentTasks()
   const { enabled, style, transitions } = useMotion()
   const runningCount = subagentTasks.filter((task) => task.status === 'running').length
   const { label, icon: Icon } = VIEW_META[view]
@@ -327,11 +338,11 @@ export function InspectorToggleButton({ view }: { view: InspectorView }) {
           title={active ? `收起${label}` : `在右侧栏查看${label}`}
           onClick={() => toggleInspectorView(view)}
           className={cn(
-            'relative inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[5px] px-2.5 text-xs font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+            'focus-visible:ring-ring relative inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[5px] px-2.5 text-xs font-medium whitespace-nowrap transition-colors duration-150 focus-visible:ring-1 focus-visible:outline-none',
             active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
             !useGlide &&
               active &&
-              'bg-background text-foreground shadow-xs ring-1 ring-border/70 dark:bg-white/[0.12] dark:ring-white/[0.1] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)]'
+              'bg-background text-foreground ring-border/70 shadow-xs ring-1 dark:bg-white/[0.12] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)] dark:ring-white/[0.1]'
           )}
         >
           {useGlide && active && (
@@ -339,7 +350,7 @@ export function InspectorToggleButton({ view }: { view: InspectorView }) {
               layoutId="maisaka-inspector-toggle-pill"
               aria-hidden="true"
               transition={transitions.snappy}
-              className="pointer-events-none absolute inset-0 z-0 rounded-[5px] bg-background shadow-xs ring-1 ring-border/60 dark:bg-white/[0.12] dark:ring-white/[0.1] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)]"
+              className="bg-background ring-border/60 pointer-events-none absolute inset-0 z-0 rounded-[5px] shadow-xs ring-1 dark:bg-white/[0.12] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)] dark:ring-white/[0.1]"
             />
           )}
           <span className="relative z-10 inline-flex items-center gap-1.5">
@@ -347,7 +358,7 @@ export function InspectorToggleButton({ view }: { view: InspectorView }) {
             <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span data-inspector-toggle-label="true">{label}</span>
             {view === 'subagents' && runningCount > 0 && (
-              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/14 px-1 text-[11px] font-semibold text-primary tabular-nums">
+              <span className="bg-primary/14 text-primary inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[11px] font-semibold tabular-nums">
                 {runningCount}
               </span>
             )}
@@ -379,9 +390,15 @@ export function InspectorToggleButton({ view }: { view: InspectorView }) {
 }
 
 /** 聊天工作区的检查器右侧栏，浮在观察时间线上方。 */
-export function InspectorPanel({ stats, sessionId }: { stats: MonitorStats; sessionId: string | null }) {
+export function InspectorPanel({
+  stats,
+  sessionId,
+}: {
+  stats: MonitorStats
+  sessionId: string | null
+}) {
   const { open, view } = useSubagentPanelState()
-  const { subagentTasks } = useMaisakaMonitorSession()
+  const subagentTasks = useSubagentTasks()
   if (!open) return null
 
   const label = VIEW_META[view].label

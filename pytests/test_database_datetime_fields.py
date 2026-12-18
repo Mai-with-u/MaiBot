@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import get_args
 
 from pydantic_core import PydanticUndefined
-from sqlalchemy import Column
+from sqlalchemy import Column, Table, inspect as sa_inspect
 from sqlmodel.main import FieldInfo
 
 from src.common.database.database_model import JargonLearningRecord
@@ -10,7 +10,7 @@ from src.common.database.database_model import JargonLearningRecord
 
 def test_datetime_fields_declare_storage_type() -> None:
     missing = []
-    for mapper in JargonLearningRecord.__mapper__.registry.mappers:
+    for mapper in sa_inspect(JargonLearningRecord).registry.mappers:
         model = mapper.class_
         if not model.__module__.startswith("src."):
             continue
@@ -22,6 +22,8 @@ def test_datetime_fields_declare_storage_type() -> None:
                 isinstance(field.sa_column, Column) or field.sa_type is not PydanticUndefined
             ):
                 continue
-            missing.append(f"{mapper.local_table.name}.{prop.columns[0].name}")
+            table = mapper.local_table
+            assert isinstance(table, Table)
+            missing.append(f"{table.name}.{prop.columns[0].name}")
 
     assert not missing, "请为时间列显式声明数据库类型（sa_type 或 sa_column）：" + ", ".join(sorted(missing))

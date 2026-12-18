@@ -1,6 +1,7 @@
 """插件联网授权、结构化返回与统一服务错误传播。"""
 
 from types import SimpleNamespace
+from typing import Dict, cast
 from unittest.mock import AsyncMock, MagicMock
 import asyncio
 
@@ -10,8 +11,10 @@ from src.core.tooling import ToolExecutionResult
 from src.plugin_runtime.capabilities import web
 from src.plugin_runtime.host.authorization import AuthorizationManager
 from src.plugin_runtime.host.capability_service import CapabilityService
+from src.plugin_runtime.host.supervisor import PluginSupervisor
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType
-from src.web_search.config import WebRuntimeConfig
+from src.web_search.adapters.stepsearch import MCPCaller
+from src.web_search.config import WebRuntimeConfig, WebServiceConfig
 from src.web_search.service import WebSearchService
 
 
@@ -19,9 +22,11 @@ from src.web_search.service import WebSearchService
 def bridge(monkeypatch):
     config = WebRuntimeConfig(
         enabled=True, search="shared", fetch="shared", preview_chars=500,
-        services={"shared": {"adapter": "stepsearch_mcp", "server_ref": "stepsearch"}},
+        services=cast(Dict[str, WebServiceConfig], {
+            "shared": {"adapter": "stepsearch_mcp", "server_ref": "stepsearch"},
+        }),
     )
-    mcp = SimpleNamespace(call_tool_invocation=AsyncMock())
+    mcp = cast(MCPCaller, SimpleNamespace(call_tool_invocation=AsyncMock()))
     monkeypatch.setattr(web, "get_config", lambda: config)
     monkeypatch.setattr(web, "get_service", lambda: WebSearchService(mcp))
     authorization = AuthorizationManager()
@@ -151,5 +156,14 @@ def test_runtime_registers_both_web_capabilities():
     from src.plugin_runtime.capabilities.registry import register_capability_impls
 
     capabilities = CapabilityService(AuthorizationManager())
-    register_capability_impls(MagicMock(), SimpleNamespace(capability_service=capabilities))
+    register_capability_impls(
+        MagicMock(),
+        cast(
+            PluginSupervisor,
+            SimpleNamespace(
+                capability_service=capabilities,
+                manage_builtin_tool_blocks=MagicMock(),
+            ),
+        ),
+    )
     assert {"web.search", "web.fetch"} <= set(capabilities.list_capabilities())

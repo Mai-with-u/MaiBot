@@ -5,7 +5,7 @@
 """
 
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Protocol, cast
 
 import asyncio
 import os
@@ -45,10 +45,10 @@ def release_endpoint(endpoint: str) -> None:
         Path(endpoint).unlink(missing_ok=True)
 
 
-def http_connector(endpoint: str) -> aiohttp.BaseConnector:
+def http_connector(endpoint: str, *, limit: int = 100) -> aiohttp.BaseConnector:
     if os.name == "nt":
-        return aiohttp.NamedPipeConnector(endpoint)
-    return aiohttp.UnixConnector(endpoint)
+        return aiohttp.NamedPipeConnector(endpoint, limit=limit)
+    return aiohttp.UnixConnector(endpoint, limit=limit)
 
 
 class _PipeListener:
@@ -79,10 +79,14 @@ class IpcHTTPServer(uvicorn.Server):
             return
         config = self.config
 
+        class _HttpProtocolFactory(Protocol):
+            def __call__(
+                self, *, config: uvicorn.Config, server_state: Any, app_state: Any,
+            ) -> asyncio.Protocol: ...
+
         def create_protocol() -> asyncio.Protocol:
-            return config.http_protocol_class(  # type: ignore[call-arg]
-                config=config, server_state=self.server_state, app_state=self.lifespan.state,
-            )
+            factory = cast(_HttpProtocolFactory, config.http_protocol_class)
+            return factory(config=config, server_state=self.server_state, app_state=self.lifespan.state)
 
         loop = asyncio.get_running_loop()
         if os.name == "nt":

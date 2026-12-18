@@ -8,7 +8,6 @@ import {
   getInstalledPlugins,
   getMaimaiVersion,
   getPluginConfigBundle,
-  isPluginCompatible,
   resetPluginConfig,
   togglePlugin,
   uninstallPlugin,
@@ -23,6 +22,7 @@ import type {
   PluginLoadProgress,
 } from '@/lib/plugin-api'
 import type { PluginInfo } from '@/types/plugin'
+import { unifiedWsClient } from '@/lib/unified-ws'
 
 import { usePluginConfigEditor } from '../usePluginConfigEditor'
 import { usePluginLifecycle } from '../usePluginLifecycle'
@@ -60,6 +60,8 @@ vi.mock('@/lib/unified-ws', () => ({
   },
 }))
 
+vi.mock('@/lib/plugin-webui', () => ({ refreshPluginWebUI: vi.fn() }))
+
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: toastMock }) }))
 
 vi.mock('@tanstack/react-router', () => ({
@@ -73,23 +75,30 @@ vi.mock('@tanstack/react-router', () => ({
   },
 }))
 
-vi.mock('@/lib/plugin-progress-client', () => ({
-  pluginProgressClient: { subscribe: progressClient.subscribe },
-}))
+vi.mock('@/lib/plugin-progress-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-progress-client')>()
+  return {
+    ...actual,
+    pluginProgressClient: { subscribe: progressClient.subscribe },
+  }
+})
 
-vi.mock('@/lib/plugin-api', () => ({
-  fetchPluginList: vi.fn(),
-  getInstalledPlugins: vi.fn(),
-  getMaimaiVersion: vi.fn(),
-  isPluginCompatible: vi.fn(() => true),
-  togglePlugin: vi.fn(),
-  getPluginConfigBundle: vi.fn(),
-  updatePluginConfig: vi.fn(),
-  updatePluginConfigRaw: vi.fn(),
-  resetPluginConfig: vi.fn(),
-  uninstallPlugin: vi.fn(),
-  updatePlugin: vi.fn(),
-}))
+vi.mock('@/lib/plugin-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-api')>()
+  return {
+    ...actual,
+    fetchPluginList: vi.fn(),
+    getInstalledPlugins: vi.fn(),
+    getMaimaiVersion: vi.fn(),
+    togglePlugin: vi.fn(),
+    getPluginConfigBundle: vi.fn(),
+    updatePluginConfig: vi.fn(),
+    updatePluginConfigRaw: vi.fn(),
+    resetPluginConfig: vi.fn(),
+    uninstallPlugin: vi.fn(),
+    updatePlugin: vi.fn(),
+  }
+})
 
 const defaultMaimaiVersion: MaimaiVersion = {
   version: '1.1.0',
@@ -144,10 +153,7 @@ function makePlugin(
   }
 }
 
-function makeMarketPlugin(
-  id: string,
-  manifest: Partial<PluginInfo['manifest']> = {}
-): PluginInfo {
+function makeMarketPlugin(id: string, manifest: Partial<PluginInfo['manifest']> = {}): PluginInfo {
   return {
     id,
     manifest: {
@@ -244,10 +250,12 @@ async function renderEditor(
 beforeEach(() => {
   progressClient.listener = null
   progressClient.cleanup.mockClear()
-  progressClient.subscribe.mockImplementation(async (callback: (progress: PluginLoadProgress) => void) => {
-    progressClient.listener = callback
-    return progressClient.cleanup
-  })
+  progressClient.subscribe.mockImplementation(
+    async (callback: (progress: PluginLoadProgress) => void) => {
+      progressClient.listener = callback
+      return progressClient.cleanup
+    }
+  )
   blockerState.status = 'unblocked'
   blockerState.lastOptions = undefined
   blockerState.reset.mockImplementation(() => {
@@ -257,7 +265,6 @@ beforeEach(() => {
     blockerState.status = 'unblocked'
   })
   window.history.replaceState(null, '', '/plugin-config')
-  vi.mocked(isPluginCompatible).mockReturnValue(true)
   vi.mocked(getInstalledPlugins).mockResolvedValue([
     makePlugin('test.emoji', { manifest: { name: 'Emoji Plugin' } }),
   ])
@@ -415,28 +422,32 @@ describe('usePluginList', () => {
     vi.mocked(togglePlugin).mockResolvedValueOnce({
       success: true,
       enabled: true,
-      message: '',
+      runtime_status: 'pending_dependencies',
+      message: '已启用，正在准备依赖',
+      note: '宿主正在准备插件依赖，完成后自动恢复',
     })
     await act(async () => {
       await result.current.performTogglePlugin(plugin)
     })
     expect(toastMock).toHaveBeenCalledWith({
-      title: '插件已启动',
-      description: 'Emoji Plugin 状态已更新',
+      title: '已启用，正在准备依赖',
+      description: '宿主正在准备插件依赖，完成后自动恢复',
     })
     expect(result.current.actingPluginId).toBeNull()
 
     vi.mocked(togglePlugin).mockResolvedValueOnce({
       success: true,
-      enabled: false,
-      message: '自定义关闭说明',
+      enabled: true,
+      runtime_status: 'config_error',
+      message: '配置错误，插件业务暂停',
+      note: '请在插件设置中修正配置',
     })
     await act(async () => {
       await result.current.performTogglePlugin(plugin)
     })
     expect(toastMock).toHaveBeenCalledWith({
-      title: '插件已关闭',
-      description: '自定义关闭说明',
+      title: '配置错误，插件业务暂停',
+      description: '请在插件设置中修正配置',
     })
 
     vi.mocked(togglePlugin).mockRejectedValueOnce(new Error('启停接口失败'))
@@ -460,83 +471,66 @@ describe('usePluginList', () => {
     })
   })
 
-  it.each(['/plugin-config', '/adapter-management'])('%s 共用市场更新检查并按 manifest.id 匹配', async (path) => {
-    window.history.replaceState(null, '', path)
-    const plugin = makePlugin('local.weather', {
-      manifest: {
-        id: 'market.weather',
-        plugin_type: 'adapter',
-        name: 'Weather',
-        version: '1.0.0',
-      },
-    })
-    vi.mocked(getInstalledPlugins).mockResolvedValue([plugin])
-    vi.mocked(fetchPluginList).mockResolvedValue([
-      makeMarketPlugin('repo.weather', {
-        id: 'market.weather',
-        version: '2.0.0',
-        repository_url: 'https://example.com/weather.git',
-      }),
-    ])
-    vi.mocked(getMaimaiVersion).mockResolvedValue({
-      ...defaultMaimaiVersion,
-      version: '0.0.0',
-    })
-    const { result } = await renderPluginList()
-    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
+  it.each(['/plugin-config', '/adapter-management'])(
+    '%s 共用市场更新检查并按 manifest.id 匹配',
+    async (path) => {
+      window.history.replaceState(null, '', path)
+      const plugin = makePlugin('local.weather', {
+        manifest: {
+          id: 'market.weather',
+          plugin_type: 'adapter',
+          name: 'Weather',
+          version: '1.0.0',
+        },
+      })
+      vi.mocked(getInstalledPlugins).mockResolvedValue([plugin])
+      vi.mocked(fetchPluginList).mockResolvedValue([
+        makeMarketPlugin('repo.weather', {
+          id: 'market.weather',
+          version: '2.0.0',
+          repository_url: 'https://example.com/weather.git',
+        }),
+      ])
+      const { result } = await renderPluginList()
+      await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
 
-    // 版本被置空后不再做兼容性拦截，只要市场版本更新即可升级
-    expect(result.current.getPluginUpdateState(plugin)).toMatchObject({
-      canUpdate: true,
-      hasUpdate: true,
-      latestVersion: '2.0.0',
-      title: '发现新版本 v2.0.0',
-    })
-    expect(result.current.getPluginRepositoryUrl(plugin)).toBe('https://example.com/weather.git')
-  })
+      expect(result.current.getPluginUpdateState(plugin)).toMatchObject({
+        canUpdate: true,
+        hasUpdate: true,
+        latestVersion: '2.0.0',
+        title: '发现新版本 v2.0.0',
+      })
+      expect(result.current.getPluginRepositoryUrl(plugin)).toBe('https://example.com/weather.git')
+    }
+  )
 
-  it('获取麦麦版本失败时仍写入市场信息，并打出警告', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const plugin = makePlugin('test.emoji', {
-      manifest: { repository_url: 'https://example.com/emoji.git' },
-    })
-    vi.mocked(getInstalledPlugins).mockResolvedValue([plugin])
-    vi.mocked(fetchPluginList).mockResolvedValue([
-      makeMarketPlugin('test.emoji', { version: '1.2.0' }),
-    ])
-    vi.mocked(getMaimaiVersion).mockRejectedValue(new Error('version api down'))
-    const { result } = await renderPluginList()
-    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
+  it.each(['market', 'version'])(
+    '%s 请求失败时保留已安装插件，重试更新检查后恢复筛选',
+    async (source) => {
+      if (source === 'market') {
+        vi.mocked(fetchPluginList).mockRejectedValueOnce(new Error('market down'))
+      } else {
+        vi.mocked(getMaimaiVersion).mockRejectedValueOnce(new Error('version down'))
+      }
+      vi.mocked(fetchPluginList).mockResolvedValue([
+        makeMarketPlugin('test.emoji', { version: '1.4.0' }),
+      ])
+      const { result } = await renderPluginList()
+      await waitFor(() => expect(result.current.updateCheckError).toBe(`${source} down`))
 
-    expect(warn).toHaveBeenCalledWith(
-      '获取麦麦版本信息失败，跳过插件更新兼容性检查:',
-      expect.any(Error)
-    )
-    expect(result.current.getPluginUpdateState(plugin).hasUpdate).toBe(true)
-    warn.mockRestore()
-  })
+      expect(result.current.visiblePlugins.map((plugin) => plugin.id)).toEqual(['test.emoji'])
+      expect(result.current.getPluginUpdateState(result.current.plugins[0])).toMatchObject({
+        canUpdate: false,
+        title: `检查更新失败：${source} down`,
+      })
 
-  it('市场列表拉取失败时清空版本信息，并允许之后重试', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    vi.mocked(fetchPluginList).mockRejectedValueOnce(new Error('market down'))
-    const { result } = await renderPluginList()
-    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
-    expect(warn).toHaveBeenCalledWith('加载插件市场版本信息失败:', expect.any(Error))
-
-    const plugin = result.current.plugins[0]
-    expect(result.current.getPluginUpdateState(plugin).title).toBe(
-      '插件市场中没有找到该插件，无法判断新版本'
-    )
-
-    vi.mocked(fetchPluginList).mockResolvedValueOnce([
-      makeMarketPlugin('test.emoji', { version: '1.4.0' }),
-    ])
-    act(() => result.current.setShowUpdateOnly(true))
-    await waitFor(() => expect(fetchPluginList).toHaveBeenCalledTimes(2))
-    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
-    expect(result.current.visiblePlugins.map((item) => item.id)).toEqual(['test.emoji'])
-    warn.mockRestore()
-  })
+      await act(() => result.current.checkPluginUpdates())
+      expect(result.current.updateCheckError).toBeNull()
+      act(() => result.current.setShowUpdateOnly(true))
+      expect(fetchPluginList).toHaveBeenCalledTimes(2)
+      expect(result.current.visiblePlugins.map((item) => item.id)).toEqual(['test.emoji'])
+    }
+  )
 
   it('更新检查启动后再次触发会直接返回，检查中不会重复请求', async () => {
     const deferred = createDeferred<PluginInfo[]>()
@@ -569,7 +563,11 @@ describe('usePluginList', () => {
       manifest: { name: '可更新', version: '1.0.0', repository_url: 'https://example.com/up.git' },
     })
     const latest = makePlugin('latest.plugin', {
-      manifest: { name: '已最新', version: '3.0.0', repository_url: 'https://example.com/latest.git' },
+      manifest: {
+        name: '已最新',
+        version: '3.0.0',
+        repository_url: 'https://example.com/latest.git',
+      },
     })
     vi.mocked(getInstalledPlugins).mockResolvedValue([updatable, latest])
     vi.mocked(fetchPluginList).mockResolvedValue([
@@ -667,7 +665,9 @@ describe('usePluginList', () => {
     const { result } = await renderPluginList()
 
     expect(result.current.getPluginStatusBarClassName(disabled)).toBe('bg-muted-foreground/45')
-    expect(result.current.getPluginStatusBarClassName(flaggedDisabled)).toBe('bg-muted-foreground/45')
+    expect(result.current.getPluginStatusBarClassName(flaggedDisabled)).toBe(
+      'bg-muted-foreground/45'
+    )
     expect(result.current.getPluginStatusBarClassName(circuitOpen)).toBe('bg-orange-500')
     expect(result.current.getPluginStatusBarClassName(halfOpen)).toBe('bg-yellow-500')
     expect(result.current.getPluginStatusBarClassName(loadingPlugin)).toBe('bg-sky-500')
@@ -847,7 +847,9 @@ describe('usePluginList', () => {
     expect(result.current.getPluginUpdateState(noRepo).title).toBe(
       '插件清单中没有仓库地址，无法更新/升级'
     )
-    expect(result.current.getPluginRepositoryUrl(fromUrls)).toBe('https://example.com/from-urls.git')
+    expect(result.current.getPluginRepositoryUrl(fromUrls)).toBe(
+      'https://example.com/from-urls.git'
+    )
     expect(result.current.getPluginUpdateState(fromUrls).title).toBe('当前已是最新版本')
     expect(result.current.getPluginUpdateState(currentNewer).title).toBe('当前已是最新版本')
     expect(result.current.getPluginUpdateState(incompatibleMarket)).toEqual({
@@ -862,6 +864,37 @@ describe('usePluginList', () => {
     expect(result.current.getPluginUpdateState(marketRepoOnly).hasUpdate).toBe(true)
     expect(result.current.isPluginDisabled(noMarket)).toBe(false)
     expect(result.current.isPluginLoadFailed(noMarket)).toBe(false)
+  })
+
+  it('订阅尚未完成即卸载时只发送一次带同一令牌的 unsubscribe', async () => {
+    const deferredSubscribe = createDeferred<Record<string, unknown>>()
+    vi.mocked(unifiedWsClient.subscribe).mockImplementationOnce(() => deferredSubscribe.promise)
+    vi.mocked(getInstalledPlugins).mockResolvedValue([makePlugin('test.emoji')])
+
+    const { unmount } = renderHook(() => usePluginList())
+    expect(unifiedWsClient.subscribe).toHaveBeenCalledTimes(1)
+    expect(unifiedWsClient.subscribe).toHaveBeenCalledWith(
+      'plugin_runtime',
+      'main',
+      undefined,
+      expect.any(Symbol)
+    )
+    const subscriberToken = vi.mocked(unifiedWsClient.subscribe).mock.calls[0][3]
+
+    unmount()
+    expect(unifiedWsClient.unsubscribe).not.toHaveBeenCalled()
+
+    await act(async () => {
+      deferredSubscribe.resolve({})
+      await Promise.resolve()
+    })
+
+    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(unifiedWsClient.unsubscribe).toHaveBeenCalledWith(
+      'plugin_runtime',
+      'main',
+      subscriberToken
+    )
   })
 })
 
@@ -1054,10 +1087,20 @@ describe('usePluginLifecycle', () => {
     // 未开始操作前收到的历史回放事件应被忽略，避免覆盖确认弹窗
     act(() => {
       progressClient.emit(
-        makeProgress({ operation: 'update', stage: 'loading', plugin_id: 'test.emoji', progress: 15 })
+        makeProgress({
+          operation: 'update',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 15,
+        })
       )
       progressClient.emit(
-        makeProgress({ operation: 'uninstall', stage: 'loading', plugin_id: 'test.emoji', progress: 25 })
+        makeProgress({
+          operation: 'uninstall',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 25,
+        })
       )
     })
     expect(result.current.updateProgress).toBeNull()
@@ -1079,7 +1122,12 @@ describe('usePluginLifecycle', () => {
 
     act(() => {
       progressClient.emit(
-        makeProgress({ operation: 'update', stage: 'loading', plugin_id: 'test.emoji', progress: 40 })
+        makeProgress({
+          operation: 'update',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 40,
+        })
       )
       progressClient.emit(
         makeProgress({
@@ -1093,7 +1141,12 @@ describe('usePluginLifecycle', () => {
         makeProgress({ operation: 'update', stage: 'loading', plugin_id: other.id, progress: 99 })
       )
       progressClient.emit(
-        makeProgress({ operation: 'install', stage: 'loading', plugin_id: 'test.emoji', progress: 80 })
+        makeProgress({
+          operation: 'install',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 80,
+        })
       )
     })
 
@@ -1185,7 +1238,7 @@ describe('usePluginConfigEditor', () => {
     expect(result.current.hasChanges).toBe(false)
     expect(toastMock).toHaveBeenCalledWith({
       title: '配置已保存',
-      description: '更改将在插件重新加载后生效',
+      description: 'ok',
     })
   })
 

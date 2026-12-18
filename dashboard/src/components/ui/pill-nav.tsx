@@ -92,19 +92,17 @@ export function PillNav<T extends string = string>({
             data-active={active ? 'true' : 'false'}
             onClick={() => onChange(option.value)}
             className={cn(
-              'relative inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45',
+              'focus-visible:ring-ring relative inline-flex shrink-0 cursor-pointer items-center justify-center font-medium whitespace-nowrap transition-colors duration-150 focus-visible:ring-1 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-45',
               SIZE_CLASSES[size],
               variant === 'segmented' && 'rounded-[5px]',
               variant === 'pill' && 'rounded-full',
-              variant === 'underline' && 'rounded-t-md pb-2 pt-1.5',
-              active
-                ? 'text-foreground'
-                : 'text-muted-foreground hover:text-foreground',
+              variant === 'underline' && 'rounded-t-md pt-1.5 pb-2',
+              active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
               !useGlide &&
                 active &&
                 (variant === 'underline'
-                  ? 'border-b-2 border-primary text-foreground'
-                  : 'bg-background text-foreground shadow-xs ring-1 ring-border/70 dark:bg-white/[0.12] dark:ring-white/[0.1] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)]'),
+                  ? 'border-primary text-foreground border-b-2'
+                  : 'bg-background text-foreground ring-border/70 shadow-xs ring-1 dark:bg-white/[0.12] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)] dark:ring-white/[0.1]'),
               itemClassName
             )}
           >
@@ -116,10 +114,10 @@ export function PillNav<T extends string = string>({
                 className={cn(
                   'pointer-events-none absolute z-0',
                   variant === 'underline'
-                    ? 'inset-x-1.5 bottom-0 h-[2px] rounded-full bg-primary'
+                    ? 'bg-primary inset-x-1.5 bottom-0 h-[2px] rounded-full'
                     : variant === 'pill'
-                      ? 'inset-0 rounded-full bg-background shadow-xs ring-1 ring-border/60 dark:bg-white/[0.12] dark:ring-white/[0.1] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)]'
-                      : 'inset-0 rounded-[5px] bg-background shadow-xs ring-1 ring-border/60 dark:bg-white/[0.12] dark:ring-white/[0.1] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)]'
+                      ? 'bg-background ring-border/60 inset-0 rounded-full shadow-xs ring-1 dark:bg-white/[0.12] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)] dark:ring-white/[0.1]'
+                      : 'bg-background ring-border/60 inset-0 rounded-[5px] shadow-xs ring-1 dark:bg-white/[0.12] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.09)] dark:ring-white/[0.1]'
                 )}
               />
             )}
@@ -133,7 +131,7 @@ export function PillNav<T extends string = string>({
               {option.count !== undefined && (
                 <span
                   className={cn(
-                    'tabular-nums text-xs transition-opacity',
+                    'text-xs tabular-nums transition-opacity',
                     active ? 'text-foreground/75' : 'text-muted-foreground/80'
                   )}
                 >

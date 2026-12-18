@@ -2,13 +2,21 @@
 
 from concurrent.futures import Future
 from ctypes import wintypes
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import ctypes
 import sys
 import threading
 
-user32 = ctypes.WinDLL("user32", use_last_error=True) if sys.platform == "win32" else None
+from .win32_utils import last_error, load_win_dll, win_error
+
+user32 = load_win_dll("user32") if sys.platform == "win32" else None
+
+
+def _require_user32() -> Any:
+    if sys.platform != "win32" or user32 is None:
+        raise RuntimeError("聊天快捷键目前仅支持 Windows")
+    return user32
 
 
 def parse_chat_hotkey(value: str) -> Tuple[int, int]:
@@ -49,24 +57,29 @@ class ChatHotkey:
             except OSError as exc:
                 raise ValueError(f"无法注册聊天快捷键 {value}：{exc}") from exc
         if self._thread:
-            if not user32.PostThreadMessageW(self._thread.native_id, 0x0012, 0, 0):  # WM_QUIT
-                raise ctypes.WinError(ctypes.get_last_error())
+            native = _require_user32()
+            thread_id = self._thread.native_id
+            if thread_id is None:
+                raise RuntimeError("聊天快捷键线程尚未启动")
+            if not native.PostThreadMessageW(thread_id, 0x0012, 0, 0):  # WM_QUIT
+                raise win_error(last_error())
             self._thread.join()
         self._keys, self._thread = keys, thread
 
     def _listen(self, modifiers: int, vk: int, registered: Future[None]) -> None:
+        native = _require_user32()
         msg = wintypes.MSG()
         # 创建线程消息队列后才通知调用方，确保立即关闭时也能收到 WM_QUIT。
-        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
-        if not user32.RegisterHotKey(None, 1, modifiers | 0x4000, vk):  # MOD_NOREPEAT
-            registered.set_exception(ctypes.WinError(ctypes.get_last_error()))
+        native.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        if not native.RegisterHotKey(None, 1, modifiers | 0x4000, vk):  # MOD_NOREPEAT
+            registered.set_exception(win_error(last_error()))
             return
         try:
             registered.set_result(None)
-            while (status := user32.GetMessageW(ctypes.byref(msg), None, 0, 0)) > 0:
+            while (status := native.GetMessageW(ctypes.byref(msg), None, 0, 0)) > 0:
                 if msg.message == 0x0312:  # WM_HOTKEY
                     self._pressed()
             if status == -1:
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise win_error(last_error())
         finally:
-            user32.UnregisterHotKey(None, 1)
+            native.UnregisterHotKey(None, 1)

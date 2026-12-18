@@ -164,10 +164,7 @@ export function validateThinkingParams(
   config: ThinkingFormatConfig
 ): string | null {
   if (config.kind === 'enable_thinking') {
-    if (
-      params.enable_thinking !== undefined &&
-      typeof params.enable_thinking !== 'boolean'
-    ) {
+    if (params.enable_thinking !== undefined && typeof params.enable_thinking !== 'boolean') {
       return 'enable_thinking 只能是 true 或 false'
     }
   }

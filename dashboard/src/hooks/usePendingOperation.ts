@@ -7,7 +7,7 @@
  *
  * 仅负责待定操作的生命周期；预览数据、执行结果等业务态仍由调用方（领域 hook）持有。
  */
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 
 export interface UsePendingOperationOptions<T> {
   /** 确认时执行的操作；自行处理成功/失败提示。抛错则保留待定态（对话框不关闭）。 */
@@ -38,30 +38,44 @@ export function usePendingOperation<T>(
   const { onConfirm } = options
   const [pending, setPending] = useState<T | null>(null)
   const [isConfirming, setIsConfirming] = useState(false)
+  const confirmingRef = useRef(false)
+  const pendingRef = useRef<T | null>(null)
+  const pendingTokenRef = useRef(0)
 
   const submit = useCallback((operation: T) => {
+    pendingTokenRef.current += 1
+    pendingRef.current = operation
     setPending(operation)
   }, [])
 
   const cancel = useCallback(() => {
+    pendingTokenRef.current += 1
+    pendingRef.current = null
     setPending(null)
   }, [])
 
   const confirm = useCallback(
     async (transform?: (operation: T) => T) => {
-      if (pending === null) {
+      const target = pendingRef.current
+      if (confirmingRef.current || target === null) {
         return
       }
+      const token = pendingTokenRef.current
+      confirmingRef.current = true
       setIsConfirming(true)
       try {
-        await onConfirm(transform ? transform(pending) : pending)
-        // 执行成功才清空待定、关闭对话框；失败时保留以便重试
-        setPending(null)
+        await onConfirm(transform ? transform(target) : target)
+        // 执行成功且待定目标未切换才清空待定、关闭对话框；失败或已切换目标则保留
+        if (pendingTokenRef.current === token && Object.is(pendingRef.current, target)) {
+          pendingRef.current = null
+          setPending((current) => (Object.is(current, target) ? null : current))
+        }
       } finally {
+        confirmingRef.current = false
         setIsConfirming(false)
       }
     },
-    [onConfirm, pending]
+    [onConfirm]
   )
 
   return {

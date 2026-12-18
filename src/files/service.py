@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError
@@ -14,28 +14,21 @@ import secrets
 import threading
 import time
 
+from src.common.async_work import run_sync_work
 from src.common.runtime_context import runtime_context
+from src.common.runtime_loop import run_on_main_loop
 
 from .config import files_enabled
-from .network import download_chunks
 from .models import FileAsset
+from .network import download_chunks
 from .store import FileStore
 
 if TYPE_CHECKING:
     from src.chat.message_receive.chat_manager import BotChatSession
     from src.chat.message_receive.message import SessionMessage
 
-T = TypeVar("T")
-
-
-async def disk_call(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-    # 取消协程时先等待正在写盘的线程结束，再允许清理同一附件。
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
+# 保持既有模块导入兼容，统一复用 common.async_work.run_sync_work
+disk_call = run_sync_work
 
 
 class FileService:
@@ -129,6 +122,9 @@ class FileService:
         return f"{base}/api/files/bots/{runtime_context().bot_id}/transfers/{token}"
 
     async def resolve_url(self, source: Dict[str, Any]) -> str:
+        return await run_on_main_loop(self._resolve_url_on_main_loop(source))
+
+    async def _resolve_url_on_main_loop(self, source: Dict[str, Any]) -> str:
         from src.platform_io import get_platform_io_manager
         from src.plugin_runtime.integration import get_plugin_runtime_manager
 
@@ -233,8 +229,14 @@ class FileService:
         asset = await self.ensure(file_ref, session_id, admin=admin)
         if admin:
             await disk_call(self.store.grant, file_ref, session_id)
-        message = await custom_to_stream_with_message("file", self.store.public(asset), session_id,
-                                                      sync_to_maisaka_history=True)
+        message = await run_on_main_loop(
+            custom_to_stream_with_message(
+                "file",
+                self.store.public(asset),
+                session_id,
+                sync_to_maisaka_history=True,
+            )
+        )
         # 发送超时可能已经到达平台，不能盲目重试而产生重复附件。
         return {"file_ref": file_ref, "status": "sent" if message is not None else "unknown",
                 "message_id": message.message_id if message is not None else "",
@@ -269,10 +271,13 @@ class FileService:
                                         component.name, int(component.size or 0), component.mime_type, source, key)
             component.file_ref, component.name, component.size = asset.file_ref, asset.name, str(asset.size)
             component.url, component.base64_data = "", ""
-            if previous_text in message.processed_plain_text:
-                message.processed_plain_text = message.processed_plain_text.replace(previous_text, component.to_plain_text(), 1)
+            plain_text = message.processed_plain_text
+            if plain_text is None:
+                raise TypeError("消息正文尚未生成，无法登记附件")
+            if previous_text in plain_text:
+                message.processed_plain_text = plain_text.replace(previous_text, component.to_plain_text(), 1)
             else:
-                message.processed_plain_text += "\n" + component.to_plain_text()
+                message.processed_plain_text = plain_text + "\n" + component.to_plain_text()
 
 
 @lru_cache(maxsize=1)

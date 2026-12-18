@@ -6,9 +6,8 @@ from collections import defaultdict
 from functools import cache
 from pypinyin import Style, pinyin
 from threading import Lock
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
-import itertools
 import jieba
 import logging
 import math
@@ -44,6 +43,8 @@ class ChineseTypoGenerator:
         with _data_lock:
             self.pinyin_dict = self._create_pinyin_dict()
             self.char_frequency = self._load_or_create_char_frequency()
+            # 反向拼音索引只建一次；同音词查询不能再扫笛卡尔积。
+            self._homophone_index()
 
     @staticmethod
     @cache
@@ -113,25 +114,6 @@ class ChineseTypoGenerator:
         except Exception as e:
             logger.debug(str(e))
             return False
-
-    def _get_pinyin(self, sentence):
-        """
-        将中文句子拆分成单个汉字并获取其拼音
-        """
-        # 将句子拆分成单个字符
-        characters = list(sentence)
-
-        # 获取每个字符的拼音
-        result = []
-        for char in characters:
-            # 跳过空格和非汉字字符
-            if char.isspace() or not self._is_chinese_char(char):
-                continue
-            # 获取拼音（数字声调）
-            py = pinyin(char, style=Style.TONE3)[0][0]
-            result.append((char, py))
-
-        return result
 
     @staticmethod
     def _get_similar_tone_pinyin(py):
@@ -235,57 +217,54 @@ class ChineseTypoGenerator:
         """
         return list(jieba.cut(sentence))
 
-    def _get_word_homophones(self, word):
+    @staticmethod
+    @cache
+    def _homophone_index() -> Dict[Tuple[str, ...], List[Tuple[str, int]]]:
+        """按整词拼音元组索引词典，词频降序，进程内只构建一次。"""
+        grouped: Dict[Tuple[str, ...], List[Tuple[str, int]]] = defaultdict(list)
+        for word, freq in ChineseTypoGenerator._load_word_frequencies().items():
+            if freq <= 0 or len(word) <= 1:
+                continue
+            if any(not ChineseTypoGenerator._is_chinese_char(char) for char in word):
+                continue
+            syllables = tuple(ChineseTypoGenerator._get_word_pinyin(word))
+            if len(syllables) != len(word) or any(not syllable for syllable in syllables):
+                continue
+            grouped[syllables].append((word, int(freq)))
+        index: Dict[Tuple[str, ...], List[Tuple[str, int]]] = {}
+        for syllables, items in grouped.items():
+            items.sort(key=lambda item: item[1], reverse=True)
+            index[syllables] = items
+        return index
+
+    def _get_word_homophones(self, word: str) -> List[str]:
         """
         获取整个词的同音词，只返回高频的有意义词语
         """
-        if len(word) == 1:
+        if len(word) <= 1:
             return []
 
-        # 获取词的拼音
-        word_pinyin = self._get_word_pinyin(word)
-
-        # 遍历所有可能的同音字组合
-        candidates = []
-        for py in word_pinyin:
-            chars = self.pinyin_dict.get(py, [])
-            if not chars:
-                return []
-            candidates.append(chars)
-
-        # 生成所有可能的组合
-        all_combinations = itertools.product(*candidates)
-
-        # 获取jieba词典和词频信息
-        with _data_lock:
-            valid_words = self._load_word_frequencies()  # 使用共享字典存储词语及其频率
-
+        syllables = tuple(self._get_word_pinyin(word))
+        if len(syllables) != len(word):
+            return []
         # 获取原词的词频作为参考
-        original_word_freq = valid_words.get(word, 0)
+        original_word_freq = self._load_word_frequencies().get(word, 0)
         min_word_freq = original_word_freq * 0.1  # 设置最小词频为原词频的10%
 
-        # 过滤和计算频率
         homophones = []
-        for combo in all_combinations:
-            new_word = "".join(combo)
-            if new_word == word:
+        for new_word, new_word_freq in self._homophone_index().get(syllables, []):
+            if new_word == word or new_word_freq <= 0 or new_word_freq < min_word_freq:
                 continue
-            new_word_freq = valid_words.get(new_word, 0)
-            # 排除无效词频，避免将非真实词条作为候选词
-            if new_word_freq <= 0:
-                continue
-            # 只保留词频达到阈值的词
-            if new_word_freq >= min_word_freq:
-                # 计算词的平均字频（考虑字频和词频）
-                char_avg_freq = sum(self.char_frequency.get(c, 0) for c in new_word) / len(new_word)
-                # 综合评分：结合词频和字频
-                combined_score = new_word_freq * 0.7 + char_avg_freq * 0.3
-                if combined_score >= self.min_freq:
-                    homophones.append((new_word, combined_score))
+            # 计算词的平均字频（考虑字频和词频）
+            char_avg_freq = sum(self.char_frequency.get(char, 0) for char in new_word) / len(new_word)
+            # 综合评分：结合词频和字频
+            combined_score = new_word_freq * 0.7 + char_avg_freq * 0.3
+            if combined_score >= self.min_freq:
+                homophones.append((new_word, combined_score))
 
         # 按综合分数排序并限制返回数量
-        sorted_homophones = sorted(homophones, key=lambda x: x[1], reverse=True)
-        return [word for word, _ in sorted_homophones[:5]]  # 限制返回前5个结果
+        sorted_homophones = sorted(homophones, key=lambda item: item[1], reverse=True)
+        return [item for item, _score in sorted_homophones[:5]]  # 限制返回前5个结果
 
     def create_typo_sentence(self, sentence):
         """
@@ -299,10 +278,8 @@ class ChineseTypoGenerator:
             correction_suggestion: 随机选择的一个纠正建议，返回正确的字/词
         """
         result = []
-        typo_info = []
         word_typos = []  # 记录词语错误对(错词,正确词)
         char_typos = []  # 记录单字错误对(错字,正确字)
-        current_pos = 0
 
         # 分词
         words = self._segment_sentence(sentence)
@@ -311,7 +288,6 @@ class ChineseTypoGenerator:
             # 如果是标点符号或空格，直接添加
             if all(not self._is_chinese_char(c) for c in word):
                 result.append(word)
-                current_pos += len(word)
                 continue
 
             # 获取词语的拼音
@@ -322,24 +298,8 @@ class ChineseTypoGenerator:
                 word_homophones = self._get_word_homophones(word)
                 if word_homophones:
                     typo_word = random.choice(word_homophones)
-                    # 计算词的平均频率
-                    orig_freq = sum(self.char_frequency.get(c, 0) for c in word) / len(word)
-                    typo_freq = sum(self.char_frequency.get(c, 0) for c in typo_word) / len(typo_word)
-
-                    # 添加到结果中
                     result.append(typo_word)
-                    typo_info.append(
-                        (
-                            word,
-                            typo_word,
-                            " ".join(word_pinyin),
-                            " ".join(self._get_word_pinyin(typo_word)),
-                            orig_freq,
-                            typo_freq,
-                        )
-                    )
                     word_typos.append((typo_word, word))  # 记录(错词,正确词)对
-                    current_pos += len(typo_word)
                     continue
 
             # 如果不进行整词替换，则进行单字替换
@@ -355,20 +315,14 @@ class ChineseTypoGenerator:
                         replace_prob = self._calculate_replacement_probability(orig_freq, typo_freq)
                         if random.random() < replace_prob:
                             result.append(typo_char)
-                            typo_py = pinyin(typo_char, style=Style.TONE3)[0][0]
-                            typo_info.append((char, typo_char, py, typo_py, orig_freq, typo_freq))
                             char_typos.append((typo_char, char))  # 记录(错字,正确字)对
-                            current_pos += 1
                             continue
                 result.append(char)
-                current_pos += 1
             else:
                 # 处理多字词的单字替换
                 word_result = []
-                for _, (char, py) in enumerate(zip(word, word_pinyin, strict=False)):
-                    # 词中的字替换概率降低
-                    word_error_rate = self.error_rate * (0.7 ** (len(word) - 1))
-
+                word_error_rate = self.error_rate * (0.7 ** (len(word) - 1))
+                for char, py in zip(word, word_pinyin, strict=False):
                     if random.random() < word_error_rate:
                         similar_chars = self._get_similar_frequency_chars(char, py)
                         if similar_chars:
@@ -378,72 +332,20 @@ class ChineseTypoGenerator:
                             replace_prob = self._calculate_replacement_probability(orig_freq, typo_freq)
                             if random.random() < replace_prob:
                                 word_result.append(typo_char)
-                                typo_py = pinyin(typo_char, style=Style.TONE3)[0][0]
-                                typo_info.append((char, typo_char, py, typo_py, orig_freq, typo_freq))
                                 char_typos.append((typo_char, char))  # 记录(错字,正确字)对
                                 continue
                     word_result.append(char)
                 result.append("".join(word_result))
-                current_pos += len(word)
 
         # 优先从词语错误中选择，如果没有则从单字错误中选择
         correction_suggestion = None
         # 50%概率返回纠正建议
         if random.random() < 0.5:
             if word_typos:
-                wrong_word, correct_word = random.choice(word_typos)
+                _wrong_word, correct_word = random.choice(word_typos)
                 correction_suggestion = correct_word
             elif char_typos:
-                wrong_char, correct_char = random.choice(char_typos)
+                _wrong_char, correct_char = random.choice(char_typos)
                 correction_suggestion = correct_char
 
         return "".join(result), correction_suggestion
-
-    @staticmethod
-    def format_typo_info(typo_info):
-        """
-        格式化错别字信息
-
-        参数:
-            typo_info: 错别字信息列表
-
-        返回:
-            格式化后的错别字信息字符串
-        """
-        if not typo_info:
-            return "未生成错别字"
-
-        result = []
-        for orig, typo, orig_py, typo_py, orig_freq, typo_freq in typo_info:
-            # 判断是否为词语替换
-            is_word = " " in orig_py
-            if is_word:
-                error_type = "整词替换"
-            else:
-                tone_error = orig_py[:-1] == typo_py[:-1] and orig_py[-1] != typo_py[-1]
-                error_type = "声调错误" if tone_error else "同音字替换"
-
-            result.append(
-                f"原文：{orig}({orig_py}) [频率：{orig_freq:.2f}] -> "
-                f"替换：{typo}({typo_py}) [频率：{typo_freq:.2f}] [{error_type}]"
-            )
-
-        return "\n".join(result)
-
-    def set_params(self, **kwargs):
-        """
-        设置参数
-
-        可设置参数:
-            error_rate: 单字替换概率
-            min_freq: 最小字频阈值
-            tone_error_rate: 声调错误概率
-            word_replace_rate: 整词替换概率
-            max_freq_diff: 最大允许的频率差异
-        """
-        for key, value in kwargs.items():
-            if hasattr(self, key):
-                setattr(self, key, value)
-                print(f"参数 {key} 已设置为 {value}")
-            else:
-                print(f"警告: 参数 {key} 不存在")

@@ -53,6 +53,20 @@ describe('i18n locale backend', () => {
     expect(zhCN.err).toBeFalsy()
     expect(zhCN.data).toEqual(zh.data)
 
+    const zhTW = await readLocale('zh-TW')
+    expect(zhTW.err).toBeFalsy()
+    expect(zhTW.data).toMatchObject({
+      header: { docs: '麥麥文件' },
+    })
+
+    const zhHK = await readLocale('zh-HK')
+    expect(zhHK.err).toBeFalsy()
+    expect(zhHK.data).toEqual(zhTW.data)
+
+    const zhHant = await readLocale('zh-Hant')
+    expect(zhHant.err).toBeFalsy()
+    expect(zhHant.data).toEqual(zhTW.data)
+
     const ja = await readLocale('ja')
     expect(ja.err).toBeFalsy()
     expect(ja.data).toMatchObject({
@@ -62,6 +76,11 @@ describe('i18n locale backend', () => {
     await i18n.changeLanguage('en')
     expect(document.documentElement.lang).toBe('en')
     expect(i18n.t('header.docs')).toBe('MaiBot Docs')
+
+    await i18n.changeLanguage('zh-TW')
+    expect(i18n.resolvedLanguage).toBe('zh-TW')
+    expect(document.documentElement.lang).toBe('zh-TW')
+    expect(i18n.t('header.docs')).toBe('麥麥文件')
   })
 
   it('不支持的语言走 callback error', async () => {

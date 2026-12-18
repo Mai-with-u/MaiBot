@@ -20,6 +20,7 @@ export function VirtualList<T>({
   const viewport = useRef<HTMLDivElement>(null)
   const itemKey = useCallback((index: number) => getKey(items[index]), [getKey, items])
   const itemSize = useCallback((index: number) => estimateSize(items[index]), [estimateSize, items])
+  // eslint-disable-next-line react-hooks/incompatible-library -- useVirtualizer 返回无法安全记忆的函数，跳过该行以免编译器记住过期 UI
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: items.length,
     getScrollElement: () => viewport.current,
@@ -28,7 +29,10 @@ export function VirtualList<T>({
     overscan: 5,
   })
   return (
-    <div ref={viewport} className={cn('min-h-0 flex-1 overflow-y-auto overscroll-contain', className)}>
+    <div
+      ref={viewport}
+      className={cn('min-h-0 flex-1 overflow-y-auto overscroll-contain', className)}
+    >
       <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
         {virtualizer.getVirtualItems().map((row) => (
           <div

@@ -30,7 +30,8 @@ export class TimelineScrollPosition extends Component<Props, object, Snapshot> {
     if (mode === 'follow' || previous.sessionId !== sessionId) {
       return { mode: 'follow', viewport }
     }
-    if (mode !== 'read' || previous.viewport !== viewport || previous.positions === positions) return null
+    if (mode !== 'read' || previous.viewport !== viewport || previous.positions === positions)
+      return null
 
     // 使用上次已提交的位置，按浏览器当前偏移二分查找；不依赖 scroll 事件是否已经派发。
     const top = viewport.scrollTop

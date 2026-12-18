@@ -1,5 +1,9 @@
+from types import SimpleNamespace
+from typing import Any, Dict, Optional
+
 import pytest
 
+from src.services import memory_service as memory_service_module
 from src.services.memory_service import MemorySearchResult, MemoryService
 
 
@@ -305,30 +309,72 @@ async def test_tuning_admin_uses_long_timeout(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_memory_correction_admin_uses_new_component_and_keeps_legacy_alias(monkeypatch):
+async def test_memory_correction_admin_uses_new_component(monkeypatch):
     service = MemoryService()
     calls = []
 
-    async def fake_invoke(component_name, args=None, **kwargs):
+    async def fake_invoke(
+        component_name: str,
+        args: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
         calls.append((component_name, args, kwargs))
+        if args is None:
+            raise AssertionError("args 必须存在")
         return {"success": True, "plan_id": args["plan_id"]}
 
     monkeypatch.setattr(service, "_invoke", fake_invoke)
 
     result = await service.memory_correction_admin(action="get", plan_id="corr-1")
-    legacy_result = await service.fuzzy_modify_admin(action="get", plan_id="corr-2")
 
     assert result == {"success": True, "plan_id": "corr-1"}
-    assert legacy_result == {"success": True, "plan_id": "corr-2"}
     assert calls == [
         (
             "memory_correction_admin",
             {"action": "get", "plan_id": "corr-1"},
             {"timeout_ms": 120000},
         ),
-        (
-            "memory_correction_admin",
-            {"action": "get", "plan_id": "corr-2"},
-            {"timeout_ms": 120000},
-        ),
     ]
+
+
+@pytest.mark.asyncio
+async def test_get_person_profile_and_memory_stats_propagate_errors(monkeypatch):
+    service = MemoryService()
+
+    async def failing_invoke(component_name: str, args: Optional[Dict[str, Any]] = None, **kwargs: Any):
+        del component_name, args, kwargs
+        raise RuntimeError("backend down")
+
+    monkeypatch.setattr(service, "_invoke", failing_invoke)
+
+    with pytest.raises(RuntimeError, match="backend down"):
+        await service.get_person_profile("person-1")
+
+    with pytest.raises(RuntimeError, match="backend down"):
+        await service.memory_stats()
+
+
+@pytest.mark.asyncio
+async def test_invoke_requires_dict_response_without_dynamic_getattr_unpacking(monkeypatch):
+    service = MemoryService()
+
+    async def return_payload_obj(_component_name: str, _args: Dict[str, Any]):
+        return SimpleNamespace(payload={"success": True})
+
+    monkeypatch.setattr(memory_service_module.a_memorix_host_service, "invoke", return_payload_obj)
+    with pytest.raises(TypeError, match="SimpleNamespace"):
+        await service._invoke("memory_stats", {})
+
+    async def return_model_dump_obj(_component_name: str, _args: Dict[str, Any]):
+        return SimpleNamespace(model_dump=lambda: {"success": True})
+
+    monkeypatch.setattr(memory_service_module.a_memorix_host_service, "invoke", return_model_dump_obj)
+    with pytest.raises(TypeError, match="SimpleNamespace"):
+        await service._invoke("memory_stats", {})
+
+    async def return_dict(_component_name: str, _args: Dict[str, Any], *, timeout_ms: int):
+        assert timeout_ms == 5000
+        return {"success": True, "count": 1}
+
+    monkeypatch.setattr(memory_service_module.a_memorix_host_service, "invoke", return_dict)
+    assert await service._invoke("memory_stats", {}, timeout_ms=5000) == {"success": True, "count": 1}

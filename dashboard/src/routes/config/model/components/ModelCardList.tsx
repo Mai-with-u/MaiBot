@@ -2,7 +2,7 @@ import { Card } from '@/components/ui/card'
 /**
  * 模型列表 - 移动端卡片视图
  */
-import React from 'react'
+import React, { useMemo } from 'react'
 import { Loader2, Pencil, Trash2, Zap } from 'lucide-react'
 
 import type { ModelTestResult } from '@/lib/config-api'
@@ -51,7 +51,8 @@ function getModelTestStatus(result: ModelTestResult | undefined, isTesting: bool
   }
 
   if (result.success) {
-    const isEmbeddingTest = result.test_kind === 'text_embedding' || result.test_kind === 'image_embedding'
+    const isEmbeddingTest =
+      result.test_kind === 'text_embedding' || result.test_kind === 'image_embedding'
     const summary = isEmbeddingTest
       ? `测试通过：嵌入向量正常${result.embedding_dimension ? `（维度 ${result.embedding_dimension}）` : ''}`
       : result.test_kind === 'replyer'
@@ -83,6 +84,16 @@ export const ModelCardList = React.memo(function ModelCardList({
   modelTestResults,
   searchQuery,
 }: ModelCardListProps) {
+  const modelIndexMap = useMemo(() => {
+    const map = new Map<ModelInfo, number>()
+    for (let index = 0; index < allModels.length; index += 1) {
+      if (!map.has(allModels[index])) {
+        map.set(allModels[index], index)
+      }
+    }
+    return map
+  }, [allModels])
+
   if (paginatedModels.length === 0) {
     return (
       <Card className="text-muted-foreground py-8 text-center md:hidden">
@@ -94,7 +105,7 @@ export const ModelCardList = React.memo(function ModelCardList({
   return (
     <div className="space-y-2.5 md:hidden">
       {paginatedModels.map((model, displayIndex) => {
-        const actualIndex = allModels.findIndex((m) => m === model)
+        const actualIndex = modelIndexMap.get(model) ?? -1
         const used = isModelUsed(model.name)
         const isTesting = testingModels.has(model.name)
         const testResult = modelTestResults.get(model.name)
@@ -112,7 +123,11 @@ export const ModelCardList = React.memo(function ModelCardList({
                     {model.name}
                   </h3>
                 </div>
-                <ModelTaskSummary used={used} tasks={getModelTasks?.(model.name) ?? []} className="mb-1" />
+                <ModelTaskSummary
+                  used={used}
+                  tasks={getModelTasks?.(model.name) ?? []}
+                  className="mb-1"
+                />
                 <p
                   className="text-muted-foreground line-clamp-2 text-[11px] leading-snug break-all"
                   title={model.model_identifier}
@@ -126,7 +141,13 @@ export const ModelCardList = React.memo(function ModelCardList({
                   size="icon-sm"
                   onClick={() => onTest(model.name)}
                   disabled={isTesting || model.model_type === 'asr' || model.model_type === 'tts'}
-                  title={model.model_type === 'tts' ? '编辑模型即可试听音色' : model.model_type === 'asr' ? '请发送语音消息验证转写' : '测试模型'}
+                  title={
+                    model.model_type === 'tts'
+                      ? '编辑模型即可试听音色'
+                      : model.model_type === 'asr'
+                        ? '请发送语音消息验证转写'
+                        : '测试模型'
+                  }
                   aria-label={`测试模型 ${model.name}`}
                 >
                   {isTesting ? (
@@ -193,7 +214,9 @@ export const ModelCardList = React.memo(function ModelCardList({
               )}
             </div>
             {!!model.price_periods?.length && (
-              <p className="text-xs text-muted-foreground">{model.price_periods.length} 个价格时段</p>
+              <p className="text-muted-foreground text-xs">
+                {model.price_periods.length} 个价格时段
+              </p>
             )}
           </Card>
         )

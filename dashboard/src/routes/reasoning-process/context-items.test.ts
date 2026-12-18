@@ -52,9 +52,7 @@ function createItem(overrides: Partial<ContextItemSnapshot> = {}): ContextItemSn
   }
 }
 
-function createPayload(
-  overrides: Partial<StructuredPromptPayload> = {}
-): StructuredPromptPayload {
+function createPayload(overrides: Partial<StructuredPromptPayload> = {}): StructuredPromptPayload {
   return {
     request_items: [],
     output_items: [],
@@ -270,9 +268,7 @@ describe('getContextItemReadableText', () => {
         createItem({ item_type: 'FunctionCallOutputItem', output: '工具结果' })
       )
     ).toBe('工具结果')
-    expect(getContextItemReadableText(createItem({ item_type: 'FunctionCallOutputItem' }))).toBe(
-      ''
-    )
+    expect(getContextItemReadableText(createItem({ item_type: 'FunctionCallOutputItem' }))).toBe('')
     expect(
       getContextItemReadableText(
         createItem({ item_type: 'ProviderActivityItem', display_summary: '活动摘要' })
@@ -377,7 +373,9 @@ describe('buildStructuredPromptCopyText', () => {
         request: { kind: 'planner', selection_reason: '选这个模型' },
         metadata: { model_name: 'gpt-test', duration_ms: 12 },
         presentation: { output_title: '规划结果' },
-        generation_attempts: [{ attempt_id: 'att-1' }] as StructuredPromptPayload['generation_attempts'],
+        generation_attempts: [
+          { attempt_id: 'att-1' },
+        ] as StructuredPromptPayload['generation_attempts'],
         output_items: [
           createItem({
             item_type: 'AssistantMessageItem',
@@ -720,9 +718,9 @@ describe('normalizeDisplayName / extractBotSelfNames / isBotSelfContextItem', ()
         botSelfNames
       )
     ).toBe(false)
-    expect(isBotSelfContextItem(createItem({ parts: [{ type: 'text', text: '无标签' }] }), botSelfNames)).toBe(
-      false
-    )
+    expect(
+      isBotSelfContextItem(createItem({ parts: [{ type: 'text', text: '无标签' }] }), botSelfNames)
+    ).toBe(false)
   })
 })
 
@@ -790,9 +788,9 @@ describe('formatSessionType / getSessionDisplayName / getSessionSubtitle', () =>
 
   it('按 display_name / fallback / sessionName 选择展示名', () => {
     expect(getSessionDisplayName('sess-1', createSessionInfo(), '备用名')).toBe('测试群')
-    expect(
-      getSessionDisplayName('sess-1', createSessionInfo({ display_name: '' }), '备用名')
-    ).toBe('备用名')
+    expect(getSessionDisplayName('sess-1', createSessionInfo({ display_name: '' }), '备用名')).toBe(
+      '备用名'
+    )
     expect(getSessionDisplayName('sess-1')).toBe('sess-1')
     expect(getSessionDisplayName('sess-1', undefined, null)).toBe('sess-1')
   })
@@ -829,9 +827,7 @@ describe('extractReasoningHeaderMeta / getReasoningRecordTitle / formatPromptPre
 
   it('提取会话 ID、调用 ID，并保留其余行', () => {
     expect(
-      extractReasoningHeaderMeta(
-        '会话 ID：sess-abc\n调用 ID: call-1\n今晚吃什么\n其它：保留该行'
-      )
+      extractReasoningHeaderMeta('会话 ID：sess-abc\n调用 ID: call-1\n今晚吃什么\n其它：保留该行')
     ).toEqual({
       sessionId: 'sess-abc',
       callId: 'call-1',
@@ -841,10 +837,7 @@ describe('extractReasoningHeaderMeta / getReasoningRecordTitle / formatPromptPre
 
   it('组合阶段、会话名和标题，完整身份信息时追加平台/类型/目标', () => {
     expect(
-      getReasoningRecordTitle(
-        createPromptFile(),
-        createSessionInfo({ display_name: '展示群' })
-      )
+      getReasoningRecordTitle(createPromptFile(), createSessionInfo({ display_name: '展示群' }))
     ).toBe('规划器/展示群/标题/qq/群聊/10001')
 
     expect(

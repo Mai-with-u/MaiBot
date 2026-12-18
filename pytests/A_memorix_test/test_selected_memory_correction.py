@@ -31,6 +31,7 @@ async def test_selected_preview_reads_exact_records_and_still_requires_confirmat
 ) -> None:
     kernel = correction_kernel
     metadata = kernel.metadata_store
+    assert metadata is not None
     first = metadata.add_paragraph(content="小明喜欢咖啡", source="test")
     unrelated = metadata.add_paragraph(content="小明喜欢红茶", source="test")
     relation = metadata.add_relation("小明", "喜欢", "咖啡")
@@ -61,7 +62,9 @@ async def test_selected_preview_reads_exact_records_and_still_requires_confirmat
     assert captured["candidates"][1]["content"] == "小明 喜欢 咖啡"
     assert {item["hash"] for item in result["preview"]["operations"]} == {first, relation}
     assert result["plan"]["status"] == "awaiting_confirmation"
-    assert metadata.get_paragraph(first)["content"] == "小明喜欢咖啡"
+    paragraph = metadata.get_paragraph(first)
+    assert paragraph is not None
+    assert paragraph["content"] == "小明喜欢咖啡"
     assert metadata.get_relation(relation, include_inactive=False) is not None
 
 
@@ -71,7 +74,9 @@ async def test_invalid_selected_targets_reject_entire_preview(
     correction_kernel: SDKMemoryKernel, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     kernel = correction_kernel
-    relation = kernel.metadata_store.add_relation("小明", "喜欢", "咖啡")
+    metadata = kernel.metadata_store
+    assert metadata is not None
+    relation = metadata.add_relation("小明", "喜欢", "咖啡")
     target = {"type": "relation", "id": relation}
     targets = [target]
     if case == "empty":
@@ -85,7 +90,7 @@ async def test_invalid_selected_targets_reject_entire_preview(
     elif case == "too_many":
         targets = [target] * 4
     elif case == "protected":
-        kernel.metadata_store.protect_relations([relation], is_pinned=True)
+        metadata.protect_relations([relation], is_pinned=True)
     planner = AsyncMock(side_effect=AssertionError("无效目标不应调用模型"))
     monkeypatch.setattr(kernel, "_build_fuzzy_modify_llm_plan", planner)
     result = await kernel.memory_correction_admin(
@@ -98,4 +103,4 @@ async def test_invalid_selected_targets_reject_entire_preview(
     assert result["success"] is False
     assert result["error"]
     planner.assert_not_called()
-    assert kernel.metadata_store.list_fuzzy_modify_plans() == []
+    assert metadata.list_fuzzy_modify_plans() == []

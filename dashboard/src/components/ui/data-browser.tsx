@@ -72,7 +72,12 @@ export function StatusIndicator({
   variant?: 'panel' | 'inline'
 }) {
   return (
-    <span data-status-indicator="true" data-status={status} data-status-variant={variant} title={title}>
+    <span
+      data-status-indicator="true"
+      data-status={status}
+      data-status-variant={variant}
+      title={title}
+    >
       <StatusLight status={status} decorative={Boolean(children) || Boolean(title)} />
       {children}
     </span>

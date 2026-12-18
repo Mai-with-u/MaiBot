@@ -1,13 +1,15 @@
-from collections import Counter
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
 from datetime import datetime
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Set, Tuple
 
 import asyncio
 import threading
 
-from rich.traceback import install
-from sqlmodel import select
+from sqlalchemy import or_
+from sqlmodel import col, select
 
+from src.common.async_work import run_sync_work
 from src.common.data_models.chat_session_data_model import MaiChatSession
 from src.common.database.database import get_db_session
 from src.common.database.database_model import ChatSession
@@ -18,9 +20,23 @@ from src.platform_io.route_key_factory import RouteKeyFactory
 if TYPE_CHECKING:
     from .message import SessionMessage
 
-install(extra_lines=3)
-
 logger = get_logger("chat_manager")
+
+MAX_LAST_MESSAGES = 512
+_PERSISTED_SESSION_FIELDS = frozenset(
+    {
+        "account_id",
+        "created_timestamp",
+        "group_id",
+        "group_name",
+        "last_active_timestamp",
+        "platform",
+        "scope",
+        "user_cardname",
+        "user_id",
+        "user_nickname",
+    }
+)
 
 
 class SessionContext:
@@ -28,11 +44,6 @@ class SessionContext:
 
     def __init__(self, message: "SessionMessage"):
         self.message = message
-        self.template_name: Optional[str] = None
-
-    def update_template(self, template_name: str):
-        """更新当前使用的回复模板"""
-        self.template_name = template_name
 
 
 class BotChatSession(MaiChatSession):
@@ -51,7 +62,6 @@ class BotChatSession(MaiChatSession):
         last_active_timestamp: Optional[datetime] = None,
     ):
         self.context: Optional[SessionContext] = None
-        self.accept_format: List[str] = []
 
         super().__init__(
             session_id=session_id,
@@ -67,10 +77,6 @@ class BotChatSession(MaiChatSession):
             last_active_timestamp=last_active_timestamp,
         )
 
-    def check_types(self, types: List[str]) -> bool:
-        """检查消息是否符合可接受类型列表"""
-        return all(t in self.accept_format for t in types)
-
     def update_active_time(self):
         """更新最后活跃时间"""
         self.last_active_timestamp = datetime.now()
@@ -79,6 +85,21 @@ class BotChatSession(MaiChatSession):
         """设置会话上下文"""
         self.context = SessionContext(message=message)
 
+    def __setattr__(self, name: str, value: object) -> None:
+        """已注册会话的落盘字段变化记入脏集合，构造和加载阶段不标脏。"""
+
+        object.__setattr__(self, name, value)
+        if name not in _PERSISTED_SESSION_FIELDS:
+            return
+        session_id = self.__dict__.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return
+        if chat_manager.sessions.get(session_id) is not self:
+            return
+        with chat_manager._session_creation_lock:
+            if chat_manager.sessions.get(session_id) is self:
+                chat_manager._mark_dirty_locked(session_id)
+
 
 class ChatManager:
     """聊天管理器，负责管理所有聊天会话"""
@@ -86,15 +107,38 @@ class ChatManager:
     def __init__(self) -> None:
         self.sessions: Dict[str, BotChatSession] = {}  # session_id -> BotChatSession
         self._session_creation_lock = threading.RLock()
-        self.last_messages: Dict[str, "SessionMessage"] = {}  # session_id -> SessionMessage
+        self._db_save_lock = threading.Lock()
+        # 主循环会读取和淘汰最近消息，只与内存操作互斥，不能等落盘锁。
+        self._last_message_lock = threading.Lock()
+        self.last_messages: OrderedDict[str, "SessionMessage"] = OrderedDict()  # session_id -> SessionMessage
+        self._dirty_session_ids: Set[str] = set()
+        self._revision_seq: int = 0
+        self._persisted_revisions: Dict[str, int] = {}
 
-    async def initialize(self):
+    def _next_revision_locked(self, session_id: str) -> int:
+        self._revision_seq += 1
+        return self._revision_seq
+
+    def _mark_dirty_locked(self, session_id: str) -> int:
+        self._dirty_session_ids.add(session_id)
+        return self._next_revision_locked(session_id)
+
+    @contextmanager
+    def deleting_session(self, session_id: str) -> Iterator[None]:
+        """工作线程先锁会话创建，再按保存顺序等待已开始的写入。内层删除事务提交后才注销会话。"""
+        with self._session_creation_lock, self._db_save_lock:
+            yield
+            # 删除也占用一个版本。已经取出的快照和旧查询结果不能复活会话；
+            # 后续入站重新登记同一 ID 时会取得更大的版本。
+            self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
+            self._dirty_session_ids.discard(session_id)
+            self.sessions.pop(session_id, None)
+            self.evict_last_message(session_id)
+
+    async def initialize(self) -> None:
         """初始化聊天管理器"""
-        try:
-            await self.load_all_sessions_from_db()
-            logger.debug(f"已加载 {len(self.sessions)} 个会话记录到内存中")
-        except Exception as e:
-            logger.error(f"初始化聊天管理器出现错误: {e}")
+        await self.load_all_sessions_from_db()
+        logger.debug(f"已加载 {len(self.sessions)} 个会话记录到内存中")
 
     async def get_or_create_session(
         self,
@@ -108,7 +152,7 @@ class ChatManager:
         def create() -> BotChatSession:
             with self._session_creation_lock:
                 return self._get_or_create_session(platform, user_id, group_id, account_id, scope)
-        return await asyncio.to_thread(create)
+        return await run_sync_work(create)
 
     async def open_session(
         self,
@@ -152,7 +196,7 @@ class ChatManager:
                 session = self._get_or_create_session(platform, user_id, group_id, resolved_account, resolved_scope)
                 return session, session.session_id not in {item.session_id for item in existing}
 
-        return await asyncio.to_thread(open_target)
+        return await run_sync_work(open_target)
 
     @staticmethod
     def _resolve_new_session_route(
@@ -197,6 +241,8 @@ class ChatManager:
         group_id: Optional[str] = None,
         account_id: Optional[str] = None,
         scope: Optional[str] = None,
+        *,
+        message: Optional["SessionMessage"] = None,
     ) -> BotChatSession:
         """获取会话，如果不存在则创建一个新会话；一个封装方法。
 
@@ -206,6 +252,7 @@ class ChatManager:
             group_id: 群ID（如果是群聊）
             account_id: 平台账号 ID
             scope: 路由作用域
+            message: 与本次会话登记使用同一条路由的入站消息
         Returns:
             return (BotChatSession) 会话对象
         Raises:
@@ -218,78 +265,141 @@ class ChatManager:
             account_id=account_id,
             scope=scope,
         )
-        if session := self.get_session_by_session_id(session_id):
+        if message is not None:
+            message.session_id = session_id
+        last_message = message if message is not None else self._get_last_message(session_id)
+        if session := self.sessions.get(session_id):
             route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
             session.update_active_time()
             identity_changed = False
-            if session_id in self.last_messages:
-                identity_changed = self._update_session_identity(session, self.last_messages[session_id])
+            if last_message is not None:
+                identity_changed = self._update_session_identity(session, last_message)
             if route_metadata_changed or identity_changed:
                 self._save_session(session)
-            return session
+        else:
+            # 同一事务内完成查询、首次创建或身份更新。提交失败时不能让重投命中未落库的会话。
+            with self._db_save_lock:
+                try:
+                    with get_db_session() as db_session:
+                        row = db_session.exec(select(ChatSession).filter_by(session_id=session_id)).first()
+                        if row is None:
+                            session = BotChatSession(
+                                session_id=session_id,
+                                platform=platform,
+                                user_id=user_id,
+                                group_id=group_id,
+                                account_id=account_id,
+                                scope=scope,
+                            )
+                        else:
+                            session = BotChatSession.from_db_instance(row)
+                            self._apply_route_metadata(session, account_id=account_id, scope=scope)
+                        if last_message is not None:
+                            self._update_session_identity(session, last_message)
+                        if message is not None:
+                            session.update_active_time()
+                        if row is None:
+                            db_session.add(session.to_db_instance())
+                        else:
+                            self._copy_session_columns(row, session.to_db_instance())
+                except Exception:
+                    logger.exception(f"登记聊天流失败: session_id={session_id}")
+                    raise
+                self._persisted_revisions[session_id] = self._next_revision_locked(session_id)
+            self.sessions[session_id] = session
 
-        # 内存没有就找db
-        try:
-            with get_db_session() as db_session:
-                statement = select(ChatSession).filter_by(session_id=session_id).limit(1)
-                if result := db_session.exec(statement).first():
-                    session = BotChatSession.from_db_instance(result)
-                    route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
-                    identity_changed = False
-                    if session.session_id in self.last_messages:
-                        session.set_context(self.last_messages[session.session_id])
-                        identity_changed = self._update_session_identity(session, self.last_messages[session.session_id])
-                    if route_metadata_changed or identity_changed:
-                        result.account_id = session.account_id
-                        result.scope = session.scope
-                        result.user_id = session.user_id
-                        result.user_nickname = session.user_nickname
-                        result.user_cardname = session.user_cardname
-                        result.group_id = session.group_id
-                        result.group_name = session.group_name
-                        db_session.add(result)
-                    self.sessions[session.session_id] = session
-                    return session
-        except Exception as e:
-            logger.error(f"从数据库获取会话时发生错误: {e}")
-            raise e
+        if message is not None:
+            self._remember_last_message(session_id, message)
+        elif last_message is not None:
+            session.set_context(last_message)
+        return session
 
-        # 都没有就创建新的
-        new_session = BotChatSession(
-            session_id=session_id,
-            platform=platform,
-            user_id=user_id,
-            group_id=group_id,
-            account_id=account_id,
-            scope=scope,
+    @staticmethod
+    def resolve_inbound_session_id(message: "SessionMessage") -> str:
+        """按入站消息规范路由计算对应的聊天流 ID。"""
+        route_key = RouteKeyFactory.from_session_message(message)
+        group_info = message.message_info.group_info
+        return SessionUtils.calculate_session_id(
+            message.platform,
+            user_id=message.message_info.user_info.user_id,
+            group_id=group_info.group_id if group_info else None,
+            account_id=route_key.account_id,
+            scope=route_key.scope,
         )
-        self.sessions[new_session.session_id] = new_session
-        if new_session.session_id in self.last_messages:
-            new_session.set_context(self.last_messages[new_session.session_id])
-            self._update_session_identity(new_session, self.last_messages[new_session.session_id])
-        self._save_session(new_session)
-        return new_session
 
-    def register_message(self, message: "SessionMessage"):
+    def resolve_unique_outbound_route(
+        self,
+        *,
+        platform: str,
+        target_id: str,
+        is_group: bool,
+        account_id: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str], bool]:
+        """从已注册会话中按目标反查唯一的 ``(account_id, scope)`` 归属。
+
+        Returns:
+            Tuple[Optional[str], Optional[str], bool]: ``(resolved_account_id, resolved_scope, ambiguous)``。
+            当存在多个归属且入参未指定 ``account_id`` 时，``ambiguous`` 为 ``True``。
+        """
+        normalized_account_id = self._normalize_route_value(account_id)
+        normalized_scope = self._normalize_route_value(scope)
+        if normalized_account_id is not None and normalized_scope is not None:
+            return normalized_account_id, normalized_scope, False
+
+        normalized_platform = str(platform or "").strip().lower()
+        normalized_target_id = str(target_id or "").strip()
+        if not normalized_platform or not normalized_target_id:
+            return normalized_account_id, normalized_scope, False
+
+        matching_routes: Set[Tuple[str, Optional[str]]] = set()
+        for candidate in self.sessions.values():
+            if candidate.is_group_session != is_group:
+                continue
+            if str(candidate.platform or "").strip().lower() != normalized_platform:
+                continue
+            candidate_target_id = str(
+                (candidate.group_id if is_group else candidate.user_id) or ""
+            ).strip()
+            if candidate_target_id != normalized_target_id:
+                continue
+            candidate_account_id = self._normalize_route_value(candidate.account_id)
+            if candidate_account_id is None:
+                continue
+            candidate_scope = self._normalize_route_value(candidate.scope)
+            if normalized_account_id is not None and candidate_account_id != normalized_account_id:
+                continue
+            if normalized_scope is not None and candidate_scope != normalized_scope:
+                continue
+            matching_routes.add((candidate_account_id, candidate_scope))
+
+        if len(matching_routes) == 1:
+            matched_account_id, matched_scope = next(iter(matching_routes))
+            return (
+                normalized_account_id or matched_account_id,
+                normalized_scope if normalized_scope is not None else matched_scope,
+                False,
+            )
+        if len(matching_routes) > 1 and normalized_account_id is None:
+            return None, normalized_scope, True
+        return normalized_account_id, normalized_scope, False
+
+    async def register_and_get_session(self, message: "SessionMessage") -> BotChatSession:
+        """在线程中完成会话登记和身份变更落盘，退出前等待写入结束。"""
+        return await run_sync_work(self.register_message, message)
+
+    def register_message(self, message: "SessionMessage") -> BotChatSession:
+        """在同一次会话登记中更新最新消息和聊天流身份。"""
         platform = message.platform
         if not platform:
             raise ValueError("消息缺少平台信息")
         user_id = message.message_info.user_info.user_id
         group_id = message.message_info.group_info.group_id if message.message_info.group_info else None
         route_key = RouteKeyFactory.from_session_message(message)
-        account_id, scope = route_key.account_id, route_key.scope
-        session_id = SessionUtils.calculate_session_id(
-            platform,
-            user_id=user_id,
-            group_id=group_id,
-            account_id=account_id,
-            scope=scope,
-        )
-        message.session_id = session_id  # 确保消息的session_id正确设置
-        self.last_messages[session_id] = message
-        session = self.sessions.get(session_id)
-        if session is not None and self._update_session_identity(session, message):
-            self._save_session(session)
+        with self._session_creation_lock:
+            return self._get_or_create_session(
+                platform, user_id, group_id, route_key.account_id, route_key.scope, message=message,
+            )
 
     @staticmethod
     def _normalize_identity_text(value: Optional[str]) -> Optional[str]:
@@ -328,15 +438,9 @@ class ChatManager:
             changed = True
         return changed
 
-    async def load_all_sessions_from_db(self):
+    async def load_all_sessions_from_db(self) -> None:
         """从数据库加载全部会话记录到内存中"""
-        self.sessions.clear()
-        try:
-            await asyncio.to_thread(self._load_sessions_from_db)
-        except Exception as e:
-            logger.error(f"从数据库加载会话记录时发生错误: {e}")
-            self.sessions.clear()
-            raise e
+        await run_sync_work(self._load_sessions_from_db)
 
     async def regularly_save_sessions(self, interval_seconds: int = 300):
         """定期将会话记录保存到数据库中
@@ -352,12 +456,29 @@ class ChatManager:
                 logger.error(f"定期保存会话记录时发生错误: {e}")
 
     def save_all_sessions(self):
-        """将内存中的全部会话记录保存到数据库"""
+        """在单次事务中保存脏会话；按单调版本号阻止并发旧快照回退覆盖新状态。"""
+        with self._session_creation_lock:
+            dirty_ids = list(self._dirty_session_ids)
+            versioned_snapshots: List[Tuple[int, ChatSession]] = []
+            for session_id in dirty_ids:
+                session = self.sessions.get(session_id)
+                if session is None:
+                    self._dirty_session_ids.discard(session_id)
+                    continue
+                rev = self._next_revision_locked(session_id)
+                self._dirty_session_ids.discard(session_id)
+                versioned_snapshots.append((rev, session.to_db_instance()))
+        if not versioned_snapshots:
+            logger.debug("没有脏会话需要保存")
+            return
         try:
-            for session in self.sessions.values():
-                self._save_session(session)
-            logger.debug(f"共 {len(self.sessions)} 个会话已经保存到数据库中")
+            saved_count = self._save_versioned_snapshots(versioned_snapshots)
+            logger.debug(f"共 {saved_count} 个脏会话已经保存到数据库中")
         except Exception as e:
+            with self._session_creation_lock:
+                for rev, snapshot in versioned_snapshots:
+                    if self._persisted_revisions.get(snapshot.session_id, 0) < rev:
+                        self._dirty_session_ids.add(snapshot.session_id)
             logger.error(f"保存会话记录到数据库时发生错误: {e}")
             raise e
 
@@ -377,11 +498,12 @@ class ChatManager:
                 return session.group_name
             if session.context and session.context.message and session.context.message.message_info.group_info:
                 return session.context.message.message_info.group_info.group_name
-        elif session.user_nickname:
-            return f"{session.user_nickname}的私聊"
+        elif private_name := (session.user_cardname or session.user_nickname):
+            return f"{private_name}的私聊"
         elif session.context and session.context.message and session.context.message.message_info.user_info:
-            nickname = session.context.message.message_info.user_info.user_nickname
-            return f"{nickname}的私聊"
+            user_info = session.context.message.message_info.user_info
+            if private_name := (user_info.user_cardname or user_info.user_nickname):
+                return f"{private_name}的私聊"
         return None
 
     def get_named_session_options(
@@ -423,34 +545,6 @@ class ChatManager:
 
         return options
 
-    def get_session_by_info(
-        self,
-        platform: str,
-        user_id: Optional[str] = None,
-        group_id: Optional[str] = None,
-        account_id: Optional[str] = None,
-        scope: Optional[str] = None,
-    ) -> Optional[BotChatSession]:
-        """根据平台、用户ID和群ID获取对应的会话
-
-        Args:
-            platform: 平台
-            user_id: 用户ID
-            group_id: 群ID（如果是群聊）
-            account_id: 平台账号 ID
-            scope: 路由作用域
-        Returns:
-            return (Optional[BotChatSession]): 会话对象，如果不存在则返回None
-        """
-        session_id = SessionUtils.calculate_session_id(
-            platform,
-            user_id=user_id,
-            group_id=group_id,
-            account_id=account_id,
-            scope=scope,
-        )
-        return self.get_session_by_session_id(session_id)
-
     def resolve_sessions_by_target(
         self,
         *,
@@ -478,30 +572,26 @@ class ChatManager:
             return []
 
         matched_sessions: Dict[str, BotChatSession] = {}
-        for session in self.sessions.values():
-            if self._session_matches_target(
-                session,
-                platform=normalized_platform,
-                target_attr=target_attr,
-                target_id=normalized_target_id,
-            ):
-                matched_sessions[session.session_id] = session
-
         try:
+            read_revision = self._revision_seq
             with get_db_session() as db_session:
-                statement = select(ChatSession).filter_by(platform=normalized_platform)
-                for db_instance in db_session.exec(statement).all():
-                    if (normalized_chat_type == "group") != bool(db_instance.group_id):
-                        continue
-                    target_value = db_instance.group_id if normalized_chat_type == "group" else db_instance.user_id
-                    if str(target_value or "").strip() != normalized_target_id:
-                        continue
-                    if db_instance.session_id in matched_sessions:
-                        continue
-                    session = BotChatSession.from_db_instance(db_instance)
-                    self.sessions[session.session_id] = session
-                    if session.session_id in self.last_messages:
-                        session.set_context(self.last_messages[session.session_id])
+                statement = select(ChatSession).where(
+                    ChatSession.platform == normalized_platform,
+                    or_(
+                        col(ChatSession.group_id) == normalized_target_id,
+                        col(ChatSession.user_id) == normalized_target_id,
+                    ),
+                )
+                rows = db_session.exec(statement).all()
+            for db_instance in rows:
+                if not self._db_row_matches_chat_type(
+                    db_instance, chat_type=normalized_chat_type, target_id=normalized_target_id,
+                ):
+                    continue
+                session = self._register_loaded_session(db_instance, read_revision)
+                if session is not None and self._session_matches_target(
+                    session, platform=normalized_platform, target_attr=target_attr, target_id=normalized_target_id,
+                ):
                     matched_sessions[session.session_id] = session
         except Exception as e:
             logger.error(
@@ -529,6 +619,42 @@ class ChatManager:
                 chat_type=chat_type,
             )
         }
+
+    def resolve_session_ids_by_rule(self, *, platform: str, target_id: str, chat_type: str) -> Set[str]:
+        """按共享规则解析成员。仅配置规则中的 * 表示通配，消息路由仍按实际 ID 匹配。"""
+        if not platform or not target_id or chat_type not in ("group", "private"):
+            return set()
+        if "*" not in (platform, target_id):
+            return self.resolve_session_ids_by_target(platform=platform, target_id=target_id, chat_type=chat_type)
+
+        is_group = chat_type == "group"
+        target = col(ChatSession.group_id) if is_group else col(ChatSession.user_id)
+        statement = select(ChatSession.session_id).where(target.is_not(None), target != "")
+        if not is_group:
+            # 旧群聊记录也可能带有发言者的 user_id，不能据此纳入私聊。
+            statement = statement.where(or_(col(ChatSession.group_id).is_(None), col(ChatSession.group_id) == ""))
+        if platform != "*":
+            statement = statement.where(ChatSession.platform == platform)
+        if target_id != "*":
+            statement = statement.where(target == target_id)
+        with get_db_session(auto_commit=False) as session:
+            matched = set(session.exec(statement).all())
+        for chat in tuple(self.sessions.values()):
+            if chat.is_group_session != is_group or platform not in ("*", chat.platform):
+                continue
+            if target_id in ("*", chat.group_id if is_group else chat.user_id):
+                matched.add(chat.session_id)
+        return matched
+
+    @staticmethod
+    def _db_row_matches_chat_type(db_instance: ChatSession, *, chat_type: str, target_id: str) -> bool:
+        if chat_type == "group":
+            return str(db_instance.group_id or "").strip() == target_id
+        if chat_type == "private":
+            if db_instance.group_id:
+                return False
+            return str(db_instance.user_id or "").strip() == target_id
+        return False
 
     @staticmethod
     def _session_matches_target(
@@ -579,10 +705,7 @@ class ChatManager:
         Returns:
             Optional[BotChatSession]: 会话对象，如果不存在则返回None
         """
-        session = self.sessions.get(session_id)
-        if session and session_id in self.last_messages:
-            session.set_context(self.last_messages[session_id])
-        return session
+        return self.sessions.get(session_id)
 
     def get_existing_session_by_session_id(self, session_id: str) -> Optional[BotChatSession]:
         """根据会话 ID 获取已存在的真实会话，内存未命中时从数据库加载。"""
@@ -595,48 +718,149 @@ class ChatManager:
             return session
 
         try:
+            read_revision = self._revision_seq
             with get_db_session() as db_session:
                 statement = select(ChatSession).filter_by(session_id=normalized_session_id).limit(1)
                 db_instance = db_session.exec(statement).first()
-                if db_instance is None:
-                    return None
-                session = BotChatSession.from_db_instance(db_instance)
-                self.sessions[session.session_id] = session
-                if session.session_id in self.last_messages:
-                    session.set_context(self.last_messages[session.session_id])
-                return session
-        except Exception as e:
-            logger.error(f"从数据库获取已有会话失败: session_id={normalized_session_id} error={e}")
-            return None
+            if db_instance is None:
+                return None
+            return self._register_loaded_session(db_instance, read_revision)
+        except Exception as exc:
+            exc.add_note(f"从数据库获取已有会话失败: session_id={normalized_session_id}")
+            raise
 
-    def _load_sessions_from_db(self):
-        """从数据库加载单个会话记录"""
-        with get_db_session() as session:
-            statements = select(ChatSession)
-            for model_instance in session.exec(statements).all():
-                bot_chat_session = BotChatSession.from_db_instance(model_instance)
-                self.sessions[bot_chat_session.session_id] = bot_chat_session
-                if bot_chat_session.session_id in self.last_messages:
-                    bot_chat_session.set_context(self.last_messages[bot_chat_session.session_id])
+    def _register_loaded_session(self, row: ChatSession, read_revision: int) -> Optional[BotChatSession]:
+        """查询先归还数据库连接，再登记结果，避免连接池与会话锁互相等待。"""
+        with self._session_creation_lock:
+            if existing := self.sessions.get(row.session_id):
+                return existing
+            if self._persisted_revisions.get(row.session_id, 0) > read_revision:
+                return None
+            session = BotChatSession.from_db_instance(row)
+            self.sessions[session.session_id] = session
+            if last_message := self._get_last_message(session.session_id):
+                session.set_context(last_message)
+            self._dirty_session_ids.discard(session.session_id)
+            return session
+
+    def _load_sessions_from_db(self) -> None:
+        """整批解析成功后再发布，保留并行启动期间已注册或更新的会话。"""
+        read_revision = self._revision_seq
+        with get_db_session(auto_commit=False) as session:
+            rows = session.exec(select(ChatSession)).all()
+        loaded: Dict[str, BotChatSession] = {}
+        for row in rows:
+            try:
+                loaded[row.session_id] = BotChatSession.from_db_instance(row)
+            except Exception as exc:
+                exc.add_note(f"启动时加载会话失败: session_id={row.session_id}")
+                raise
+
+        with self._session_creation_lock, self._db_save_lock:
+            # 读取快照后被删除的会话不能重新登记。
+            for session_id in self.sessions:
+                loaded.pop(session_id, None)
+            for session_id, revision in self._persisted_revisions.items():
+                if revision > read_revision:
+                    loaded.pop(session_id, None)
+            with self._last_message_lock:
+                for session_id, message in self.last_messages.items():
+                    if chat := loaded.get(session_id):
+                        chat.set_context(message)
+            self.sessions.update(loaded)
+
+    def _remember_last_message(self, session_id: str, message: "SessionMessage") -> None:
+        evicted_session_ids: List[str] = []
+        with self._last_message_lock:
+            self.last_messages[session_id] = message
+            self.last_messages.move_to_end(session_id)
+            while len(self.last_messages) > MAX_LAST_MESSAGES:
+                evicted_id, _ = self.last_messages.popitem(last=False)
+                evicted_session_ids.append(evicted_id)
+        if session := self.sessions.get(session_id):
+            session.set_context(message)
+        for evicted_id in evicted_session_ids:
+            if evicted_session := self.sessions.get(evicted_id):
+                evicted_session.context = None
+
+    def _get_last_message(self, session_id: str) -> Optional["SessionMessage"]:
+        with self._last_message_lock:
+            message = self.last_messages.get(session_id)
+            if message is not None:
+                self.last_messages.move_to_end(session_id)
+            return message
+
+    def evict_last_message(self, session_id: str) -> None:
+        """删除一个会话的最近消息缓存。"""
+
+        with self._last_message_lock:
+            self.last_messages.pop(session_id, None)
+        if session := self.sessions.get(session_id):
+            session.context = None
 
     def _save_session(self, session: BotChatSession):
         """将会话记录保存到数据库"""
+        with self._session_creation_lock:
+            if self.sessions.get(session.session_id) is not session:
+                raise ValueError(f"不能保存已注销的会话实例: {session.session_id}")
+            rev = self._next_revision_locked(session.session_id)
+            self._dirty_session_ids.discard(session.session_id)
+            snapshot = session.to_db_instance()
+        try:
+            self._save_versioned_snapshots([(rev, snapshot)])
+        except Exception:
+            with self._session_creation_lock:
+                if self._persisted_revisions.get(session.session_id, 0) < rev:
+                    self._dirty_session_ids.add(session.session_id)
+            raise
+
+    def _save_versioned_snapshots(self, versioned_snapshots: List[Tuple[int, ChatSession]]) -> int:
+        """串行执行快照落盘，跳过已被更新版本超越的陈旧快照。"""
+        with self._db_save_lock:
+            fresh_items = [
+                (rev, snapshot)
+                for rev, snapshot in versioned_snapshots
+                if rev >= self._persisted_revisions.get(snapshot.session_id, 0)
+            ]
+            if not fresh_items:
+                return 0
+            self._save_session_snapshots([snapshot for _rev, snapshot in fresh_items])
+            for rev, snapshot in fresh_items:
+                self._persisted_revisions[snapshot.session_id] = rev
+            return len(fresh_items)
+
+    def _save_session_snapshots(self, snapshots: List[ChatSession]) -> None:
+        """用分块批量 IN 查询与单次数据库事务写入多份会话快照。"""
+        if not snapshots:
+            return
+        target_ids = [snapshot.session_id for snapshot in snapshots]
         with get_db_session() as db_session:
-            db_instance = session.to_db_instance()
-            statement = select(ChatSession).filter_by(session_id=db_instance.session_id).limit(1)
-            if result := db_session.exec(statement).first():
-                result.created_timestamp = db_instance.created_timestamp
-                result.last_active_timestamp = db_instance.last_active_timestamp
-                result.user_id = db_instance.user_id
-                result.user_nickname = db_instance.user_nickname
-                result.user_cardname = db_instance.user_cardname
-                result.group_id = db_instance.group_id
-                result.group_name = db_instance.group_name
-                result.account_id = db_instance.account_id
-                result.scope = db_instance.scope
-                db_session.add(result)
-            else:
-                db_session.add(db_instance)
+            existing_by_id: Dict[str, ChatSession] = {}
+            for offset in range(0, len(target_ids), 500):
+                chunk_ids = target_ids[offset : offset + 500]
+                chunk_set = set(chunk_ids)
+                statement = select(ChatSession).where(col(ChatSession.session_id).in_(chunk_ids))
+                for row in db_session.exec(statement).all():
+                    if row.session_id in chunk_set:
+                        existing_by_id[row.session_id] = row
+            for snapshot in snapshots:
+                if result := existing_by_id.get(snapshot.session_id):
+                    self._copy_session_columns(result, snapshot)
+                    db_session.add(result)
+                else:
+                    db_session.add(snapshot)
+
+    @staticmethod
+    def _copy_session_columns(result: ChatSession, snapshot: ChatSession) -> None:
+        result.created_timestamp = snapshot.created_timestamp
+        result.last_active_timestamp = snapshot.last_active_timestamp
+        result.user_id = snapshot.user_id
+        result.user_nickname = snapshot.user_nickname
+        result.user_cardname = snapshot.user_cardname
+        result.group_id = snapshot.group_id
+        result.group_name = snapshot.group_name
+        result.account_id = snapshot.account_id
+        result.scope = snapshot.scope
 
 
 chat_manager = ChatManager()

@@ -31,7 +31,7 @@ function deferred<T>() {
 }
 
 function makeRuntime(
-  overrides: Partial<MemoryRuntimeConfigPayload> = {},
+  overrides: Partial<MemoryRuntimeConfigPayload> = {}
 ): MemoryRuntimeConfigPayload {
   return {
     success: true,
@@ -105,7 +105,7 @@ describe('useMemoryRuntimeConfig', () => {
     vi.mocked(memoryApi.getMemoryRuntimeConfig).mockRejectedValue('bad')
     const fallbackView = renderRuntimeHook()
     await waitFor(() =>
-      expect(fallbackView.result.current.runtimeErrorText).toBe('加载长期记忆运行状态失败'),
+      expect(fallbackView.result.current.runtimeErrorText).toBe('加载长期记忆运行状态失败')
     )
   })
 
@@ -113,7 +113,7 @@ describe('useMemoryRuntimeConfig', () => {
     const { result } = renderRuntimeHook()
     await waitFor(() => expect(result.current.runtimeConfig).not.toBeNull())
     vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValue(
-      makeRuntime({ data_dir: 'data-refreshed' }),
+      makeRuntime({ data_dir: 'data-refreshed' })
     )
     await act(async () => {
       await result.current.refreshRuntimeConfig()
@@ -125,7 +125,7 @@ describe('useMemoryRuntimeConfig', () => {
     const { result } = renderRuntimeHook()
     await waitFor(() => expect(result.current.runtimeConfig).not.toBeNull())
     vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValue(
-      makeRuntime({ data_dir: 'after-check' }),
+      makeRuntime({ data_dir: 'after-check' })
     )
 
     await act(async () => {
@@ -140,7 +140,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '自检通过',
         description: '运行时状态正常',
         variant: 'default',
-      }),
+      })
     )
   })
 
@@ -167,7 +167,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '自检未通过',
         description: '请检查 embedding 配置和外部服务连通性',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -184,7 +184,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '运行时自检失败',
         description: '自检超时',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -197,7 +197,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '运行时自检失败',
         description: '未知错误',
         variant: 'destructive',
-      }),
+      })
     )
     expect(result.current.refreshingCheck).toBe(false)
   })
@@ -246,7 +246,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '读取向量重建预览失败',
         description: '预览超时',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -259,7 +259,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '读取向量重建预览失败',
         description: '未知错误',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -277,7 +277,7 @@ describe('useMemoryRuntimeConfig', () => {
       failed: 1,
     })
     vi.mocked(memoryApi.getMemoryRuntimeConfig).mockResolvedValue(
-      makeRuntime({ data_dir: 'after-rebuild' }),
+      makeRuntime({ data_dir: 'after-rebuild' })
     )
 
     await act(async () => {
@@ -293,7 +293,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '向量重建完成',
         description: '已处理 4 条，失败 1 条',
         variant: 'default',
-      }),
+      })
     )
   })
 
@@ -318,12 +318,17 @@ describe('useMemoryRuntimeConfig', () => {
         title: '向量重建未完全成功',
         description: '已处理 0 条，失败 0 条',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
   it('向量重建抛错时 Error / 非 Error 都弹出失败 toast，对话框不自动关闭', async () => {
-    const pending = deferred<{ success: boolean; dry_run?: boolean; done?: number; failed?: number }>()
+    const pending = deferred<{
+      success: boolean
+      dry_run?: boolean
+      done?: number
+      failed?: number
+    }>()
     const { result } = renderRuntimeHook()
     await waitFor(() => expect(result.current.runtimeConfig).not.toBeNull())
     await act(async () => {
@@ -348,7 +353,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '向量重建失败',
         description: '重建中断',
         variant: 'destructive',
-      }),
+      })
     )
 
     vi.mocked(memoryApi.rebuildMemoryRuntimeVectors).mockResolvedValue({
@@ -369,7 +374,7 @@ describe('useMemoryRuntimeConfig', () => {
         title: '向量重建失败',
         description: '未知错误',
         variant: 'destructive',
-      }),
+      })
     )
   })
 

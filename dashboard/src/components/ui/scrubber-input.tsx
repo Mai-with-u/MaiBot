@@ -115,7 +115,7 @@ export function ScrubberInput({
       onLostPointerCapture={handlePointerUp}
       onKeyDown={handleKeyDown}
       className={cn(
-        'relative inline-flex h-8 min-w-[7.5rem] cursor-ew-resize items-center justify-between gap-2 overflow-hidden rounded-md border border-border/75 bg-muted/45 px-2.5 text-xs select-none transition-colors hover:border-border focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+        'border-border/75 bg-muted/45 hover:border-border focus-visible:ring-ring relative inline-flex h-8 min-w-[7.5rem] cursor-ew-resize items-center justify-between gap-2 overflow-hidden rounded-md border px-2.5 text-xs transition-colors select-none focus-visible:ring-1 focus-visible:outline-none',
         dragging && 'border-primary/60',
         disabled && 'pointer-events-none opacity-50',
         className
@@ -123,16 +123,16 @@ export function ScrubberInput({
     >
       <span
         aria-hidden="true"
-        className="pointer-events-none absolute inset-y-0 left-0 bg-primary/16 transition-[width] duration-75"
+        className="bg-primary/16 pointer-events-none absolute inset-y-0 left-0 transition-[width] duration-75"
         style={{ width: `${ratio * 100}%` }}
       />
       <span
         aria-hidden="true"
-        className="pointer-events-none absolute inset-y-1.5 w-[2px] rounded-full bg-primary/70 transition-[left] duration-75"
+        className="bg-primary/70 pointer-events-none absolute inset-y-1.5 w-[2px] rounded-full transition-[left] duration-75"
         style={{ left: `calc(${ratio * 100}% - 1px)` }}
       />
-      <span className="relative z-10 text-muted-foreground">{label}</span>
-      <span className="relative z-10 font-medium text-foreground tabular-nums">{formatted}</span>
+      <span className="text-muted-foreground relative z-10">{label}</span>
+      <span className="text-foreground relative z-10 font-medium tabular-nums">{formatted}</span>
     </div>
   )
 }

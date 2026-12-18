@@ -3,7 +3,12 @@ import { AnimatePresence, motion, useIsPresent } from 'motion/react'
 
 import { useMotion } from '@/lib/motion'
 
-export function SetupFlip({ viewKey, direction, className, children }: {
+export function SetupFlip({
+  viewKey,
+  direction,
+  className,
+  children,
+}: {
   viewKey: string
   direction: 1 | -1
   className?: string
@@ -18,7 +23,11 @@ export function SetupFlip({ viewKey, direction, className, children }: {
   )
 }
 
-function FlipPanel({ children, direction, className }: {
+function FlipPanel({
+  children,
+  direction,
+  className,
+}: {
   children: ReactNode
   direction: 1 | -1
   className?: string
@@ -30,7 +39,9 @@ function FlipPanel({ children, direction, className }: {
     <motion.div
       className={className}
       inert={!isPresent}
-      transformTemplate={(_, transform) => transform ? `perspective(1400px) ${transform}` : 'none'}
+      transformTemplate={(_, transform) =>
+        transform ? `perspective(1400px) ${transform}` : 'none'
+      }
       initial={enabled ? { rotateX: 75 * direction, opacity: 0 } : false}
       animate={{ rotateX: 0, opacity: 1 }}
       exit={enabled ? 'leave' : undefined}

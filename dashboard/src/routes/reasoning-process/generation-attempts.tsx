@@ -1,5 +1,6 @@
 /* eslint-disable react-refresh/only-export-components -- Attempt 组件与 Provider 展示辅助共享同一协议模块。 */
 
+import { memo, useMemo, useState } from 'react'
 import { AlertTriangle, CheckCircle2, ChevronDown, Code2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
@@ -8,41 +9,85 @@ import type {
   GenerationAttemptSnapshot,
   GenerationTraceSnapshot,
 } from '@/lib/reasoning-process-api'
-import { isRecord, stringifyStructuredValue } from './schema'
-import { ContextItemTimeline, ToolDefinitionsCollapsible } from './context-items'
+import {
+  formatDurationMs,
+  formatLlmRequestStatus,
+  formatSnapshotTime,
+  getLlmRequestStatusStyle,
+  isLlmRequestSuccessStatus,
+  isRecord,
+  stringifyStructuredValue,
+} from './schema'
+import {
+  ContextItemTimeline,
+  ToolDefinitionsCollapsible,
+  type ReasoningPromptMessageAvatarMap,
+} from './context-items'
 
 type ProviderResponsePayload = Record<string, unknown> & {
   output?: unknown[]
 }
 
-function formatDurationMs(durationMs: number | null): string {
-  if (durationMs === null || !Number.isFinite(durationMs)) return ''
-  if (durationMs < 1000) return `${durationMs.toFixed(durationMs >= 100 ? 0 : 1)} ms`
-  return `${(durationMs / 1000).toFixed(2)} s`
+const EMPTY_AVATAR_MAP: ReasoningPromptMessageAvatarMap = {}
+const EMPTY_BOT_SELF_NAMES = new Set<string>()
+
+function LazyCollapsibleJson({
+  title,
+  value,
+  triggerClassName,
+  preClassName,
+}: {
+  title: string
+  value: unknown
+  triggerClassName: string
+  preClassName: string
+}) {
+  const [open, setOpen] = useState(false)
+
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="rounded-md border">
+      <CollapsibleTrigger asChild>
+        <button type="button" className={triggerClassName}>
+          <span>{title}</span>
+          <ChevronDown
+            className={
+              triggerClassName.includes('text-sm')
+                ? 'h-4 w-4 shrink-0 transition-transform'
+                : 'h-3.5 w-3.5 shrink-0 transition-transform'
+            }
+          />
+        </button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="border-t">
+        {open && <pre className={preClassName}>{JSON.stringify(value, null, 2)}</pre>}
+      </CollapsibleContent>
+    </Collapsible>
+  )
 }
-function formatSnapshotTime(value?: string): string {
-  if (!value) return ''
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN')
-}
-function formatLlmRequestStatus(status?: string): string {
-  const labels: Record<string, string> = {
-    failed: '本次失败',
-    final_failed: '最终失败',
-    retrying: '等待重试',
-    switching_model: '切换模型',
-    succeeded: '请求成功',
-    completed: '请求成功',
-    succeeded_after_retry: '重试后成功',
-  }
-  return labels[status ?? ''] ?? status ?? '状态未知'
-}
-function getLlmRequestStatusStyle(status?: string): string {
-  if (status === 'succeeded' || status === 'completed' || status === 'succeeded_after_retry')
-    return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-  if (status === 'retrying' || status === 'switching_model')
-    return 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
-  return 'border-destructive/30 bg-destructive/10 text-destructive'
+
+function LazyDetailsPre({
+  summary,
+  getText,
+}: {
+  summary: string
+  getText: () => string
+}) {
+  const [open, setOpen] = useState(false)
+
+  return (
+    <details
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      className="rounded-md border"
+    >
+      <summary className="cursor-pointer px-3 py-2 text-xs font-medium">{summary}</summary>
+      {open && (
+        <pre className="max-h-96 overflow-auto border-t p-3 font-mono text-xs whitespace-pre-wrap">
+          {getText()}
+        </pre>
+      )}
+    </details>
+  )
 }
 
 export function getProviderItemTypeLabel(itemType: string): string {
@@ -122,7 +167,11 @@ export function getProviderItemPayload(item: Record<string, unknown>, itemType: 
   return null
 }
 
-export function GenerationTraceCard({ trace }: { trace: GenerationTraceSnapshot }) {
+export const GenerationTraceCard = memo(function GenerationTraceCard({
+  trace,
+}: {
+  trace: GenerationTraceSnapshot
+}) {
   return (
     <section className="space-y-2 rounded-md border border-violet-500/30 bg-violet-500/[0.03] p-2.5 sm:p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -154,9 +203,13 @@ export function GenerationTraceCard({ trace }: { trace: GenerationTraceSnapshot 
       )}
     </section>
   )
-}
+})
 
-export function ProviderResponseTimeline({ response }: { response: ProviderResponsePayload }) {
+export const ProviderResponseTimeline = memo(function ProviderResponseTimeline({
+  response,
+}: {
+  response: ProviderResponsePayload
+}) {
   const outputItems: unknown[] = Array.isArray(response.output) ? response.output : []
   const usage = isRecord(response.usage) ? response.usage : null
   const inputTokens = usage && typeof usage.input_tokens === 'number' ? usage.input_tokens : null
@@ -206,10 +259,10 @@ export function ProviderResponseTimeline({ response }: { response: ProviderRespo
                 className="bg-background/75 space-y-2 rounded-md border p-2.5 sm:p-3"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-muted-foreground text-xs font-medium tabular-nums">#{index + 1}</span>
-                  <Badge variant="secondary">
-                    {getProviderItemTypeLabel(itemType)}
-                  </Badge>
+                  <span className="text-muted-foreground text-xs font-medium tabular-nums">
+                    #{index + 1}
+                  </span>
+                  <Badge variant="secondary">{getProviderItemTypeLabel(itemType)}</Badge>
                   {itemType && (
                     <span className="text-muted-foreground font-mono text-xs">{itemType}</span>
                   )}
@@ -233,22 +286,12 @@ export function ProviderResponseTimeline({ response }: { response: ProviderRespo
                   </pre>
                 )}
 
-                <Collapsible className="rounded-md border">
-                  <CollapsibleTrigger asChild>
-                    <button
-                      type="button"
-                      className="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors [&[data-state=open]>svg]:rotate-180"
-                    >
-                      <span>完整 Item JSON</span>
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform" />
-                    </button>
-                  </CollapsibleTrigger>
-                  <CollapsibleContent className="border-t">
-                    <pre className="max-h-96 overflow-auto p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap">
-                      {JSON.stringify(rawItem, null, 2)}
-                    </pre>
-                  </CollapsibleContent>
-                </Collapsible>
+                <LazyCollapsibleJson
+                  title="完整 Item JSON"
+                  value={rawItem}
+                  triggerClassName="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors [&[data-state=open]>svg]:rotate-180"
+                  preClassName="max-h-96 overflow-auto p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap"
+                />
               </article>
             )
           })}
@@ -257,25 +300,15 @@ export function ProviderResponseTimeline({ response }: { response: ProviderRespo
         <p className="text-muted-foreground text-xs">Provider 响应未包含 output Items。</p>
       )}
 
-      <Collapsible className="rounded-md border">
-        <CollapsibleTrigger asChild>
-          <button
-            type="button"
-            className="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-sm transition-colors [&[data-state=open]>svg]:rotate-180"
-          >
-            <span className="font-medium">完整 Responses JSON</span>
-            <ChevronDown className="h-4 w-4 shrink-0 transition-transform" />
-          </button>
-        </CollapsibleTrigger>
-        <CollapsibleContent className="border-t">
-          <pre className="max-h-[36rem] overflow-auto p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap">
-            {JSON.stringify(response, null, 2)}
-          </pre>
-        </CollapsibleContent>
-      </Collapsible>
+      <LazyCollapsibleJson
+        title="完整 Responses JSON"
+        value={response}
+        triggerClassName="hover:bg-muted/50 flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-sm transition-colors [&[data-state=open]>svg]:rotate-180 font-medium"
+        preClassName="max-h-[36rem] overflow-auto p-2.5 font-mono text-xs leading-5 whitespace-pre-wrap"
+      />
     </section>
   )
-}
+})
 
 type RequestItemDiff = {
   changedOrAdded: ContextItemSnapshot[]
@@ -286,19 +319,183 @@ export function getRequestItemDiff(
   referenceItems: ContextItemSnapshot[],
   actualItems: ContextItemSnapshot[]
 ): RequestItemDiff {
+  if (referenceItems === actualItems) {
+    return { changedOrAdded: [], removed: [] }
+  }
   const referenceById = new Map(referenceItems.map((item) => [item.meta.item_id, item]))
   const actualIds = new Set(actualItems.map((item) => item.meta.item_id))
 
   return {
     changedOrAdded: actualItems.filter((item) => {
       const referenceItem = referenceById.get(item.meta.item_id)
-      return !referenceItem || JSON.stringify(referenceItem) !== JSON.stringify(item)
+      if (!referenceItem) return true
+      if (referenceItem === item) return false
+      return JSON.stringify(referenceItem) !== JSON.stringify(item)
     }),
     removed: referenceItems.filter((item) => !actualIds.has(item.meta.item_id)),
   }
 }
 
-export function GenerationAttemptTimeline({
+const GenerationAttemptCard = memo(function GenerationAttemptCard({
+  attempt,
+  index,
+  referenceRequestItems,
+}: {
+  attempt: GenerationAttemptSnapshot
+  index: number
+  referenceRequestItems?: ContextItemSnapshot[]
+}) {
+  const [open, setOpen] = useState(false)
+  const [diffOpen, setDiffOpen] = useState(false)
+  const succeeded = isLlmRequestSuccessStatus(attempt.status)
+  const requestItemDiff = useMemo(() => {
+    if (!open || attempt.content_missing || !referenceRequestItems) {
+      return null
+    }
+    return getRequestItemDiff(referenceRequestItems, attempt.request_items)
+  }, [attempt.content_missing, attempt.request_items, open, referenceRequestItems])
+  const requestItemDiffCount = requestItemDiff
+    ? requestItemDiff.changedOrAdded.length + requestItemDiff.removed.length
+    : 0
+
+  return (
+    <Collapsible open={open} onOpenChange={setOpen}>
+      <article className="bg-muted/10 overflow-hidden rounded-md border">
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="flex w-full flex-wrap items-center gap-2 px-3 py-2.5 text-left"
+          >
+            {succeeded ? (
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <AlertTriangle className="text-destructive h-4 w-4" />
+            )}
+            <span className="text-sm font-semibold">调用 #{index + 1}</span>
+            <Badge variant="outline" className={getLlmRequestStatusStyle(attempt.status)}>
+              {formatLlmRequestStatus(attempt.status)}
+            </Badge>
+            <Badge variant="secondary">工作流 {attempt.workflow_attempt}</Badge>
+            <span className="text-muted-foreground text-xs">
+              Provider {attempt.provider_attempt} / 模型内 {attempt.model_attempt}
+            </span>
+            <span className="text-muted-foreground text-xs">{attempt.model || '未知模型'}</span>
+            <span className="text-muted-foreground ml-auto text-xs">
+              {attempt.duration_ms > 0
+                ? formatDurationMs(attempt.duration_ms)
+                : formatSnapshotTime(attempt.started_at)}
+            </span>
+            <ChevronDown className="text-muted-foreground h-4 w-4 transition-transform [[data-state=open]>&]:rotate-180" />
+          </button>
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          {open && (
+            <div className="space-y-3 border-t p-3">
+              <div className="text-muted-foreground grid gap-1 text-xs sm:grid-cols-2">
+                <span>用途：{attempt.workflow_purpose || '未知'}</span>
+                <span>
+                  Provider：{attempt.provider || '未知'} / {attempt.client_type || '未知客户端'}
+                </span>
+                <span>
+                  操作：{attempt.operation || '未知'} / {attempt.wire_protocol || '未知协议'}
+                </span>
+                <span className="break-all">Endpoint：{attempt.endpoint || '未知'}</span>
+              </div>
+
+              {attempt.error && (
+                <div className="border-destructive/30 bg-destructive/10 space-y-1 rounded-md border px-3 py-2 text-sm">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {attempt.error.type && <code className="text-xs">{attempt.error.type}</code>}
+                    {attempt.error.status_code !== null &&
+                      attempt.error.status_code !== undefined && (
+                        <Badge variant="outline">HTTP {attempt.error.status_code}</Badge>
+                      )}
+                  </div>
+                  {attempt.error.message && (
+                    <p className="text-destructive break-words">{attempt.error.message}</p>
+                  )}
+                </div>
+              )}
+
+              {attempt.content_missing && (
+                <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                  历史多轮调用记录未保存当轮独立的请求与输出快照，以下对比基准已回退为最终结果。
+                </div>
+              )}
+
+              {!attempt.content_missing && requestItemDiff && requestItemDiffCount > 0 && (
+                <Collapsible open={diffOpen} onOpenChange={setDiffOpen}>
+                  <div className="overflow-hidden rounded-md border">
+                    <CollapsibleTrigger asChild>
+                      <button
+                        type="button"
+                        className="hover:bg-muted/50 flex w-full items-center gap-2 px-3 py-2 text-left text-sm [&[data-state=open]>svg]:rotate-180"
+                      >
+                        <span className="font-semibold">实际请求差异</span>
+                        <Badge variant="secondary">{requestItemDiffCount} Items</Badge>
+                        <ChevronDown className="text-muted-foreground ml-auto h-4 w-4 transition-transform" />
+                      </button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="space-y-3 border-t p-3">
+                      {diffOpen && (
+                        <>
+                          {requestItemDiff.changedOrAdded.length > 0 && (
+                            <ContextItemTimeline
+                              title="新增或变更 Items"
+                              items={requestItemDiff.changedOrAdded}
+                              avatarMap={EMPTY_AVATAR_MAP}
+                              botSelfNames={EMPTY_BOT_SELF_NAMES}
+                            />
+                          )}
+                          {requestItemDiff.removed.length > 0 && (
+                            <ContextItemTimeline
+                              title="未进入实际请求的 Items"
+                              items={requestItemDiff.removed}
+                              avatarMap={EMPTY_AVATAR_MAP}
+                              botSelfNames={EMPTY_BOT_SELF_NAMES}
+                            />
+                          )}
+                        </>
+                      )}
+                    </CollapsibleContent>
+                  </div>
+                </Collapsible>
+              )}
+              {attempt.tool_definitions.length > 0 && (
+                <ToolDefinitionsCollapsible toolDefinitions={attempt.tool_definitions} />
+              )}
+              <LazyDetailsPre
+                summary="请求参数与 Wire Request"
+                getText={() =>
+                  stringifyStructuredValue({
+                    request_parameters: attempt.request_parameters,
+                    wire_request: attempt.wire_request,
+                  })
+                }
+              />
+              {attempt.wire_response !== null && attempt.wire_response !== undefined && (
+                <LazyDetailsPre
+                  summary="Wire Response / 可用失败响应"
+                  getText={() => stringifyStructuredValue(attempt.wire_response)}
+                />
+              )}
+
+              <ContextItemTimeline
+                title="Provider 原始输出 Items"
+                items={attempt.output_items}
+                avatarMap={EMPTY_AVATAR_MAP}
+                botSelfNames={EMPTY_BOT_SELF_NAMES}
+              />
+              {attempt.trace && <GenerationTraceCard trace={attempt.trace} />}
+            </div>
+          )}
+        </CollapsibleContent>
+      </article>
+    </Collapsible>
+  )
+})
+
+export const GenerationAttemptTimeline = memo(function GenerationAttemptTimeline({
   attempts,
   referenceRequestItems,
 }: {
@@ -315,148 +512,14 @@ export function GenerationAttemptTimeline({
 
   return (
     <section className="space-y-2" aria-label="Generation Attempt 时间线">
-      {attempts.map((attempt, index) => {
-        const succeeded = ['succeeded', 'completed'].includes(attempt.status)
-        const requestItemDiff = referenceRequestItems
-          ? getRequestItemDiff(referenceRequestItems, attempt.request_items)
-          : null
-        const requestItemDiffCount = requestItemDiff
-          ? requestItemDiff.changedOrAdded.length + requestItemDiff.removed.length
-          : 0
-        return (
-          <Collapsible key={attempt.attempt_id || `${attempt.provider_attempt}-${index}`}>
-            <article className="bg-muted/10 overflow-hidden rounded-md border">
-              <CollapsibleTrigger asChild>
-                <button
-                  type="button"
-                  className="flex w-full flex-wrap items-center gap-2 px-3 py-2.5 text-left"
-                >
-                  {succeeded ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                  ) : (
-                    <AlertTriangle className="text-destructive h-4 w-4" />
-                  )}
-                  <span className="text-sm font-semibold">调用 #{index + 1}</span>
-                  <Badge variant="outline" className={getLlmRequestStatusStyle(attempt.status)}>
-                    {formatLlmRequestStatus(attempt.status)}
-                  </Badge>
-                  <Badge variant="secondary">工作流 {attempt.workflow_attempt}</Badge>
-                  <span className="text-muted-foreground text-xs">
-                    Provider {attempt.provider_attempt} / 模型内 {attempt.model_attempt}
-                  </span>
-                  <span className="text-muted-foreground text-xs">
-                    {attempt.model || '未知模型'}
-                  </span>
-                  <span className="text-muted-foreground ml-auto text-xs">
-                    {attempt.duration_ms > 0
-                      ? formatDurationMs(attempt.duration_ms)
-                      : formatSnapshotTime(attempt.started_at)}
-                  </span>
-                  <ChevronDown className="text-muted-foreground h-4 w-4 transition-transform [[data-state=open]>&]:rotate-180" />
-                </button>
-              </CollapsibleTrigger>
-              <CollapsibleContent>
-                <div className="space-y-3 border-t p-3">
-                  <div className="text-muted-foreground grid gap-1 text-xs sm:grid-cols-2">
-                    <span>用途：{attempt.workflow_purpose || '未知'}</span>
-                    <span>
-                      Provider：{attempt.provider || '未知'} / {attempt.client_type || '未知客户端'}
-                    </span>
-                    <span>
-                      操作：{attempt.operation || '未知'} / {attempt.wire_protocol || '未知协议'}
-                    </span>
-                    <span className="break-all">Endpoint：{attempt.endpoint || '未知'}</span>
-                  </div>
-
-                  {attempt.error && (
-                    <div className="border-destructive/30 bg-destructive/10 space-y-1 rounded-md border px-3 py-2 text-sm">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {attempt.error.type && (
-                          <code className="text-xs">{attempt.error.type}</code>
-                        )}
-                        {attempt.error.status_code !== null &&
-                          attempt.error.status_code !== undefined && (
-                            <Badge variant="outline">HTTP {attempt.error.status_code}</Badge>
-                          )}
-                      </div>
-                      {attempt.error.message && (
-                        <p className="text-destructive break-words">{attempt.error.message}</p>
-                      )}
-                    </div>
-                  )}
-
-                  {requestItemDiff && requestItemDiffCount > 0 && (
-                    <Collapsible>
-                      <div className="overflow-hidden rounded-md border">
-                        <CollapsibleTrigger asChild>
-                          <button
-                            type="button"
-                            className="hover:bg-muted/50 flex w-full items-center gap-2 px-3 py-2 text-left text-sm [&[data-state=open]>svg]:rotate-180"
-                          >
-                            <span className="font-semibold">实际请求差异</span>
-                            <Badge variant="secondary">{requestItemDiffCount} Items</Badge>
-                            <ChevronDown className="text-muted-foreground ml-auto h-4 w-4 transition-transform" />
-                          </button>
-                        </CollapsibleTrigger>
-                        <CollapsibleContent className="space-y-3 border-t p-3">
-                          {requestItemDiff.changedOrAdded.length > 0 && (
-                            <ContextItemTimeline
-                              title="新增或变更 Items"
-                              items={requestItemDiff.changedOrAdded}
-                              avatarMap={{}}
-                              botSelfNames={new Set<string>()}
-                            />
-                          )}
-                          {requestItemDiff.removed.length > 0 && (
-                            <ContextItemTimeline
-                              title="未进入实际请求的 Items"
-                              items={requestItemDiff.removed}
-                              avatarMap={{}}
-                              botSelfNames={new Set<string>()}
-                            />
-                          )}
-                        </CollapsibleContent>
-                      </div>
-                    </Collapsible>
-                  )}
-                  {attempt.tool_definitions.length > 0 && (
-                    <ToolDefinitionsCollapsible toolDefinitions={attempt.tool_definitions} />
-                  )}
-                  <details className="rounded-md border">
-                    <summary className="cursor-pointer px-3 py-2 text-xs font-medium">
-                      请求参数与 Wire Request
-                    </summary>
-                    <pre className="max-h-96 overflow-auto border-t p-3 font-mono text-xs whitespace-pre-wrap">
-                      {stringifyStructuredValue({
-                        request_parameters: attempt.request_parameters,
-                        wire_request: attempt.wire_request,
-                      })}
-                    </pre>
-                  </details>
-                  {attempt.wire_response !== null && attempt.wire_response !== undefined && (
-                    <details className="rounded-md border">
-                      <summary className="cursor-pointer px-3 py-2 text-xs font-medium">
-                        Wire Response / 可用失败响应
-                      </summary>
-                      <pre className="max-h-96 overflow-auto border-t p-3 font-mono text-xs whitespace-pre-wrap">
-                        {stringifyStructuredValue(attempt.wire_response)}
-                      </pre>
-                    </details>
-                  )}
-
-                  <ContextItemTimeline
-                    title="Provider 原始输出 Items"
-                    items={attempt.output_items}
-                    avatarMap={{}}
-                    botSelfNames={new Set<string>()}
-                  />
-                  {attempt.trace && <GenerationTraceCard trace={attempt.trace} />}
-                </div>
-              </CollapsibleContent>
-            </article>
-          </Collapsible>
-        )
-      })}
+      {attempts.map((attempt, index) => (
+        <GenerationAttemptCard
+          key={attempt.attempt_id || `${attempt.provider_attempt}-${index}`}
+          attempt={attempt}
+          index={index}
+          referenceRequestItems={referenceRequestItems}
+        />
+      ))}
     </section>
   )
-}
+})

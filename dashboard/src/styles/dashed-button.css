@@ -31,11 +31,16 @@
   [data-dashed-button]:enabled:is(:hover, :focus-visible, :active, [data-state='open']) {
   border-style: solid;
   border-color: color-mix(in srgb, var(--mil-lo) 65%, var(--mil-print));
-  box-shadow: inset 1px 1px 0 var(--mil-hi), 2px 3px 0 var(--mil-drop);
+  box-shadow:
+    inset 1px 1px 0 var(--mil-hi),
+    2px 3px 0 var(--mil-drop);
 }
 
-:root[data-dashboard-style='millennium'] [data-dashed-button]:enabled:is(:active, [data-state='open']) {
-  box-shadow: inset 1px 2px 0 var(--mil-drop), inset -1px -1px 0 var(--mil-hi);
+:root[data-dashboard-style='millennium']
+  [data-dashed-button]:enabled:is(:active, [data-state='open']) {
+  box-shadow:
+    inset 1px 2px 0 var(--mil-drop),
+    inset -1px -1px 0 var(--mil-hi);
 }
 
 :root[data-dashboard-style='future-retro'] [data-dashed-button] {

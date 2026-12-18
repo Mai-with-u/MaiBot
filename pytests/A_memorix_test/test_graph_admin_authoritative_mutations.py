@@ -71,7 +71,9 @@ async def test_create_edge_commits_metadata_then_publishes_audited_projection(
             confidence=0.2,
         )
         assert repeated["created"] is False
-        assert metadata_store.get_relation(relation_hash)["confidence"] == pytest.approx(0.8)
+        repeated_relation = metadata_store.get_relation(relation_hash)
+        assert repeated_relation is not None
+        assert repeated_relation["confidence"] == pytest.approx(0.8)
 
         with metadata_store.transaction(immediate=True) as conn:
             conn.execute(
@@ -93,7 +95,9 @@ async def test_create_edge_commits_metadata_then_publishes_audited_projection(
             confidence=0.2,
         )
         assert reactivated["reactivated"] is True
-        assert bool(metadata_store.get_relation(relation_hash)["is_inactive"]) is False
+        reactivated_relation = metadata_store.get_relation(relation_hash)
+        assert reactivated_relation is not None
+        assert bool(reactivated_relation["is_inactive"]) is False
         assert graph_store.get_relation_hashes_for_edge("Alice", "Bob") == {relation_hash}
     finally:
         metadata_store.close()
@@ -165,7 +169,9 @@ async def test_update_edge_weight_changes_metadata_confidence_without_rebuilding
         assert result["confidence"] == pytest.approx(0.9)
         assert result["previous_confidence"] == {relation_hash: pytest.approx(0.3)}
         assert result["projection"]["status"] == "not_required"
-        assert metadata_store.get_relation(relation_hash)["confidence"] == pytest.approx(0.9)
+        updated_relation = metadata_store.get_relation(relation_hash)
+        assert updated_relation is not None
+        assert updated_relation["confidence"] == pytest.approx(0.9)
         assert result["operation"]["action"] == "graph_update_relation_confidence"
     finally:
         metadata_store.close()
@@ -195,7 +201,9 @@ async def test_edge_mutations_reject_non_numeric_weight_values(
 
         assert created == {"success": False, "error": "confidence 必须位于[0, 1]"}
         assert updated == {"success": False, "error": "weight 必须位于[0, 1]"}
-        assert metadata_store.get_relation(relation_hash)["confidence"] == pytest.approx(0.3)
+        unchanged_relation = metadata_store.get_relation(relation_hash)
+        assert unchanged_relation is not None
+        assert unchanged_relation["confidence"] == pytest.approx(0.3)
     finally:
         metadata_store.close()
 
@@ -258,7 +266,9 @@ async def test_graph_audit_failure_rolls_back_authoritative_mutations(
                 hash=relation_hash,
                 weight=0.9,
             )
-        assert metadata_store.get_relation(relation_hash)["confidence"] == pytest.approx(0.3)
+        rolled_back = metadata_store.get_relation(relation_hash)
+        assert rolled_back is not None
+        assert rolled_back["confidence"] == pytest.approx(0.3)
 
         renamed = await kernel.memory_graph_admin(
             action="rename_node",

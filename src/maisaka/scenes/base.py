@@ -1,20 +1,139 @@
-"""聊天场景的行为边界；共享引擎只依赖此接口。"""
+"""聊天场景的行为边界、通用提示词配置与文本提及识别；共享引擎只依赖此接口。"""
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence, Tuple
+import re
 
-from .prompting import ChatPromptProfile
+from src.chat.message_receive.message import SessionMessage
+from src.common.i18n import get_locale
+from src.common.prompt_i18n import load_prompt
+from src.config.config import global_config
+from src.config.official_configs import AttentionDriftConfig
+from src.maisaka.attention_drift import render_attention_drift_prompt
+from src.services.bot_account_service import get_bot_accounts
 
 if TYPE_CHECKING:
-    from src.chat.message_receive.chat_manager import BotChatSession
-    from src.chat.message_receive.message import SessionMessage
-    from src.maisaka.runtime import MaisakaHeartFlowChatting
     from src.maisaka.memory.person_profile import PersonProfileCandidate
     from src.maisaka.quote.counter import ReplyQuoteContext
+    from src.maisaka.runtime import MaisakaHeartFlowChatting
     from src.maisaka.turn_trigger.scheduler import MessageTurnScheduler
 
 DebounceMode = Literal["off", "fast", "natural", "steady"]
 QuoteFrequency = Literal["never", "occasionally", "often"]
+
+
+def localized_text(texts: Dict[str, str]) -> str:
+    return texts.get(get_locale(), texts["zh-CN"])
+
+
+class ChatPromptProfile:
+    """共享渲染格式，不决定群聊或私聊配置。"""
+
+    def attention_text(self) -> str:
+        return ""
+
+    def attention_drift_config(self) -> Optional[AttentionDriftConfig]:
+        return None
+
+    def attention_drift_block(self) -> str:
+        config = self.attention_drift_config()
+        return "" if config is None else render_attention_drift_prompt(config)
+
+    def planner_attention_block(self) -> str:
+        text = self.attention_text().strip()
+        return text + "\n" if text else ""
+
+    def replyer_attention_block(self, extra_prompt: str) -> str:
+        lines = []
+        if text := self.attention_text().strip():
+            lines.append(text)
+        if extra_prompt := extra_prompt.strip():
+            lines.append(extra_prompt)
+        prefix = localized_text(
+            {
+                "zh-CN": "在该聊天中的部分背景信息如下，",
+                "en-US": "Some background information for this chat follows: ",
+                "ja-JP": "このチャットの背景情報は以下のとおりです。",
+            }
+        )
+        return prefix + "\n".join(lines) + "\n" if lines else ""
+
+    def select_planner_template(self, *, passive_replyer: bool) -> str:
+        return "planner_passive_group" if passive_replyer else "planner_default_group"
+
+    def select_chat_reply_template(self, *, self_reply: bool, mai_replier: bool) -> str:
+        raise ValueError("回复模板选择需要已绑定的聊天场景")
+
+    def query_memory_rule(self) -> str:
+        return ""
+
+    def update_group_cardname(self, current: str, incoming: str) -> str:
+        return ""
+
+    def group_cardname_notice(self, cardname: str, bot_name: str, skip_same: bool) -> str:
+        return ""
+
+
+class UnscopedPromptProfile(ChatPromptProfile):
+    """CLI/未绑定会话不注入群聊或私聊设置；保留通用记忆检索提示。"""
+
+    def query_memory_rule(self) -> str:
+        return load_prompt("planner_memory_private").strip()
+
+
+@dataclass(frozen=True)
+class MentionContext:
+    text: str
+    platform: str
+    current_accounts: List[str]
+    keywords: List[str]
+
+
+def mention_context(message: SessionMessage) -> MentionContext:
+    platform = message.platform.strip().lower()
+    return MentionContext(
+        text=message.processed_plain_text or "",
+        platform=platform,
+        current_accounts=list(get_bot_accounts(platform)),
+        keywords=[global_config.bot.nickname] + global_config.bot.alias_names,
+    )
+
+
+def detect_text_mention(context: MentionContext, is_mentioned: bool) -> bool:
+    text, current_accounts, keywords = context.text, context.current_accounts, context.keywords
+    # 统一的回复检测逻辑
+    if not is_mentioned:
+        # 通用回复格式：包含 "(你)" 或 "（你）"
+        if re.search(r"\[回复 .*?\(你\)：", text) or re.search(r"\[回复 .*?（你）：", text):
+            is_mentioned = True
+        # ID 形式的回复检测
+        elif current_accounts:
+            for current_account in current_accounts:
+                if re.search(rf"\[回复 (.+?)\({re.escape(current_account)}\)：(.+?)\]，说：", text):
+                    is_mentioned = True
+                    break
+                if re.search(
+                    rf"\[回复<(.+?)(?=:{re.escape(current_account)}>)\:{re.escape(current_account)}>：(.+?)\]，说：",
+                    text,
+                ):
+                    is_mentioned = True
+                    break
+
+    # 名称/别名 提及（去除 @/回复标记后再匹配）
+    if not is_mentioned and keywords:
+        msg_content = text
+        # 去除各种 @ 与 回复标记，避免误判
+        msg_content = re.sub(r"@(.+?)（(\d+)）", "", msg_content)
+        msg_content = re.sub(r"@<(.+?)(?=:(\d+))\:(\d+)>", "", msg_content)
+        msg_content = re.sub(r"\[回复 (.+?)\(((\d+)|未知id|你)\)：(.+?)\]，说：", "", msg_content)
+        msg_content = re.sub(r"\[回复<(.+?)(?=:(\d+))\:(\d+)>：(.+?)\]，说：", "", msg_content)
+        for kw in keywords:
+            if kw and kw in msg_content:
+                is_mentioned = True
+                break
+
+    return is_mentioned
 
 
 class ChatScene(ABC):
@@ -42,19 +161,13 @@ class ChatScene(ABC):
     def allow_reply_at(self) -> bool: ...
 
     @abstractmethod
-    def base_reply_frequency(self, session_id: str) -> float: ...
-
-    @abstractmethod
     def effective_reply_frequency(self, runtime: "MaisakaHeartFlowChatting") -> float: ...
 
     @abstractmethod
-    def update_message_trigger(self, runtime: "MaisakaHeartFlowChatting", message: "SessionMessage") -> None: ...
+    def update_message_trigger(self, runtime: "MaisakaHeartFlowChatting", message: SessionMessage) -> None: ...
 
     @abstractmethod
-    def finish_debounce(self, runtime: "MaisakaHeartFlowChatting", message: "SessionMessage", reason: str) -> str: ...
-
-    @abstractmethod
-    def history_target(self, session: "BotChatSession") -> Dict[str, str]: ...
+    def finish_debounce(self, runtime: "MaisakaHeartFlowChatting", message: SessionMessage, reason: str) -> str: ...
 
     @abstractmethod
     def allows_focus(self, session_id: str) -> bool: ...
@@ -70,11 +183,11 @@ class ChatScene(ABC):
     @abstractmethod
     def collect_person_profiles(
         self,
-        anchor_message: "SessionMessage",
-        pending_messages: Optional[Sequence["SessionMessage"]],
+        anchor_message: SessionMessage,
+        pending_messages: Optional[Sequence[SessionMessage]],
         *,
         max_profiles: int,
     ) -> List["PersonProfileCandidate"]: ...
 
     @abstractmethod
-    def detect_mentions(self, message: "SessionMessage") -> Tuple[bool, bool, float]: ...
+    def detect_mentions(self, message: SessionMessage) -> Tuple[bool, bool, float]: ...

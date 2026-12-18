@@ -23,7 +23,7 @@ Webui页面优先使用公共组件库内已有的元素，如果无法满足需
 
 - 路由处理器只做同步工作（查数据库、读文件、算数据）时写成普通 `def`，不要写 `async def`：FastAPI 会把 `def` 端点交给线程池执行，而 `async def` 会占用事件循环。只有确实需要 `await`，或需要「当前有运行中的事件循环」（`asyncio.create_task`、`asyncio.get_running_loop` 等）时，才写 `async def`。
 - `async def` 函数体内不要直接调用同步阻塞接口：`get_db_session()`、`session.exec()`、`find_messages()`、`metadata_store.query()`、批量文件读写等，应放进 `asyncio.to_thread(...)`。
-- WebUI 同步端点的并发数由 `src/webui/app.py` 的 `limit_sync_endpoint_concurrency()` 限制在 SQLite 连接池容量以内，新增同步端点不需要再单独控制并发。
+- WebUI 同步端点的并发数由 `src/common/http_service/app.py` 的 `limit_sync_endpoint_concurrency()` 限制在 SQLite 连接池容量以内，新增同步端点不需要再单独控制并发。
 - 主循环与 WebUI 循环各挂一个卡顿看门狗（`src/common/event_loop_watchdog.py`）。日志里出现「事件循环卡顿: loop=... 迟到=...s」即可看出是哪一侧被阻塞、卡了多久。
 
 # 会话 ID 规范

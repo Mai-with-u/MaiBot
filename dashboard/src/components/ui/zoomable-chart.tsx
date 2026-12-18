@@ -52,11 +52,12 @@ export function ZoomableChart({
     ({ offset: [scale], first, last }) => {
       // Rubberband: 超出范围时有弹性阻力
       const clamped = Math.min(Math.max(scale, minScale * 0.85), maxScale * 1.15)
-      const rubberband = clamped < minScale
-        ? minScale + (clamped - minScale) * 0.3
-        : clamped > maxScale
-          ? maxScale + (clamped - maxScale) * 0.3
-          : clamped
+      const rubberband =
+        clamped < minScale
+          ? minScale + (clamped - minScale) * 0.3
+          : clamped > maxScale
+            ? maxScale + (clamped - maxScale) * 0.3
+            : clamped
 
       // 松手后弹回范围内
       if (last && (scale < minScale || scale > maxScale)) {
@@ -90,10 +91,10 @@ export function ZoomableChart({
       ref={containerRef}
       role="img"
       aria-label={ariaLabel}
-      className={cn('overflow-hidden touch-none select-none', className)}
+      className={cn('touch-none overflow-hidden select-none', className)}
       style={{ touchAction: 'none' }}
     >
-      <motion.div style={{ scale: scaleValue }} className="w-full h-full origin-center">
+      <motion.div style={{ scale: scaleValue }} className="h-full w-full origin-center">
         {children}
       </motion.div>
     </div>

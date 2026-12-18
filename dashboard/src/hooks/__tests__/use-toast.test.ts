@@ -1,7 +1,7 @@
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { reducer, toast, useToast } from '../use-toast'
+import { reducer, toast, useToast, useToasts } from '../use-toast'
 
 type ToastState = Parameters<typeof reducer>[0]
 type ToasterToast = ToastState['toasts'][number]
@@ -274,5 +274,37 @@ describe('toast() / useToast', () => {
 
     expect(second.result.current.toasts.map((item) => item.title)).toContain('卸载后')
     expect(second.result.current.toasts).toHaveLength(2)
+  })
+
+  it('useToasts 仅订阅 toast 列表并随派发与卸载同步更新', () => {
+    const first = renderHook(() => useToasts())
+    const second = renderHook(() => useToasts())
+
+    act(() => {
+      toast({ title: '独立订阅' })
+    })
+    expect(first.result.current.toasts.map((item) => item.title)).toEqual(['独立订阅'])
+    expect(second.result.current.toasts).toBe(first.result.current.toasts)
+
+    first.unmount()
+
+    act(() => {
+      toast({ title: '二次更新' })
+    })
+    expect(second.result.current.toasts.map((item) => item.title)).toEqual(['二次更新', '独立订阅'])
+  })
+
+  it('useToast 返回稳定的 toast 与 dismiss 引用', () => {
+    const { result, rerender } = renderHook(() => useToast())
+    const initialToast = result.current.toast
+    const initialDismiss = result.current.dismiss
+
+    act(() => {
+      toast({ title: '稳定引用' })
+    })
+    rerender()
+
+    expect(result.current.toast).toBe(initialToast)
+    expect(result.current.dismiss).toBe(initialDismiss)
   })
 })

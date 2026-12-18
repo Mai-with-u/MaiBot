@@ -97,6 +97,7 @@ export interface ConfigSchemaResponse {
 export interface ConfigDataResponse {
   success: boolean
   config: Record<string, unknown>
+  revisions?: Record<string, string>
 }
 
 export interface ConfigUpdateResponse {

@@ -1,7 +1,8 @@
+// @vitest-environment jsdom
 import type { ComponentProps } from 'react'
 
 import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   Select,
@@ -13,19 +14,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '../select'
-
-/** jsdom 未实现 Pointer Capture，Radix Select 打开下拉时会调用 */
-function stubPointerCapture() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-}
 
 /** 补齐 changedTouches，避免 react-remove-scroll 读取空 TouchList */
 function dispatchTouchMove(element: Element) {
@@ -63,10 +51,6 @@ function renderOpenSelect(
 }
 
 describe('Select 包装层', () => {
-  beforeEach(() => {
-    stubPointerCapture()
-  })
-
   it('Trigger 带选择器标记、下拉图标与自定义类名', () => {
     renderOpenSelect({}, 'extra-trigger')
 

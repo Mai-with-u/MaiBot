@@ -12,14 +12,16 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Dict, Iterable, Mapping, Protocol, Sequence, cast as typing_cast
 
 import threading
 import time
 
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.sql.schema import Table
+from sqlmodel import col
 
 from src.common.database.database import get_db_session
 from src.common.database.chat_migration_models import copies as migration_copies
@@ -35,6 +37,39 @@ from src.services.statistics_usage_rules import (
 )
 
 logger = get_logger("statistics_usage_hourly")
+
+
+class _TableModel(Protocol):
+    __table__: Table
+
+
+def _model_table(model: type) -> Table:
+    return typing_cast(_TableModel, model).__table__
+
+
+def _as_select(statement: Any) -> Any:
+    """SQLModel Session.exec 的重载不接受 SQLAlchemy Select，运行时仍走同一条 exec。"""
+    return statement
+
+
+def _usage_source_columns() -> list[Any]:
+    return [
+        col(ModelUsage.id),
+        col(ModelUsage.timestamp),
+        col(ModelUsage.request_type),
+        col(ModelUsage.model_api_provider_name),
+        col(ModelUsage.model_assign_name),
+        col(ModelUsage.model_name),
+        col(ModelUsage.session_id),
+        col(ModelUsage.prompt_tokens),
+        col(ModelUsage.completion_tokens),
+        col(ModelUsage.prompt_cache_enabled),
+        col(ModelUsage.prompt_cache_hit_tokens),
+        col(ModelUsage.prompt_cache_miss_tokens),
+        col(ModelUsage.cost),
+        col(ModelUsage.time_cost),
+        col(ModelUsage.task_name),
+    ]
 
 CURSOR_SOURCE = "usage_hourly_v1"
 DEFAULT_CHUNK_SIZE = 20_000
@@ -134,9 +169,11 @@ def _aggregate_next_chunk(chunk_size: int) -> int:
 
     with get_db_session(auto_commit=False) as session:
         cursor = _read_cursor(session)
-        columns = [getattr(ModelUsage, name) for name in ("id", *_USAGE_COLUMNS)]
+        columns = _usage_source_columns()
         rows = session.exec(
-            select(*columns).where(ModelUsage.id > cursor).order_by(ModelUsage.id).limit(chunk_size)
+            _as_select(
+                select(*columns).where(col(ModelUsage.id) > cursor).order_by(col(ModelUsage.id)).limit(chunk_size)
+            )
         ).all()
         if not rows:
             return 0
@@ -149,7 +186,7 @@ def _aggregate_next_chunk(chunk_size: int) -> int:
         for row in rows:
             if str(row[0]) in copied_ids:
                 continue  # 迁移事务已同步复制对应小时汇总，不能再次累加。
-            record = dict(zip(_USAGE_COLUMNS, row[1:], strict=True))
+            record = typing_cast(Dict[str, Any], dict(zip(_USAGE_COLUMNS, row[1:], strict=True)))
             timestamp = record["timestamp"]
             if not isinstance(timestamp, datetime):
                 # 没有时间戳的记录不进入任何统计时段，逐条统计同样不会读到
@@ -169,7 +206,7 @@ def _aggregate_next_chunk(chunk_size: int) -> int:
 
 
 def _upsert_buckets(session, grouped: Mapping[tuple[datetime, UsageKey], Sequence[float]]) -> None:
-    table = StatisticsUsageHourly.__table__
+    table = _model_table(StatisticsUsageHourly)
     values = [
         {"bucket_time": bucket, **key._asdict(), **dict(zip(_METRIC_COLUMNS, totals, strict=True))}
         for (bucket, key), totals in grouped.items()
@@ -185,15 +222,15 @@ def _upsert_buckets(session, grouped: Mapping[tuple[datetime, UsageKey], Sequenc
 
 def _read_cursor(session) -> int:
     value = session.scalar(
-        select(StatisticsAggregationCursor.last_processed_id).where(
-            StatisticsAggregationCursor.source_name == CURSOR_SOURCE
+        select(col(StatisticsAggregationCursor.last_processed_id)).where(
+            col(StatisticsAggregationCursor.source_name) == CURSOR_SOURCE
         )
     )
     return int(value) if value is not None else 0
 
 
 def _write_cursor(session, last_id: int) -> None:
-    table = StatisticsAggregationCursor.__table__
+    table = _model_table(StatisticsAggregationCursor)
     statement = sqlite_insert(table).values(source_name=CURSOR_SOURCE, last_processed_id=last_id, updated_at=datetime.now())
     session.exec(
         statement.on_conflict_do_update(
@@ -220,37 +257,39 @@ def _safe_read_cursor() -> int:
 def fetch_usage_records_between(start: datetime, end: datetime | None) -> Iterable[dict[str, object]]:
     """读取 [start, end) 的调用明细（end 为 None 表示不设上限），供时间段两端不满一小时的部分使用。"""
 
-    columns = [getattr(ModelUsage, name) for name in ("id", *_USAGE_COLUMNS)]
-    conditions = [ModelUsage.timestamp >= start]
+    columns = _usage_source_columns()
+    conditions = [col(ModelUsage.timestamp) >= start]
     if end is not None:
-        conditions.append(ModelUsage.timestamp < end)
+        conditions.append(col(ModelUsage.timestamp) < end)
     with get_db_session(auto_commit=False) as session:
-        rows = session.exec(select(*columns).where(*conditions)).all()
+        rows = session.exec(_as_select(select(*columns).where(*conditions))).all()
     return [dict(zip(("id", *_USAGE_COLUMNS), row, strict=True)) for row in rows]
 
 
 def fetch_usage_records_after_id(cursor: int) -> Iterable[dict[str, object]]:
     """读取游标之后、还没进入汇总的记录（汇总刷新与本轮查询之间新写入的少量记录）。"""
 
-    columns = [getattr(ModelUsage, name) for name in ("id", *_USAGE_COLUMNS)]
+    columns = _usage_source_columns()
     with get_db_session(auto_commit=False) as session:
-        rows = session.exec(select(*columns).where(
-            ModelUsage.id > cursor,
-            ~ModelUsage.id.in_(select(migration_copies.c.target_key).where(migration_copies.c.table_name == "llm_usage")),
-        )).all()
+        rows = session.exec(_as_select(select(*columns).where(
+            col(ModelUsage.id) > cursor,
+            ~cast(col(ModelUsage.id), String).in_(
+                select(migration_copies.c.target_key).where(migration_copies.c.table_name == "llm_usage")
+            ),
+        ))).all()
     return [dict(zip(("id", *_USAGE_COLUMNS), row, strict=True)) for row in rows]
 
 
 def fetch_usage_hourly(start_bucket: datetime, end_bucket: datetime | None) -> list[tuple[datetime, UsageKey, UsageMetrics]]:
     """读取 [start_bucket, end_bucket) 内的小时汇总行；end_bucket 为 None 表示不设上限。"""
 
-    table = StatisticsUsageHourly.__table__
+    table = _model_table(StatisticsUsageHourly)
     columns = [table.c.bucket_time, *(table.c[name] for name in UsageKey._fields), *(table.c[name] for name in _METRIC_COLUMNS)]
     conditions = [table.c.bucket_time >= start_bucket]
     if end_bucket is not None:
         conditions.append(table.c.bucket_time < end_bucket)
     with get_db_session(auto_commit=False) as session:
-        rows = session.exec(select(*columns).where(*conditions)).all()
+        rows = session.exec(_as_select(select(*columns).where(*conditions))).all()
     key_size = len(UsageKey._fields)
     return [
         (row[0], UsageKey(*row[1:1 + key_size]), tuple(row[1 + key_size:]))  # type: ignore[misc]
@@ -261,7 +300,7 @@ def fetch_usage_hourly(start_bucket: datetime, end_bucket: datetime | None) -> l
 def fetch_usage_duration_moments(start_bucket: datetime) -> list[dict[str, object]]:
     """按请求类型、提供商、模型、任务汇总 start_bucket 之后全部小时桶的有效耗时矩。"""
 
-    table = StatisticsUsageHourly.__table__
+    table = _model_table(StatisticsUsageHourly)
     statement = (
         select(
             table.c.request_type, table.c.provider_name, table.c.model_name, table.c.task_name,
@@ -271,7 +310,7 @@ def fetch_usage_duration_moments(start_bucket: datetime) -> list[dict[str, objec
         .group_by(table.c.request_type, table.c.provider_name, table.c.model_name, table.c.task_name)
     )
     with get_db_session(auto_commit=False) as session:
-        rows = session.exec(statement).all()
+        rows = session.exec(_as_select(statement)).all()
     return [
         {
             "request_type": row[0], "provider_name": row[1], "model_name": row[2], "task_name": row[3],

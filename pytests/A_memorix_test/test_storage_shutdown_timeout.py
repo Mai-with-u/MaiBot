@@ -2,12 +2,14 @@
 
 from collections import deque
 from types import SimpleNamespace
+from typing import cast
 
 import asyncio
 import threading
 
 import pytest
 
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.background_task_service import MemoryBackgroundTaskService
 from src.A_memorix.core.runtime.services.runtime_lifecycle_service import MemoryRuntimeLifecycleService
 from src.A_memorix.core.utils import async_work
@@ -33,6 +35,8 @@ async def test_blocked_write_keeps_resources_until_shutdown_retry(monkeypatch, k
             await async_work.cancellation_safe_to_thread(write)
 
     worker = asyncio.create_task(run(), name="blocked-storage-write")
+    kernel = None
+    manager = None
     try:
         assert await asyncio.to_thread(started.wait, 1)
         if kind == "background":
@@ -43,8 +47,9 @@ async def test_blocked_write_keeps_resources_until_shutdown_retry(monkeypatch, k
                 retrieval_tuning_manager=None,
                 _close_runtime=lambda: closed.append(True),
             )
-            kernel._stop_background_tasks = MemoryBackgroundTaskService(kernel)._stop_background_tasks
-            shutdown = MemoryRuntimeLifecycleService(kernel)._shutdown_serialized
+            typed_kernel = cast(SDKMemoryKernel, kernel)
+            kernel._stop_background_tasks = MemoryBackgroundTaskService(typed_kernel)._stop_background_tasks
+            shutdown = MemoryRuntimeLifecycleService(typed_kernel)._shutdown_serialized
         elif kind == "import":
             manager = object.__new__(ImportTaskManager)
             manager._lock = asyncio.Lock()
@@ -65,8 +70,12 @@ async def test_blocked_write_keeps_resources_until_shutdown_retry(monkeypatch, k
             assert not worker.done()
             assert not closed
             if kind == "background":
+                if kernel is None:
+                    raise RuntimeError("kernel 未初始化")
                 assert kernel._background_tasks["write"] is worker
             else:
+                if manager is None:
+                    raise RuntimeError("manager 未初始化")
                 assert manager._worker_task is worker
 
         release.set()
@@ -132,9 +141,10 @@ async def test_repeated_shutdown_keeps_actual_vector_workers_locked(monkeypatch,
         retrieval_tuning_manager=None,
         _close_runtime=close,
     )
-    service = MemoryBackgroundTaskService(kernel)
+    typed_kernel = cast(SDKMemoryKernel, kernel)
+    service = MemoryBackgroundTaskService(typed_kernel)
     kernel._stop_background_tasks = service._stop_background_tasks
-    shutdown = MemoryRuntimeLifecycleService(kernel)._shutdown_serialized
+    shutdown = MemoryRuntimeLifecycleService(typed_kernel)._shutdown_serialized
     run = service._train_runtime_vector_indexes_once if operation == "training" else service._legacy_vector_copy_loop
     worker = asyncio.create_task(run(), name=f"actual-vector-{operation}")
     kernel._background_tasks[operation] = worker

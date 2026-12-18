@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import { unifiedWsClient } from '@/lib/unified-ws'
 import { VersionCompatibilityDialog } from '@/components/version-compatibility-dialog'
 
-import { listHostBots } from './api'
+import { refreshHostBots } from './api'
 import { useBotAvailable, useHostRuntime } from './state'
 
 export function HostVersionCompatibility() {
@@ -17,16 +17,35 @@ export function HostRuntimeObserver() {
   }, [host, selected_bot_running])
   useEffect(() => {
     if (!host || !authenticated) return
+    let timer: number | null = null
     const refresh = () => {
-      void listHostBots().catch(() => {
-        /* 管理页显示读取错误；401 由客户端返回登录页。 */
-      })
+      if (document.visibilityState === 'hidden') return
+      void refreshHostBots()
     }
-    const timer = window.setInterval(refresh, 3_000)
-    window.addEventListener('focus', refresh)
-    return () => {
+    const stop = () => {
+      if (timer === null) return
       window.clearInterval(timer)
+      timer = null
+    }
+    const start = () => {
+      if (timer !== null || document.visibilityState === 'hidden') return
+      timer = window.setInterval(refresh, 3_000)
+    }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        stop()
+        return
+      }
+      refresh()
+      start()
+    }
+    start()
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => {
+      stop()
       window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', handleVisibility)
     }
   }, [host, authenticated])
   return null

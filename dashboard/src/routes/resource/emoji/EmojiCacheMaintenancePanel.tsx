@@ -47,27 +47,30 @@ export function EmojiCacheMaintenancePanel({ onCacheChanged }: EmojiCacheMainten
   const [isCleaning, setIsCleaning] = useState(false)
   const [deletingKey, setDeletingKey] = useState<string | null>(null)
 
-  const refreshCacheList = useCallback(async (page: number, nextFilters = filters) => {
-    setIsLoading(true)
-    try {
-      const result = await getLocalCacheImages({
-        target: EMOJI_CACHE_TARGET,
-        page,
-        page_size: LOCAL_CACHE_IMAGE_PAGE_SIZE,
-        start_date: nextFilters.startDate || undefined,
-        end_date: nextFilters.endDate || undefined,
-      })
-      setCacheList(result)
-    } catch (error) {
-      toast({
-        title: '获取表情包缓存失败',
-        description: error instanceof Error ? error.message : '请稍后重试',
-        variant: 'destructive',
-      })
-    } finally {
-      setIsLoading(false)
-    }
-  }, [filters, toast])
+  const refreshCacheList = useCallback(
+    async (page: number, nextFilters = filters) => {
+      setIsLoading(true)
+      try {
+        const result = await getLocalCacheImages({
+          target: EMOJI_CACHE_TARGET,
+          page,
+          page_size: LOCAL_CACHE_IMAGE_PAGE_SIZE,
+          start_date: nextFilters.startDate || undefined,
+          end_date: nextFilters.endDate || undefined,
+        })
+        setCacheList(result)
+      } catch (error) {
+        toast({
+          title: '获取表情包缓存失败',
+          description: error instanceof Error ? error.message : '请稍后重试',
+          variant: 'destructive',
+        })
+      } finally {
+        setIsLoading(false)
+      }
+    },
+    [filters, toast]
+  )
 
   const refreshCurrentPage = useCallback(async () => {
     await refreshCacheList(cachePage)
@@ -130,7 +133,11 @@ export function EmojiCacheMaintenancePanel({ onCacheChanged }: EmojiCacheMainten
   const handleDeleteDateRange = async () => {
     setIsCleaning(true)
     try {
-      const result = await deleteLocalCacheImagesByDateRange(EMOJI_CACHE_TARGET, filters.startDate, filters.endDate)
+      const result = await deleteLocalCacheImagesByDateRange(
+        EMOJI_CACHE_TARGET,
+        filters.startDate,
+        filters.endDate
+      )
       setCachePage(1)
       await refreshCacheList(1, filters)
       notifyChanged()
@@ -149,7 +156,10 @@ export function EmojiCacheMaintenancePanel({ onCacheChanged }: EmojiCacheMainten
     }
   }
 
-  const handleDeleteOlderThanRecentDays = async (_target: LocalCacheImageTarget, days: 1 | 7 | 30) => {
+  const handleDeleteOlderThanRecentDays = async (
+    _target: LocalCacheImageTarget,
+    days: 1 | 7 | 30
+  ) => {
     setIsCleaning(true)
     try {
       const result = await deleteLocalCacheImagesOlderThanRecentDays(EMOJI_CACHE_TARGET, days)
@@ -171,13 +181,19 @@ export function EmojiCacheMaintenancePanel({ onCacheChanged }: EmojiCacheMainten
     }
   }
 
-  const handleDeleteCacheImage = async (_target: LocalCacheImageTarget, item: LocalCacheImageItem) => {
+  const handleDeleteCacheImage = async (
+    _target: LocalCacheImageTarget,
+    item: LocalCacheImageItem
+  ) => {
     const itemKey = `${EMOJI_CACHE_TARGET}:${item.relative_path}`
     setDeletingKey(itemKey)
     try {
       const result = await deleteLocalCacheImage(EMOJI_CACHE_TARGET, item.relative_path)
       const remainingTotal = Math.max(0, (cacheList?.total ?? 1) - 1)
-      const nextPage = Math.max(1, Math.min(cachePage, Math.ceil(remainingTotal / LOCAL_CACHE_IMAGE_PAGE_SIZE) || 1))
+      const nextPage = Math.max(
+        1,
+        Math.min(cachePage, Math.ceil(remainingTotal / LOCAL_CACHE_IMAGE_PAGE_SIZE) || 1)
+      )
       setCachePage(nextPage)
       await refreshCacheList(nextPage)
       notifyChanged()
@@ -234,11 +250,11 @@ export function EmojiCacheMaintenancePanel({ onCacheChanged }: EmojiCacheMainten
         <CardContent>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <div className="text-xs text-muted-foreground">缓存文件</div>
+              <div className="text-muted-foreground text-xs">缓存文件</div>
               <div className="text-lg font-semibold">{total}</div>
             </div>
             <div>
-              <div className="text-xs text-muted-foreground">占用空间</div>
+              <div className="text-muted-foreground text-xs">占用空间</div>
               <div className="text-lg font-semibold">{formatLocalCacheBytes(totalSize)}</div>
             </div>
           </div>

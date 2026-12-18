@@ -171,7 +171,9 @@ export function SearchProgress({
   if (!events.length) return null
   const failed = events.at(-1)?.stage === 'failed'
   const steps = mergeProgressEvents(events)
-  const failedSteps = steps.filter((event) => event.stage === 'failed' || event.status === 'failed').length
+  const failedSteps = steps.filter(
+    (event) => event.stage === 'failed' || event.status === 'failed'
+  ).length
 
   return (
     <Collapsible open={open} onOpenChange={onOpenChange} asChild>
@@ -207,61 +209,66 @@ export function SearchProgress({
               )}
             </span>
             <ChevronDown
-              className={cn('text-muted-foreground h-4 w-4 transition-transform', open && 'rotate-180')}
+              className={cn(
+                'text-muted-foreground h-4 w-4 transition-transform',
+                open && 'rotate-180'
+              )}
             />
           </button>
         </CollapsibleTrigger>
         <CollapsibleContent>
           <DataPanel asChild padding="none" className="mt-2">
-          <ol>
-            {steps.map((event, index) => {
-              const detail = getProgressDetail(event)
-              const isLatest = loading && index === steps.length - 1
-              const isFailed = event.stage === 'failed' || event.status === 'failed'
-              return (
-                <li
-                  key={`${event.stage}-${event.tool ?? ''}-${index}`}
-                  data-rows-row="true"
-                  className="flex items-start gap-2.5 px-3 py-2 text-xs"
-                >
-                  <span
-                    data-search-progress-step="true"
-                    className={cn(
-                      'mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center font-mono text-[10px]',
-                      isFailed
-                        ? 'bg-destructive text-destructive-foreground'
-                        : isLatest
-                          ? 'bg-primary text-primary-foreground'
-                          : 'bg-muted text-muted-foreground'
-                    )}
+            <ol>
+              {steps.map((event, index) => {
+                const detail = getProgressDetail(event)
+                const isLatest = loading && index === steps.length - 1
+                const isFailed = event.stage === 'failed' || event.status === 'failed'
+                return (
+                  <li
+                    key={`${event.stage}-${event.tool ?? ''}-${index}`}
+                    data-rows-row="true"
+                    className="flex items-start gap-2.5 px-3 py-2 text-xs"
                   >
-                    {index + 1}
-                  </span>
-                  <div className="min-w-0">
-                    <div className={isFailed ? 'text-destructive font-medium' : 'text-foreground'}>
-                      {getProgressTitle(event, t)}
-                    </div>
-                    {detail && (
+                    <span
+                      data-search-progress-step="true"
+                      className={cn(
+                        'mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center font-mono text-[10px]',
+                        isFailed
+                          ? 'bg-destructive text-destructive-foreground'
+                          : isLatest
+                            ? 'bg-primary text-primary-foreground'
+                            : 'bg-muted text-muted-foreground'
+                      )}
+                    >
+                      {index + 1}
+                    </span>
+                    <div className="min-w-0">
                       <div
-                        className={cn(
-                          'mt-0.5 break-words',
-                          isFailed ? 'text-destructive/90' : 'text-muted-foreground'
-                        )}
+                        className={isFailed ? 'text-destructive font-medium' : 'text-foreground'}
                       >
-                        {detail}
+                        {getProgressTitle(event, t)}
                       </div>
-                    )}
-                    {/* 开始与完成合成一步后，查询词和找到的结果各占一行 */}
-                    {event.query && !event.error && Boolean(event.titles?.length) && (
-                      <div className="text-muted-foreground mt-0.5 break-words">
-                        {event.titles?.join('、')}
-                      </div>
-                    )}
-                  </div>
-                </li>
-              )
-            })}
-          </ol>
+                      {detail && (
+                        <div
+                          className={cn(
+                            'mt-0.5 break-words',
+                            isFailed ? 'text-destructive/90' : 'text-muted-foreground'
+                          )}
+                        >
+                          {detail}
+                        </div>
+                      )}
+                      {/* 开始与完成合成一步后，查询词和找到的结果各占一行 */}
+                      {event.query && !event.error && Boolean(event.titles?.length) && (
+                        <div className="text-muted-foreground mt-0.5 break-words">
+                          {event.titles?.join('、')}
+                        </div>
+                      )}
+                    </div>
+                  </li>
+                )
+              })}
+            </ol>
           </DataPanel>
         </CollapsibleContent>
       </section>

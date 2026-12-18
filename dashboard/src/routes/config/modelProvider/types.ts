@@ -1,5 +1,3 @@
-import type { ModelInfo } from '@/routes/config/model/types'
-
 /**
  * API 提供商接口定义
  */
@@ -12,18 +10,6 @@ export interface APIProvider {
   max_retry?: number | null
   timeout?: number | null
   retry_interval?: number | null
-}
-
-/**
- * 删除确认对话框状态
- */
-export interface DeleteConfirmState {
-  isOpen: boolean
-  providersToDelete: string[]
-  affectedModels: ModelInfo[]
-  pendingProviders: APIProvider[]
-  context: 'auto' | 'manual' | 'restart'
-  oldProviders: APIProvider[]
 }
 
 /**

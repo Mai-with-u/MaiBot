@@ -126,9 +126,7 @@ describe('useAutoSave', () => {
     updateBotConfigSectionMock
       .mockImplementationOnce(() => firstSave.promise)
       .mockImplementationOnce(() => secondSave.promise)
-    const { result } = renderHook(() =>
-      useAutoSave(false, vi.fn(), vi.fn(), { debounceMs: 100 })
-    )
+    const { result } = renderHook(() => useAutoSave(false, vi.fn(), vi.fn(), { debounceMs: 100 }))
 
     act(() => {
       result.current.triggerAutoSave('bot', { nickname: 'old' })
@@ -516,5 +514,30 @@ describe('useAutoSave', () => {
       await cancelPromise
     })
     expect(cancelled).toBe(true)
+  })
+
+  it('runWithAutoSaveBarrier 指定 sections 时推进修订且失败保留未保存标记', async () => {
+    const setHasUnsavedChanges = vi.fn()
+    const { result } = renderHook(() => useAutoSave(false, vi.fn(), setHasUnsavedChanges))
+
+    await act(async () => {
+      await expect(
+        result.current.runWithAutoSaveBarrier(
+          async () => {
+            throw new Error('save failed')
+          },
+          { sections: ['personality', 'chat'] }
+        )
+      ).rejects.toThrow('save failed')
+    })
+    expect(setHasUnsavedChanges).toHaveBeenLastCalledWith(true)
+
+    await act(async () => {
+      await result.current.runWithAutoSaveBarrier(async () => {}, {
+        sections: ['personality', 'chat'],
+      })
+    })
+    expect(setHasUnsavedChanges).toHaveBeenLastCalledWith(false)
+    expect(updateBotConfigSectionMock).not.toHaveBeenCalled()
   })
 })

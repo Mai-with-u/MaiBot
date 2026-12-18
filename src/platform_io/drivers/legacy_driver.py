@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 
 class LegacyPlatformDriver(PlatformIODriver):
-    """面向 ``UniversalMessageSender`` 旧链的 Platform IO 驱动。"""
+    """通过 WebUI 或旧版消息服务发送预处理后的消息。"""
 
     def __init__(
         self,

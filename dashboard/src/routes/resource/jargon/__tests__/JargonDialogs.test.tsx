@@ -2,14 +2,13 @@ import { useState } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   BatchDeleteConfirmDialog,
   DeleteConfirmDialog,
   JargonCreateDialog,
   JargonDetailDialog,
-  JargonExportDialog,
 } from '../JargonDialogs'
 import { JargonList } from '../JargonList'
 import * as jargonApi from '@/lib/jargon-api'
@@ -19,19 +18,6 @@ import type { Jargon, JargonChatInfo } from '@/types/jargon'
 afterEach(() => {
   cleanup()
   vi.clearAllMocks()
-})
-
-beforeEach(() => {
-  // Radix Select 打开下拉时会调用 pointer-capture，jsdom 未实现
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
 })
 
 // toast 断言用稳定引用的 spy（vi.mock 工厂被提升，必须用 vi.hoisted）
@@ -162,7 +148,12 @@ describe('JargonDetailDialog', () => {
     await waitFor(() =>
       expect(jargonApi.updateJargon).toHaveBeenCalledWith(
         1,
-        expect.objectContaining({ meaning: '新含义', session_ids: ['s1'], is_jargon: true, allow_update: false })
+        expect.objectContaining({
+          meaning: '新含义',
+          session_ids: ['s1'],
+          is_jargon: true,
+          allow_update: false,
+        })
       )
     )
     expect(vi.mocked(jargonApi.updateJargon).mock.calls[0][1]).not.toHaveProperty('content')
@@ -340,7 +331,10 @@ describe('JargonDetailDialog', () => {
     await user.click(screen.getByRole('checkbox', { name: '允许更新' }))
     await user.clear(screen.getByLabelText('含义'))
     await user.click(screen.getByRole('button', { name: '保存' }))
-    expect(jargonApi.updateJargon).toHaveBeenCalledWith(1, expect.objectContaining({ allow_update: false, meaning: '' }))
+    expect(jargonApi.updateJargon).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ allow_update: false, meaning: '' })
+    )
   })
 })
 
@@ -457,82 +451,6 @@ describe('JargonCreateDialog', () => {
   })
 })
 
-describe('JargonExportDialog', () => {
-  function renderExport(
-    overrides: Partial<{
-      selectedCount: number
-      scope: 'all' | 'selected'
-      includeChatInfo: boolean
-      exporting: boolean
-    }> = {}
-  ) {
-    const onExport = vi.fn(async () => {})
-    const onScopeChange = vi.fn()
-    const onIncludeChatInfoChange = vi.fn()
-    const onOpenChange = vi.fn()
-    render(
-      <JargonExportDialog
-        open
-        onOpenChange={onOpenChange}
-        selectedCount={overrides.selectedCount ?? 0}
-        scope={overrides.scope ?? 'all'}
-        includeChatInfo={overrides.includeChatInfo ?? false}
-        exporting={overrides.exporting ?? false}
-        onScopeChange={onScopeChange}
-        onIncludeChatInfoChange={onIncludeChatInfoChange}
-        onExport={onExport}
-      />
-    )
-    return { onExport, onScopeChange, onIncludeChatInfoChange, onOpenChange }
-  }
-
-  it('无选中项时 scope=selected 回退为 all 导出', async () => {
-    const user = userEvent.setup()
-    const { onExport } = renderExport({ selectedCount: 0, scope: 'selected' })
-    await user.click(screen.getByRole('button', { name: '导出' }))
-    expect(onExport).toHaveBeenCalledWith('all', false)
-  })
-
-  it('有选中项时按 selected 与包含聊天信息导出', async () => {
-    const user = userEvent.setup()
-    const { onExport } = renderExport({
-      selectedCount: 2,
-      scope: 'selected',
-      includeChatInfo: true,
-    })
-    await user.click(screen.getByRole('button', { name: '导出' }))
-    expect(onExport).toHaveBeenCalledWith('selected', true)
-  })
-
-  it('切换开关回调 onIncludeChatInfoChange', async () => {
-    const user = userEvent.setup()
-    const { onIncludeChatInfoChange } = renderExport()
-    await user.click(screen.getByRole('switch'))
-    expect(onIncludeChatInfoChange).toHaveBeenCalledWith(true)
-  })
-
-  it('导出中：按钮文案变化且取消/导出均禁用', () => {
-    renderExport({ exporting: true })
-    expect(screen.getByRole('button', { name: '导出中...' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '取消' })).toBeDisabled()
-  })
-
-  it('有选中项时切换范围为 selected', async () => {
-    const user = userEvent.setup({ pointerEventsCheck: 0 })
-    const { onScopeChange } = renderExport({ selectedCount: 2, scope: 'all' })
-    await user.click(screen.getByRole('combobox'))
-    await user.click(await screen.findByRole('option', { name: '已选择 2 个' }))
-    expect(onScopeChange).toHaveBeenCalledWith('selected')
-  })
-
-  it('取消按钮回调 onOpenChange(false)', async () => {
-    const user = userEvent.setup()
-    const { onOpenChange } = renderExport()
-    await user.click(screen.getByRole('button', { name: '取消' }))
-    expect(onOpenChange).toHaveBeenCalledWith(false)
-  })
-})
-
 describe('删除确认对话框', () => {
   it('DeleteConfirmDialog 显示黑话内容，确认与取消各自回调', async () => {
     const user = userEvent.setup()
@@ -561,25 +479,54 @@ describe('删除确认对话框', () => {
   })
 })
 
-
 it('在归属详情中按来源查看素材，编辑时保留正在修改的版本', async () => {
   const user = userEvent.setup()
   const row = makeJargon(1, { scope_kind: 'chat', scope_id: 's1', scope_name: '测试群' })
-  const other = makeJargon(2, { content: row.content, scope_kind: 'global', scope_name: '通用词库', meaning: '另一种解释' })
+  const other = makeJargon(2, {
+    content: row.content,
+    scope_kind: 'global',
+    scope_name: '通用词库',
+    meaning: '另一种解释',
+  })
   const switchScope = vi.fn()
   vi.mocked(jargonApi.getJargonVersions).mockResolvedValue([
-    row, other, makeJargon(3, { content: row.content, scope_name: '归档群', archived: true }),
+    row,
+    other,
+    makeJargon(3, { content: row.content, scope_name: '归档群', archived: true }),
   ])
   vi.mocked(jargonApi.getJargonEvidence).mockResolvedValue([
     { id: 11, source_name: '测试群', excerpt: '当时的上下文', recorded_at: null },
-    { id: 12, source_name: '旧记录', excerpt: '', evidence: '[[{"platform":"qq","message_id":"1"}]]', recorded_at: null },
+    {
+      id: 12,
+      source_name: '旧记录',
+      excerpt: '',
+      evidence: '[[{"platform":"qq","message_id":"1"}]]',
+      recorded_at: null,
+    },
   ])
   function Detail() {
     const [selected, setSelected] = useState(row)
-    return <JargonDetailDialog jargon={selected} open onOpenChange={vi.fn()} chatList={chatList}
-      onScopeChange={(next) => { if (next) { switchScope(next); setSelected(next) } }} onChanged={vi.fn()} />
+    return (
+      <JargonDetailDialog
+        jargon={selected}
+        open
+        onOpenChange={vi.fn()}
+        chatList={chatList}
+        onScopeChange={(next) => {
+          if (next) {
+            switchScope(next)
+            setSelected(next)
+          }
+        }}
+        onChanged={vi.fn()}
+      />
+    )
   }
-  render(<QueryClientProvider client={new QueryClient()}><Detail /></QueryClientProvider>)
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Detail />
+    </QueryClientProvider>
+  )
   const globalScope = await screen.findByRole('button', { name: '通用词库' })
   const index = within(screen.getByRole('navigation', { name: '作用域索引' }))
   expect(index.getByRole('button', { name: '通用词库' })).toBe(globalScope)
@@ -595,10 +542,16 @@ it('在归属详情中按来源查看素材，编辑时保留正在修改的版�
   expect(disclosure).toHaveTextContent('1 个释义不同')
   await user.click(disclosure)
   expect(screen.queryByText('归档群')).not.toBeInTheDocument()
-  expect(within(screen.getByRole('article', { name: '通用词库' })).getByRole('button', { name: '保存' })).toBeVisible()
+  expect(
+    within(screen.getByRole('article', { name: '通用词库' })).getByRole('button', { name: '保存' })
+  ).toBeVisible()
   expect(screen.getByRole('textbox', { name: '含义' })).toHaveValue('另一种解释')
   await user.click(screen.getByRole('button', { name: '测试群' }))
-  await user.click(within(screen.getByRole('article', { name: '测试群' })).getByRole('button', { name: '线索来源' }))
+  await user.click(
+    within(screen.getByRole('article', { name: '测试群' })).getByRole('button', {
+      name: '线索来源',
+    })
+  )
   await user.click(await screen.findByText(/测试群 · 历史线索/))
   expect(screen.getByText('当时的上下文')).toBeVisible()
   await user.click(screen.getByText('旧记录 · 历史线索'))
@@ -611,31 +564,50 @@ it('在归属详情中按来源查看素材，编辑时保留正在修改的版�
   await user.click(screen.getByRole('button', { name: '取消' }))
   await user.click(screen.getByRole('button', { name: '放弃修改' }))
   expect(screen.getByRole('textbox', { name: '含义' })).toHaveValue('含义1')
-
 })
 
 it('保存到全部只提交本次改动和所有生效作用域的版本号', async () => {
   const user = userEvent.setup()
-  const row = makeJargon(1, {scope_kind: 'chat', scope_id: 'A', revision: 2})
-  const other = makeJargon(2, {scope_kind: 'group', scope_id: 'AB', revision: 5, content: row.content})
+  const row = makeJargon(1, { scope_kind: 'chat', scope_id: 'A', revision: 2 })
+  const other = makeJargon(2, {
+    scope_kind: 'group',
+    scope_id: 'AB',
+    revision: 5,
+    content: row.content,
+  })
   vi.mocked(jargonApi.getJargonVersions).mockResolvedValue([row, other])
-  vi.mocked(jargonApi.updateJargon).mockResolvedValue({success: true, message: 'ok', data: row})
-  render(<QueryClientProvider client={new QueryClient()}>
-    <JargonDetailDialog jargon={row} open onOpenChange={vi.fn()} chatList={chatList} onScopeChange={vi.fn()} onChanged={vi.fn()} />
-  </QueryClientProvider>)
-  await screen.findByRole('button', {name: '保存到全部'})
-  await user.click(screen.getByRole('checkbox', {name: '允许更新'}))
-  await user.click(screen.getByRole('button', {name: '保存到全部'}))
+  vi.mocked(jargonApi.updateJargon).mockResolvedValue({ success: true, message: 'ok', data: row })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <JargonDetailDialog
+        jargon={row}
+        open
+        onOpenChange={vi.fn()}
+        chatList={chatList}
+        onScopeChange={vi.fn()}
+        onChanged={vi.fn()}
+      />
+    </QueryClientProvider>
+  )
+  await screen.findByRole('button', { name: '保存到全部' })
+  await user.click(screen.getByRole('checkbox', { name: '允许更新' }))
+  await user.click(screen.getByRole('button', { name: '保存到全部' }))
   expect(jargonApi.updateJargon).toHaveBeenCalledWith(1, {
-    allow_update: false, revision: 2, all_scope_revisions: {1: 2, 2: 5},
+    allow_update: false,
+    revision: 2,
+    all_scope_revisions: { 1: 2, 2: 5 },
   })
 })
 
 it('按词选择，每个作用域各占一行，共享组的多个聊天共用一行', async () => {
   const user = userEvent.setup()
   const first = makeJargon(1, {
-    scope_kind: 'group', scope_id: 'ab', scope_name: '共享组', meaning: '圈内用法',
-    session_ids: ['a', 'b'], chat_names: ['A 群', 'B 群'],
+    scope_kind: 'group',
+    scope_id: 'ab',
+    scope_name: '共享组',
+    meaning: '圈内用法',
+    session_ids: ['a', 'b'],
+    chat_names: ['A 群', 'B 群'],
   })
   const second = makeJargon(2, { scope_name: '通用词库', meaning: '通用解释' })
   const third = makeJargon(3, { scope_name: '测试群', meaning: '圈内用法' })
@@ -643,9 +615,23 @@ it('按词选择，每个作用域各占一行，共享组的多个聊天共用�
   const word = { ...first, scope_ids: [1, 2, 3] }
   const edit = vi.fn()
   const remove = vi.fn()
-  render(<QueryClientProvider client={new QueryClient()}><JargonList jargons={[word]} loading={false} total={1} page={1} pageSize={20}
-    selectedIds={new Set()} onEdit={edit} onDelete={remove} onToggleSelect={vi.fn()}
-    onToggleSelectAll={vi.fn()} onPageChange={vi.fn()} /></QueryClientProvider>)
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <JargonList
+        jargons={[word]}
+        loading={false}
+        total={1}
+        page={1}
+        pageSize={20}
+        selectedIds={new Set()}
+        onEdit={edit}
+        onDelete={remove}
+        onToggleSelect={vi.fn()}
+        onToggleSelectAll={vi.fn()}
+        onPageChange={vi.fn()}
+      />
+    </QueryClientProvider>
+  )
   const table = within(screen.getByRole('table', { name: '黑话列表' }))
   const toggle = table.getByRole('button', { name: /展开.*3 个作用域/ })
   expect(toggle).toHaveAttribute('aria-expanded', 'false')
@@ -657,8 +643,12 @@ it('按词选择，每个作用域各占一行，共享组的多个聊天共用�
   expect(toggle).toHaveAttribute('aria-expanded', 'true')
   expect(table.getAllByRole('row')).toHaveLength(4) // 表头和三个作用域
   expect(table.getAllByText('圈内用法')).toHaveLength(2)
-  expect(table.getByRole('button', { name: '查看共享组释义' }).closest('tr')).toHaveTextContent('圈内用法')
-  expect(table.getByRole('button', { name: '查看测试群释义' }).closest('tr')).toHaveTextContent('圈内用法')
+  expect(table.getByRole('button', { name: '查看共享组释义' }).closest('tr')).toHaveTextContent(
+    '圈内用法'
+  )
+  expect(table.getByRole('button', { name: '查看测试群释义' }).closest('tr')).toHaveTextContent(
+    '圈内用法'
+  )
   expect(table.getAllByRole('checkbox', { name: /选择黑话/ })).toHaveLength(1)
   await user.click(table.getByText('通用解释'))
   expect(edit).toHaveBeenLastCalledWith(second)

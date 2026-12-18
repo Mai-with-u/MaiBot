@@ -360,21 +360,26 @@ export function normalizeGenerationAttempt(
     generationTrace?: GenerationTraceSnapshot
     providerResponse?: ProviderResponsePayload
     requestKind?: string
+    attemptCount?: number
   }
 ): GenerationAttemptSnapshot | null {
   if (!isRecord(value)) return null
   const legacyError = isRecord(value.error) ? value.error : undefined
+  const hasOwnRequestItems = Array.isArray(value.request_items)
+  const hasOwnOutputItems = Array.isArray(value.output_items)
+  const contentMissing =
+    (fallback.attemptCount ?? 1) >= 2 && !hasOwnRequestItems && !hasOwnOutputItems
   const trace =
     normalizeGenerationTrace(value.trace ?? value.generation_trace) ?? fallback.generationTrace
-  const requestItems = Array.isArray(value.request_items)
-    ? value.request_items
+  const requestItems = hasOwnRequestItems
+    ? (value.request_items as unknown[])
         .map((item, itemIndex) =>
           normalizeContextItemSnapshot(item, itemIndex, `attempt-${index + 1}-request`)
         )
         .filter((item): item is ContextItemSnapshot => item !== null)
     : fallback.requestItems
-  const outputItems = Array.isArray(value.output_items)
-    ? value.output_items
+  const outputItems = hasOwnOutputItems
+    ? (value.output_items as unknown[])
         .map((item, itemIndex) =>
           normalizeContextItemSnapshot(item, itemIndex, `attempt-${index + 1}-output`)
         )
@@ -418,6 +423,7 @@ export function normalizeGenerationAttempt(
     wire_response:
       value.wire_response ?? fallback.providerResponse ?? legacyError?.response_body ?? null,
     output_items: outputItems,
+    ...(contentMissing ? { content_missing: true } : {}),
     trace: trace ?? null,
     error: legacyError
       ? {
@@ -523,6 +529,7 @@ export function normalizeStructuredPromptPayload(value: unknown): StructuredProm
         requestKind: isRecord(value.request)
           ? String(value.request.kind || value.request_type || '')
           : '',
+        attemptCount: rawGenerationAttempts.length,
       })
     )
     .filter((attempt): attempt is GenerationAttemptSnapshot => attempt !== null)
@@ -573,12 +580,48 @@ export function normalizeStructuredPromptPayload(value: unknown): StructuredProm
   }
 }
 
-export function parseStructuredPrompt(content: string): StructuredPromptPayload | null {
-  if (!content.trim()) return null
-  try {
-    const payload = JSON.parse(content) as unknown
-    return normalizeStructuredPromptPayload(payload)
-  } catch {
-    return null
+export function parseStructuredPrompt(content: string): StructuredPromptPayload {
+  const payload = normalizeStructuredPromptPayload(JSON.parse(content))
+  if (!payload) throw new Error('推理过程 JSON 必须是对象')
+  return payload
+}
+
+export function formatDurationMs(durationMs: number | null): string {
+  if (durationMs === null || !Number.isFinite(durationMs)) return ''
+  if (durationMs < 1000) return `${durationMs.toFixed(durationMs >= 100 ? 0 : 1)} ms`
+  return `${(durationMs / 1000).toFixed(2)} s`
+}
+
+export function formatSnapshotTime(value?: string): string {
+  if (!value) return ''
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN')
+}
+
+const LLM_REQUEST_STATUS_LABELS: Record<string, string> = {
+  failed: '本次失败',
+  final_failed: '最终失败',
+  retrying: '等待重试',
+  switching_model: '切换模型',
+  succeeded: '请求成功',
+  completed: '请求成功',
+  succeeded_after_retry: '重试后成功',
+}
+
+export function isLlmRequestSuccessStatus(status?: string): boolean {
+  return status === 'succeeded' || status === 'completed' || status === 'succeeded_after_retry'
+}
+
+export function formatLlmRequestStatus(status?: string): string {
+  return LLM_REQUEST_STATUS_LABELS[status ?? ''] ?? status ?? '状态未知'
+}
+
+export function getLlmRequestStatusStyle(status?: string): string {
+  if (isLlmRequestSuccessStatus(status)) {
+    return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
   }
+  if (status === 'retrying' || status === 'switching_model') {
+    return 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+  }
+  return 'border-destructive/30 bg-destructive/10 text-destructive'
 }

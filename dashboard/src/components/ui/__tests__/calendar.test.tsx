@@ -27,9 +27,7 @@ describe('Calendar', () => {
 
   it('single 模式点击日期触发 onSelect', () => {
     const onSelect = vi.fn()
-    render(
-      <Calendar mode="single" defaultMonth={new Date(2026, 0, 1)} onSelect={onSelect} />
-    )
+    render(<Calendar mode="single" defaultMonth={new Date(2026, 0, 1)} onSelect={onSelect} />)
 
     fireEvent.click(screen.getByRole('button', { name: /15/ }))
 

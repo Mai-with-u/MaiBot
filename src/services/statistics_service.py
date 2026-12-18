@@ -1,16 +1,21 @@
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterator, List, NamedTuple
+from sqlalchemy import case, desc, func, or_
+from sqlmodel import col, select
+from threading import Lock
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, cast
 
 import asyncio
 
-from sqlalchemy import case, desc, func, or_
-from sqlmodel import col, select
-
+from .statistics_cache_files import dashboard_statistics_cache, detailed_statistics_cache
+from .statistics_usage_rules import (
+    merge_time_intervals,
+    normalize_prompt_cache_tokens,
+    sum_merged_interval_seconds,
+)
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Messages, ModelUsage, OnlineTime, ToolRecord
 from src.common.logger import get_logger
 from src.common.message_repository import count_messages, message_time_expression
-from src.services.statistics_cache_files import dashboard_statistics_cache, detailed_statistics_cache
 from src.webui.schemas.statistics import (
     DashboardData,
     DetailedStatisticsData,
@@ -21,11 +26,17 @@ from src.webui.schemas.statistics import (
 
 logger = get_logger("statistics_service")
 
-DASHBOARD_STATISTICS_CACHE_VERSION = 7
+DASHBOARD_STATISTICS_CACHE_VERSION = 8
 DEFAULT_DASHBOARD_CACHE_MAX_AGE_SECONDS = 20 * 60
 DEFAULT_DASHBOARD_CACHE_HOURS = (24, 168, 720)
 _SPARSE_TIME_SERIES_FIELDS = ("hourly_data", "daily_data")
 MODEL_USAGE_BATCH_SIZE = 1000
+_dashboard_cache_write_lock = Lock()
+
+
+def _select(*entities: Any) -> Any:
+    """sqlmodel.select 的重载只覆盖到 4 列，更多列的查询运行时行为不变。"""
+    return cast(Callable[..., Any], select)(*entities)
 
 _detailed_statistics_snapshot: DetailedStatisticsData | None = None
 
@@ -91,20 +102,39 @@ def _usage_totals(items: list[Any]) -> dict[str, Any]:
 async def get_dashboard_statistics(hours: int = 24, *, use_cache: bool = True) -> DashboardData:
     """获取 WebUI 仪表盘统计数据。"""
     if use_cache:
-        cached_data = get_cached_dashboard_statistics(hours)
+        cached_data = await asyncio.to_thread(get_cached_dashboard_statistics, hours)
         if cached_data is not None:
             return cached_data
 
-    data = await compute_dashboard_statistics(hours=hours)
+    generated_at = datetime.now()
+    data = await compute_dashboard_statistics(hours=hours, generated_at=generated_at)
     if use_cache:
-        update_dashboard_statistics_cache_entry(hours, data)
+        await asyncio.to_thread(store_dashboard_statistics_cache, {hours: data}, generated_at=generated_at, merge=True)
     return data
 
 
 def build_empty_dashboard_statistics() -> DashboardData:
     """构造空的 WebUI 仪表盘统计数据。"""
     return DashboardData(
-        summary=StatisticsSummary(),
+        summary=StatisticsSummary(
+            total_requests=0,
+            total_cost=0.0,
+            total_tokens=0,
+            input_tokens=0,
+            output_tokens=0,
+            cache_hit_tokens=0,
+            cache_miss_tokens=0,
+            cache_hit_rate=None,
+            core_cache_hit_tokens=0,
+            core_cache_miss_tokens=0,
+            core_cache_hit_rate=None,
+            online_time=0.0,
+            total_messages=0,
+            total_replies=0,
+            avg_response_time=0.0,
+            cost_per_hour=0.0,
+            tokens_per_hour=0.0,
+        ),
         model_stats=[],
         hourly_data=[],
         daily_data=[],
@@ -112,9 +142,11 @@ def build_empty_dashboard_statistics() -> DashboardData:
     )
 
 
-async def compute_dashboard_statistics(hours: int = 24, *, usage_hourly: Any = None) -> DashboardData:
+async def compute_dashboard_statistics(
+    hours: int = 24, *, generated_at: datetime | None = None, usage_hourly: Any = None,
+) -> DashboardData:
     """获取 WebUI 仪表盘统计数据；小时汇总就绪时用量部分读汇总，结果与直接查明细一致。"""
-    now = datetime.now()
+    now = generated_at or datetime.now()
     start_time = now - timedelta(hours=hours)
     usage_items = await asyncio.to_thread(_window_usage_items, start_time, now, True, usage_hourly)
 
@@ -136,103 +168,75 @@ async def compute_dashboard_statistics(hours: int = 24, *, usage_hourly: Any = N
     )
 
 
+def _dashboard_cache_entries() -> Dict[str, Any]:
+    cache = dashboard_statistics_cache.load()
+    if not isinstance(cache, dict) or cache.get("version") != DASHBOARD_STATISTICS_CACHE_VERSION:
+        return {}
+    entries = cache.get("entries")
+    return entries if isinstance(entries, dict) else {}
+
+
 def get_cached_dashboard_statistics(
     hours: int = 24,
     *,
     max_age_seconds: int = DEFAULT_DASHBOARD_CACHE_MAX_AGE_SECONDS,
 ) -> DashboardData | None:
     """从本地快照读取 WebUI 仪表盘统计数据。"""
-    raw_cache = dashboard_statistics_cache.load()
-    if not isinstance(raw_cache, dict):
-        return None
-    if raw_cache.get("version") != DASHBOARD_STATISTICS_CACHE_VERSION:
-        return None
-
-    generated_at = raw_cache.get("generated_at")
-    if not isinstance(generated_at, (int, float)):
-        return None
-    if datetime.now().timestamp() - float(generated_at) > max_age_seconds:
-        return None
-
-    entries = raw_cache.get("entries")
-    if not isinstance(entries, dict):
-        return None
-
-    entry = entries.get(str(hours))
+    entry = _dashboard_cache_entries().get(str(hours))
     if not isinstance(entry, dict):
         return None
 
+    generated_at = entry.get("generated_at")
+    if not isinstance(generated_at, (int, float)):
+        return None
+    if datetime.now().timestamp() - generated_at > max_age_seconds:
+        return None
+
     try:
-        expanded_entry = _expand_dashboard_cache_entry(entry, hours=hours, generated_at=float(generated_at))
+        expanded_entry = _expand_dashboard_cache_entry(entry, hours=hours, generated_at=generated_at)
         return DashboardData.model_validate(expanded_entry)
     except Exception as e:
-        logger.warning(f"读取 WebUI 统计缓存失败，将实时计算: {e}")
+        logger.warning(f"读取 WebUI {hours} 小时统计缓存失败，将实时计算: {e}")
         return None
 
 
 def store_dashboard_statistics_cache(
-    entries: dict[int, DashboardData], *, generated_at: datetime | None = None
+    entries: Dict[int, DashboardData], *, generated_at: datetime | None = None, merge: bool = False
 ) -> None:
-    """保存 WebUI 仪表盘统计数据快照。"""
-    snapshot_time = generated_at or datetime.now()
-    dashboard_statistics_cache.save(
-        {
-            "version": DASHBOARD_STATISTICS_CACHE_VERSION,
-            "generated_at": snapshot_time.timestamp(),
-            "entries": {str(hours): _compact_dashboard_cache_entry(data) for hours, data in entries.items()},
-        }
-    )
-
-
-def update_dashboard_statistics_cache_entry(
-    hours: int,
-    data: DashboardData,
-    *,
-    generated_at: datetime | None = None,
-) -> None:
-    """更新单个 WebUI 仪表盘统计缓存条目。"""
-    raw_cache = dashboard_statistics_cache.load()
-    entries: dict[str, Any] = {}
-    if isinstance(raw_cache, dict) and isinstance(raw_cache.get("entries"), dict):
-        entries.update(raw_cache["entries"])
-
-    snapshot_time = generated_at or datetime.now()
-    entries[str(hours)] = _compact_dashboard_cache_entry(data)
-    dashboard_statistics_cache.save(
-        {
-            "version": DASHBOARD_STATISTICS_CACHE_VERSION,
-            "generated_at": snapshot_time.timestamp(),
-            "entries": entries,
-        }
-    )
+    """定时刷新整份快照，按需计算只更新所请求周期及其时间窗口。"""
+    timestamp = (generated_at or datetime.now()).timestamp()
+    updated = {str(hours): _compact_dashboard_cache_entry(data, timestamp) for hours, data in entries.items()}
+    # 主循环与 WebUI 的写入来自不同线程，合并时要一起保护读取和替换。
+    with _dashboard_cache_write_lock:
+        if merge:
+            updated = {**_dashboard_cache_entries(), **updated}
+        dashboard_statistics_cache.save({"version": DASHBOARD_STATISTICS_CACHE_VERSION, "entries": updated})
 
 
 async def refresh_dashboard_statistics_cache(
     hours_values: tuple[int, ...] = DEFAULT_DASHBOARD_CACHE_HOURS, *, usage_hourly: Any = None,
 ) -> None:
     """刷新 WebUI 仪表盘统计数据快照。"""
-    cache_entries: dict[int, DashboardData] = {}
+    generated_at = datetime.now()
+    cache_entries: Dict[int, DashboardData] = {}
     for hours in hours_values:
-        cache_entries[hours] = await compute_dashboard_statistics(hours=hours, usage_hourly=usage_hourly)
-    store_dashboard_statistics_cache(cache_entries)
+        cache_entries[hours] = await compute_dashboard_statistics(
+            hours=hours, generated_at=generated_at, usage_hourly=usage_hourly
+        )
+    await asyncio.to_thread(store_dashboard_statistics_cache, cache_entries, generated_at=generated_at)
 
 
-def _compact_dashboard_cache_entry(data: DashboardData) -> dict[str, Any]:
+def _compact_dashboard_cache_entry(data: DashboardData, generated_at: float) -> Dict[str, Any]:
     """压缩 WebUI 仪表盘缓存条目，去掉全 0 时间桶。"""
     entry = data.model_dump(mode="json")
     for field_name in _SPARSE_TIME_SERIES_FIELDS:
-        series = entry.get(field_name)
-        if isinstance(series, list):
-            entry[field_name] = [item for item in series if not _is_empty_time_series_item(item)]
-    entry["sparse"] = True
+        entry[field_name] = [item for item in entry[field_name] if not _is_empty_time_series_item(item)]
+    entry["generated_at"] = generated_at
     return entry
 
 
-def _expand_dashboard_cache_entry(entry: dict[str, Any], *, hours: int, generated_at: float) -> dict[str, Any]:
+def _expand_dashboard_cache_entry(entry: Dict[str, Any], *, hours: int, generated_at: float) -> Dict[str, Any]:
     """将稀疏缓存条目展开为前端需要的完整时间序列。"""
-    if entry.get("sparse") is not True:
-        return entry
-
     expanded = dict(entry)
     generated_datetime = datetime.fromtimestamp(generated_at)
     expanded["hourly_data"] = _expand_time_series(
@@ -249,7 +253,7 @@ def _expand_dashboard_cache_entry(entry: dict[str, Any], *, hours: int, generate
         step=timedelta(days=1),
         timestamp_format="%Y-%m-%dT00:00:00",
     )
-    expanded.pop("sparse", None)
+    expanded.pop("generated_at")
     return expanded
 
 
@@ -347,24 +351,6 @@ def _calculate_cache_hit_rate(hit_tokens: Any, miss_tokens: Any) -> float | None
     return normalized_hit_tokens / cache_token_total
 
 
-def _normalize_cache_tokens(
-    prompt_tokens: int,
-    cache_enabled: bool,
-    hit_tokens: int,
-    miss_tokens: int,
-) -> tuple[int, int]:
-    """规范化单条调用的缓存 token，供最近活动展示使用。"""
-    if not cache_enabled:
-        return 0, 0
-    normalized_hit_tokens = max(hit_tokens, 0)
-    normalized_miss_tokens = max(miss_tokens, 0)
-    if normalized_miss_tokens == 0 and normalized_hit_tokens > 0:
-        normalized_miss_tokens = max(prompt_tokens - normalized_hit_tokens, 0)
-    if normalized_hit_tokens + normalized_miss_tokens == 0 and prompt_tokens > 0:
-        normalized_miss_tokens = prompt_tokens
-    return normalized_hit_tokens, normalized_miss_tokens
-
-
 async def get_summary_statistics(
     start_time: datetime, end_time: datetime, *, usage_items: list[Any] | None = None,
 ) -> StatisticsSummary:
@@ -415,7 +401,7 @@ def _summary_usage_row(start_time: datetime, end_time: datetime) -> Any:
         cache_hit_tokens_expr = _cache_hit_tokens_expression()
         cache_miss_tokens_expr = _cache_miss_tokens_expression()
         is_core_task = col(ModelUsage.task_name) == "planner"
-        statement = select(
+        statement = _select(
             func.count().label("total_requests"),
             func.sum(col(ModelUsage.cost)).label("total_cost"),
             func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
@@ -472,11 +458,11 @@ def _apply_summary_activity(summary: StatisticsSummary, start_time: datetime, en
         )
         online_records = session.exec(statement).all()
 
-    for record in online_records:
-        start = max(record.start_timestamp, start_time)
-        end = min(record.end_timestamp, end_time)
-        if end > start:
-            summary.online_time += (end - start).total_seconds()
+    summary.online_time = sum_merged_interval_seconds(
+        ((record.start_timestamp, record.end_timestamp) for record in online_records),
+        start_time=start_time,
+        end_time=end_time,
+    )
 
     summary.total_messages = count_messages(
         start_time=start_time.timestamp(), end_time=end_time.timestamp(), time_field="statistics_time"
@@ -498,16 +484,18 @@ def fetch_window_usage_totals(start_time: datetime, end_time: datetime, *, usage
     """汇总 [start_time, end_time) 内的模型调用与在线时长，供详细统计计算上一周期环比。"""
     usage_items = _window_usage_items(start_time, end_time, False, usage_hourly)
     with get_db_session(auto_commit=False) as session:
-        row = None if usage_items is not None else session.exec(
-            select(
-                func.count().label("total_requests"),
-                func.sum(col(ModelUsage.cost)).label("total_cost"),
-                func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
-                func.sum(col(ModelUsage.completion_tokens)).label("output_tokens"),
-                func.sum(_cache_hit_tokens_expression()).label("cache_hit_tokens"),
-                func.sum(_cache_miss_tokens_expression()).label("cache_miss_tokens"),
-            ).where(col(ModelUsage.timestamp) >= start_time, col(ModelUsage.timestamp) < end_time)
-        ).one()
+        usage_row = None
+        if usage_items is None:
+            usage_row = session.exec(
+                _select(
+                    func.count().label("total_requests"),
+                    func.sum(col(ModelUsage.cost)).label("total_cost"),
+                    func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
+                    func.sum(col(ModelUsage.completion_tokens)).label("output_tokens"),
+                    func.sum(_cache_hit_tokens_expression()).label("cache_hit_tokens"),
+                    func.sum(_cache_miss_tokens_expression()).label("cache_miss_tokens"),
+                ).where(col(ModelUsage.timestamp) >= start_time, col(ModelUsage.timestamp) < end_time)
+            ).one()
         online_records = session.exec(
             select(OnlineTime).where(
                 col(OnlineTime.end_timestamp) >= start_time,
@@ -515,18 +503,21 @@ def fetch_window_usage_totals(start_time: datetime, end_time: datetime, *, usage
             )
         ).all()
 
-    online_time = 0.0
-    for record in online_records:
-        overlap_start = max(record.start_timestamp, start_time)
-        overlap_end = min(record.end_timestamp, end_time)
-        if overlap_end > overlap_start:
-            online_time += (overlap_end - overlap_start).total_seconds()
+    online_time = sum_merged_interval_seconds(
+        ((record.start_timestamp, record.end_timestamp) for record in online_records),
+        start_time=start_time,
+        end_time=end_time,
+    )
 
     if usage_items is not None:
         totals = _usage_totals(usage_items)
         row = tuple(totals[name] for name in (
             "total_requests", "total_cost", "input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens",
         ))
+    elif usage_row is None:
+        raise RuntimeError("用量汇总查询未返回结果")
+    else:
+        row = usage_row
     total_requests, total_cost, input_tokens, output_tokens, cache_hit_tokens, cache_miss_tokens = row
     return {
         "total_requests": int(total_requests or 0),
@@ -586,7 +577,7 @@ def _get_model_statistics_sync(
     cache_hit_tokens_expr = _cache_hit_tokens_expression()
     cache_miss_tokens_expr = _cache_miss_tokens_expression()
     statement = (
-        select(
+        _select(
             model_name_expr.label("model_name"),
             func.count().label("request_count"),
             func.sum(col(ModelUsage.cost)).label("total_cost"),
@@ -639,21 +630,11 @@ def _get_hourly_online_seconds_sync(start_time: datetime, end_time: datetime) ->
     with get_db_session(auto_commit=False) as session:
         online_intervals = session.exec(statement).all()
 
-    clipped_intervals = sorted(
-        (
-            max(record_start, start_time),
-            min(record_end, end_time),
-        )
-        for record_start, record_end in online_intervals
-        if min(record_end, end_time) > max(record_start, start_time)
+    merged_intervals = merge_time_intervals(
+        online_intervals,
+        start_time=start_time,
+        end_time=end_time,
     )
-    merged_intervals: list[tuple[datetime, datetime]] = []
-    for interval_start, interval_end in clipped_intervals:
-        if merged_intervals and interval_start <= merged_intervals[-1][1]:
-            previous_start, previous_end = merged_intervals[-1]
-            merged_intervals[-1] = (previous_start, max(previous_end, interval_end))
-        else:
-            merged_intervals.append((interval_start, interval_end))
 
     hourly_seconds: Dict[str, float] = {}
     for interval_start, interval_end in merged_intervals:
@@ -693,44 +674,65 @@ def _series_rows_from_items(usage_items: list[Any], label_format: str) -> dict[s
     return {label: (label, *totals) for label, totals in grouped.items()}
 
 
-def _get_hourly_statistics_sync(
-    start_time: datetime, end_time: datetime, usage_items: list[Any] | None = None,
+def _get_time_series_statistics_sync(
+    start_time: datetime,
+    end_time: datetime,
+    *,
+    timestamp_format: str,
+    step: timedelta,
+    usage_items: list[Any] | None = None,
 ) -> List[TimeSeriesData]:
-    """在线程中同步执行按小时聚合。"""
+    """在线程中同步按指定粒度聚合 LLM 请求、费用和 token。"""
     if usage_items is not None:
-        return _hourly_series(start_time, end_time, _series_rows_from_items(usage_items, "%Y-%m-%dT%H:00:00"))
-    hour_expr = func.strftime("%Y-%m-%dT%H:00:00", col(ModelUsage.timestamp))
-    cache_hit_tokens_expr = _cache_hit_tokens_expression()
-    cache_miss_tokens_expr = _cache_miss_tokens_expression()
-    statement = (
-        select(
-            hour_expr.label("hour"),
-            func.count().label("requests"),
-            func.sum(col(ModelUsage.cost)).label("cost"),
-            func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
-            func.sum(col(ModelUsage.completion_tokens)).label("output_tokens"),
-            func.sum(cache_hit_tokens_expr).label("cache_hit_tokens"),
-            func.sum(cache_miss_tokens_expr).label("cache_miss_tokens"),
+        data_dict = _series_rows_from_items(usage_items, timestamp_format)
+    else:
+        bucket_expr = func.strftime(timestamp_format, col(ModelUsage.timestamp))
+        cache_hit_tokens_expr = _cache_hit_tokens_expression()
+        cache_miss_tokens_expr = _cache_miss_tokens_expression()
+        statement = (
+            _select(
+                bucket_expr.label("bucket"),
+                func.count().label("requests"),
+                func.sum(col(ModelUsage.cost)).label("cost"),
+                func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
+                func.sum(col(ModelUsage.completion_tokens)).label("output_tokens"),
+                func.sum(cache_hit_tokens_expr).label("cache_hit_tokens"),
+                func.sum(cache_miss_tokens_expr).label("cache_miss_tokens"),
+            )
+            .where(col(ModelUsage.timestamp) >= start_time, col(ModelUsage.timestamp) <= end_time)
+            .group_by(bucket_expr)
         )
-        .where(col(ModelUsage.timestamp) >= start_time, col(ModelUsage.timestamp) <= end_time)
-        .group_by(hour_expr)
+
+        with get_db_session(auto_commit=False) as session:
+            rows = session.exec(statement).all()
+        data_dict = {row[0]: row for row in rows}
+    return _build_time_series(
+        start_time=start_time,
+        end_time=end_time,
+        step=step,
+        timestamp_format=timestamp_format,
+        data_dict=data_dict,
     )
 
-    with get_db_session(auto_commit=False) as session:
-        rows = session.exec(statement).all()
-    return _hourly_series(start_time, end_time, {row[0]: row for row in rows})
 
-
-def _hourly_series(start_time: datetime, end_time: datetime, data_dict: dict) -> List[TimeSeriesData]:
-    result = []
-    current = start_time.replace(minute=0, second=0, microsecond=0)
+def _build_time_series(
+    *,
+    start_time: datetime,
+    end_time: datetime,
+    step: timedelta,
+    timestamp_format: str,
+    data_dict: dict[str, Any],
+) -> List[TimeSeriesData]:
+    result: List[TimeSeriesData] = []
+    current = _floor_time_for_format(start_time, timestamp_format)
     while current <= end_time:
-        hour_str = current.strftime("%Y-%m-%dT%H:00:00")
-        if hour_str in data_dict:
-            row = data_dict[hour_str]
+        bucket_str = current.strftime(timestamp_format)
+        if bucket_str in data_dict:
+            row = data_dict[bucket_str]
             result.append(
                 TimeSeriesData(
-                    timestamp=hour_str,
+                    timestamp=bucket_str,
+                    online_seconds=0.0,
                     requests=row[1] or 0,
                     cost=float(row[2] or 0.0),
                     tokens=int(row[3] or 0) + int(row[4] or 0),
@@ -741,10 +743,22 @@ def _hourly_series(start_time: datetime, end_time: datetime, data_dict: dict) ->
                 )
             )
         else:
-            result.append(TimeSeriesData(timestamp=hour_str, requests=0, cost=0.0, tokens=0))
-        current += timedelta(hours=1)
-
+            result.append(TimeSeriesData(timestamp=bucket_str, online_seconds=0.0, requests=0, cost=0.0, tokens=0))
+        current += step
     return result
+
+
+def _get_hourly_statistics_sync(
+    start_time: datetime, end_time: datetime, usage_items: list[Any] | None = None,
+) -> List[TimeSeriesData]:
+    """在线程中同步执行按小时聚合。"""
+    return _get_time_series_statistics_sync(
+        start_time,
+        end_time,
+        timestamp_format="%Y-%m-%dT%H:00:00",
+        step=timedelta(hours=1),
+        usage_items=usage_items,
+    )
 
 
 async def get_daily_statistics(
@@ -758,54 +772,13 @@ def _get_daily_statistics_sync(
     start_time: datetime, end_time: datetime, usage_items: list[Any] | None = None,
 ) -> List[TimeSeriesData]:
     """在线程中同步执行按天聚合。"""
-    if usage_items is not None:
-        return _daily_series(start_time, end_time, _series_rows_from_items(usage_items, "%Y-%m-%dT00:00:00"))
-    day_expr = func.strftime("%Y-%m-%dT00:00:00", col(ModelUsage.timestamp))
-    cache_hit_tokens_expr = _cache_hit_tokens_expression()
-    cache_miss_tokens_expr = _cache_miss_tokens_expression()
-    statement = (
-        select(
-            day_expr.label("day"),
-            func.count().label("requests"),
-            func.sum(col(ModelUsage.cost)).label("cost"),
-            func.sum(col(ModelUsage.prompt_tokens)).label("input_tokens"),
-            func.sum(col(ModelUsage.completion_tokens)).label("output_tokens"),
-            func.sum(cache_hit_tokens_expr).label("cache_hit_tokens"),
-            func.sum(cache_miss_tokens_expr).label("cache_miss_tokens"),
-        )
-        .where(col(ModelUsage.timestamp) >= start_time, col(ModelUsage.timestamp) <= end_time)
-        .group_by(day_expr)
+    return _get_time_series_statistics_sync(
+        start_time,
+        end_time,
+        timestamp_format="%Y-%m-%dT00:00:00",
+        step=timedelta(days=1),
+        usage_items=usage_items,
     )
-
-    with get_db_session(auto_commit=False) as session:
-        rows = session.exec(statement).all()
-    return _daily_series(start_time, end_time, {row[0]: row for row in rows})
-
-
-def _daily_series(start_time: datetime, end_time: datetime, data_dict: dict) -> List[TimeSeriesData]:
-    result = []
-    current = start_time.replace(hour=0, minute=0, second=0, microsecond=0)
-    while current <= end_time:
-        day_str = current.strftime("%Y-%m-%dT00:00:00")
-        if day_str in data_dict:
-            row = data_dict[day_str]
-            result.append(
-                TimeSeriesData(
-                    timestamp=day_str,
-                    requests=row[1] or 0,
-                    cost=float(row[2] or 0.0),
-                    tokens=int(row[3] or 0) + int(row[4] or 0),
-                    input_tokens=int(row[3] or 0),
-                    output_tokens=int(row[4] or 0),
-                    cache_hit_tokens=int(row[5] or 0),
-                    cache_miss_tokens=int(row[6] or 0),
-                )
-            )
-        else:
-            result.append(TimeSeriesData(timestamp=day_str, requests=0, cost=0.0, tokens=0))
-        current += timedelta(days=1)
-
-    return result
 
 
 async def get_recent_activity(
@@ -836,11 +809,14 @@ def _get_recent_activity_sync(
     for record in records:
         input_tokens = record.prompt_tokens
         output_tokens = record.completion_tokens
-        cache_hit_tokens, cache_miss_tokens = _normalize_cache_tokens(
-            prompt_tokens=input_tokens,
-            cache_enabled=record.prompt_cache_enabled,
-            hit_tokens=record.prompt_cache_hit_tokens,
-            miss_tokens=record.prompt_cache_miss_tokens,
+        cache_hit_tokens, cache_miss_tokens = (
+            normalize_prompt_cache_tokens(
+                input_tokens,
+                record.prompt_cache_hit_tokens,
+                record.prompt_cache_miss_tokens,
+            )
+            if record.prompt_cache_enabled
+            else (0, 0)
         )
         activities.append(
             {
@@ -878,17 +854,22 @@ def fetch_model_usage_since(
         raise ValueError("batch_size 必须大于 0")
 
     with get_db_session(auto_commit=False) as session:
-        max_id = session.exec(
-            select(func.max(col(ModelUsage.id))).where(col(ModelUsage.timestamp) >= query_start_time)
+        bounds = session.exec(
+            select(func.min(col(ModelUsage.id)), func.max(col(ModelUsage.id))).where(
+                col(ModelUsage.timestamp) >= query_start_time
+            )
         ).first()
-    if not isinstance(max_id, int):
+    if bounds is None:
+        return
+    min_id, max_id = bounds[0], bounds[1]
+    if not isinstance(min_id, int) or not isinstance(max_id, int):
         return
 
-    last_id = 0
+    last_id = min_id - 1
     while last_id < max_id:
         with get_db_session(auto_commit=False) as session:
             statement = (
-                select(
+                _select(
                     col(ModelUsage.id),
                     col(ModelUsage.timestamp),
                     col(ModelUsage.request_type),
@@ -942,7 +923,7 @@ def fetch_model_duration_aggregates_since(query_start_time: datetime) -> list[di
     """在数据库内聚合指定时间之后的模型耗时统计。"""
     with get_db_session(auto_commit=False) as session:
         statement = (
-            select(
+            _select(
                 col(ModelUsage.request_type),
                 col(ModelUsage.model_api_provider_name),
                 col(ModelUsage.model_assign_name),
@@ -1010,7 +991,7 @@ def iter_messages_since(
     if batch_size <= 0:
         raise ValueError("batch_size 必须大于 0")
     with get_db_session(auto_commit=False) as session:
-        statement = select(
+        statement = _select(
             col(Messages.timestamp),
             col(Messages.platform),
             col(Messages.user_id),
@@ -1022,13 +1003,6 @@ def iter_messages_since(
         for batch in session.exec(statement.execution_options(yield_per=batch_size)).partitions(batch_size):
             for row in batch:
                 yield StatisticsMessageRow(*row)
-
-
-def fetch_tool_records_since(query_start_time: datetime) -> list[ToolRecord]:
-    """获取指定时间之后的工具调用记录。"""
-    with get_db_session(auto_commit=False) as session:
-        statement = select(ToolRecord).where(col(ToolRecord.timestamp) >= query_start_time)
-        return list(session.exec(statement).all())
 
 
 def get_earliest_statistics_time(fallback_time: datetime) -> datetime:

@@ -1,6 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import asyncio
 
@@ -48,7 +48,7 @@ def _prepare_search_kernel(kernel: SDKMemoryKernel, monkeypatch: pytest.MonkeyPa
     async def fake_initialize() -> None:
         return None
 
-    kernel.retriever = object()
+    kernel.retriever = cast(Any, object())
     kernel.episode_retriever = object()  # type: ignore[assignment]
     kernel.aggregate_query_service = object()  # type: ignore[assignment]
     monkeypatch.setattr(kernel, "initialize", fake_initialize)

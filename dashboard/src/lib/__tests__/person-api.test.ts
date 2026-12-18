@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, backendApi } from '@/lib/http'
@@ -114,6 +115,58 @@ describe('getPersonList', () => {
 
     await expect(getPersonList({ page: 1 })).rejects.toMatchObject({ status: 500 })
   })
+
+  it('支持通过 params.signal 或第二参数透传 AbortSignal', async () => {
+    const controllerA = new AbortController()
+    const controllerB = new AbortController()
+    const controllerC = new AbortController()
+    getMock.mockResolvedValue({ success: true, total: 0, page: 1, page_size: 20, data: [] })
+
+    await getPersonList({ page: 1, signal: controllerA.signal })
+    expect(getMock).toHaveBeenLastCalledWith('/api/webui/person/list', {
+      query: {
+        page: 1,
+        page_size: undefined,
+        search: undefined,
+        is_known: undefined,
+        platform: undefined,
+        user_id: undefined,
+        exclude_numeric_user_ids: undefined,
+      },
+      signal: controllerA.signal,
+      errorMessage: '获取人物列表失败',
+    })
+
+    await getPersonList({ page: 2 }, controllerB.signal)
+    expect(getMock).toHaveBeenLastCalledWith('/api/webui/person/list', {
+      query: {
+        page: 2,
+        page_size: undefined,
+        search: undefined,
+        is_known: undefined,
+        platform: undefined,
+        user_id: undefined,
+        exclude_numeric_user_ids: undefined,
+      },
+      signal: controllerB.signal,
+      errorMessage: '获取人物列表失败',
+    })
+
+    await getPersonList({ page: 3 }, { signal: controllerC.signal })
+    expect(getMock).toHaveBeenLastCalledWith('/api/webui/person/list', {
+      query: {
+        page: 3,
+        page_size: undefined,
+        search: undefined,
+        is_known: undefined,
+        platform: undefined,
+        user_id: undefined,
+        exclude_numeric_user_ids: undefined,
+      },
+      signal: controllerC.signal,
+      errorMessage: '获取人物列表失败',
+    })
+  })
 })
 
 describe('getPersonDetail', () => {
@@ -185,7 +238,14 @@ describe('deletePerson', () => {
 
 describe('getPersonStats', () => {
   it('从 stats/summary 端点读取并解包 data 字段', async () => {
-    const stats = { total: 10, individuals: 8, linked_individuals: 2, known: 6, unknown: 4, platforms: { qq: 10 } }
+    const stats = {
+      total: 10,
+      individuals: 8,
+      linked_individuals: 2,
+      known: 6,
+      unknown: 4,
+      platforms: { qq: 10 },
+    }
     getMock.mockResolvedValue({ success: true, data: stats })
 
     await expect(getPersonStats()).resolves.toBe(stats)

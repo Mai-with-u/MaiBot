@@ -1,28 +1,31 @@
 # 使用基于时间戳的文件处理器，简单的轮转份数限制
 
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterator, Optional, Set, TextIO
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, TextIO
 
 import asyncio
 import json
 import logging
+import sys
 import threading
 import time
 
 import structlog
 import tomlkit
 
+from .logger_color_and_mapping import CONVERTED_MODULE_COLORS as MODULE_COLORS, MODULE_ALIASES, RESET_COLOR
 from .paths import get_instance_root
-from .logger_color_and_mapping import MODULE_ALIASES, RESET_COLOR, CONVERTED_MODULE_COLORS as MODULE_COLORS
 
 
-# 创建logs目录
-LOG_DIR = Path("logs")
-LOG_DIR.mkdir(exist_ok=True)
-logger_file = Path(__file__).resolve()
+# 统一基于实例根目录定位日志目录与配置文件
 PROJECT_ROOT = get_instance_root()
+LOG_DIR = PROJECT_ROOT / "logs"
+LOG_CONFIG_PATH = PROJECT_ROOT / "config" / "bot_config.toml"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 # 全局handler实例，避免重复创建
 _file_handler = None
 _console_handler = None
@@ -30,11 +33,18 @@ _ws_handler = None
 # 全局标志，防止重复初始化
 _logging_initialized = False
 _cleanup_task_started = False
+_ws_http_loop: Optional[asyncio.AbstractEventLoop] = None
+_ws_http_loop_lock = threading.Lock()
 
-DEFAULT_LIBRARY_LOG_LEVELS: dict[str, str] = {
+DEFAULT_LIBRARY_LOG_LEVELS: Dict[str, str] = {
     "aiohttp": "WARNING",
     "PIL": "WARNING",
 }
+
+
+def _resolve_log_level(level_name: object, default: int = logging.INFO) -> int:
+    """将日志级别名称解析为标准 logging 数值。"""
+    return getattr(logging, str(level_name).upper(), default)
 
 
 def get_file_handler():
@@ -42,7 +52,7 @@ def get_file_handler():
     global _file_handler
     if _file_handler is None:
         # 确保日志目录存在
-        LOG_DIR.mkdir(exist_ok=True)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
 
         # 检查现有handler，避免重复创建
         root_logger = logging.getLogger()
@@ -60,7 +70,7 @@ def get_file_handler():
         )
         # 设置文件handler的日志级别
         file_level = LOG_CONFIG.get("file_log_level", LOG_CONFIG.get("log_level", "INFO"))
-        _file_handler.setLevel(getattr(logging, file_level.upper(), logging.INFO))
+        _file_handler.setLevel(_resolve_log_level(file_level))
     return _file_handler
 
 
@@ -71,7 +81,7 @@ def get_console_handler():
         _console_handler = logging.StreamHandler()
         # 设置控制台handler的日志级别
         console_level = LOG_CONFIG.get("console_log_level", LOG_CONFIG.get("log_level", "INFO"))
-        _console_handler.setLevel(getattr(logging, console_level.upper(), logging.INFO))
+        _console_handler.setLevel(_resolve_log_level(console_level))
     return _console_handler
 
 
@@ -98,6 +108,27 @@ def get_ws_handler():
     return _ws_handler
 
 
+def bind_ws_http_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """将 WebSocket 日志广播绑定到 HTTP 专用事件循环。"""
+    global _ws_http_loop
+    with _ws_http_loop_lock:
+        _ws_http_loop = loop
+        handler = _ws_handler
+    if handler is not None:
+        handler.set_loop(loop)
+
+
+async def unbind_ws_http_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """在 HTTP 专用循环退出前解绑并停止 WebSocket 日志消费者。"""
+    global _ws_http_loop
+    with _ws_http_loop_lock:
+        if _ws_http_loop is loop:
+            _ws_http_loop = None
+        handler = _ws_handler
+    if handler is not None and handler.loop is loop:
+        await handler.stop()
+
+
 def initialize_ws_handler(loop):
     """初始化 WebSocket handler 的事件循环
 
@@ -105,10 +136,10 @@ def initialize_ws_handler(loop):
         loop: asyncio 事件循环
     """
     handler = get_ws_handler()
-    handler.set_loop(loop)
-
-    # 为 WebSocket handler 设置 JSON 格式化器（与文件格式相同）
-    handler.setFormatter(file_formatter)
+    with _ws_http_loop_lock:
+        http_loop = _ws_http_loop
+    target_loop = http_loop if http_loop is not None and not http_loop.is_closed() else loop
+    handler.set_loop(target_loop)
 
     # 添加到根日志记录器
     root_logger = logging.getLogger()
@@ -134,10 +165,26 @@ class TimestampedFileHandler(logging.Handler):
         self.current_stream = None
         self._init_current_file()
 
+    def _next_log_file_path(self) -> Path:
+        """生成不与当前文件或同秒已存在文件冲突的日志文件路径。"""
+        now = datetime.now()
+        timestamp = now.strftime("%Y%m%d_%H%M%S")
+        candidate = self.log_dir / f"app_{timestamp}.log.jsonl"
+        if candidate != self.current_file and not candidate.exists():
+            return candidate
+
+        micro_timestamp = f"{timestamp}_{now.microsecond:06d}"
+        seq = 0
+        while True:
+            suffix = "" if seq == 0 else f"_{seq:04d}"
+            candidate = self.log_dir / f"app_{micro_timestamp}{suffix}.log.jsonl"
+            if candidate != self.current_file and not candidate.exists():
+                return candidate
+            seq += 1
+
     def _init_current_file(self):
         """初始化当前日志文件"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.current_file = self.log_dir / f"app_{timestamp}.log.jsonl"
+        self.current_file = self._next_log_file_path()
         self.current_stream = open(self.current_file, "a", encoding=self.encoding)
         # 追加模式下流位置就是文件已有字节数；后续由 emit 累加写入量，
         # 避免每条日志都去文件系统确认一次大小。
@@ -151,6 +198,7 @@ class TimestampedFileHandler(logging.Handler):
         """执行轮转：关闭当前文件，创建新文件"""
         if self.current_stream:
             self.current_stream.close()
+            self.current_stream = None
 
         # 清理旧文件
         self._cleanup_old_files()
@@ -164,8 +212,8 @@ class TimestampedFileHandler(logging.Handler):
             # 获取所有日志文件
             log_files = list(self.log_dir.glob("app_*.log.jsonl"))
 
-            # 按修改时间排序
-            log_files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+            # 按修改时间排序，同时间按文件名倒序确保同秒轮转文件稳定排序
+            log_files.sort(key=lambda f: (f.stat().st_mtime_ns, f.name), reverse=True)
 
             # 删除超出数量限制的文件
             for old_file in log_files[self.backup_count :]:
@@ -186,13 +234,14 @@ class TimestampedFileHandler(logging.Handler):
                 if self._should_rollover():
                     self._do_rollover()
 
-                # 写入日志
+                # 写入日志。普通日志留在缓冲区，WARNING 及以上立即落盘。
                 if self.current_stream:
                     msg = self.format(record)
-                    self.current_stream.write(msg + "\n")
-                    self.current_stream.flush()
-                    # flush 之后流位置即文件当前字节数，用它更新写入量。
-                    self._written_bytes = self.current_stream.tell()
+                    payload = msg + "\n"
+                    self.current_stream.write(payload)
+                    self._written_bytes += len(payload.encode(self.encoding))
+                    if record.levelno >= logging.WARNING:
+                        self.current_stream.flush()
 
         except Exception:
             self.handleError(record)
@@ -206,6 +255,14 @@ class TimestampedFileHandler(logging.Handler):
         super().close()
 
 
+def _has_log_subscribers() -> bool:
+    """日志 WebSocket 尚未加载或没有订阅者时，跳过推送。"""
+    manager_module = sys.modules.get("src.webui.routers.websocket.manager")
+    if manager_module is None:
+        return False
+    return manager_module.websocket_manager.has_log_subscribers()
+
+
 async def stop_ws_broadcasts() -> None:
     """停止接收日志广播，取消并收齐已创建的任务，早于事件循环关闭。"""
     if _ws_handler is not None:
@@ -213,24 +270,75 @@ async def stop_ws_broadcasts() -> None:
 
 
 class WebSocketLogHandler(logging.Handler):
-    """WebSocket 日志处理器 - 将日志实时推送到前端"""
+    """WebSocket 日志处理器 - 通过有界队列向 HTTP 循环单消费者批量推送日志"""
 
     _log_counter = 0  # 类级别计数器,确保 ID 唯一性
+    _MAX_QUEUE_SIZE = 2048
+    _BATCH_SIZE = 64
 
     def __init__(self, loop=None):
         super().__init__()
         self.loop = loop
         self._initialized = False
-        self._broadcast_tasks: Set[asyncio.Task] = set()
+        self._queue_lock = threading.Lock()
+        self._pending_logs: Deque[Dict[str, Any]] = deque(maxlen=self._MAX_QUEUE_SIZE)
+        self._flush_scheduled = False
+        self._consumer_task: Optional[asyncio.Task[None]] = None
 
     def set_loop(self, loop):
-        """设置事件循环"""
-        self.loop = loop
-        self._initialized = True
+        """设置用于单消费者批刷日志的事件循环。"""
+        old_loop: Optional[asyncio.AbstractEventLoop] = None
+        old_task: Optional[asyncio.Task[None]] = None
+        should_wake = False
+        with self._queue_lock:
+            if self.loop is loop and self._initialized:
+                return
+            old_loop = self.loop
+            old_task = self._consumer_task
+            self._consumer_task = None
+            self._flush_scheduled = False
+            self.loop = loop
+            self._initialized = True
+            if self._pending_logs and loop is not None and not loop.is_closed() and loop.is_running():
+                self._flush_scheduled = True
+                should_wake = True
 
-    def _consume_broadcast_result(self, task: asyncio.Task) -> None:
-        """消费日志广播任务异常，避免后台任务异常泄漏到事件循环。"""
-        self._broadcast_tasks.discard(task)
+        if old_task is not None and not old_task.done() and old_loop is not None and not old_loop.is_closed():
+            try:
+                if old_loop.is_running():
+                    old_loop.call_soon_threadsafe(old_task.cancel)
+                else:
+                    old_task.cancel()
+            except RuntimeError:
+                pass
+
+        if should_wake and loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._start_or_wake_consumer, loop)
+            except Exception:
+                with self._queue_lock:
+                    if self.loop is loop and self._consumer_task is None:
+                        self._flush_scheduled = False
+
+    def _on_consumer_done(self, task: asyncio.Task[None]) -> None:
+        """消费日志消费者任务结果，若仍有积压日志则按需续调。"""
+        reschedule_loop: Optional[asyncio.AbstractEventLoop] = None
+        with self._queue_lock:
+            if self._consumer_task is task:
+                self._consumer_task = None
+                self._flush_scheduled = False
+            if (
+                self._consumer_task is None
+                and self._pending_logs
+                and self._initialized
+                and self.loop is not None
+                and not self.loop.is_closed()
+                and self.loop.is_running()
+                and not self._flush_scheduled
+            ):
+                self._flush_scheduled = True
+                reschedule_loop = self.loop
+
         try:
             task.result()
         except asyncio.CancelledError:
@@ -238,97 +346,224 @@ class WebSocketLogHandler(logging.Handler):
         except Exception:
             pass
 
-    def _schedule_broadcast(self, log_data: dict, target_loop: asyncio.AbstractEventLoop) -> None:
-        """在目标事件循环内创建日志广播任务。"""
-        if not self._initialized or self.loop is not target_loop or target_loop.is_closed():
-            return
-
-        try:
-            from src.webui.logs_ws import broadcast_log
-
-            broadcast_coro = broadcast_log(log_data)
+        if reschedule_loop is not None:
             try:
-                task = target_loop.create_task(broadcast_coro)
+                reschedule_loop.call_soon_threadsafe(self._start_or_wake_consumer, reschedule_loop)
             except Exception:
-                broadcast_coro.close()
-                raise
-            self._broadcast_tasks.add(task)
-            task.add_done_callback(self._consume_broadcast_result)
-        except RuntimeError:
-            pass
-        except Exception:
-            pass
+                with self._queue_lock:
+                    if self.loop is reschedule_loop and self._consumer_task is None:
+                        self._flush_scheduled = False
+
+    def _start_or_wake_consumer(self, target_loop: asyncio.AbstractEventLoop) -> None:
+        """在目标事件循环内确保单消费者任务运行。"""
+        with self._queue_lock:
+            if (
+                not self._initialized
+                or self.loop is not target_loop
+                or target_loop.is_closed()
+                or not self._pending_logs
+            ):
+                self._flush_scheduled = False
+                return
+            if self._consumer_task is not None and not self._consumer_task.done():
+                return
+
+            coro = self._consume_logs(target_loop)
+            try:
+                task = target_loop.create_task(coro)
+            except Exception:
+                coro.close()
+                self._flush_scheduled = False
+                return
+            self._consumer_task = task
+            task.add_done_callback(self._on_consumer_done)
+
+    async def _flush_batch(self, batch: List[Dict[str, Any]]) -> None:
+        """在目标事件循环内批量广播一组日志。"""
+        if not batch or not _has_log_subscribers():
+            return
+        from src.webui.logs_ws import broadcast_log
+
+        for log_data in batch:
+            if not _has_log_subscribers():
+                break
+            try:
+                await broadcast_log(log_data)
+            except Exception:
+                pass
+
+    async def _consume_logs(self, target_loop: asyncio.AbstractEventLoop) -> None:
+        """单消费者按批从有界队列取日志并刷入 WebSocket。"""
+        current_task = asyncio.current_task()
+        try:
+            while True:
+                if not _has_log_subscribers():
+                    with self._queue_lock:
+                        self._pending_logs.clear()
+                        self._flush_scheduled = False
+                        if self._consumer_task is current_task:
+                            self._consumer_task = None
+                    return
+
+                with self._queue_lock:
+                    if not self._initialized or self.loop is not target_loop:
+                        self._flush_scheduled = False
+                        if self._consumer_task is current_task:
+                            self._consumer_task = None
+                        return
+                    if not self._pending_logs:
+                        self._flush_scheduled = False
+                        if self._consumer_task is current_task:
+                            self._consumer_task = None
+                        return
+                    batch: List[Dict[str, Any]] = []
+                    for _ in range(self._BATCH_SIZE):
+                        if not self._pending_logs:
+                            break
+                        batch.append(self._pending_logs.popleft())
+
+                await self._flush_batch(batch)
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            with self._queue_lock:
+                if self._consumer_task is current_task:
+                    self._consumer_task = None
+                    self._flush_scheduled = False
 
     def emit(self, record):
-        """发送日志到 WebSocket 客户端"""
-        target_loop = self.loop
-        if not self._initialized or target_loop is None:
-            return
-        if target_loop.is_closed() or not target_loop.is_running():
-            return
-
+        """发送日志到有界队列并唤醒 HTTP 循环单消费者"""
         try:
-            # 获取格式化后的消息
-            # 对于 structlog,formatted message 包含完整的日志信息
-            formatted_msg = self.format(record) if self.formatter else record.getMessage()
+            if not _has_log_subscribers():
+                return
+            target_loop = self.loop
+            if not self._initialized or target_loop is None:
+                return
+            if target_loop.is_closed() or not target_loop.is_running():
+                return
 
-            # 如果是 JSON 格式(文件格式化器),解析它
-            message = formatted_msg
-            module_name = record.name
-            level_name = record.levelname
-            try:
-                log_dict = json.loads(formatted_msg)
-                message = log_dict.get("event", formatted_msg)
+            event_dict = record.msg if isinstance(record.msg, dict) else None
+            if event_dict is not None:
+                message = event_dict.get("event", "")
                 module_name = (
-                    log_dict.get("logger_name")
-                    or log_dict.get("logger")
-                    or log_dict.get("module")
+                    event_dict.get("logger_name")
+                    or event_dict.get("logger")
+                    or event_dict.get("module")
                     or record.name
                 )
-                level_name = str(log_dict.get("level") or record.levelname).upper()
-            except (json.JSONDecodeError, ValueError):
-                # 不是 JSON,直接使用消息
-                message = formatted_msg
+                level_name = str(event_dict.get("level") or record.levelname).upper()
+            else:
+                message = record.getMessage()
+                module_name = record.name
+                level_name = record.levelname
 
-            # 生成唯一 ID: 时间戳毫秒 + 自增计数器
-            WebSocketLogHandler._log_counter += 1
-            log_id = f"{int(record.created * 1000)}_{WebSocketLogHandler._log_counter}"
+            with self._queue_lock:
+                if not self._initialized or self.loop is not target_loop:
+                    return
+                # 生成唯一 ID: 时间戳毫秒 + 自增计数器
+                WebSocketLogHandler._log_counter += 1
+                log_id = f"{int(record.created * 1000)}_{WebSocketLogHandler._log_counter}"
 
-            # 格式化日志数据
-            log_data = {
-                "id": log_id,
-                "timestamp": datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S"),
-                "level": level_name,
-                "module": module_name,
-                "moduleDisplayName": MODULE_ALIASES.get(module_name, module_name),
-                "message": message,
-            }
+                # 直接使用结构化事件，避免 JSON 渲染后再解析回来。
+                log_data = {
+                    "id": log_id,
+                    "timestamp": datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S"),
+                    "level": level_name,
+                    "module": module_name,
+                    "moduleDisplayName": MODULE_ALIASES.get(module_name, module_name),
+                    "message": message,
+                }
+                self._pending_logs.append(log_data)
+                should_schedule = not self._flush_scheduled
+                if should_schedule:
+                    self._flush_scheduled = True
 
-            # 异步广播日志(不阻塞日志记录)
-            try:
-                target_loop.call_soon_threadsafe(self._schedule_broadcast, log_data, target_loop)
-            except Exception:
-                # WebSocket 推送失败不影响日志记录
-                pass
+            # 仅在空闲态切换为活跃态时唤醒目标循环一次，避免每条日志都投递回调
+            if should_schedule:
+                try:
+                    target_loop.call_soon_threadsafe(self._start_or_wake_consumer, target_loop)
+                except Exception:
+                    with self._queue_lock:
+                        if self.loop is target_loop and self._consumer_task is None:
+                            self._flush_scheduled = False
 
         except Exception:
             # 不要让 WebSocket 错误影响日志系统
             self.handleError(record)
 
     async def stop(self) -> None:
-        """在所属事件循环中关闭调度入口，并等待已有广播取消完成。"""
-        self._initialized = False
-        self.loop = None
-        tasks = list(self._broadcast_tasks)
-        for task in tasks:
+        """在所属事件循环中关闭调度入口，并等待单消费者任务取消完成。"""
+        with self._queue_lock:
+            target_loop = self.loop
+            task = self._consumer_task
+            self._initialized = False
+            self.loop = None
+            self._flush_scheduled = False
+            self._pending_logs.clear()
+            if target_loop is None:
+                self._consumer_task = None
+        if task is None or task.done():
+            return
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        if target_loop is None or target_loop is current_loop:
+            with self._queue_lock:
+                if self._consumer_task is task:
+                    self._consumer_task = None
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            return
+
+        if target_loop.is_closed() or not target_loop.is_running():
+            return
+
+        async def _cancel_and_wait() -> None:
+            with self._queue_lock:
+                if self._consumer_task is task:
+                    self._consumer_task = None
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(_cancel_and_wait(), target_loop)
+            await asyncio.wrap_future(future)
+        except (RuntimeError, asyncio.CancelledError):
+            pass
 
     def close(self):
         """关闭 WebSocket 日志推送。"""
-        self._initialized = False
-        self.loop = None
+        with self._queue_lock:
+            target_loop = self.loop
+            task = self._consumer_task
+            self._initialized = False
+            self.loop = None
+            self._consumer_task = None
+            self._flush_scheduled = False
+            self._pending_logs.clear()
+        if task is not None and not task.done() and target_loop is not None and not target_loop.is_closed():
+            try:
+                if target_loop.is_running():
+                    target_loop.call_soon_threadsafe(task.cancel)
+                else:
+                    task.cancel()
+            except RuntimeError:
+                pass
         super().close()
 
 
@@ -352,34 +587,11 @@ def close_handlers():
         _ws_handler = None
 
 
-def remove_duplicate_handlers():  # sourcery skip: for-append-to-extend, list-comprehension
-    """移除重复的handler，特别是文件handler"""
-    root_logger = logging.getLogger()
-
-    # 收集所有时间戳文件handler
-    file_handlers = []
-    for handler in root_logger.handlers[:]:
-        if isinstance(handler, TimestampedFileHandler):
-            file_handlers.append(handler)
-
-    # 如果有多个文件handler，保留第一个，关闭其他的
-    if len(file_handlers) > 1:
-        print(f"[日志系统] 检测到 {len(file_handlers)} 个重复的文件handler，正在清理...")
-        for i, handler in enumerate(file_handlers[1:], 1):
-            print(f"[日志系统] 关闭重复的文件handler {i}")
-            root_logger.removeHandler(handler)
-            handler.close()
-
-        # 更新全局引用
-        global _file_handler
-        _file_handler = file_handlers[0]
-
-
 # 读取日志配置
-def load_log_config():  # sourcery skip: use-contextlib-suppress
-    """从配置文件加载日志设置"""
-    config_path = Path("config/bot_config.toml")
-    default_config = {
+def load_log_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
+    """从配置文件加载日志设置；仅在配置文件不存在时回退默认配置。"""
+    resolved_path = LOG_CONFIG_PATH if config_path is None else config_path
+    default_config: Dict[str, Any] = {
         "date_style": "m-d H:i:s",
         "log_level_style": "lite",
         "color_text": "full",
@@ -408,15 +620,14 @@ def load_log_config():  # sourcery skip: use-contextlib-suppress
     }
 
     try:
-        if config_path.exists():
-            with open(config_path, "r", encoding="utf-8") as f:
-                config = tomlkit.load(f)
-                from src.config.shared_settings import merge_retention
+        with open(resolved_path, "r", encoding="utf-8") as f:
+            config = tomlkit.load(f)
+    except FileNotFoundError:
+        return default_config
 
-                return merge_retention(config).get("log", default_config)
-    except Exception as e:
-        print(f"[日志系统] 加载日志配置失败: {e}")
-    return default_config
+    from src.config.shared_settings import merge_retention
+
+    return dict(merge_retention(config).get("log", default_config))
 
 
 LOG_CONFIG = load_log_config()
@@ -458,8 +669,8 @@ def configure_third_party_loggers():
     file_level = LOG_CONFIG.get("file_log_level", LOG_CONFIG.get("log_level", "INFO"))
 
     # 获取最低级别（DEBUG < INFO < WARNING < ERROR < CRITICAL）
-    console_level_num = getattr(logging, console_level.upper(), logging.INFO)
-    file_level_num = getattr(logging, file_level.upper(), logging.INFO)
+    console_level_num = _resolve_log_level(console_level)
+    file_level_num = _resolve_log_level(file_level)
     min_level = min(console_level_num, file_level_num)
 
     root_logger = logging.getLogger()
@@ -476,63 +687,8 @@ def configure_third_party_loggers():
     library_log_levels = get_library_log_levels()
     for lib_name, level_name in library_log_levels.items():
         lib_logger = logging.getLogger(lib_name)
-        level = getattr(logging, level_name.upper(), logging.WARNING)
+        level = _resolve_log_level(level_name, logging.WARNING)
         lib_logger.setLevel(level)
-
-
-def reconfigure_existing_loggers():
-    """重新配置所有已存在的logger，解决加载顺序问题"""
-    # 获取根logger
-    root_logger = logging.getLogger()
-
-    # 重新设置根logger的所有handler的格式化器
-    for handler in root_logger.handlers:
-        if isinstance(handler, TimestampedFileHandler):
-            handler.setFormatter(file_formatter)
-        elif isinstance(handler, logging.StreamHandler):
-            handler.setFormatter(console_formatter)
-
-    # 遍历所有已存在的logger并重新配置
-    logger_dict = logging.getLogger().manager.loggerDict
-    for name, logger_obj in logger_dict.items():
-        if isinstance(logger_obj, logging.Logger):
-            # 检查是否是第三方库logger
-            suppress_libraries = LOG_CONFIG.get("suppress_libraries", [])
-            library_log_levels = get_library_log_levels()
-
-            # 如果在屏蔽列表中
-            if any(name.startswith(lib) for lib in suppress_libraries):
-                logger_obj.setLevel(logging.CRITICAL + 1)
-                logger_obj.propagate = False
-                continue
-
-            # 如果在特定级别设置中
-            for lib_name, level_name in library_log_levels.items():
-                if name.startswith(lib_name):
-                    level = getattr(logging, level_name.upper(), logging.WARNING)
-                    logger_obj.setLevel(level)
-                    break
-
-            # 强制清除并重新设置所有handler
-            original_handlers = logger_obj.handlers[:]
-            for handler in original_handlers:
-                # 安全关闭handler
-                if hasattr(handler, "close"):
-                    handler.close()
-                logger_obj.removeHandler(handler)
-
-            # 如果logger没有handler，让它使用根logger的handler（propagate=True）
-            if not logger_obj.handlers:
-                logger_obj.propagate = True
-
-            # 如果logger有自己的handler，重新配置它们（避免重复创建文件handler）
-            for handler in original_handlers:
-                if isinstance(handler, TimestampedFileHandler):
-                    # 不重新添加，让它使用根logger的文件handler
-                    continue
-                elif isinstance(handler, logging.StreamHandler):
-                    handler.setFormatter(console_formatter)
-                    logger_obj.addHandler(handler)
 
 
 def adopt_library_logger(logger_name: str, handler_names: Optional[set[str]] = None):
@@ -581,6 +737,20 @@ def normalize_embedded_event_dict(logger, method_name, event_dict):
     return event_dict
 
 
+@lru_cache(maxsize=512)
+def _cached_module_path(pathname: str) -> Optional[str]:
+    """缓存 pathname 到模块路径的转换；无法相对项目根定位时返回 None。"""
+    try:
+        pathname_path = Path(pathname).resolve()
+        rel_path = pathname_path.relative_to(PROJECT_ROOT)
+        module_path = str(rel_path).replace("\\", ".").replace("/", ".")
+        if module_path.endswith(".py"):
+            module_path = module_path[:-3]
+        return module_path
+    except Exception:
+        return None
+
+
 def convert_pathname_to_module(logger, method_name, event_dict):
     # sourcery skip: extract-method, use-string-remove-affix
     """将 pathname 转换为模块风格的路径"""
@@ -591,21 +761,11 @@ def convert_pathname_to_module(logger, method_name, event_dict):
         return event_dict
     if "pathname" in event_dict:
         pathname = event_dict["pathname"]
-        try:
-            # 使用绝对路径确保准确性
-            pathname_path = Path(pathname).resolve()
-            rel_path = pathname_path.relative_to(PROJECT_ROOT)
-
-            # 转换为模块风格：移除 .py 扩展名，将路径分隔符替换为点
-            module_path = str(rel_path).replace("\\", ".").replace("/", ".")
-            if module_path.endswith(".py"):
-                module_path = module_path[:-3]
-
-            # 使用转换后的模块路径替换 module 字段
+        module_path = _cached_module_path(pathname)
+        if module_path is not None:
             event_dict["module"] = module_path
-            # 移除原始的 pathname 字段
             del event_dict["pathname"]
-        except Exception:
+        else:
             # 如果转换失败，删除 pathname 但保留原始的 module（如果有的话）
             del event_dict["pathname"]
             # 如果没有 module 字段，使用文件名作为备选
@@ -618,11 +778,8 @@ def convert_pathname_to_module(logger, method_name, event_dict):
 class ModuleColoredConsoleRenderer:
     """自定义控制台渲染器，为不同模块提供不同颜色"""
 
-    def __init__(self, colors=True):
-        # sourcery skip: merge-duplicate-blocks, remove-redundant-if
-        self._colors = colors
-        self._config = LOG_CONFIG
-
+    def __init__(self, colors: bool = True, config: Optional[Dict[str, Any]] = None):
+        self._base_colors = colors
         # 日志级别颜色
         self._level_colors = {
             "debug": "\033[38;5;208m",  # 橙色
@@ -632,20 +789,29 @@ class ModuleColoredConsoleRenderer:
             "error": "\033[31m",  # 红色
             "critical": "\033[35m",  # 紫色
         }
+        self._config: Dict[str, Any] = {}
+        self._colors = colors
+        self._enable_module_colors = True
+        self._enable_level_colors = False
+        self._enable_full_content_colors = False
+        self.apply_config(LOG_CONFIG if config is None else config)
 
-        # 根据配置决定是否启用颜色
+    def apply_config(self, config: Dict[str, Any]) -> None:
+        """同步更新渲染器的日志样式与着色策略。"""
+        self._config = config
         color_text = self._config.get("color_text", "title")
         if color_text == "none":
             self._colors = False
-        elif color_text == "title":
-            self._enable_module_colors = True
+            self._enable_module_colors = False
             self._enable_level_colors = False
             self._enable_full_content_colors = False
         elif color_text == "full":
+            self._colors = self._base_colors
             self._enable_module_colors = True
             self._enable_level_colors = True
             self._enable_full_content_colors = True
         else:
+            self._colors = self._base_colors
             self._enable_module_colors = True
             self._enable_level_colors = False
             self._enable_full_content_colors = False
@@ -775,18 +941,6 @@ class ModuleColoredConsoleRenderer:
         return rendered_message
 
 
-# 配置标准logging以支持文件输出和压缩
-# 使用单例handler避免重复创建
-file_handler = get_file_handler()
-console_handler = get_console_handler()
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(message)s",
-    handlers=[file_handler, console_handler],
-)
-
-
 def configure_structlog():
     """配置structlog"""
     structlog.configure(
@@ -815,8 +969,7 @@ def configure_structlog():
     )
 
 
-# 配置structlog
-configure_structlog()
+_console_renderer = ModuleColoredConsoleRenderer(colors=True)
 
 # 为文件输出配置JSON格式
 file_formatter = structlog.stdlib.ProcessorFormatter(
@@ -836,68 +989,64 @@ file_formatter = structlog.stdlib.ProcessorFormatter(
     ],
 )
 
-# 为控制台输出配置可读格式
-console_formatter = structlog.stdlib.ProcessorFormatter(
-    processor=ModuleColoredConsoleRenderer(colors=True),
-    foreign_pre_chain=[
-        structlog.stdlib.add_logger_name,
-        structlog.stdlib.add_log_level,
-        structlog.stdlib.PositionalArgumentsFormatter(),
-        normalize_embedded_event_dict,
-        convert_pathname_to_module,
-        structlog.processors.TimeStamper(fmt=get_timestamp_format(), utc=False),
-        structlog.processors.StackInfoRenderer(),
-        structlog.processors.format_exc_info,
-    ],
-)
 
-# 获取根logger并配置格式化器
-root_logger = logging.getLogger()
-for handler in root_logger.handlers:
-    if isinstance(handler, TimestampedFileHandler):
-        handler.setFormatter(file_formatter)
-    else:
-        handler.setFormatter(console_formatter)
+def _build_console_formatter() -> structlog.stdlib.ProcessorFormatter:
+    """按当前配置构造控制台格式化器，共享同一个渲染器实例。"""
+    return structlog.stdlib.ProcessorFormatter(
+        processor=_console_renderer,
+        foreign_pre_chain=[
+            structlog.stdlib.add_logger_name,
+            structlog.stdlib.add_log_level,
+            structlog.stdlib.PositionalArgumentsFormatter(),
+            normalize_embedded_event_dict,
+            convert_pathname_to_module,
+            structlog.processors.TimeStamper(fmt=get_timestamp_format(), utc=False),
+            structlog.processors.StackInfoRenderer(),
+            structlog.processors.format_exc_info,
+        ],
+    )
 
 
-# 立即配置日志系统，确保最早期的日志也使用正确格式
-def _immediate_setup():
-    """立即设置日志系统，在模块导入时就生效"""
-    # 重新配置structlog
+console_formatter = _build_console_formatter()
+file_handler = get_file_handler()
+console_handler = get_console_handler()
+
+
+def _apply_logging_config() -> None:
+    """单次应用当前 LOG_CONFIG，刷新 structlog、已有 handler 级别与控制台渲染配置。"""
+    global console_formatter, file_handler, console_handler
+
+    _console_renderer.apply_config(LOG_CONFIG)
+    console_formatter = _build_console_formatter()
     configure_structlog()
 
-    # 清除所有已有的handler，重新配置
-    root_logger = logging.getLogger()
-    for handler in root_logger.handlers[:]:
-        root_logger.removeHandler(handler)
-
-    # 使用单例handler避免重复创建
     file_handler = get_file_handler()
     console_handler = get_console_handler()
 
-    # 重新添加配置好的handler
-    root_logger.addHandler(file_handler)
-    root_logger.addHandler(console_handler)
-
-    # 设置格式化器
+    file_level = LOG_CONFIG.get("file_log_level", LOG_CONFIG.get("log_level", "INFO"))
+    console_level = LOG_CONFIG.get("console_log_level", LOG_CONFIG.get("log_level", "INFO"))
+    file_handler.setLevel(_resolve_log_level(file_level))
     file_handler.setFormatter(file_formatter)
+    with file_handler._lock:
+        file_handler.max_bytes = max(1024, int(LOG_CONFIG.get("log_file_max_bytes", 5 * 1024 * 1024) or 5 * 1024 * 1024))
+        file_handler.backup_count = max(1, int(LOG_CONFIG.get("max_log_files", 30) or 30))
+
+    console_handler.setLevel(_resolve_log_level(console_level))
     console_handler.setFormatter(console_formatter)
 
-    # 清理重复的handler
-    remove_duplicate_handlers()
+    root_logger = logging.getLogger()
+    if file_handler not in root_logger.handlers:
+        root_logger.addHandler(file_handler)
+    if console_handler not in root_logger.handlers:
+        root_logger.addHandler(console_handler)
 
     # maim_message 导入时会给同名 stdlib logger 挂默认 handler，这里统一收口。
     adopt_library_logger("maim_message", handler_names={"maim_message_default_handler"})
-
-    # 配置第三方库日志
     configure_third_party_loggers()
 
-    # 重新配置所有已存在的logger
-    reconfigure_existing_loggers()
 
-
-# 立即执行配置
-_immediate_setup()
+# 模块导入期单次完成基础日志配置，确保测试/脚本直接 get_logger() 即可输出
+_apply_logging_config()
 
 raw_logger: structlog.stdlib.BoundLogger = structlog.get_logger()
 
@@ -926,7 +1075,7 @@ def initialize_logging(verbose: bool = True):
         verbose: 是否输出详细的初始化信息。默认为 True。
                  在 Runner 进程中可以设置为 False 以避免重复的初始化日志。
     """
-    global LOG_CONFIG, _logging_initialized
+    global _logging_initialized
 
     # 防止重复初始化（在同一进程内）
     if _logging_initialized:
@@ -934,10 +1083,10 @@ def initialize_logging(verbose: bool = True):
 
     _logging_initialized = True
 
-    LOG_CONFIG = load_log_config()
-    # print(LOG_CONFIG)
-    configure_third_party_loggers()
-    reconfigure_existing_loggers()
+    loaded_config = load_log_config()
+    LOG_CONFIG.clear()
+    LOG_CONFIG.update(loaded_config)
+    _apply_logging_config()
 
     # 启动日志清理任务
     start_log_cleanup_task()

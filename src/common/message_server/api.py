@@ -1,13 +1,15 @@
 """maim_message 协议仅挂载到宿主 IPC；不创建任何 TCP 监听器。"""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from fastapi import FastAPI, WebSocket
 from maim_message import MessageConverter, MessageServer
+from maim_message.message import APIMessageBase
 from maim_message.server import ServerConfig, WebSocketServer
 from maim_message.server_ws_connection import ServerNetworkDriver
 
 import asyncio
+import logging
 
 from src.common.logger import adopt_library_logger, get_logger
 
@@ -30,7 +32,9 @@ class MountedNetworkDriver(ServerNetworkDriver):
             if not key or key not in self.allowed_keys:
                 await websocket.close(code=1008, reason="API Key 无效")
                 return
-            await self._handle_connection(websocket, query_api_key=api_key, query_platform=platform)
+            await self._handle_connection(
+                websocket, query_api_key=cast(str, api_key), query_platform=cast(str, platform),
+            )
 
     async def start(self, event_queue: asyncio.Queue) -> None:
         self.event_queue = event_queue
@@ -52,7 +56,12 @@ class HostedMessageServer(MessageServer):
         from src.config.config import global_config
 
         config = global_config.maim_message
-        super().__init__(app=message_app, path="/ws", enable_token=True, custom_logger=get_logger("maim_message"))
+        super().__init__(
+            app=message_app,
+            path="/ws",
+            enable_token=True,
+            custom_logger=cast(logging.Logger, get_logger("maim_message")),
+        )
         for token in config.auth_token:
             if token.strip():
                 self.add_valid_token(token)
@@ -78,9 +87,11 @@ class HostedMessageServer(MessageServer):
                     await handler(payload)
 
             server_config = ServerConfig(path="/api", custom_logger=get_logger("maim_message_api_server"))
-            server_config.on_auth = authenticate
-            server_config.on_message = receive
-            server_config.register_custom_handler("message_id_echo", echo)
+            server_config.on_auth = cast(Callable[[Dict[str, Any]], bool], authenticate)
+            server_config.on_message = cast(Callable[[APIMessageBase, Dict[str, Any]], None], receive)
+            server_config.register_custom_handler(
+                "message_id_echo", cast(Callable[[Dict[str, Any]], None], echo),
+            )
             self.extra_server = WebSocketServer(config=server_config)
             self.extra_server.network_driver = MountedNetworkDriver(
                 allowed_keys=config.api_server_allowed_api_keys,

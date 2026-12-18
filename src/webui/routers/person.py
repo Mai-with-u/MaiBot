@@ -1,10 +1,11 @@
 """人物信息管理 API 路由"""
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, text
+from sqlalchemy.orm import QueryableAttribute, joinedload
 from sqlmodel import col, delete, select
 
 import json
@@ -21,8 +22,13 @@ from src.person_info.individual import (
     preview_individual_merge,
     profile_of,
 )
+from src.person_info.person_info import invalidate_known_person_cache
 
 logger = get_logger("webui.person")
+
+
+def _relationship(value: Any) -> QueryableAttribute[Any]:
+    return cast(QueryableAttribute[Any], value)
 
 # 创建路由器
 router = APIRouter(prefix="/person", tags=["Person"])
@@ -173,71 +179,70 @@ def get_person_list(
     Returns:
         PersonListResponse: 分页后的人物信息列表。
     """
-    try:
-        # 构建查询
-        statement = select(PersonInfo).join(Individual, PersonInfo.individual_id == Individual.individual_id)
+    # 构建查询
+    statement = (
+        select(PersonInfo)
+        .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+        .options(joinedload(_relationship(PersonInfo.individual)))
+    )
 
-        # 搜索过滤
+    # 搜索过滤
+    if search:
+        statement = statement.where(
+            (col(Individual.display_name).contains(search))
+            | (col(PersonInfo.user_nickname).contains(search))
+            | (col(PersonInfo.user_id).contains(search))
+        )
+
+    # 已认识状态过滤
+    if is_known is not None:
+        statement = statement.where(col(Individual.is_known) == is_known)
+
+    # 平台过滤
+    if platform:
+        statement = statement.where(col(PersonInfo.platform) == platform)
+    if user_id:
+        statement = statement.where(col(PersonInfo.user_id) == user_id)
+
+    if exclude_numeric_user_ids:
+        statement = statement.where(col(PersonInfo.user_id).op("GLOB")("*[^0-9]*"))
+
+    # 排序：最后更新时间倒序（NULL 值放在最后）
+    # Peewee 不支持 nulls_last，使用 CASE WHEN 来实现
+    statement = statement.order_by(
+        case((col(PersonInfo.last_known_time).is_(None), 1), else_=0),
+        col(PersonInfo.last_known_time).desc(),
+    )
+
+    offset = (page - 1) * page_size
+    statement = statement.offset(offset).limit(page_size)
+
+    with get_db_session() as session:
+        persons = list(session.exec(statement).unique().all())
+
+        count_statement = (
+            select(func.count())
+            .select_from(PersonInfo)
+            .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+        )
         if search:
-            statement = statement.where(
+            count_statement = count_statement.where(
                 (col(Individual.display_name).contains(search))
                 | (col(PersonInfo.user_nickname).contains(search))
                 | (col(PersonInfo.user_id).contains(search))
             )
-
-        # 已认识状态过滤
         if is_known is not None:
-            statement = statement.where(col(Individual.is_known) == is_known)
-
-        # 平台过滤
+            count_statement = count_statement.where(col(Individual.is_known) == is_known)
         if platform:
-            statement = statement.where(col(PersonInfo.platform) == platform)
+            count_statement = count_statement.where(col(PersonInfo.platform) == platform)
         if user_id:
-            statement = statement.where(col(PersonInfo.user_id) == user_id)
-
+            count_statement = count_statement.where(col(PersonInfo.user_id) == user_id)
         if exclude_numeric_user_ids:
-            statement = statement.where(col(PersonInfo.user_id).op("GLOB")("*[^0-9]*"))
+            count_statement = count_statement.where(col(PersonInfo.user_id).op("GLOB")("*[^0-9]*"))
+        total = int(session.exec(count_statement).one())
+        data = [person_to_response(person) for person in persons]
 
-        # 排序：最后更新时间倒序（NULL 值放在最后）
-        # Peewee 不支持 nulls_last，使用 CASE WHEN 来实现
-        statement = statement.order_by(
-            case((col(PersonInfo.last_known_time).is_(None), 1), else_=0),
-            col(PersonInfo.last_known_time).desc(),
-        )
-
-        offset = (page - 1) * page_size
-        statement = statement.offset(offset).limit(page_size)
-
-        with get_db_session() as session:
-            persons = session.exec(statement).all()
-
-            count_statement = select(PersonInfo.id).join(
-                Individual, PersonInfo.individual_id == Individual.individual_id
-            )
-            if search:
-                count_statement = count_statement.where(
-                    (col(Individual.display_name).contains(search))
-                    | (col(PersonInfo.user_nickname).contains(search))
-                    | (col(PersonInfo.user_id).contains(search))
-                )
-            if is_known is not None:
-                count_statement = count_statement.where(col(Individual.is_known) == is_known)
-            if platform:
-                count_statement = count_statement.where(col(PersonInfo.platform) == platform)
-            if user_id:
-                count_statement = count_statement.where(col(PersonInfo.user_id) == user_id)
-            if exclude_numeric_user_ids:
-                count_statement = count_statement.where(col(PersonInfo.user_id).op("GLOB")("*[^0-9]*"))
-            total = len(session.exec(count_statement).all())
-            data = [person_to_response(person) for person in persons]
-
-        return PersonListResponse(success=True, total=total, page=page, page_size=page_size, data=data)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"获取人物列表失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取人物列表失败: {str(e)}") from e
+    return PersonListResponse(success=True, total=total, page=page, page_size=page_size, data=data)
 
 
 @router.get("/{person_id}", response_model=PersonDetailResponse)
@@ -250,23 +255,22 @@ def get_person_detail(person_id: str) -> PersonDetailResponse:
     Returns:
         PersonDetailResponse: 指定人物的详细信息。
     """
-    try:
-        with get_db_session() as session:
-            statement = select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
-            person = session.exec(statement).first()
+    with get_db_session() as session:
+        statement = (
+            select(PersonInfo)
+            .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+            .options(joinedload(_relationship(PersonInfo.individual)))
+            .where(col(PersonInfo.person_id) == person_id)
+            .limit(1)
+        )
+        person = session.exec(statement).first()
 
-            if not person:
-                raise HTTPException(status_code=404, detail=f"未找到 ID 为 {person_id} 的人物信息")
+        if not person:
+            raise HTTPException(status_code=404, detail=f"未找到 ID 为 {person_id} 的人物信息")
 
-            data = person_to_response(person)
+        data = person_to_response(person)
 
-        return PersonDetailResponse(success=True, data=data)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"获取人物详情失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取人物详情失败: {str(e)}") from e
+    return PersonDetailResponse(success=True, data=data)
 
 
 @router.patch("/{person_id}", response_model=PersonUpdateResponse)
@@ -283,48 +287,47 @@ def update_person(
     Returns:
         PersonUpdateResponse: 更新结果和更新后的人物信息。
     """
-    try:
-        # 只更新提供的字段
-        update_data = request.model_dump(exclude_unset=True, exclude={"expected_individual_id", "expected_profile"})
+    # 只更新提供的字段
+    update_data = request.model_dump(exclude_unset=True, exclude={"expected_individual_id", "expected_profile"})
 
-        if not update_data:
-            raise HTTPException(status_code=400, detail="未提供任何需要更新的字段")
+    if not update_data:
+        raise HTTPException(status_code=400, detail="未提供任何需要更新的字段")
 
-        # 执行更新
-        with get_db_session() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
-            db_person = session.exec(select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)).first()
-            if not db_person:
-                raise HTTPException(status_code=404, detail=f"未找到 ID 为 {person_id} 的人物信息")
-            individual = db_person.individual
-            if {"person_name", "is_known"} & update_data.keys():
-                if request.expected_individual_id != individual.individual_id or request.expected_profile != profile_of(
-                    individual
-                ):
-                    raise HTTPException(status_code=409, detail="人物资料或归属已变化，请重新打开编辑窗口")
-            if "person_name" in update_data:
-                if update_data["person_name"] is None or not update_data["person_name"].strip():
-                    raise HTTPException(status_code=400, detail="人物名称不能为空")
-                individual.display_name = update_data["person_name"].strip()
-            if "nickname" in update_data:
-                db_person.user_nickname = update_data["nickname"]
-            if "is_known" in update_data:
-                if update_data["is_known"] is None:
-                    raise HTTPException(status_code=400, detail="认识状态不能为空")
-                individual.is_known = update_data["is_known"]
-            session.add(individual)
-            session.add(db_person)
-            data = person_to_response(db_person)
+    updated_individual_id: Optional[str] = None
+    # 执行更新
+    with get_db_session() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
+        db_person = session.exec(select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)).first()
+        if not db_person:
+            raise HTTPException(status_code=404, detail=f"未找到 ID 为 {person_id} 的人物信息")
+        individual = db_person.individual
+        if {"person_name", "is_known"} & update_data.keys():
+            if request.expected_individual_id != individual.individual_id or request.expected_profile != profile_of(
+                individual
+            ):
+                raise HTTPException(status_code=409, detail="人物资料或归属已变化，请重新打开编辑窗口")
+            updated_individual_id = individual.individual_id
+        if "person_name" in update_data:
+            if update_data["person_name"] is None or not update_data["person_name"].strip():
+                raise HTTPException(status_code=400, detail="人物名称不能为空")
+            individual.display_name = update_data["person_name"].strip()
+        if "nickname" in update_data:
+            db_person.user_nickname = update_data["nickname"]
+        if "is_known" in update_data:
+            if update_data["is_known"] is None:
+                raise HTTPException(status_code=400, detail="认识状态不能为空")
+            individual.is_known = update_data["is_known"]
+        session.add(individual)
+        session.add(db_person)
+        data = person_to_response(db_person)
 
-        logger.info(f"人物信息已更新: {person_id}, 字段: {list(update_data.keys())}")
+    if updated_individual_id is not None:
+        invalidate_known_person_cache(person_id, individual_id=updated_individual_id)
+    else:
+        invalidate_known_person_cache(person_id)
+    logger.info(f"人物信息已更新: {person_id}, 字段: {list(update_data.keys())}")
 
-        return PersonUpdateResponse(success=True, message=f"成功更新 {len(update_data)} 个字段", data=data)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"更新人物信息失败: {e}")
-        raise HTTPException(status_code=500, detail=f"更新人物信息失败: {str(e)}") from e
+    return PersonUpdateResponse(success=True, message=f"成功更新 {len(update_data)} 个字段", data=data)
 
 
 @router.delete("/{person_id}", response_model=PersonDeleteResponse)
@@ -337,28 +340,22 @@ def delete_person(person_id: str) -> PersonDeleteResponse:
     Returns:
         PersonDeleteResponse: 删除结果。
     """
-    try:
-        with get_db_session() as session:
-            statement = select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
-            person = session.exec(statement).first()
+    with get_db_session() as session:
+        statement = select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
+        person = session.exec(statement).first()
 
-            if not person:
-                raise HTTPException(status_code=404, detail=f"未找到 ID 为 {person_id} 的人物信息")
+        if not person:
+            raise HTTPException(status_code=404, detail=f"未找到 ID 为 {person_id} 的人物信息")
 
-            # 记录删除信息
-            person_name = person.person_name or person.user_nickname or person.user_id
+        # 记录删除信息
+        person_name = person.person_name or person.user_nickname or person.user_id
 
-            session.exec(delete(PersonInfo).where(col(PersonInfo.person_id) == person_id))
+        session.exec(delete(PersonInfo).where(col(PersonInfo.person_id) == person_id))
 
-        logger.info(f"人物信息已删除: {person_id} ({person_name})")
+    invalidate_known_person_cache(person_id)
+    logger.info(f"人物信息已删除: {person_id} ({person_name})")
 
-        return PersonDeleteResponse(success=True, message=f"成功删除人物信息: {person_name}")
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"删除人物信息失败: {e}")
-        raise HTTPException(status_code=500, detail=f"删除人物信息失败: {str(e)}") from e
+    return PersonDeleteResponse(success=True, message=f"成功删除人物信息: {person_name}")
 
 
 @router.get("/stats/summary")
@@ -368,41 +365,36 @@ def get_person_stats() -> Dict[str, Any]:
     Returns:
         Dict[str, Any]: 人物总数、已认识数量和平台分布统计。
     """
-    try:
-        with get_db_session() as session:
-            total = session.exec(select(func.count(PersonInfo.id))).one()
-            known = session.exec(
-                select(func.count(PersonInfo.id))
-                .join(Individual, PersonInfo.individual_id == Individual.individual_id)
-                .where(col(Individual.is_known))
-            ).one()
-            member_counts = (
-                select(func.count(PersonInfo.id).label("count")).group_by(PersonInfo.individual_id).subquery()
-            )
-            individuals = session.exec(select(func.count()).select_from(member_counts)).one()
-            linked = session.exec(
-                select(func.count()).select_from(member_counts).where(member_counts.c.count > 1)
-            ).one()
-            platforms = dict(
-                session.exec(select(PersonInfo.platform, func.count(PersonInfo.id)).group_by(PersonInfo.platform)).all()
-            )
-        return {
-            "success": True,
-            "data": {
-                "total": total,
-                "known": known,
-                "unknown": total - known,
-                "individuals": individuals,
-                "linked_individuals": linked,
-                "platforms": platforms,
-            },
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"获取统计数据失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取统计数据失败: {str(e)}") from e
+    with get_db_session() as session:
+        total = session.exec(select(func.count(col(PersonInfo.id)))).one()
+        known = session.exec(
+            select(func.count(col(PersonInfo.id)))
+            .join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
+            .where(col(Individual.is_known))
+        ).one()
+        member_counts = (
+            select(func.count(col(PersonInfo.id)).label("count")).group_by(col(PersonInfo.individual_id)).subquery()
+        )
+        individuals = session.exec(select(func.count()).select_from(member_counts)).one()
+        linked = session.exec(
+            select(func.count()).select_from(member_counts).where(member_counts.c.count > 1)
+        ).one()
+        platforms = dict(
+            session.exec(
+                select(col(PersonInfo.platform), func.count(col(PersonInfo.id))).group_by(col(PersonInfo.platform))
+            ).all()
+        )
+    return {
+        "success": True,
+        "data": {
+            "total": total,
+            "known": known,
+            "unknown": total - known,
+            "individuals": individuals,
+            "linked_individuals": linked,
+            "platforms": platforms,
+        },
+    }
 
 
 @router.post("/batch/delete", response_model=BatchDeleteResponse)
@@ -417,49 +409,53 @@ def batch_delete_persons(
     Returns:
         BatchDeleteResponse: 批量删除结果。
     """
-    try:
-        if not request.person_ids:
-            raise HTTPException(status_code=400, detail="未提供要删除的人物ID")
+    if not request.person_ids:
+        raise HTTPException(status_code=400, detail="未提供要删除的人物ID")
 
-        deleted_count = 0
-        failed_count = 0
-        failed_ids = []
+    deleted_count = 0
+    failed_count = 0
+    failed_ids: List[str] = []
+    deleted_ids: List[str] = []
+    unique_requested_ids = {person_id for person_id in request.person_ids if person_id}
 
+    with get_db_session() as session:
+        existing_ids = (
+            set(
+                session.exec(
+                    select(PersonInfo.person_id).where(col(PersonInfo.person_id).in_(unique_requested_ids))
+                ).all()
+            )
+            if unique_requested_ids
+            else set()
+        )
+        remaining_ids = set(existing_ids)
         for person_id in request.person_ids:
-            try:
-                with get_db_session() as session:
-                    person = session.exec(
-                        select(PersonInfo).where(col(PersonInfo.person_id) == person_id).limit(1)
-                    ).first()
-                    if person:
-                        session.exec(delete(PersonInfo).where(col(PersonInfo.person_id) == person_id))
-                        deleted_count += 1
-                        logger.info(f"批量删除: {person_id}")
-                    else:
-                        failed_count += 1
-                        failed_ids.append(person_id)
-            except Exception as e:
-                logger.error(f"删除 {person_id} 失败: {e}")
+            if person_id in remaining_ids:
+                remaining_ids.remove(person_id)
+                deleted_ids.append(person_id)
+                deleted_count += 1
+            else:
                 failed_count += 1
                 failed_ids.append(person_id)
 
-        message = f"成功删除 {deleted_count} 个人物"
-        if failed_count > 0:
-            message += f"，{failed_count} 个失败"
+        if deleted_ids:
+            session.exec(delete(PersonInfo).where(col(PersonInfo.person_id).in_(deleted_ids)))
 
-        return BatchDeleteResponse(
-            success=True,
-            message=message,
-            deleted_count=deleted_count,
-            failed_count=failed_count,
-            failed_ids=failed_ids,
-        )
+    for person_id in deleted_ids:
+        invalidate_known_person_cache(person_id)
+        logger.info(f"批量删除: {person_id}")
 
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"批量删除人物信息失败: {e}")
-        raise HTTPException(status_code=500, detail=f"批量删除失败: {str(e)}") from e
+    message = f"成功删除 {deleted_count} 个人物"
+    if failed_count > 0:
+        message += f"，{failed_count} 个失败"
+
+    return BatchDeleteResponse(
+        success=True,
+        message=message,
+        deleted_count=deleted_count,
+        failed_count=failed_count,
+        failed_ids=failed_ids,
+    )
 
 
 class IndividualResponse(BaseModel):
@@ -549,20 +545,19 @@ def get_individual_directory(
     with get_db_session() as session:
         membership = (
             select(
-                PersonInfo.individual_id,
-                func.count(PersonInfo.id).label("member_count"),
-                func.max(PersonInfo.last_known_time).label("last_active"),
+                col(PersonInfo.individual_id),
+                func.count(col(PersonInfo.id)).label("member_count"),
+                func.max(col(PersonInfo.last_known_time)).label("last_active"),
             )
-            .group_by(PersonInfo.individual_id)
+            .group_by(col(PersonInfo.individual_id))
             .subquery()
         )
-        matches = select(PersonInfo).join(Individual, PersonInfo.individual_id == Individual.individual_id)
+        matches = select(PersonInfo).join(Individual, col(PersonInfo.individual_id) == col(Individual.individual_id))
         if search.strip():
             keyword = search.strip()
             matches = matches.where(
                 col(Individual.display_name).contains(keyword)
                 | col(Individual.individual_id).contains(keyword)
-                | col(Individual.display_name).contains(keyword)
                 | col(PersonInfo.user_nickname).contains(keyword)
                 | col(PersonInfo.user_id).contains(keyword)
                 | col(PersonInfo.person_id).contains(keyword)
@@ -582,7 +577,7 @@ def get_individual_directory(
         if view == "individuals":
             groups = (
                 select(Individual, membership.c.member_count)
-                .join(membership, Individual.individual_id == membership.c.individual_id)
+                .join(membership, col(Individual.individual_id) == membership.c.individual_id)
                 .where(col(Individual.individual_id).in_(select(matched.c.individual_id)))
             )
             total = session.exec(select(func.count()).select_from(groups.subquery())).one()
@@ -597,7 +592,7 @@ def get_individual_directory(
                 members = session.exec(
                     select(PersonInfo)
                     .where(col(PersonInfo.individual_id).in_(ids))
-                    .order_by(PersonInfo.platform, PersonInfo.id)
+                    .order_by(col(PersonInfo.platform), col(PersonInfo.id))
                 ).all()
                 for person in members:
                     members_by_id[person.individual_id].append(person_to_response(person))
@@ -615,7 +610,7 @@ def get_individual_directory(
         else:
             total = session.exec(select(func.count()).select_from(matched)).one()
             people = session.exec(
-                matches.order_by(col(PersonInfo.last_known_time).desc().nulls_last(), PersonInfo.id)
+                matches.order_by(col(PersonInfo.last_known_time).desc().nulls_last(), col(PersonInfo.id))
                 .offset(offset)
                 .limit(page_size)
             ).all()
@@ -624,7 +619,7 @@ def get_individual_directory(
                 individual.individual_id: (individual, count)
                 for individual, count in session.exec(
                     select(Individual, membership.c.member_count)
-                    .join(membership, Individual.individual_id == membership.c.individual_id)
+                    .join(membership, col(Individual.individual_id) == membership.c.individual_id)
                     .where(col(Individual.individual_id).in_(ids))
                 ).all()
             }

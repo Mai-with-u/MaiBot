@@ -1,0 +1,23 @@
+title: "[分享] "
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 分享类型
+      options: [插件, 人设, 桌宠皮肤, 周边工具]
+    validations:
+      required: true
+  - type: textarea
+    id: introduction
+    attributes:
+      label: 作品介绍与效果
+      description: 说明作品解决了什么问题，欢迎附上已脱敏的截图或演示。
+    validations:
+      required: true
+  - type: textarea
+    id: usage
+    attributes:
+      label: 获取与使用方式
+      description: 提供链接或配置示例，并注明适用的 MaiBot 版本和依赖。
+    validations:
+      required: true

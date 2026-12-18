@@ -1,4 +1,6 @@
+from maibot_sdk import PluginContext
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import asyncio
@@ -7,7 +9,7 @@ import logging
 
 import pytest
 
-from weixin_clawbot_adapter.client import APIError, trusted_url
+from weixin_clawbot_adapter.client import APIError, Client, trusted_url
 from weixin_clawbot_adapter.codec import inbound, outbound
 from weixin_clawbot_adapter.plugin import WeixinClawbotPlugin
 from weixin_clawbot_adapter.storage import Store
@@ -17,22 +19,22 @@ from weixin_clawbot_adapter.storage import Store
 async def plugin(tmp_path):
     p = WeixinClawbotPlugin()
     p.set_plugin_config({"plugin": {"enabled": True, "config_version": "0.1.0"}})
-    p._ctx = SimpleNamespace(
+    p._ctx = cast(PluginContext, SimpleNamespace(
         paths=SimpleNamespace(data_dir=tmp_path),
         logger=logging.getLogger("test"),
         gateway=SimpleNamespace(update_state=AsyncMock(return_value=True), route_message=AsyncMock(return_value=True)),
-    )
+    ))
     owner = p
     p = owner.make_connection(0)
     owner.connections[0] = p
     p.store.state.update(token="test-token", account_id="bot")
-    p.client = SimpleNamespace(
+    p.client = cast(Client, SimpleNamespace(
         max_bytes=1024,
         send=AsyncMock(),
         upload_image=AsyncMock(),
         download_image=AsyncMock(return_value=b"image"),
         close=AsyncMock(),
-    )
+    ))
     p.ready = True
     yield p
     await owner.on_unload()

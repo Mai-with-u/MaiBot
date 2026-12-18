@@ -4,7 +4,7 @@
 """
 
 from datetime import datetime, timedelta
-from typing import Any, Mapping, NamedTuple
+from typing import Any, Iterable, Mapping, NamedTuple
 
 UNRECORDED_TASK_NAME = "未记录"
 
@@ -90,3 +90,44 @@ def clamp_hour_range(start: datetime, now: datetime) -> tuple[datetime, datetime
     first = ceil_hour(start)
     last = bucket_start(now)
     return (first, last) if first < last else None
+
+
+def merge_time_intervals(
+    intervals: Iterable[tuple[datetime, datetime]],
+    *,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+) -> list[tuple[datetime, datetime]]:
+    """裁剪到可选时间窗口并合并重叠或相邻的 [start, end) 时间区间。"""
+
+    clipped: list[tuple[datetime, datetime]] = []
+    for interval_start, interval_end in intervals:
+        if start_time is not None and interval_start < start_time:
+            interval_start = start_time
+        if end_time is not None and interval_end > end_time:
+            interval_end = end_time
+        if interval_end > interval_start:
+            clipped.append((interval_start, interval_end))
+    if not clipped:
+        return []
+    clipped.sort(key=lambda interval: interval[0])
+    merged: list[tuple[datetime, datetime]] = [clipped[0]]
+    for interval_start, interval_end in clipped[1:]:
+        previous_start, previous_end = merged[-1]
+        if interval_start <= previous_end:
+            merged[-1] = (previous_start, max(previous_end, interval_end))
+        else:
+            merged.append((interval_start, interval_end))
+    return merged
+
+
+def sum_merged_interval_seconds(
+    intervals: Iterable[tuple[datetime, datetime]],
+    *,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+) -> float:
+    """计算裁剪并合并后的总时长（秒）。"""
+
+    merged = merge_time_intervals(intervals, start_time=start_time, end_time=end_time)
+    return sum((interval_end - interval_start).total_seconds() for interval_start, interval_end in merged)

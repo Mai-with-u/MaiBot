@@ -5,13 +5,15 @@
  * 因此所有用例都通过 vi.resetModules + 动态 import 获取全新模块实例，避免跨用例污染。
  * WebSocket 订阅链路整体 mock @/lib/maisaka-monitor-client，历史通过事件回放恢复。
  */
-import { act, renderHook } from '@testing-library/react'
+import { createElement } from 'react'
+
+import { act, render, renderHook, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Mock } from 'vitest'
 
 import type { MaisakaEventListener, MaisakaMonitorEvent } from '@/lib/maisaka-monitor-client'
-import type { TimelineEntry } from './use-maisaka-monitor'
+import { StageStatusLabel } from './StageStatusLabel'
 
 type MonitorHookModule = typeof import('./use-maisaka-monitor')
 
@@ -80,7 +82,10 @@ async function importHookModule(): Promise<MonitorHookModule> {
 
 /** 挂载 hook，并模拟后端在历史补发末尾发送阶段快照。 */
 async function mountMonitor(hookModule: MonitorHookModule, completeInitialSync = true) {
-  const view = renderHook(() => hookModule.useMaisakaMonitor())
+  const view = renderHook(() => ({
+    ...hookModule.useMaisakaMonitorOverview(),
+    ...hookModule.useMaisakaMonitorSession(),
+  }))
   await act(async () => {})
   if (completeInitialSync) {
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 100 })
@@ -136,17 +141,39 @@ describe('账本恢复与批量刷新', () => {
   it('裁切学习进度在原位置更新，旧事件不能回滚，轮次间互不覆盖', async () => {
     const view = await mountMonitor(await importHookModule())
     const data = {
-      session_id: 'session-a', run_id: 'run-1', cycle_id: 1,
-      step: 'context.trimmed', title: '上下文裁切', detail: '', timestamp: 100,
+      session_id: 'session-a',
+      run_id: 'run-1',
+      cycle_id: 1,
+      step: 'context.trimmed',
+      title: '上下文裁切',
+      detail: '',
+      timestamp: 100,
     }
-    emitMonitorEvent('flow.step', { ...data, event_id: 101, trim: { learning: { status: 'running' } } })
+    emitMonitorEvent('flow.step', {
+      ...data,
+      event_id: 101,
+      trim: { learning: { status: 'running' } },
+    })
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 102 }))
-    emitMonitorEvent('flow.step', { ...data, event_id: 104, timestamp: 105, trim: { learning: { status: 'completed' } } })
-    emitMonitorEvent('flow.step', { ...data, event_id: 103, trim: { learning: { status: 'running' } } })
+    emitMonitorEvent('flow.step', {
+      ...data,
+      event_id: 104,
+      timestamp: 105,
+      trim: { learning: { status: 'completed' } },
+    })
+    emitMonitorEvent('flow.step', {
+      ...data,
+      event_id: 103,
+      trim: { learning: { status: 'running' } },
+    })
     emitMonitorEvent('flow.step', { ...data, cycle_id: 2, event_id: 105 })
-    const timeline = view.result.current.allTimeline
+    const timeline = view.result.current.timeline
     expect(timeline).toHaveLength(3)
-    expect(timeline[0]).toMatchObject({ id: 'evt_101', timestamp: 100, data: { trim: { learning: { status: 'completed' } } } })
+    expect(timeline[0]).toMatchObject({
+      id: 'evt_101',
+      timestamp: 100,
+      data: { trim: { learning: { status: 'completed' } } },
+    })
     expect(timeline[1].type).toBe('message.ingested')
     expect(timeline[2].data).toMatchObject({ cycle_id: 2 })
   })
@@ -157,7 +184,7 @@ describe('账本恢复与批量刷新', () => {
     emitMonitorEvent('replay.started', {})
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 101 }))
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 100 })
-    expect(view.result.current.allTimeline.map((entry) => entry.eventId)).toEqual([101])
+    expect(view.result.current.timeline.map((entry) => entry.eventId)).toEqual([101])
     expect(window.localStorage.getItem('maisaka-monitor-last-event-id')).toBe('9999')
   })
 
@@ -166,10 +193,10 @@ describe('账本恢复与批量刷新', () => {
     emitMonitorEvent('replay.started', {})
     emitMonitorEvent('message.updated', makeMessageData({ event_id: 102, content: '识图完成' }))
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 101, content: '识图中' }))
-    expect(view.result.current.allTimeline).toHaveLength(0)
+    expect(view.result.current.timeline).toHaveLength(0)
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 100 })
-    expect(view.result.current.allTimeline).toHaveLength(1)
-    expect(view.result.current.allTimeline[0].data).toMatchObject({ content: '识图完成' })
+    expect(view.result.current.timeline).toHaveLength(1)
+    expect(view.result.current.timeline[0].data).toMatchObject({ content: '识图完成' })
   })
 
   it('回放中断后重新恢复，不漏消息也不重复计数', async () => {
@@ -184,7 +211,7 @@ describe('账本恢复与批量刷新', () => {
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 102, message_id: 'msg-2' }))
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 103, message_id: 'msg-3' }))
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 100 })
-    expect(view.result.current.allTimeline.map((entry) => entry.eventId)).toEqual([101, 102, 103])
+    expect(view.result.current.timeline.map((entry) => entry.eventId)).toEqual([101, 102, 103])
     expect(view.result.current.sessions.get('session-a')?.eventCount).toBe(3)
   })
 
@@ -206,17 +233,17 @@ describe('账本恢复与批量刷新', () => {
       }))
     )
     expect(schedule).toHaveBeenCalledTimes(1)
-    expect(view.result.current.allTimeline).toHaveLength(0)
+    expect(view.result.current.timeline).toHaveLength(0)
     act(() => frame?.(0))
-    expect(view.result.current.allTimeline).toHaveLength(100)
+    expect(view.result.current.timeline).toHaveLength(100)
   })
 })
 
 describe('订阅生命周期', () => {
   it('挂载时发起订阅，订阅成功后 connected 为 true', async () => {
-    const { useMaisakaMonitor } = await importHookModule()
+    const { useMaisakaMonitorOverview } = await importHookModule()
 
-    const view = renderHook(() => useMaisakaMonitor())
+    const view = renderHook(() => useMaisakaMonitorOverview())
     expect(clientMocks.subscribe).toHaveBeenCalledTimes(1)
     expect(clientMocks.subscribe).toHaveBeenCalledWith(expect.any(Function))
     // 订阅 Promise 落定前尚未连接
@@ -234,7 +261,10 @@ describe('订阅生命周期', () => {
       return deferred.promise
     })
     const hookModule = await importHookModule()
-    const view = renderHook(() => hookModule.useMaisakaMonitor())
+    const view = renderHook(() => ({
+      ...hookModule.useMaisakaMonitorOverview(),
+      ...hookModule.useMaisakaMonitorSession(),
+    }))
 
     emitMonitorEvent(
       'message.ingested',
@@ -250,16 +280,16 @@ describe('订阅生命周期', () => {
     )
 
     // 补发期间暂存事件，完成后统一入账，避免逐条触发侧栏重排和自动滚动。
-    expect(view.result.current.allTimeline).toHaveLength(0)
+    expect(view.result.current.timeline).toHaveLength(0)
     expect(view.result.current.sessions.size).toBe(0)
 
     deferred.resolve(unsubscribeMock)
     await act(async () => {})
-    expect(view.result.current.allTimeline).toHaveLength(0)
+    expect(view.result.current.timeline).toHaveLength(0)
 
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 300 })
 
-    expect(view.result.current.allTimeline).toHaveLength(3)
+    expect(view.result.current.timeline).toHaveLength(2)
     expect(view.result.current.sessions.size).toBe(2)
     expect(view.result.current.sessions.get('session-a')?.lastActivity).toBe(300)
     expect(view.result.current.connected).toBe(true)
@@ -276,39 +306,80 @@ describe('订阅生命周期', () => {
     expect(consoleErrorSpy).toHaveBeenCalledWith('MaiSaka 监控订阅失败:', expect.any(Error))
   })
 
-  it('多个消费者共享同一订阅，最后一个卸载时才退订', async () => {
-    const hookModule = await importHookModule()
+  it('多个消费者共享同一订阅，最后一个卸载后延迟 200ms 才真正退订', async () => {
+    vi.useFakeTimers()
+    try {
+      const hookModule = await importHookModule()
 
-    const first = await mountMonitor(hookModule)
-    const second = await mountMonitor(hookModule)
-    // 两个消费者只建立一次订阅
-    expect(clientMocks.subscribe).toHaveBeenCalledTimes(1)
+      const first = await mountMonitor(hookModule)
+      const second = await mountMonitor(hookModule)
+      // 两个消费者只建立一次订阅
+      expect(clientMocks.subscribe).toHaveBeenCalledTimes(1)
 
-    first.unmount()
-    expect(unsubscribeMock).not.toHaveBeenCalled()
+      first.unmount()
+      await vi.advanceTimersByTimeAsync(300)
+      expect(unsubscribeMock).not.toHaveBeenCalled()
 
-    // 剩余消费者仍能收到事件
-    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 11 }))
-    expect(second.result.current.allTimeline).toHaveLength(1)
+      // 剩余消费者仍能收到事件
+      emitMonitorEvent('message.ingested', makeMessageData({ event_id: 11 }))
+      expect(second.result.current.timeline).toHaveLength(1)
 
-    second.unmount()
-    expect(unsubscribeMock).toHaveBeenCalledTimes(1)
+      second.unmount()
+      await vi.advanceTimersByTimeAsync(199)
+      expect(unsubscribeMock).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(1)
+      expect(unsubscribeMock).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it('订阅完成前所有消费者已卸载则立即退订', async () => {
-    const deferred = createDeferred<() => Promise<void>>()
-    clientMocks.subscribe.mockImplementation(() => deferred.promise)
-    const hookModule = await importHookModule()
+  it('200ms 延迟退订窗口内重新挂载会取消退订，不重复订阅（StrictMode 场景）', async () => {
+    vi.useFakeTimers()
+    try {
+      const hookModule = await importHookModule()
 
-    const view = renderHook(() => hookModule.useMaisakaMonitor())
-    view.unmount()
+      const first = await mountMonitor(hookModule)
+      first.unmount()
+      await vi.advanceTimersByTimeAsync(100)
+      expect(unsubscribeMock).not.toHaveBeenCalled()
 
-    // 卸载后订阅才成功：应立即用返回的退订函数断开
-    deferred.resolve(unsubscribeMock)
-    await act(async () => {})
+      const remounted = renderHook(() => hookModule.useMaisakaMonitorOverview())
+      await vi.advanceTimersByTimeAsync(300)
 
-    expect(unsubscribeMock).toHaveBeenCalledTimes(1)
-    expect(view.result.current.connected).toBe(false)
+      expect(unsubscribeMock).not.toHaveBeenCalled()
+      expect(clientMocks.subscribe).toHaveBeenCalledTimes(1)
+      expect(remounted.result.current.connected).toBe(true)
+
+      remounted.unmount()
+      await vi.advanceTimersByTimeAsync(200)
+      expect(unsubscribeMock).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('订阅完成前所有消费者已卸载且超过宽限期时立即退订', async () => {
+    vi.useFakeTimers()
+    try {
+      const deferred = createDeferred<() => Promise<void>>()
+      clientMocks.subscribe.mockImplementation(() => deferred.promise)
+      const hookModule = await importHookModule()
+
+      const view = renderHook(() => hookModule.useMaisakaMonitorOverview())
+      view.unmount()
+
+      // 宽限期已过仍无消费者，随后订阅完成应立即退订
+      await vi.advanceTimersByTimeAsync(200)
+      deferred.resolve(unsubscribeMock)
+      await act(async () => {})
+
+      expect(unsubscribeMock).toHaveBeenCalledTimes(1)
+      expect(view.result.current.connected).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('connected 跟随底层连接断开与恢复', async () => {
@@ -340,14 +411,20 @@ describe('订阅生命周期', () => {
     expect(view.result.current.connected).toBe(true)
   })
 
-  it('最后一个消费者卸载时停止监听连接状态，之后的连接恢复不再订阅', async () => {
-    const hookModule = await importHookModule()
-    const view = await mountMonitor(hookModule)
-    view.unmount()
+  it('最后一个消费者卸载并过宽限期后停止监听连接状态，之后的连接恢复不再订阅', async () => {
+    vi.useFakeTimers()
+    try {
+      const hookModule = await importHookModule()
+      const view = await mountMonitor(hookModule)
+      view.unmount()
 
-    expect(connectionUnsubscribeMock).toHaveBeenCalledTimes(1)
-    connectionListener?.(true)
-    expect(clientMocks.subscribe).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(connectionUnsubscribeMock).toHaveBeenCalledTimes(1)
+      connectionListener?.(true)
+      expect(clientMocks.subscribe).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
@@ -359,7 +436,7 @@ describe('事件入账', () => {
     const data = makeMessageData({ event_id: 101 })
     emitMonitorEvent('message.ingested', data)
 
-    expect(view.result.current.allTimeline).toEqual([
+    expect(view.result.current.timeline).toEqual([
       {
         id: 'evt_101',
         eventId: 101,
@@ -391,7 +468,7 @@ describe('事件入账', () => {
     emitMonitorEvent('message.ingested', data)
     emitMonitorEvent('message.ingested', data)
 
-    expect(view.result.current.allTimeline).toHaveLength(1)
+    expect(view.result.current.timeline).toHaveLength(1)
   })
 
   it('缺少 event_id 的事件使用自增序号生成条目 ID', async () => {
@@ -407,10 +484,10 @@ describe('事件入账', () => {
       makeMessageData({ event_id: undefined, message_id: 'msg-x2' })
     )
 
-    expect(view.result.current.allTimeline).toHaveLength(2)
-    expect(view.result.current.allTimeline[0].id).toMatch(/^evt_1_\d+$/)
-    expect(view.result.current.allTimeline[1].id).toMatch(/^evt_2_\d+$/)
-    expect(view.result.current.allTimeline[0].eventId).toBeUndefined()
+    expect(view.result.current.timeline).toHaveLength(2)
+    expect(view.result.current.timeline[0].id).toMatch(/^evt_1_\d+$/)
+    expect(view.result.current.timeline[1].id).toMatch(/^evt_2_\d+$/)
+    expect(view.result.current.timeline[0].eventId).toBeUndefined()
   })
 
   it('时间线按事件账本顺序排列（消息时间早于推理完成时间时仍保持事件顺序）', async () => {
@@ -420,8 +497,8 @@ describe('事件入账', () => {
     emitMonitorEvent('message.sent', makeMessageData({ event_id: 202, timestamp: 100 }))
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 201, timestamp: 200 }))
 
-    expect(view.result.current.allTimeline.map((entry) => entry.id)).toEqual(['evt_201', 'evt_202'])
-    expect(view.result.current.allTimeline.map((entry) => entry.timestamp)).toEqual([200, 100])
+    expect(view.result.current.timeline.map((entry) => entry.id)).toEqual(['evt_201', 'evt_202'])
+    expect(view.result.current.timeline.map((entry) => entry.timestamp)).toEqual([200, 100])
   })
 
   it('同一轮 Planner 的过程和完成事件更新原卡片，并保留原时间线位置', async () => {
@@ -451,8 +528,8 @@ describe('事件入账', () => {
       tools: [{ tool_call_id: 'tool-1', summary: '完成' }],
     })
 
-    expect(view.result.current.allTimeline.map((entry) => entry.id)).toEqual(['evt_301', 'evt_302'])
-    expect(view.result.current.allTimeline[0]).toMatchObject({
+    expect(view.result.current.timeline.map((entry) => entry.id)).toEqual(['evt_301', 'evt_302'])
+    expect(view.result.current.timeline[0]).toMatchObject({
       type: 'planner.finalized',
       data: { event_id: 304, cycle_id: 7 },
     })
@@ -471,7 +548,7 @@ describe('事件入账', () => {
       timestamp: 200,
     })
 
-    expect(view.result.current.allTimeline.map((entry) => entry.id)).toEqual(['evt_401', 'evt_402'])
+    expect(view.result.current.timeline.map((entry) => entry.id)).toEqual(['evt_401', 'evt_402'])
   })
 
   it('缺少 session_id 或 timestamp 非数字的事件被丢弃', async () => {
@@ -481,7 +558,7 @@ describe('事件入账', () => {
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 301, session_id: undefined }))
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 302, timestamp: '100' }))
 
-    expect(view.result.current.allTimeline).toHaveLength(0)
+    expect(view.result.current.timeline).toHaveLength(0)
     expect(view.result.current.sessions.size).toBe(0)
   })
 
@@ -540,7 +617,7 @@ describe('阶段状态', () => {
 
     emitMonitorEvent('stage.status', makeStageData({ event_id: 201 }))
 
-    expect(view.result.current.allTimeline).toHaveLength(0)
+    expect(view.result.current.timeline).toHaveLength(0)
     expect(view.result.current.stageStatuses.get('session-a')).toEqual({
       sessionId: 'session-a',
       sessionName: '测试群',
@@ -581,7 +658,7 @@ describe('阶段状态', () => {
     expect(view.result.current.stageStatuses.get('session-a')?.stage).toBe('回复中')
     expect(view.result.current.stageStatuses.get('session-b')?.stage).toBe('思考中')
     // 快照事件不进时间线，同步会话摘要但不累加事件数
-    expect(view.result.current.allTimeline).toHaveLength(0)
+    expect(view.result.current.timeline).toHaveLength(0)
     expect(view.result.current.sessions.size).toBe(2)
     expect(view.result.current.sessions.get('session-a')?.eventCount).toBe(0)
     expect(view.result.current.sessions.get('session-b')?.eventCount).toBe(0)
@@ -616,8 +693,8 @@ describe('message.updated 就地更新', () => {
       timestamp: 105,
     })
 
-    expect(view.result.current.allTimeline).toHaveLength(1)
-    expect(view.result.current.allTimeline[0]).toMatchObject({
+    expect(view.result.current.timeline).toHaveLength(1)
+    expect(view.result.current.timeline[0]).toMatchObject({
       id: 'evt_401',
       type: 'message.ingested',
       data: {
@@ -642,8 +719,8 @@ describe('message.updated 就地更新', () => {
       timestamp: 106,
     })
 
-    expect(view.result.current.allTimeline).toHaveLength(1)
-    expect(view.result.current.allTimeline[0].data).toMatchObject({ content: '原始内容' })
+    expect(view.result.current.timeline).toHaveLength(1)
+    expect(view.result.current.timeline[0].data).toMatchObject({ content: '原始内容' })
   })
 })
 
@@ -665,7 +742,7 @@ describe('会话详情与全局摘要隔离', () => {
     expect(view.result.current.timeline[0].data).toMatchObject({ event_id: 303 })
   })
 
-  it('其他群的消息、识图和阶段更新只刷新摘要，切过去直接显示已更新的记录', async () => {
+  it('其他群的消息、识图和阶段更新只刷新摘要；已打开过的后台会话切回时显示更新后的记录', async () => {
     const hooks = await importHookModule()
     const overview = renderHook(() => hooks.useMaisakaMonitorOverview())
     let detailRenders = 0
@@ -676,6 +753,9 @@ describe('会话详情与全局摘要隔离', () => {
     await act(async () => {})
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 100 })
     emitMonitorEvent('message.ingested', makeMessageData())
+    // 先打开一次 session-b 再切回 session-a，验证已打开过的会话才会在后台继续追踪详单增量
+    act(() => overview.result.current.setSelectedSession('session-b'))
+    act(() => overview.result.current.setSelectedSession('session-a'))
     const before = detail.result.current
     const rendersBefore = detailRenders
 
@@ -728,13 +808,15 @@ describe('会话详情与全局摘要隔离', () => {
     expect(detail.result.current.timeline).toHaveLength(0)
   })
 
-  it('后台群的 Planner 进度合并不刷新当前群，阶段更新不重建最新消息摘要', async () => {
+  it('已打开过的后台群 Planner 进度合并不刷新当前群，阶段更新不重建最新消息摘要', async () => {
     const hooks = await importHookModule()
     const overview = renderHook(() => hooks.useMaisakaMonitorOverview())
     const detail = renderHook(() => hooks.useMaisakaMonitorSession())
     await act(async () => {})
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 100 })
     emitMonitorEvent('message.ingested', makeMessageData())
+    act(() => overview.result.current.setSelectedSession('session-b'))
+    act(() => overview.result.current.setSelectedSession('session-a'))
     const before = detail.result.current
     const previews = overview.result.current.latestMessages
     const planner = { session_id: 'session-b', run_id: 'run-b', cycle_id: 1, timestamp: 200 }
@@ -774,41 +856,29 @@ describe('会话详情与全局摘要隔离', () => {
     expect(view.result.current.sessions.get('session-a')?.lastActivity).toBe(300)
   })
 
-  it('其他群挤出旧历史后仍保留该群摘要，并能接收迟到的识图结果', async () => {
-    const restoredEntries = Array.from({ length: 3000 }, (_, index) => ({
-      id: `evt_${index + 1}`,
-      eventId: index + 1,
-      type: 'message.ingested' as const,
-      data: makeMessageData({
-        session_id: index === 0 ? 'session-a' : 'session-b',
-        message_id: `msg-${index + 1}`,
-      }) as unknown as TimelineEntry['data'],
-      timestamp: index + 1,
-      sessionId: index === 0 ? 'session-a' : 'session-b',
-      persistedAt: 1,
-    }))
+  it('会话时间线裁掉旧消息后仍保留该群摘要，并能接收迟到的识图结果', async () => {
     const hooks = await importHookModule()
     const view = await mountMonitor(hooks)
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 1, message_id: 'msg-1' }))
     act(() => {
-      for (const entry of restoredEntries) {
+      for (let index = 0; index < 3000; index += 1) {
         capturedHandler?.({
-          type: entry.type,
-          data: { ...entry.data, event_id: entry.eventId },
-        } as unknown as MaisakaMonitorEvent)
+          type: 'flow.step',
+          data: {
+            event_id: index + 2,
+            session_id: 'session-a',
+            run_id: 'run-trim',
+            cycle_id: index,
+            step: 'planner.start',
+            title: '步骤',
+            detail: '',
+            timestamp: index + 2,
+          },
+        })
       }
     })
-    emitMonitorEvent(
-      'message.ingested',
-      makeMessageData({
-        event_id: 3001,
-        session_id: 'session-b',
-        message_id: 'new-b',
-        timestamp: 3001,
-      })
-    )
-    expect(view.result.current.allTimeline.some((entry) => entry.sessionId === 'session-a')).toBe(
-      false
-    )
+    expect(view.result.current.timeline).toHaveLength(3000)
+    expect(view.result.current.timeline.some((entry) => entry.eventId === 1)).toBe(false)
     expect(view.result.current.latestMessages.has('session-a')).toBe(true)
     emitMonitorEvent(
       'message.updated',
@@ -822,16 +892,17 @@ describe('会话详情与全局摘要隔离', () => {
     expect(view.result.current.latestMessages.get('session-a')?.data).toMatchObject({
       content: '识图完成',
     })
-    expect(view.result.current.allTimeline).toHaveLength(3000)
   })
 })
 
 describe('会话选择与清空', () => {
-  it('setSelectedSession 切换过滤会话，传 null 时显示全部时间线', async () => {
+  it('setSelectedSession 切换过滤会话，传 null 时安全返回空时间线', async () => {
     const hookModule = await importHookModule()
     const view = await mountMonitor(hookModule)
 
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 901, timestamp: 100 }))
+    // 先将 session-b 加入已打开会话，再接收其事件并切回 session-a 验证过滤
+    act(() => view.result.current.setSelectedSession('session-b'))
     emitMonitorEvent(
       'message.ingested',
       makeMessageData({
@@ -843,10 +914,10 @@ describe('会话选择与清空', () => {
         timestamp: 200,
       })
     )
+    act(() => view.result.current.setSelectedSession('session-a'))
 
-    // 自动选中首个会话，timeline 只含该会话的条目
+    // 选中 session-a 后，timeline 只含该会话的条目
     expect(view.result.current.selectedSession).toBe('session-a')
-    expect(view.result.current.allTimeline).toHaveLength(2)
     expect(view.result.current.timeline.map((entry) => entry.sessionId)).toEqual(['session-a'])
 
     act(() => view.result.current.setSelectedSession('session-b'))
@@ -854,7 +925,7 @@ describe('会话选择与清空', () => {
     expect(view.result.current.timeline.map((entry) => entry.sessionId)).toEqual(['session-b'])
 
     act(() => view.result.current.setSelectedSession(null))
-    expect(view.result.current.timeline).toHaveLength(2)
+    expect(view.result.current.timeline).toEqual([])
   })
 
   it('clearTimeline 清空内存状态', async () => {
@@ -863,11 +934,10 @@ describe('会话选择与清空', () => {
 
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 911 }))
     emitMonitorEvent('stage.status', makeStageData({ event_id: 912, timestamp: 101 }))
-    expect(view.result.current.allTimeline).toHaveLength(1)
+    expect(view.result.current.timeline).toHaveLength(1)
 
     act(() => view.result.current.clearTimeline())
 
-    expect(view.result.current.allTimeline).toHaveLength(0)
     expect(view.result.current.timeline).toHaveLength(0)
     expect(view.result.current.sessions.size).toBe(0)
     expect(view.result.current.stageStatuses.size).toBe(0)
@@ -901,7 +971,7 @@ describe('事件边界与空态', () => {
       timestamp: 101,
     })
 
-    expect(view.result.current.allTimeline[0].data).toMatchObject({ content: '原始内容' })
+    expect(view.result.current.timeline[0].data).toMatchObject({ content: '原始内容' })
   })
 
   it('event_id 为 0 或负数时仍生成独立时间线条目', async () => {
@@ -911,7 +981,7 @@ describe('事件边界与空态', () => {
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 0, message_id: 'msg-0' }))
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: -3, message_id: 'msg-neg' }))
 
-    expect(view.result.current.allTimeline).toHaveLength(2)
+    expect(view.result.current.timeline).toHaveLength(2)
   })
 
   it('群聊名称已含群号时不重复拼接，缺标识时用 session_id 前八位', async () => {
@@ -946,7 +1016,6 @@ describe('事件边界与空态', () => {
 
     expect(view.result.current.selectedSession).toBe('missing')
     expect(view.result.current.timeline).toHaveLength(0)
-    expect(view.result.current.allTimeline).toHaveLength(1)
   })
 })
 
@@ -1092,6 +1161,7 @@ describe('阶段状态与消息更新边界', () => {
         timestamp: 110,
       })
     )
+    act(() => view.result.current.setSelectedSession('session-b'))
     emitMonitorEvent(
       'message.ingested',
       makeMessageData({
@@ -1104,6 +1174,7 @@ describe('阶段状态与消息更新边界', () => {
         timestamp: 120,
       })
     )
+    act(() => view.result.current.setSelectedSession('session-a'))
 
     emitMonitorEvent('message.updated', {
       event_id: 2805,
@@ -1121,17 +1192,23 @@ describe('阶段状态与消息更新边界', () => {
       timestamp: 140,
     })
 
-    const timeline = view.result.current.allTimeline
-    expect(timeline).toHaveLength(4)
+    const timeline = view.result.current.timeline
+    expect(timeline).toHaveLength(3)
     expect(timeline[0]).toMatchObject({ type: 'session.start', sessionId: 'session-a' })
     expect(timeline[1].data).toMatchObject({ message_id: 'msg-1', content: '修正入站' })
     expect(timeline[2].data).toMatchObject({ message_id: 'msg-sent', content: '', media: [] })
-    expect(timeline[3].data).toMatchObject({ message_id: 'msg-b', content: '另一会话' })
+
+    act(() => view.result.current.setSelectedSession('session-b'))
+    expect(view.result.current.timeline).toHaveLength(1)
+    expect(view.result.current.timeline[0].data).toMatchObject({
+      message_id: 'msg-b',
+      content: '另一会话',
+    })
   })
 })
 
 describe('内存裁剪', () => {
-  it('内存时间线超过上限时只保留最新的 3000 条', async () => {
+  it('单会话内存时间线超过上限时只保留最新的 3000 条', async () => {
     const restoredEntries = Array.from({ length: 3000 }, (_, index) => ({
       id: `evt_${index + 1}`,
       eventId: index + 1,
@@ -1155,16 +1232,16 @@ describe('内存裁剪', () => {
         } as unknown as MaisakaMonitorEvent)
       }
     })
-    expect(view.result.current.allTimeline).toHaveLength(3000)
+    expect(view.result.current.timeline).toHaveLength(3000)
 
     emitMonitorEvent(
       'message.ingested',
       makeMessageData({ event_id: 9000, message_id: 'msg-cap-new', timestamp: 4000 })
     )
 
-    expect(view.result.current.allTimeline).toHaveLength(3000)
-    expect(view.result.current.allTimeline[0].id).toBe('evt_2')
-    expect(view.result.current.allTimeline[2999].id).toBe('evt_9000')
+    expect(view.result.current.timeline).toHaveLength(3000)
+    expect(view.result.current.timeline[0].id).toBe('evt_2')
+    expect(view.result.current.timeline[2999].id).toBe('evt_9000')
   })
 
   it('相同时间戳时按 evt_序号_ 的自增序号排序', async () => {
@@ -1180,11 +1257,11 @@ describe('内存裁剪', () => {
       makeMessageData({ event_id: undefined, message_id: 'msg-later', timestamp: 100 })
     )
 
-    expect(view.result.current.allTimeline.map((entry) => entry.data)).toEqual([
+    expect(view.result.current.timeline.map((entry) => entry.data)).toEqual([
       expect.objectContaining({ message_id: 'msg-late' }),
       expect.objectContaining({ message_id: 'msg-later' }),
     ])
-    expect(view.result.current.allTimeline[0].id < view.result.current.allTimeline[1].id).toBe(true)
+    expect(view.result.current.timeline[0].id < view.result.current.timeline[1].id).toBe(true)
   })
 })
 
@@ -1225,7 +1302,7 @@ describe('子代理任务', () => {
       timestamp: 112,
     })
 
-    expect(view.result.current.allTimeline).toHaveLength(1)
+    expect(view.result.current.timeline).toHaveLength(1)
     const runningTask = view.result.current.subagentTasks[0]
     expect(runningTask).toMatchObject({
       taskId: 'subagent-1',
@@ -1256,7 +1333,7 @@ describe('子代理任务', () => {
       conclusion: '部署需要 Python 3.12。',
       durationMs: 2400,
     })
-    expect(view.result.current.allTimeline).toHaveLength(1)
+    expect(view.result.current.timeline).toHaveLength(1)
   })
 
   it('重启后任务 id 重新编号时各自成为独立任务，遗留的运行中任务标记为已终止', async () => {
@@ -1273,7 +1350,12 @@ describe('子代理任务', () => {
     emitMonitorEvent('message.ingested', makeMessageData({ event_id: 1 }))
     emitMonitorEvent('subagent.started', { ...started, event_id: 2, timestamp: 110 })
     emitMonitorEvent('session.start', { event_id: 3, session_id: 'session-a', timestamp: 200 })
-    emitMonitorEvent('subagent.started', { ...started, event_id: 4, call_id: 'call-2', timestamp: 210 })
+    emitMonitorEvent('subagent.started', {
+      ...started,
+      event_id: 4,
+      call_id: 'call-2',
+      timestamp: 210,
+    })
 
     const tasks = view.result.current.subagentTasks
     expect(tasks.map((task) => [task.callId, task.status])).toEqual([
@@ -1293,8 +1375,8 @@ describe('订阅进行中的共享与 SSR 短路', () => {
     })
     const hookModule = await importHookModule()
 
-    const first = renderHook(() => hookModule.useMaisakaMonitor())
-    const second = renderHook(() => hookModule.useMaisakaMonitor())
+    const first = renderHook(() => hookModule.useMaisakaMonitorOverview())
+    const second = renderHook(() => hookModule.useMaisakaMonitorOverview())
     expect(clientMocks.subscribe).toHaveBeenCalledTimes(1)
 
     deferred.resolve(unsubscribeMock)
@@ -1344,7 +1426,7 @@ describe('历史分页', () => {
     })
     emitMonitorEvent('stage.snapshot', { entries: [], timestamp: 500 })
 
-    expect(view.result.current.allTimeline).toHaveLength(0)
+    expect(view.result.current.timeline).toHaveLength(0)
     expect(view.result.current.sessions.get('session-a')).toMatchObject({
       sessionName: '测试群(group-1)',
       eventCount: 40,
@@ -1403,6 +1485,42 @@ describe('历史分页', () => {
     expect(clientMocks.loadHistory).toHaveBeenCalledTimes(2)
   })
 
+  it('翻页中断时保留分页状态，手动重试沿用收到部分事件前的游标', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    clientMocks.loadHistory
+      .mockResolvedValueOnce({ count: 1, oldestEventId: 50, hasMore: true })
+      .mockRejectedValueOnce(new Error('请求超时'))
+    const view = await mountMonitor(await importHookModule())
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 50 }))
+    await flushHistory()
+    act(() => view.result.current.loadOlderHistory())
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 40, message_id: 'old' }))
+    await flushHistory()
+
+    expect(view.result.current.historyError).toContain('请求超时')
+    expect(view.result.current.hasMoreHistory).toBe(true)
+    expect(view.result.current.historyLoading).toBe(false)
+    expect(clientMocks.loadHistory).toHaveBeenCalledTimes(2)
+    act(() => view.result.current.loadOlderHistory())
+    expect(clientMocks.loadHistory).toHaveBeenLastCalledWith('session-a', 50)
+    await flushHistory()
+    expect(view.result.current.historyError).toBeUndefined()
+    expect(view.result.current.hasMoreHistory).toBe(false)
+  })
+
+  it('最新一页失败后重试仍从最新记录开始', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    clientMocks.loadHistory.mockRejectedValueOnce(new Error('加载失败'))
+    const view = await mountMonitor(await importHookModule())
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 50 }))
+    await flushHistory()
+    expect(view.result.current.historyError).toContain('加载失败')
+    act(() => view.result.current.loadOlderHistory())
+    expect(clientMocks.loadHistory).toHaveBeenLastCalledWith('session-a', undefined)
+    await flushHistory()
+    expect(view.result.current.historyError).toBeUndefined()
+  })
+
   it('翻页带来同一轮更早的 Planner 事件时，卡片移到起始位置且内容不回滚', async () => {
     const view = await mountMonitor(await importHookModule())
     const planner = { session_id: 'session-a', run_id: 'r', cycle_id: 1, timestamp: 100, tools: [] }
@@ -1419,8 +1537,16 @@ describe('历史分页', () => {
   it('keeps the latest private screen names when replaying an older Planner snapshot', async () => {
     const view = await mountMonitor(await importHookModule())
     const planner = { session_id: 'session-a', run_id: 'r', cycle_id: 1, timestamp: 100, tools: [] }
-    emitMonitorEvent('planner.progress', { ...planner, event_id: 303, private_screen_tool_names: ['wait'] })
-    emitMonitorEvent('planner.finalized', { ...planner, event_id: 305, private_screen_tool_names: [] })
+    emitMonitorEvent('planner.progress', {
+      ...planner,
+      event_id: 303,
+      private_screen_tool_names: ['wait'],
+    })
+    emitMonitorEvent('planner.finalized', {
+      ...planner,
+      event_id: 305,
+      private_screen_tool_names: [],
+    })
     emitMonitorEvent('planner.progress', { ...planner, event_id: 301 })
 
     expect(view.result.current.timeline).toHaveLength(1)
@@ -1491,10 +1617,261 @@ describe('历史分页', () => {
       ],
     })
     expect(view.result.current.subagentTasks).toHaveLength(1)
-    expect(view.result.current.subagentTasks[0]).toMatchObject({ callId: 'call-1', status: 'running' })
+    expect(view.result.current.subagentTasks[0]).toMatchObject({
+      callId: 'call-1',
+      status: 'running',
+    })
     expect(view.result.current.subagentTasks[0].rounds.map((round) => round.content)).toEqual([
       '继续查',
     ])
     expect(view.result.current.timeline).toHaveLength(1)
+  })
+
+  it('向上翻页前插超量历史后仍不超过 3000，并优先丢掉最新尾部', async () => {
+    clientMocks.loadHistory.mockResolvedValueOnce({
+      count: 3000,
+      oldestEventId: 1001,
+      hasMore: true,
+    })
+    const view = await mountMonitor(await importHookModule())
+    act(() => {
+      for (let index = 0; index < 3000; index += 1) {
+        const eventId = index + 1001
+        capturedHandler?.({
+          type: 'message.ingested',
+          data: makeMessageData({
+            event_id: eventId,
+            message_id: `msg-${eventId}`,
+            timestamp: eventId,
+          }),
+        } as unknown as MaisakaMonitorEvent)
+      }
+    })
+    await flushHistory()
+    expect(view.result.current.timeline).toHaveLength(3000)
+    expect(view.result.current.hasMoreHistory).toBe(true)
+
+    clientMocks.loadHistory.mockResolvedValueOnce({ count: 2, oldestEventId: 1, hasMore: true })
+    act(() => view.result.current.loadOlderHistory())
+    emitMonitorEvent(
+      'message.ingested',
+      makeMessageData({ event_id: 1, message_id: 'old-1', timestamp: 1 })
+    )
+    emitMonitorEvent(
+      'message.ingested',
+      makeMessageData({ event_id: 2, message_id: 'old-2', timestamp: 2 })
+    )
+    await flushHistory()
+
+    expect(view.result.current.timeline).toHaveLength(3000)
+    expect(view.result.current.timeline[0].eventId).toBe(1)
+    expect(view.result.current.timeline.at(-1)?.eventId).toBe(3998)
+    expect(view.result.current.timeline.some((entry) => entry.eventId === 4000)).toBe(false)
+  })
+})
+
+describe('详单 LRU 淘汰与子代理历史批重建', () => {
+  const flushHistory = () => act(async () => {})
+
+  it('超过最近打开的 10 个会话后才淘汰最早详单与 historyStates，且 4 个以上会话保留历史不淘汰', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    const sessionIds = Array.from({ length: 11 }, (_, i) => `s${i + 1}`)
+    for (const [index, sessionId] of sessionIds.entries()) {
+      act(() => view.result.current.setSelectedSession(sessionId))
+      emitMonitorEvent(
+        'message.ingested',
+        makeMessageData({
+          event_id: 500 + index,
+          session_id: sessionId,
+          session_name: `群-${sessionId}`,
+          group_id: `group-${sessionId}`,
+          message_id: `msg-${sessionId}`,
+          content: `消息-${sessionId}`,
+          timestamp: 100 + index,
+        })
+      )
+      emitMonitorEvent(
+        'subagent.started',
+        {
+          event_id: 600 + index,
+          session_id: sessionId,
+          task_id: `task-${sessionId}`,
+          call_id: `call-${sessionId}`,
+          description: `子代理-${sessionId}`,
+          granted_tools: [],
+          max_rounds: 3,
+          timestamp: 150 + index,
+        }
+      )
+    }
+    await flushHistory()
+
+    // 第 2~11 个会话（超过 3 个、共 10 个）都保留在详单 LRU 中，切回 s4 不会丢历史重拉
+    const s4CallsBefore = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's4').length
+    act(() => view.result.current.setSelectedSession('s4'))
+    expect(view.result.current.timeline).toHaveLength(1)
+    expect(view.result.current.subagentTasks).toHaveLength(1)
+    const s4CallsAfter = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's4').length
+    expect(s4CallsAfter).toBe(s4CallsBefore)
+
+    // 最早的 s1 已被淘汰：overview 保留，再切回 s1 时详单已清空并重新触发 loadHistory
+    expect(view.result.current.sessions.get('s1')?.eventCount).toBe(2)
+    expect(view.result.current.latestMessages.get('s1')?.data).toMatchObject({ content: '消息-s1' })
+    const callsBefore = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's1').length
+    act(() => view.result.current.setSelectedSession('s1'))
+    expect(view.result.current.timeline).toEqual([])
+    expect(view.result.current.subagentTasks).toEqual([])
+    const callsAfter = clientMocks.loadHistory.mock.calls.filter(([id]) => id === 's1').length
+    expect(callsAfter).toBe(callsBefore + 1)
+  })
+
+  it('未打开的后台会话无论当前已打开几个会话都只更新概览而不占详单与子代理内存', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    // 仅打开 1 个会话（远小于上限 10），仍不得给未打开的后台会话分配详单 LRU 名额
+    act(() => view.result.current.setSelectedSession('s1'))
+    emitMonitorEvent(
+      'message.ingested',
+      makeMessageData({
+        event_id: 700,
+        session_id: 's1',
+        session_name: '群-s1',
+        group_id: 'group-s1',
+        message_id: 'msg-s1',
+        content: '消息-s1',
+        timestamp: 200,
+      })
+    )
+
+    for (let i = 0; i < 6; i += 1) {
+      const bgId = `bg-${i}`
+      emitMonitorEvent(
+        'message.ingested',
+        makeMessageData({
+          event_id: 800 + i * 2,
+          session_id: bgId,
+          session_name: `后台群-${i}`,
+          group_id: `group-bg-${i}`,
+          message_id: `msg-${bgId}`,
+          content: `后台消息-${i}`,
+          timestamp: 300 + i,
+        })
+      )
+      emitMonitorEvent('subagent.started', {
+        event_id: 801 + i * 2,
+        session_id: bgId,
+        task_id: `task-${bgId}`,
+        call_id: `call-${bgId}`,
+        description: '后台子代理',
+        granted_tools: [],
+        max_rounds: 3,
+        timestamp: 310 + i,
+      })
+    }
+
+    expect(view.result.current.sessions.get('bg-0')?.eventCount).toBe(2)
+    expect(view.result.current.latestMessages.get('bg-0')?.data).toMatchObject({
+      content: '后台消息-0',
+    })
+
+    // s1 保留详单，bg-0 未占详单内存
+    act(() => view.result.current.setSelectedSession('s1'))
+    expect(view.result.current.timeline).toHaveLength(1)
+    act(() => view.result.current.setSelectedSession('bg-0'))
+    expect(view.result.current.timeline).toEqual([])
+    expect(view.result.current.subagentTasks).toEqual([])
+  })
+
+  it('高 event_id 实时事件后批量到达大量历史 subagent.history 时单次重建并保持顺序', async () => {
+    const hookModule = await importHookModule()
+    const view = await mountMonitor(hookModule)
+
+    emitMonitorEvent('message.ingested', makeMessageData({ event_id: 1 }))
+    emitMonitorEvent('subagent.finished', {
+      event_id: 1000,
+      session_id: 'session-a',
+      task_id: 'subagent-batch',
+      status: 'completed',
+      conclusion: '完成',
+      error_message: '',
+      tool_usage: { docs_search: 250 },
+      duration_ms: 5000,
+      timestamp: 500,
+    })
+
+    const olderEvents = [
+      {
+        event: 'subagent.started',
+        data: {
+          event_id: 10,
+          session_id: 'session-a',
+          task_id: 'subagent-batch',
+          call_id: 'call-batch',
+          description: '批量任务',
+          granted_tools: ['docs_search'],
+          max_rounds: 300,
+          timestamp: 100,
+        },
+      },
+      ...Array.from({ length: 250 }, (_, index) => ({
+        event: 'subagent.round',
+        data: {
+          event_id: 20 + index,
+          session_id: 'session-a',
+          task_id: 'subagent-batch',
+          round_index: index + 1,
+          content: `第 ${index + 1} 轮`,
+          tool_calls: [],
+          timestamp: 101 + index,
+        },
+      })),
+    ]
+
+    emitMonitorEvent('subagent.history', {
+      session_id: 'session-a',
+      events: olderEvents,
+    })
+
+    expect(view.result.current.subagentTasks).toHaveLength(1)
+    expect(view.result.current.subagentTasks[0]).toMatchObject({
+      taskId: 'subagent-batch',
+      status: 'completed',
+      conclusion: '完成',
+    })
+    expect(view.result.current.subagentTasks[0].rounds).toHaveLength(250)
+    expect(view.result.current.subagentTasks[0].rounds[0].roundIndex).toBe(1)
+    expect(view.result.current.subagentTasks[0].rounds[249].roundIndex).toBe(250)
+  })
+})
+
+describe('StageStatusLabel', () => {
+  it('倒计时归零后立刻停止定时器', () => {
+    vi.useFakeTimers()
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval')
+    const startedAt = Date.now() / 1000
+    render(
+      createElement(StageStatusLabel, {
+        status: {
+          sessionId: 'session-a',
+          stage: '等待',
+          detail: '',
+          roundText: '',
+          agentState: 'wait',
+          waitUntil: startedAt + 1.2,
+          stageStartedAt: startedAt,
+          updatedAt: startedAt,
+        },
+      })
+    )
+    expect(screen.getByText('等待(2s)')).toBeInTheDocument()
+    act(() => {
+      vi.advanceTimersByTime(2000)
+    })
+    expect(screen.getByText('等待(0s)')).toBeInTheDocument()
+    expect(clearIntervalSpy).toHaveBeenCalled()
+    vi.useRealTimers()
   })
 })

@@ -2,7 +2,7 @@ import { act, render, renderHook, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Component, type ReactNode } from 'react'
 
-import { RestartProvider, useRestart, useRestartAction } from '../restart-context'
+import { RestartProvider, useRestart } from '../restart-context'
 import { restartMaiBot } from '../system-api'
 
 // 重启 API 由 system-api 单测覆盖，这里只关心它是否被调用/其结果如何驱动状态机
@@ -15,19 +15,9 @@ const restartMock = vi.mocked(restartMaiBot)
 // 健康检查走原生 fetch（不经过 @/lib/http），用全局桩接管
 const fetchMock = vi.fn<typeof fetch>()
 
-// 渲染包裹在 RestartProvider 内的 useRestart，便于逐项断言 context 值
-interface RenderRestartOptions {
-  maxAttempts?: number
-  healthCheckUrl?: string
-  onRestartComplete?: () => void
-  onRestartFailed?: (error: string) => void
-}
-
-const renderRestart = (options: RenderRestartOptions = {}) =>
+const renderRestart = () =>
   renderHook(() => useRestart(), {
-    wrapper: ({ children }: { children: ReactNode }) => (
-      <RestartProvider {...options}>{children}</RestartProvider>
-    ),
+    wrapper: ({ children }: { children: ReactNode }) => <RestartProvider>{children}</RestartProvider>,
   })
 
 // 内联错误边界：React 19 下 render 抛错不再同步向外抛，改用边界捕获断言
@@ -48,6 +38,8 @@ class Boundary extends Component<{ children: ReactNode }, { message: string | nu
 
 beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock)
+  restartMock.mockReset()
+  fetchMock.mockReset()
   restartMock.mockResolvedValue({ success: true, message: 'ok' })
 })
 
@@ -58,7 +50,6 @@ afterEach(() => {
 
 describe('useRestart', () => {
   it('在 Provider 外使用时抛出错误', () => {
-    // 屏蔽 React 对边界捕获错误的 console.error 噪音
     vi.spyOn(console, 'error').mockImplementation(() => {})
 
     const ContextReader = () => {
@@ -68,33 +59,39 @@ describe('useRestart', () => {
     render(
       <Boundary>
         <ContextReader />
-      </Boundary>,
+      </Boundary>
     )
 
     expect(screen.getByTestId('boundary-message')).toHaveTextContent(
-      'useRestart must be used within a RestartProvider',
+      'useRestart must be used within a RestartProvider'
     )
   })
 
-  it('初始状态为 idle 且透传自定义 maxAttempts', () => {
-    const { result } = renderRestart({ maxAttempts: 5 })
+  it('初始状态为 idle 且 context value 引用稳定', () => {
+    const { result, rerender } = renderRestart()
+    const initialValue = result.current
 
     expect(result.current.state).toEqual({
       status: 'idle',
-      progress: 0,
       elapsedTime: 0,
       checkAttempts: 0,
-      maxAttempts: 5,
+      maxAttempts: 60,
     })
     expect(result.current.isRestarting).toBe(false)
+
+    rerender()
+    expect(result.current).toBe(initialValue)
   })
 })
 
 describe('triggerRestart', () => {
-  it('调用重启 API 并进入 restarting 状态', async () => {
+  it('调用重启 API 并进入 restarting 状态，进行中重复触发会被忽略', async () => {
     vi.useFakeTimers()
     const { result } = renderRestart()
 
+    await act(async () => {
+      await result.current.triggerRestart()
+    })
     await act(async () => {
       await result.current.triggerRestart()
     })
@@ -104,162 +101,69 @@ describe('triggerRestart', () => {
     expect(result.current.isRestarting).toBe(true)
   })
 
-  it('skipApiCall 时不调用重启 API 直接进入 restarting', async () => {
+  it('计时器按秒累加并在健康检查期间推进状态', async () => {
     vi.useFakeTimers()
-    const { result } = renderRestart()
-
-    await act(async () => {
-      await result.current.triggerRestart({ skipApiCall: true })
-    })
-
-    expect(restartMock).not.toHaveBeenCalled()
-    expect(result.current.state.status).toBe('restarting')
-  })
-
-  it('指定 delay 时先停留在 requesting，延迟结束后才进入 restarting', async () => {
-    vi.useFakeTimers()
-    const { result } = renderRestart()
-
-    let pending: Promise<void> = Promise.resolve()
-    act(() => {
-      pending = result.current.triggerRestart({ delay: 500, skipApiCall: true })
-    })
-    expect(result.current.state.status).toBe('requesting')
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(500)
-      await pending
-    })
-    expect(result.current.state.status).toBe('restarting')
-  })
-
-  it('重启进行中再次触发会被忽略', async () => {
-    vi.useFakeTimers()
-    const { result } = renderRestart()
-
-    await act(async () => {
-      await result.current.triggerRestart()
-    })
-    await act(async () => {
-      await result.current.triggerRestart()
-    })
-
-    expect(restartMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('进度随时间推进：1 秒 5 格、封顶 90，计时器按秒累加', async () => {
-    vi.useFakeTimers()
-    // 服务未恢复：健康检查一直失败，进度条持续推进
     fetchMock.mockRejectedValue(new TypeError('服务尚未恢复'))
     const { result } = renderRestart()
 
     await act(async () => {
-      await result.current.triggerRestart({ skipApiCall: true })
+      await result.current.triggerRestart()
     })
 
-    // 200ms 一格：1000ms 后应为 5%，已用时 1 秒
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000)
     })
-    expect(result.current.state.progress).toBe(5)
     expect(result.current.state.elapsedTime).toBe(1)
 
-    // 累计 20 秒：进度封顶 90，此时仍在 checking（默认上限 60 次远未耗尽）
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(19000)
+      await vi.advanceTimersByTimeAsync(2000)
     })
-    expect(result.current.state.progress).toBe(90)
-    expect(result.current.state.elapsedTime).toBe(20)
+    expect(result.current.state.elapsedTime).toBe(3)
     expect(result.current.state.status).toBe('checking')
+    expect(result.current.state.checkAttempts).toBe(1)
   })
 })
 
 describe('健康检查', () => {
-  it('按自定义 URL 以 GET + include 凭据发起检查', async () => {
+  it('以 GET + include 凭据检查 /api/webui/system/status，成功后进入 success', async () => {
     vi.useFakeTimers()
     fetchMock.mockResolvedValue({ ok: true } as Response)
-    const { result } = renderRestart({ healthCheckUrl: '/custom/health' })
+    const { result } = renderRestart()
 
     await act(async () => {
-      await result.current.triggerRestart({ skipApiCall: true })
+      await result.current.triggerRestart()
     })
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000)
     })
 
     expect(fetchMock).toHaveBeenCalledWith(
-      '/custom/health',
+      '/api/webui/system/status',
       expect.objectContaining({
         method: 'GET',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-      }),
+      })
     )
-  })
-
-  it('检查成功后置为 success，延迟后回调 onRestartComplete', async () => {
-    vi.useFakeTimers()
-    fetchMock.mockResolvedValue({ ok: true } as Response)
-    const onRestartComplete = vi.fn()
-    const { result } = renderRestart({ onRestartComplete })
-
-    await act(async () => {
-      await result.current.triggerRestart({ skipApiCall: true })
-    })
-    // 3 秒初始等待后第一次检查即成功
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(3000)
-    })
-
     expect(result.current.state.status).toBe('success')
-    expect(result.current.state.progress).toBe(100)
-    expect(onRestartComplete).not.toHaveBeenCalled()
-
-    // 成功 1.5 秒后才执行跳转回调
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500)
-    })
-    expect(onRestartComplete).toHaveBeenCalledTimes(1)
   })
 
-  it('检查持续失败达到上限后置为 failed 并回调 onRestartFailed', async () => {
+  it('检查持续失败达到上限后置为 failed，并支持 retryHealthCheck 恢复成功', async () => {
     vi.useFakeTimers()
     fetchMock.mockRejectedValue(new TypeError('网络不可达'))
-    const onRestartFailed = vi.fn()
-    const { result } = renderRestart({ maxAttempts: 2, onRestartFailed })
+    const { result } = renderRestart()
 
     await act(async () => {
-      await result.current.triggerRestart({ skipApiCall: true })
+      await result.current.triggerRestart()
     })
 
-    // 第 1 次检查失败，仍在 checking
+    // 3s 初始等待 + 59 * 2s 间隔完成 60 次检查
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(3000)
-    })
-    expect(result.current.state.status).toBe('checking')
-    expect(result.current.state.checkAttempts).toBe(1)
-
-    // 第 2 次检查失败，达到上限转为 failed
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000)
+      await vi.advanceTimersByTimeAsync(3000 + 59 * 2000)
     })
     expect(result.current.state.status).toBe('failed')
-    expect(result.current.state.error).toBe('健康检查超时 (2/2)')
-    expect(onRestartFailed).toHaveBeenCalledWith('健康检查超时 (2/2)')
-  })
-
-  it('retryHealthCheck 在失败后重新检查并可成功', async () => {
-    vi.useFakeTimers()
-    fetchMock.mockRejectedValue(new TypeError('网络不可达'))
-    const { result } = renderRestart({ maxAttempts: 1 })
-
-    await act(async () => {
-      await result.current.triggerRestart({ skipApiCall: true })
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(3000)
-    })
-    expect(result.current.state.status).toBe('failed')
+    expect(result.current.state.checkAttempts).toBe(60)
+    expect(result.current.state.error).toBe('健康检查超时 (60/60)')
 
     // 服务恢复后重试：立刻发起检查并成功
     fetchMock.mockResolvedValue({ ok: true } as Response)
@@ -270,57 +174,20 @@ describe('健康检查', () => {
     expect(result.current.state.status).toBe('success')
     expect(result.current.state.error).toBeUndefined()
   })
-})
 
-describe('resetState', () => {
-  it('清空状态回到 idle', async () => {
+  it('组件卸载时通过单个 AbortController 取消在途等待与健康检查', async () => {
     vi.useFakeTimers()
-    const { result } = renderRestart()
-
-    await act(async () => {
-      await result.current.triggerRestart({ skipApiCall: true })
-    })
-    expect(result.current.isRestarting).toBe(true)
-
-    act(() => {
-      result.current.resetState()
-    })
-    expect(result.current.state).toEqual({
-      status: 'idle',
-      progress: 0,
-      elapsedTime: 0,
-      checkAttempts: 0,
-      maxAttempts: 60,
-    })
-    expect(result.current.isRestarting).toBe(false)
-  })
-})
-
-describe('useRestartAction', () => {
-  it('触发重启后调用 API 并进入 isRestarting', async () => {
-    const { result } = renderHook(() => useRestartAction())
-    expect(result.current.isRestarting).toBe(false)
+    fetchMock.mockResolvedValue({ ok: true } as Response)
+    const { result, unmount } = renderRestart()
 
     await act(async () => {
       await result.current.triggerRestart()
     })
-
-    expect(restartMock).toHaveBeenCalledTimes(1)
-    expect(result.current.isRestarting).toBe(true)
-  })
-
-  it('API 报错被吞掉（服务可能已关闭），且重复触发被忽略', async () => {
-    restartMock.mockRejectedValue(new Error('服务已关闭'))
-    const { result } = renderHook(() => useRestartAction())
+    unmount()
 
     await act(async () => {
-      await result.current.triggerRestart()
+      await vi.advanceTimersByTimeAsync(10000)
     })
-    expect(result.current.isRestarting).toBe(true)
-
-    await act(async () => {
-      await result.current.triggerRestart()
-    })
-    expect(restartMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

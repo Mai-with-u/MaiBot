@@ -1,26 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
-
-
-class CloneRepositoryRequest(BaseModel):
-    owner: str = Field(..., description="仓库所有者", examples=["MaiM-with-u"])
-    repo: str = Field(..., description="仓库名称", examples=["plugin-repo"])
-    target_path: str = Field(..., description="目标路径（相对于插件目录）")
-    branch: Optional[str] = Field(None, description="分支名称", examples=["main"])
-    mirror_id: Optional[str] = Field(None, description="指定镜像源 ID")
-    custom_url: Optional[str] = Field(None, description="自定义克隆 URL")
-    depth: Optional[int] = Field(None, description="克隆深度（浅克隆）", ge=1)
-
-
-class CloneRepositoryResponse(BaseModel):
-    success: bool = Field(..., description="是否成功")
-    path: Optional[str] = Field(None, description="克隆路径")
-    error: Optional[str] = Field(None, description="错误信息")
-    mirror_used: Optional[str] = Field(None, description="使用的镜像源")
-    attempts: int = Field(..., description="尝试次数")
-    url: Optional[str] = Field(None, description="实际克隆的 URL")
-    message: Optional[str] = Field(None, description="附加信息")
+from pydantic import BaseModel, Field, model_validator
 
 
 class GitStatusResponse(BaseModel):
@@ -34,7 +14,6 @@ class InstallPluginRequest(BaseModel):
     plugin_id: str = Field(..., description="插件 ID")
     repository_url: str = Field("", description="分支安装的仓库 URL；发布版本由索引解析")
     branch: Optional[str] = Field("main", description="分支名称")
-    mirror_id: Optional[str] = Field(None, description="指定镜像源 ID")
     version: Optional[str] = Field(None, description="发布版本；latest 表示最新兼容稳定版本")
 
 
@@ -55,13 +34,18 @@ class UpdatePluginRequest(BaseModel):
     plugin_id: str = Field(..., description="插件 ID")
     repository_url: str = Field("", description="分支安装的仓库 URL；发布版本由索引解析")
     branch: Optional[str] = Field("main", description="分支名称")
-    mirror_id: Optional[str] = Field(None, description="指定镜像源 ID")
     version: Optional[str] = Field(None, description="发布版本；latest 表示最新兼容稳定版本")
 
 
 class UpdatePluginConfigRequest(BaseModel):
     enabled: Optional[bool] = None
     config: Optional[Dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def ensure_payload_present(self) -> "UpdatePluginConfigRequest":
+        if self.enabled is None and self.config is None:
+            raise ValueError("enabled 和 config 不能同时为空")
+        return self
 
 
 class UpdatePluginRawConfigRequest(BaseModel):

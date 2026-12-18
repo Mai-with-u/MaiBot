@@ -23,7 +23,12 @@ from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, Tool
 
 class ToolMCPServer:
     def __init__(
-        self, providers: Sequence[ToolProvider], session_id: str, timeout: float, *, port: int = 0,
+        self,
+        providers: Sequence[ToolProvider],
+        session_id: str,
+        timeout: float,
+        *,
+        port: int = 0,
     ) -> None:
         self.registry = ToolRegistry()
         for provider in providers:
@@ -36,6 +41,7 @@ class ToolMCPServer:
         self._bind_port = port
         self.server: Optional[uvicorn.Server] = None
         self.task: Optional[asyncio.Task[None]] = None
+        self._sock: Optional[socket.socket] = None
 
     async def start(self) -> Dict[str, Any]:
         provider = self.registry
@@ -44,30 +50,48 @@ class ToolMCPServer:
         @server.list_tools()
         async def list_tools() -> List[types.Tool]:
             specs = await provider.list_tools(ToolAvailabilityContext(session_id=self.session_id))
-            return [types.Tool(name=spec.name, description=spec.description, inputSchema=spec.parameters_schema) for spec in specs]
+            tools: List[types.Tool] = []
+            for spec in specs:
+                schema = spec.parameters_schema
+                if schema is None:
+                    raise ValueError(f"工具 {spec.name} 缺少参数 schema")
+                tools.append(types.Tool(name=spec.name, description=spec.description, inputSchema=schema))
+            return tools
 
         @server.call_tool()
         async def call_tool(name: str, arguments: Dict[str, Any]) -> types.CallToolResult:
             result = await provider.invoke(
-                ToolInvocation(name, arguments), ToolExecutionContext(session_id=self.session_id),
+                ToolInvocation(name, arguments),
+                ToolExecutionContext(session_id=self.session_id),
             )
-            content = [types.TextContent(type="text", text=result.get_history_content())]
-            content.extend(types.ImageContent(type="image", data=item.data, mimeType=item.mime_type)
-                           for item in result.content_items if item.content_type == "image")
+            content: List[types.ContentBlock] = [types.TextContent(type="text", text=result.get_history_content())]
+            content.extend(
+                types.ImageContent(type="image", data=item.data, mimeType=item.mime_type)
+                for item in result.content_items
+                if item.content_type == "image"
+            )
             return types.CallToolResult(content=content, isError=not result.success)
 
         sock = socket.socket()
+        self._sock = sock
         try:
             sock.bind(("127.0.0.1", self._bind_port))
         except BaseException:
-            sock.close()
+            await self.close()
             raise
         port = sock.getsockname()[1]
         self.port = port
         self.url = f"http://127.0.0.1:{port}/mcp"
-        manager = StreamableHTTPSessionManager(server, json_response=True, stateless=True, security_settings=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True, allowed_hosts=[f"127.0.0.1:{port}"], allowed_origins=[],
-        ))
+        manager = StreamableHTTPSessionManager(
+            server,
+            json_response=True,
+            stateless=True,
+            security_settings=TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=[f"127.0.0.1:{port}"],
+                allowed_origins=[],
+            ),
+        )
         endpoint = StreamableHTTPASGIApp(manager)
         token = self.token
 
@@ -88,34 +112,49 @@ class ToolMCPServer:
             async with manager.run():
                 yield
 
-        app = Starlette(routes=[Route("/mcp", AuthorizedEndpoint(), methods=["GET", "POST", "DELETE"])], lifespan=lifespan)
-        self.server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, log_level="warning", ws="none"))
-        self.task = asyncio.create_task(self.server.serve(sockets=[sock]), name="agent.mcp")
+        app = Starlette(
+            routes=[Route("/mcp", AuthorizedEndpoint(), methods=["GET", "POST", "DELETE"])], lifespan=lifespan
+        )
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, log_level="warning", ws="none"))
+        task = asyncio.create_task(server.serve(sockets=[sock]), name="agent.mcp")
+        self.server = server
+        self.task = task
         try:
-            async def ready():
-                while not self.server.started:
-                    if self.task.done():
-                        await self.task
+
+            async def ready() -> None:
+                while not server.started:
+                    if task.done():
+                        await task
                         raise RuntimeError("外接 Agent MCP 服务未能启动")
                     await asyncio.sleep(0.01)
+
             await asyncio.wait_for(ready(), self.timeout)
         except BaseException:
             await self.close()
-            sock.close()
             raise
-        return {"type": "http", "name": "maibot-agent", "url": self.url,
-                "headers": [{"name": "Authorization", "value": "Bearer " + self.token}]}
+        return {
+            "type": "http",
+            "name": "maibot-agent",
+            "url": self.url,
+            "headers": [{"name": "Authorization", "value": "Bearer " + self.token}],
+        }
 
     async def close(self) -> None:
-        if self.server is not None:
-            self.server.should_exit = True
-        if self.task is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(self.task), min(self.timeout, 1))
-            except asyncio.TimeoutError:
-                self.task.cancel()
+        try:
+            if self.server is not None:
+                self.server.should_exit = True
+            if self.task is not None:
                 try:
-                    await self.task
-                except asyncio.CancelledError:
-                    pass
-            self.task = None
+                    await asyncio.wait_for(asyncio.shield(self.task), min(self.timeout, 1))
+                except asyncio.TimeoutError:
+                    self.task.cancel()
+                    try:
+                        await self.task
+                    except asyncio.CancelledError:
+                        pass
+                self.task = None
+        finally:
+            sock = self._sock
+            self._sock = None
+            if sock is not None:
+                sock.close()

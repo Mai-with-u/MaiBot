@@ -10,7 +10,10 @@
   const previousCtx = previousCanvas.getContext('2d');
   const hitCanvas = document.createElement('canvas');
   const hitCtx = hitCanvas.getContext('2d', {willReadFrequently: true});
-  let hitRects = [];
+  const regionIntervalMs = 100, regionCell = 4;
+  let paintedFrame = null, transitionRects = [];
+  const regionCache = new Map();
+  let paintedKey = '';
   const transitionDuration = 160;
   let skin = null, images = {}, active = null, visible = true, switching = 0;
   let loadImage, pixelRatio = 1;
@@ -107,7 +110,10 @@
     stage.style.setProperty('--pet-top', (24 + c.anchor[1] - c.bubble_anchor[1] + 8) + 'px');
     resizeCanvas();
     hitCanvas.width = c.width; hitCanvas.height = c.height;
-    hitRects = [];
+    paintedFrame = null;
+    transitionRects = [];
+    paintedKey = '';
+    regionCache.clear();
     canvas.style.width = c.width + 'px'; canvas.style.height = c.height + 'px';
     builtin.style.display = skin.id === 'builtin' ? '' : 'none';
     canvas.style.display = skin.id === 'builtin' ? 'none' : 'block';
@@ -146,6 +152,62 @@
     }
     return {...active};
   }
+  function motionPose(animation, elapsed) {
+    const phase = elapsed / Math.max(600, animation.duration_ms) * Math.PI * 2;
+    let dx = 0, dy = 0, rotation = 0, pulse = 0;
+    if (animation.motion === 'bob') dy = -2 - 2 * Math.sin(phase);
+    else if (animation.motion === 'hop') dy = -Math.abs(Math.sin(phase)) * 8;
+    else if (animation.motion === 'sway') rotation = Math.sin(phase) * .035;
+    else if (animation.motion === 'shake') dx = Math.sin(elapsed / 40) * 3;
+    else if (animation.motion === 'pulse') pulse = Math.sin(phase) * .025;
+    return [dx, dy, rotation, pulse];
+  }
+  function rememberRegion(key, rects) {
+    if (regionCache.has(key)) regionCache.delete(key);
+    regionCache.set(key, rects);
+    while (regionCache.size > 256) regionCache.delete(regionCache.keys().next().value);
+  }
+  function sampleRegion() {
+    const {width, height} = hitCanvas;
+    return window.petAlphaRegion(hitCtx.getImageData(0, 0, width, height).data, width, height, regionCell);
+  }
+  function opaqueRects(frame) {
+    const key = `${skin.id}|${frame.file}|${frame.rect.join(',')}`;
+    const cached = regionCache.get(key);
+    if (cached) {
+      rememberRegion(key, cached);
+      return cached;
+    }
+    const [x, y, w, h] = frame.rect;
+    const c = skin.canvas;
+    hitCtx.clearRect(0, 0, c.width, c.height);
+    const drawn = Math.min((c.width - 8) / w, (c.height - 12) / h);
+    hitCtx.drawImage(images[frame.file], x, y, w, h, (c.width - w * drawn) / 2, c.height - 4 - h * drawn, w * drawn, h * drawn);
+    const rects = sampleRegion();
+    rememberRegion(key, rects);
+    return rects;
+  }
+  function hitRegion() {
+    if (!skin || skin.id === 'builtin') return null;
+    if (!paintedFrame) return [];
+    const {frames, index, dx, dy} = paintedFrame;
+    const regions = [opaqueRects(frames[index])];
+    // 原生窗口也按命中区域裁剪。当前帧随时可能结束，从下一帧起覆盖一个完整的刷新间隔。
+    let ahead = 0;
+    for (let i = 1; i < frames.length && ahead <= regionIntervalMs; i++) {
+      const frame = frames[(index + i) % frames.length];
+      if (images[frame.file]) regions.push(opaqueRects(frame));
+      ahead += frame.duration_ms;
+    }
+    const {width, height} = skin.canvas;
+    if (dx || dy) {
+      for (let i = 0; i < regions.length; i++) {
+        regions[i] = regions[i].map(([x, y, w, h]) => [x + dx, y + dy, w, h, 0]);
+      }
+    }
+    if (transitionStarted !== null) regions.push(transitionRects);
+    return window.petAlphaRegion.union(regions, width, height, regionCell);
+  }
   function render(now, firstAnimation) {
     if (!skin) return;
     const current = state();
@@ -161,6 +223,10 @@
       if (hasFrame) {
         previousCtx.clearRect(0, 0, previousCanvas.width, previousCanvas.height);
         previousCtx.drawImage(canvas, 0, 0);
+        // 淡出画面也需要绘制空间；仅在切换时采样，连续切换不会累积旧轮廓。
+        hitCtx.clearRect(0, 0, hitCanvas.width, hitCanvas.height);
+        hitCtx.drawImage(previousCanvas, 0, 0, hitCanvas.width, hitCanvas.height);
+        transitionRects = sampleRegion();
         transitionStarted = now;
       }
       selected = selection; started = now;
@@ -182,12 +248,18 @@
     const nextFrame = frames[(index + 1) % frames.length];
     if (!firstAnimation && !images[nextFrame.file]) loadImage?.(nextFrame.file).catch(() => {});
     if (pixelRatio !== Math.min(4, window.devicePixelRatio || 1)) resizeCanvas();
+    if (transitionStarted !== null && now - transitionStarted >= transitionDuration) transitionStarted = null;
+    const [dx, dy, rotation, pulse] = motionPose(animation, elapsed);
+    const facing = dx < 0 ? -1 : 1;
+    const blendBucket = transitionStarted === null ? -1 : Math.floor((now - transitionStarted) / 16);
+    // 帧索引、缩放、朝向、皮肤和位姿都没变时不重绘，静止待机不再空跑。
+    const paintKey = [skin.id, name, index, pixelRatio, facing, dx.toFixed(2), dy.toFixed(2), rotation.toFixed(4), pulse.toFixed(4), blendBucket].join('|');
+    if (hasFrame && paintKey === paintedKey) return;
     const [x,y,w,h] = frame.rect, c = skin.canvas;
     ctx.clearRect(0,0,canvas.width,canvas.height); ctx.save();
-    if (transitionStarted !== null && now - transitionStarted >= transitionDuration) transitionStarted = null;
     if (transitionStarted !== null) {
-      const progress = (now - transitionStarted) / transitionDuration;
-      const blend = progress * progress * (3 - 2 * progress);
+      const blendProgress = (now - transitionStarted) / transitionDuration;
+      const blend = blendProgress * blendProgress * (3 - 2 * blendProgress);
       ctx.globalAlpha = 1 - blend;
       ctx.drawImage(previousCanvas, 0, 0);
       // 透明帧按预乘颜色相加，避免两帧重叠处在过渡中变暗或变透明。
@@ -195,22 +267,17 @@
       ctx.globalAlpha = blend;
     }
     ctx.scale(canvas.width / c.width, canvas.height / c.height);
-    const phase = elapsed / Math.max(600, animation.duration_ms) * Math.PI * 2;
     ctx.translate(c.width / 2, c.height - 4);
-    if (animation.motion === 'bob') ctx.translate(0, -2 - 2 * Math.sin(phase));
-    if (animation.motion === 'hop') ctx.translate(0, -Math.abs(Math.sin(phase)) * 8);
-    if (animation.motion === 'sway') ctx.rotate(Math.sin(phase) * .035);
-    if (animation.motion === 'shake') ctx.translate(Math.sin(elapsed / 40) * 3, 0);
-    if (animation.motion === 'pulse') ctx.scale(1 + Math.sin(phase) * .025, 1 - Math.sin(phase) * .025);
+    if (dx || dy) ctx.translate(dx, dy);
+    if (rotation) ctx.rotate(rotation);
+    if (pulse) ctx.scale(1 + pulse, 1 - pulse);
     ctx.translate(-c.width / 2, -c.height + 4);
     const scale = Math.min((c.width - 8) / w, (c.height - 12) / h);
     ctx.drawImage(images[frame.file], x,y,w,h, (c.width-w*scale)/2,c.height-4-h*scale,w*scale,h*scale);
     ctx.restore();
     hasFrame = true;
-    // 用当前合成帧的 alpha 生成逐像素区域，包含动作位移和过渡，透明空隙交还桌面。
-    hitCtx.clearRect(0, 0, c.width, c.height);
-    hitCtx.drawImage(canvas, 0, 0, c.width, c.height);
-    hitRects = window.petAlphaRegion(hitCtx.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+    paintedFrame = {frames, index, dx, dy};
+    paintedKey = paintKey;
     window.dispatchEvent(new Event('pet-skin-frame'));
   }
   function tick(now) {
@@ -221,7 +288,8 @@
   window.petSkin = {
     install,
     setLoading,
-    hitRegion() { return skin && skin.id !== 'builtin' ? hitRects : null; },
+    regionIntervalMs,
+    hitRegion,
     cancelInstall() { switching++; setLoading(false); },
     event(event) {
       if (!skin || skin.id === 'builtin' || active) return;

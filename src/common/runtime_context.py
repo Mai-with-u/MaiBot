@@ -3,13 +3,14 @@
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional
-from uuid import uuid4
 
 import json
 import os
 import re
 import threading
 import time
+
+from .json_storage import read_json, write_json
 
 
 RUNTIME_CONTEXT_ENV = "MAIBOT_RUNTIME_CONTEXT"
@@ -84,45 +85,15 @@ def report_phase(phase: Phase, detail: str = "") -> None:
     if not has_runtime_context():
         return
     path = runtime_context().status_path
-    payload = json.dumps({"phase": phase, "detail": detail, "pid": os.getpid(), "at": time.time()}, ensure_ascii=False)
+    payload = {"phase": phase, "detail": detail, "pid": os.getpid(), "at": time.time()}
     with _status_lock:
-        temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-        try:
-            temporary.write_text(payload, encoding="utf-8")
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
-def _read_shared(path: Path) -> bytes:
-    """Windows 上以共享删除方式打开，读取期间 Worker 的 os.replace 不会失败。"""
-    if os.name != "nt":
-        return path.read_bytes()
-    from ctypes import wintypes
-
-    import ctypes
-    import msvcrt
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateFileW.argtypes = [
-        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-    ]
-    kernel.CreateFileW.restype = wintypes.HANDLE
-    generic_read, share_all, open_existing = 0x80000000, 0x7, 3
-    handle = kernel.CreateFileW(str(path), generic_read, share_all, None, open_existing, 0, None)
-    if handle == wintypes.HANDLE(-1).value:
-        error = ctypes.get_last_error()
-        if error in {2, 3}:
-            raise FileNotFoundError(str(path))
-        raise ctypes.WinError(error)
-    with open(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb") as stream:
-        return stream.read()
+        write_json(path, payload)
 
 
 def read_phase(path: Path) -> Optional[Dict[str, Any]]:
     """宿主读取 Worker 阶段；文件尚未写入时返回 None。"""
     try:
-        data = json.loads(_read_shared(path).decode("utf-8"))
+        data = read_json(path)
     except FileNotFoundError:
         return None
     if not isinstance(data, dict) or data.get("phase") not in {"starting", "migrating", "ready", "stopping"}:

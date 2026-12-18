@@ -66,10 +66,15 @@ class MemorySearchResult:
 
 @dataclass
 class MemoryWriteResult:
+    """success 表示宿主接受请求，启动排队与策略跳过均未完成摘要。"""
+
     success: bool
     stored_ids: List[str] = field(default_factory=list)
     skipped_ids: List[str] = field(default_factory=list)
     detail: str = ""
+    queued: bool = False
+    filtered: bool = False
+    disabled: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -77,6 +82,9 @@ class MemoryWriteResult:
             "stored_ids": self.stored_ids,
             "skipped_ids": self.skipped_ids,
             "detail": self.detail,
+            "queued": self.queued,
+            "filtered": self.filtered,
+            "disabled": self.disabled,
         }
 
 
@@ -97,27 +105,13 @@ class MemoryService:
         args: Optional[Dict[str, Any]] = None,
         *,
         timeout_ms: Optional[int] = None,
-    ) -> Any:
+    ) -> Dict[str, Any]:
         if timeout_ms is None:
             response = await a_memorix_host_service.invoke(component_name, args or {})
         else:
             response = await a_memorix_host_service.invoke(component_name, args or {}, timeout_ms=timeout_ms)
-        if isinstance(response, dict):
-            return response
-        payload = getattr(response, "payload", None)
-        if isinstance(payload, dict):
-            if isinstance(payload.get("result"), dict):
-                return payload["result"]
-            return payload
-        model_dump = getattr(response, "model_dump", None)
-        if callable(model_dump):
-            dumped = model_dump()
-            if isinstance(dumped, dict):
-                inner_payload = dumped.get("payload")
-                if isinstance(inner_payload, dict):
-                    if isinstance(inner_payload.get("result"), dict):
-                        return inner_payload["result"]
-                    return inner_payload
+        if not isinstance(response, dict):
+            raise TypeError(f"A_Memorix {component_name} 返回格式异常: {type(response).__name__}")
         return response
 
     async def _invoke_admin(
@@ -125,14 +119,17 @@ class MemoryService:
         component_name: str,
         *,
         action: str,
+        label: str = "记忆管理",
         timeout_ms: Optional[int] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
-        if timeout_ms is None:
-            payload = await self._invoke(component_name, {"action": action, **kwargs})
-        else:
-            payload = await self._invoke(component_name, {"action": action, **kwargs}, timeout_ms=timeout_ms)
-        return payload if isinstance(payload, dict) else {"success": False, "error": "invalid_payload"}
+        try:
+            if timeout_ms is None:
+                return await self._invoke(component_name, {"action": action, **kwargs})
+            return await self._invoke(component_name, {"action": action, **kwargs}, timeout_ms=timeout_ms)
+        except Exception as exc:
+            logger.warning(f"{label}调用失败: {exc}")
+            return {"success": False, "error": str(exc)}
 
     @staticmethod
     def _coerce_write_result(payload: Any) -> MemoryWriteResult:
@@ -140,18 +137,22 @@ class MemoryService:
             return MemoryWriteResult(success=False, detail="invalid_payload")
         stored_ids = [str(item) for item in (payload.get("stored_ids") or []) if str(item).strip()]
         skipped_ids = [str(item) for item in (payload.get("skipped_ids") or []) if str(item).strip()]
-        detail = str(payload.get("detail") or payload.get("reason") or "")
-        if stored_ids or skipped_ids:
-            success = True
-        elif "success" in payload:
-            success = bool(payload.get("success"))
-        else:
-            success = not bool(detail)
+        reason = payload.get("reason")
+        detail = str(payload.get("detail") or payload.get("error") or reason or "")
+        # 初始化失败也会附带 skipped_ids。仅旧版未提供成功标记时才由写入回执判断。
+        success = (
+            payload["success"] is True
+            if "success" in payload
+            else bool(stored_ids or skipped_ids) and not payload.get("error")
+        )
         return MemoryWriteResult(
             success=success,
             stored_ids=stored_ids,
             skipped_ids=skipped_ids,
             detail=detail,
+            queued=payload.get("queued") is True,
+            filtered=payload.get("filtered") is True or reason == "chat_filtered" or detail == "chat_filtered",
+            disabled=payload.get("disabled") is True or reason == "a_memorix_disabled",
         )
 
     @staticmethod
@@ -217,7 +218,7 @@ class MemoryService:
         user_id: str = "",
         group_id: str = "",
     ) -> MemorySearchResult:
-        clean_query = str(query or "").strip()
+        clean_query = query.strip()
         normalized_time_start = None if time_start in {None, ""} else time_start
         normalized_time_end = None if time_end in {None, ""} else time_end
         if not clean_query and normalized_time_start is None and normalized_time_end is None:
@@ -234,8 +235,8 @@ class MemoryService:
                     "time_start": normalized_time_start,
                     "time_end": normalized_time_end,
                     "respect_filter": bool(respect_filter),
-                    "user_id": str(user_id or "").strip(),
-                    "group_id": str(group_id or "").strip(),
+                    "user_id": user_id.strip(),
+                    "group_id": group_id.strip(),
                 },
             )
             return self._coerce_search_result(payload)
@@ -278,8 +279,8 @@ class MemoryService:
             payload = await self._invoke(
                 "enqueue_feedback_task",
                 {
-                    "query_tool_id": str(query_tool_id or "").strip(),
-                    "session_id": str(session_id or "").strip(),
+                    "query_tool_id": query_tool_id.strip(),
+                    "session_id": session_id.strip(),
                     "query_timestamp": query_timestamp,
                     "structured_content": structured_content if isinstance(structured_content, dict) else {},
                 },
@@ -320,8 +321,8 @@ class MemoryService:
                     "tags": tags or [],
                     "metadata": metadata or {},
                     "respect_filter": bool(respect_filter),
-                    "user_id": str(user_id or "").strip(),
-                    "group_id": str(group_id or "").strip(),
+                    "user_id": user_id.strip(),
+                    "group_id": group_id.strip(),
                 },
             )
             return self._coerce_write_result(payload)
@@ -367,8 +368,8 @@ class MemoryService:
                     "entities": entities or [],
                     "relations": relations or [],
                     "respect_filter": bool(respect_filter),
-                    "user_id": str(user_id or "").strip(),
-                    "group_id": str(group_id or "").strip(),
+                    "user_id": user_id.strip(),
+                    "group_id": group_id.strip(),
                 },
             )
             return self._coerce_write_result(payload)
@@ -377,18 +378,14 @@ class MemoryService:
             return MemoryWriteResult(success=False, detail=str(exc))
 
     async def get_person_profile(self, person_id: str, *, chat_id: str = "", limit: int = 10) -> PersonProfileResult:
-        clean_person_id = str(person_id or "").strip()
+        clean_person_id = person_id.strip()
         if not clean_person_id:
             return PersonProfileResult()
-        try:
-            payload = await self._invoke(
-                "get_person_profile",
-                {"person_id": clean_person_id, "chat_id": chat_id, "limit": max(1, int(limit))},
-            )
-            return self._coerce_profile_result(payload)
-        except Exception as exc:
-            logger.warning(f"获取人物画像失败: {exc}")
-            return PersonProfileResult()
+        payload = await self._invoke(
+            "get_person_profile",
+            {"person_id": clean_person_id, "chat_id": chat_id, "limit": max(1, int(limit))},
+        )
+        return self._coerce_profile_result(payload)
 
     async def maintain_memory(
         self,
@@ -412,120 +409,71 @@ class MemoryService:
             return MemoryWriteResult(success=False, detail=str(exc))
 
     async def memory_stats(self) -> Dict[str, Any]:
-        try:
-            payload = await self._invoke("memory_stats", {})
-            return payload if isinstance(payload, dict) else {}
-        except Exception as exc:
-            logger.warning(f"获取记忆统计失败: {exc}")
-            return {}
+        payload = await self._invoke("memory_stats", {})
+        if not isinstance(payload, dict):
+            raise TypeError(f"记忆统计返回格式异常: {type(payload).__name__}")
+        return payload
 
     async def image_memory(self, *, action: str, timeout_ms: int = 120000, **kwargs: Any) -> Dict[str, Any]:
         """调用图片记忆的写入、相似检索和管理接口。"""
+        return await self._invoke_admin(
+            "image_memory",
+            action=action.strip(),
+            label="图片记忆",
+            timeout_ms=timeout_ms,
+            **kwargs,
+        )
 
-        try:
-            payload = await self._invoke(
-                "image_memory",
-                {"action": str(action or "").strip(), **kwargs},
-                timeout_ms=timeout_ms,
-            )
-            return payload if isinstance(payload, dict) else {"success": False, "error": "invalid_payload"}
-        except Exception as exc:
-            logger.warning(f"图片记忆调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def graph_admin(self, *, action: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin("memory_graph_admin", action=action, label="图谱管理", **kwargs)
 
-    async def graph_admin(self, *, action: str, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_graph_admin", action=action, **kwargs)
-        except Exception as exc:
-            logger.warning(f"图谱管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def source_admin(self, *, action: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin("memory_source_admin", action=action, label="来源管理", **kwargs)
 
-    async def source_admin(self, *, action: str, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_source_admin", action=action, **kwargs)
-        except Exception as exc:
-            logger.warning(f"来源管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def episode_admin(self, *, action: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin("memory_episode_admin", action=action, label="Episode 管理", **kwargs)
 
-    async def episode_admin(self, *, action: str, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_episode_admin", action=action, **kwargs)
-        except Exception as exc:
-            logger.warning(f"Episode 管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def profile_admin(self, *, action: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin("memory_profile_admin", action=action, label="画像管理", **kwargs)
 
-    async def profile_admin(self, *, action: str, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_profile_admin", action=action, **kwargs)
-        except Exception as exc:
-            logger.warning(f"画像管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def feedback_admin(self, *, action: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin("memory_feedback_admin", action=action, label="反馈纠错管理", **kwargs)
 
-    async def feedback_admin(self, *, action: str, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_feedback_admin", action=action, **kwargs)
-        except Exception as exc:
-            logger.warning(f"反馈纠错管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def fact_admin(self, *, action: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin("memory_fact_admin", action=action, label="事实账本管理", **kwargs)
 
-    async def fact_admin(self, *, action: str, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_fact_admin", action=action, **kwargs)
-        except Exception as exc:
-            logger.warning(f"事实账本管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def runtime_admin(self, *, action: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin("memory_runtime_admin", action=action, label="运行时管理", **kwargs)
 
-    async def runtime_admin(self, *, action: str, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_runtime_admin", action=action, **kwargs)
-        except Exception as exc:
-            logger.warning(f"运行时管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def import_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin(
+            "memory_import_admin", action=action, label="导入管理", timeout_ms=timeout_ms, **kwargs
+        )
 
-    async def import_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_import_admin", action=action, timeout_ms=timeout_ms, **kwargs)
-        except Exception as exc:
-            logger.warning(f"导入管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def bundle_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin(
+            "memory_bundle_admin", action=action, label="记忆包管理", timeout_ms=timeout_ms, **kwargs
+        )
 
-    async def bundle_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_bundle_admin", action=action, timeout_ms=timeout_ms, **kwargs)
-        except Exception as exc:
-            logger.warning(f"记忆包管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def tuning_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin(
+            "memory_tuning_admin", action=action, label="调优管理", timeout_ms=timeout_ms, **kwargs
+        )
 
-    async def tuning_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_tuning_admin", action=action, timeout_ms=timeout_ms, **kwargs)
-        except Exception as exc:
-            logger.warning(f"调优管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def v5_admin(self, *, action: str, timeout_ms: Optional[int] = None, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin(
+            "memory_v5_admin", action=action, label="V5 记忆管理", timeout_ms=timeout_ms, **kwargs
+        )
 
-    async def v5_admin(self, *, action: str, timeout_ms: Optional[int] = None, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_v5_admin", action=action, timeout_ms=timeout_ms, **kwargs)
-        except Exception as exc:
-            logger.warning(f"V5 记忆管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
+    async def delete_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin(
+            "memory_delete_admin", action=action, label="删除管理", timeout_ms=timeout_ms, **kwargs
+        )
 
-    async def delete_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_delete_admin", action=action, timeout_ms=timeout_ms, **kwargs)
-        except Exception as exc:
-            logger.warning(f"删除管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
-
-    async def memory_correction_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs) -> Dict[str, Any]:
-        try:
-            return await self._invoke_admin("memory_correction_admin", action=action, timeout_ms=timeout_ms, **kwargs)
-        except Exception as exc:
-            logger.warning(f"记忆修正管理调用失败: {exc}")
-            return {"success": False, "error": str(exc)}
-
-    async def fuzzy_modify_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs) -> Dict[str, Any]:
-        return await self.memory_correction_admin(action=action, timeout_ms=timeout_ms, **kwargs)
+    async def memory_correction_admin(self, *, action: str, timeout_ms: int = 120000, **kwargs: Any) -> Dict[str, Any]:
+        return await self._invoke_admin(
+            "memory_correction_admin", action=action, label="记忆修正管理", timeout_ms=timeout_ms, **kwargs
+        )
 
     async def get_recycle_bin(self, *, limit: int = 50) -> Dict[str, Any]:
         try:

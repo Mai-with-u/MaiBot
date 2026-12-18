@@ -1,4 +1,4 @@
-name: Docker Build and Push (Main)
+name: Docker Build and Push
 
 on:
   push:
@@ -10,6 +10,9 @@ on:
       - "v*"
       - "*.*.*"
       - "*.*.*-*"
+  schedule:
+    # 每日 UTC 00:00 自动构建并推送 dev 多架构镜像
+    - cron: '0 0 * * *'
   # 正式发布直接调用，避免 GITHUB_TOKEN 创建 tag 后不会触发 push 工作流。
   workflow_call:
     inputs:
@@ -18,171 +21,362 @@ on:
         required: true
         type: string
       version:
-        description: '已验证的正式版本号，不带 v'
+        description: '已验证的正式/预发布版本号，不带 v'
         required: true
         type: string
+      update_latest:
+        description: '是否同步更新 Docker latest 与 main 标签（仅合并到 main 的正式发布为 true）'
+        required: false
+        default: false
+        type: boolean
+      is_prerelease:
+        description: '是否为预发布版本（仅打 vX.Y.ZrcN 与 X.Y.ZrcN 标签，不覆盖 major/minor/main/latest）'
+        required: false
+        default: false
+        type: boolean
     secrets:
       DOCKERHUB_USERNAME:
         required: true
       DOCKERHUB_TOKEN:
         required: true
-  workflow_dispatch: # 允许手动触发工作流
+  workflow_dispatch:
     inputs:
       branch:
-        description: 'Branch to build'
+        description: '要构建的目标分支'
         required: false
         default: 'main'
+        type: choice
+        options:
+          - main
+          - dev
+          - classical
 
-# Workflow's jobs
+concurrency:
+  group: docker-image-${{ inputs.version || (github.event_name == 'schedule' && 'dev' || inputs.branch || github.ref) }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GHCR_IMAGE: ghcr.io/mai-with-u/maibot
+
 jobs:
-  build-amd64:
-    name: Build AMD64 Image
+  prepare:
+    if: github.repository == 'Mai-with-u/MaiBot' && contains(fromJSON('["push","schedule","workflow_dispatch","workflow_call"]'), github.event_name)
+    name: Resolve Docker Build Plan
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      run: ${{ steps.plan.outputs.run }}
+      checkout_ref: ${{ steps.plan.outputs.checkout_ref }}
+      target_branch: ${{ steps.plan.outputs.target_branch }}
+      is_dev: ${{ steps.plan.outputs.is_dev }}
+      cache_prefix: ${{ steps.plan.outputs.cache_prefix }}
+    steps:
+      - name: Determine build target and check release deduplication
+        id: plan
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HUB_CONFIGURED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const eventName = context.eventName;
+
+            const releaseSource = process.env.INPUT_SOURCE_REF;
+            if (!releaseSource && eventName === 'push' && context.ref === 'refs/heads/main') {
+              const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner,
+                repo,
+                commit_sha: context.sha,
+              });
+              const isReleasePr = pulls.some(
+                (pr) =>
+                  pr.base?.ref === 'main' &&
+                  pr.head?.repo?.full_name === `${owner}/${repo}` &&
+                  /^release\/\d+\.\d+\.\d+$/.test(pr.head?.ref || ''),
+              );
+              if (isReleasePr) {
+                core.info('Commit originates from a release/* PR; skipping push build in favor of publish-maibot workflow_call.');
+                core.setOutput('run', 'false');
+                core.setOutput('checkout_ref', '');
+                core.setOutput('target_branch', 'main');
+                core.setOutput('is_dev', 'false');
+                core.setOutput('cache_prefix', '');
+                return;
+              }
+            }
+
+            if (process.env.HUB_CONFIGURED !== 'true') {
+              if (releaseSource || eventName !== 'workflow_dispatch') {
+                throw new Error('Configure both Docker Hub credentials before publishing images.');
+              }
+              core.notice('Manual run without Docker Hub credentials. Neither registry will be written.');
+              core.setOutput('run', 'false');
+              return;
+            }
+
+            let checkoutRef = context.sha;
+            let targetBranch = context.ref.replace(/^refs\/heads\//, '');
+            let isDev = false;
+            let cachePrefix = '';
+
+            if (releaseSource) {
+              checkoutRef = releaseSource;
+              targetBranch = 'main';
+            } else if (eventName === 'schedule') {
+              checkoutRef = 'dev';
+              targetBranch = 'dev';
+              isDev = true;
+              cachePrefix = 'dev-';
+            } else if (eventName === 'workflow_dispatch') {
+              targetBranch = process.env.INPUT_BRANCH || 'main';
+              checkoutRef = targetBranch;
+              isDev = targetBranch === 'dev';
+              cachePrefix = targetBranch === 'dev' ? 'dev-' : targetBranch === 'classical' ? 'classical-' : '';
+            } else if (targetBranch === 'classical') {
+              cachePrefix = 'classical-';
+            }
+
+            core.setOutput('run', 'true');
+            const { data: source } = await github.rest.repos.getCommit({owner, repo, ref: checkoutRef});
+            core.setOutput('checkout_ref', source.sha);
+            core.setOutput('target_branch', targetBranch);
+            core.setOutput('is_dev', isDev ? 'true' : 'false');
+            core.setOutput('cache_prefix', cachePrefix);
+
+  build:
+    permissions:
+      contents: read
+      packages: write
+    name: Build ${{ matrix.arch }} Image
+    needs: prepare
+    if: needs.prepare.outputs.run == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64/v8
     steps:
       - name: Check out git repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_ref || github.sha }}
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
           fetch-depth: 0
+          persist-credentials: false
 
-      # Clone required dependencies
-      # - name: Clone maim_message
-      #   run: git clone https://github.com/MaiM-with-u/maim_message maim_message
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          buildkitd-flags: --debug
-
-      # Log in docker hub
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # Generate metadata for Docker images
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ secrets.DOCKERHUB_USERNAME }}/maibot
-          labels: |
-            org.opencontainers.image.revision=${{ inputs.source_ref || github.sha }}
-
-      # Build and push AMD64 image by digest
-      - name: Build and push AMD64
-        id: build
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          platforms: linux/amd64
-          labels: ${{ steps.meta.outputs.labels }}
-          file: ./Dockerfile
-          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/maibot:amd64-buildcache
-          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/maibot:amd64-buildcache,mode=max
-          outputs: type=image,name=${{ secrets.DOCKERHUB_USERNAME }}/maibot,push-by-digest=true,name-canonical=true,push=true
-          build-args: |
-            BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-            VCS_REF=${{ inputs.source_ref || github.sha }}
-
-  build-arm64:
-    name: Build ARM64 Image
-    runs-on: ubuntu-24.04-arm
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      - name: Check out git repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
-          fetch-depth: 0
-
-      # Clone required dependencies
-      # - name: Clone maim_message
-      #   run: git clone https://github.com/MaiM-with-u/maim_message maim_message
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          buildkitd-flags: --debug
-
-      # Log in docker hub
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # Generate metadata for Docker images
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ secrets.DOCKERHUB_USERNAME }}/maibot
-          labels: |
-            org.opencontainers.image.revision=${{ inputs.source_ref || github.sha }}
-
-      # Build and push ARM64 image by digest
-      - name: Build and push ARM64
-        id: build
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          platforms: linux/arm64/v8
-          labels: ${{ steps.meta.outputs.labels }}
-          file: ./Dockerfile
-          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/maibot:arm64-buildcache
-          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/maibot:arm64-buildcache,mode=max
-          outputs: type=image,name=${{ secrets.DOCKERHUB_USERNAME }}/maibot,push-by-digest=true,name-canonical=true,push=true
-          build-args: |
-            BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-            VCS_REF=${{ inputs.source_ref || github.sha }}
-
-  create-manifest:
-    name: Create Multi-Arch Manifest
-    runs-on: ubuntu-24.04
-    needs:
-      - build-amd64
-      - build-arm64
-    steps:
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      # Log in docker hub
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # Generate metadata for Docker images
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ secrets.DOCKERHUB_USERNAME }}/maibot
-          labels: |
-            org.opencontainers.image.revision=${{ inputs.source_ref || github.sha }}
-          tags: |
-            type=ref,event=branch,enable=${{ inputs.version == '' }}
-            type=ref,event=tag,enable=${{ inputs.version == '' }}
-            type=raw,value=v${{ inputs.version }},enable=${{ inputs.version != '' }}
-            type=raw,value=latest,enable=${{ inputs.version == '' && github.ref == 'refs/heads/main' }}
-            type=semver,pattern={{version}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}
-            type=semver,pattern={{major}},value=${{ inputs.version || github.ref_name }},enable=${{ inputs.version != '' || github.ref_type == 'tag' }}
-            type=sha,prefix=${{ github.ref_name }}-,enable=${{ inputs.version == '' && github.ref_type == 'branch' }}
-
-      - name: Create and Push Manifest
+      - name: Resolve build metadata and cache sources
+        id: build-vars
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          CACHE_PREFIX: ${{ needs.prepare.outputs.cache_prefix }}
+          ARCH: ${{ matrix.arch }}
+          IS_DEV: ${{ needs.prepare.outputs.is_dev }}
         run: |
           set -euo pipefail
-          # 为每个标签创建多架构镜像
-          for tag in $(echo "${{ steps.meta.outputs.tags }}" | tr '\n' ' '); do
-            echo "Creating manifest for $tag"
-            docker buildx imagetools create -t $tag \
-              ${{ secrets.DOCKERHUB_USERNAME }}/maibot@${{ needs.build-amd64.outputs.digest }} \
-              ${{ secrets.DOCKERHUB_USERNAME }}/maibot@${{ needs.build-arm64.outputs.digest }}
+          {
+            echo "vcs_ref=$(git rev-parse HEAD)"
+            echo "build_date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "cache_from<<EOF_CACHE"
+            echo "type=registry,ref=${DOCKERHUB_USERNAME}/maibot:${CACHE_PREFIX}${ARCH}-buildcache"
+            if [ -n "$CACHE_PREFIX" ]; then
+              # 非 main 分支冷缓存时自动复用 main 同架构构建缓存，显著缩短 Python/Playwright/Bun 层构建时间
+              echo "type=registry,ref=${DOCKERHUB_USERNAME}/maibot:${ARCH}-buildcache"
+            fi
+            echo "EOF_CACHE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-flags: --debug
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.build-vars.outputs.vcs_ref }}
+
+      - name: Build and push ${{ matrix.arch }} by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          file: ./Dockerfile
+          cache-from: ${{ steps.build-vars.outputs.cache_from }}
+          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/maibot:${{ needs.prepare.outputs.cache_prefix }}${{ matrix.arch }}-buildcache,mode=max
+          outputs: 'type=image,"name=docker.io/${{ secrets.DOCKERHUB_USERNAME }}/maibot,${{ env.GHCR_IMAGE }}",push-by-digest=true,name-canonical=true,push=true'
+          build-args: |
+            BUILD_DATE=${{ steps.build-vars.outputs.build_date }}
+            VCS_REF=${{ steps.build-vars.outputs.vcs_ref }}
+            USE_OFFICIAL_NPM_REGISTRY=1
+
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p digests
+          printf '%s' "$DIGEST" > "digests/${ARCH}"
+
+      - name: Upload ${{ matrix.arch }} digest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  create-manifest:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    name: Create Multi-Arch Manifest
+    runs-on: ubuntu-24.04
+    needs: [prepare, build]
+    if: needs.prepare.outputs.run == 'true'
+    steps:
+      - name: Download architecture digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Read architecture digests
+        id: digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST=$(cat digests/amd64)
+          ARM64_DIGEST=$(cat digests/arm64)
+          [[ "$AMD64_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$ARM64_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          {
+            echo "amd64=${AMD64_DIGEST}"
+            echo "arm64=${ARM64_DIGEST}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          flavor: |
+            latest=false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.checkout_ref }}
+          tags: |
+            type=raw,value=dev,enable=${{ needs.prepare.outputs.is_dev == 'true' }}
+            type=raw,value=dev-{{date 'YYMMDD'}},enable=${{ needs.prepare.outputs.is_dev == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.target_branch }},enable=${{ inputs.version == '' && needs.prepare.outputs.is_dev != 'true' && github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest,enable=${{ inputs.version == '' && needs.prepare.outputs.is_dev != 'true' && github.event_name == 'workflow_dispatch' && needs.prepare.outputs.target_branch == 'main' }}
+            type=ref,event=branch,enable=${{ inputs.version == '' && needs.prepare.outputs.is_dev != 'true' && github.event_name == 'push' }}
+            type=ref,event=tag,enable=${{ inputs.version == '' && needs.prepare.outputs.is_dev != 'true' && github.event_name == 'push' }}
+            type=raw,value=v${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' && inputs.is_prerelease }}
+            type=raw,value=main,enable=${{ inputs.version != '' && inputs.update_latest && !inputs.is_prerelease }}
+            type=raw,value=latest,enable=${{ (inputs.version != '' && inputs.update_latest && !inputs.is_prerelease) || (inputs.version == '' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+            type=semver,pattern={{version}},value=${{ inputs.version || github.ref_name }},enable=${{ (inputs.version != '' && !inputs.is_prerelease) || (inputs.version == '' && github.ref_type == 'tag' && !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc')) }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version || github.ref_name }},enable=${{ (inputs.version != '' && !inputs.is_prerelease) || (inputs.version == '' && github.ref_type == 'tag' && !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc')) }}
+            type=semver,pattern={{major}},value=${{ inputs.version || github.ref_name }},enable=${{ (inputs.version != '' && !inputs.is_prerelease) || (inputs.version == '' && github.ref_type == 'tag' && !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc')) }}
+            type=sha,prefix=${{ github.ref_name }}-,enable=${{ needs.prepare.outputs.is_dev != 'true' && inputs.version == '' && github.event_name == 'push' && github.ref_type == 'branch' }}
+
+      - name: Create matching multi-architecture manifests
+        id: manifest
+        env:
+          GHCR_TAGS: ${{ steps.meta.outputs.tags }}
+          HUB_IMAGE: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/maibot
+          AMD64_DIGEST: ${{ steps.digests.outputs.amd64 }}
+          ARM64_DIGEST: ${{ steps.digests.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+          for image in "$HUB_IMAGE" "$GHCR_IMAGE"; do
+            tags=()
+            while IFS= read -r tag; do
+              [[ "$tag" == "$GHCR_IMAGE:"* ]]
+              tags+=(-t "$image:${tag##*:}")
+            done <<< "$GHCR_TAGS"
+            docker buildx imagetools create "${tags[@]}" --metadata-file "$RUNNER_TEMP/index.json" \
+              "$image@$AMD64_DIGEST" "$image@$ARM64_DIGEST"
+            digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/index.json")
+            if [[ "$image" == "$HUB_IMAGE" ]]; then hub_digest=$digest; else test "$digest" = "$hub_digest"; fi
           done
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Record the image build source
+        env:
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.checkout_ref }}
+        run: python .github/scripts/build_provenance.py docker-image-main.yml
+      - name: Attest GHCR index
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest Docker Hub index
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/maibot
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json
+          push-to-registry: true
+          create-storage-record: false

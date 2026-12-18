@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   DropdownMenu,
@@ -17,19 +17,6 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '../dropdown-menu'
-
-/** jsdom 未实现 Pointer Capture，Radix 下拉菜单打开时会调用 */
-function stubPointerCapture() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-}
 
 function renderOpenedMenu(onSelect: () => void = () => {}) {
   const view = render(
@@ -58,10 +45,6 @@ function renderOpenedMenu(onSelect: () => void = () => {}) {
 }
 
 describe('DropdownMenu 包装层', () => {
-  beforeEach(() => {
-    stubPointerCapture()
-  })
-
   it('打开后渲染菜单内容并带浮层标记与自定义类名', () => {
     renderOpenedMenu()
 

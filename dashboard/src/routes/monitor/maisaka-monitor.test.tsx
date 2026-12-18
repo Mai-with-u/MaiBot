@@ -20,21 +20,23 @@ const plannerEvent: PlannerFinalizedEvent = {
     total_tokens: 15,
     duration_ms: 50,
   },
-  tools: [{
-    tool_name: 'wait',
-    tool_call_id: 'hidden-call',
-    tool_args: { seconds: 100 },
-    summary: 'private result',
-    success: true,
-    duration_ms: 100,
-  }],
+  tools: [
+    {
+      tool_name: 'wait',
+      tool_call_id: 'hidden-call',
+      tool_args: { seconds: 100 },
+      summary: 'private result',
+      success: true,
+      duration_ms: 100,
+    },
+  ],
   final_state: { time_records: {}, agent_state: 'wait', end_detail: 'private end detail' },
 }
 
 function renderPlanner(
   type: 'planner.progress' | 'planner.finalized',
   data: PlannerFinalizedEvent,
-  roundOpen = true,
+  roundOpen = true
 ) {
   return render(
     <TimelineEventRenderer
@@ -44,7 +46,7 @@ function renderPlanner(
       onOpenReasoning={vi.fn()}
       onJumpToMessage={vi.fn()}
       waitUntil={200}
-    />,
+    />
   )
 }
 
@@ -62,7 +64,7 @@ describe('Planner timeline rendering', () => {
       expect(expanded.container.querySelector('button')).toBeNull()
       const collapsed = renderPlanner(type, { ...data, interrupted: true }, false)
       expect(collapsed.container.textContent).toBe('wait · reply')
-    },
+    }
   )
 
   it('renders nothing for an explicitly empty list, without falling back to Planner details', () => {

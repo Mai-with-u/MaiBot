@@ -1,19 +1,30 @@
 name: Check WebUI
 
 on:
+  merge_group:
+    types: [checks_requested]
   pull_request:
     paths:
       - "dashboard/**"
+      - ".github/scripts/ci_summary.py"
+      - ".github/scripts/install_dashboard_dependencies.sh"
+      - ".github/actions/setup-dashboard/**"
       - ".github/workflows/check-webui.yml"
   push:
     branches:
       - main
       - dev
-      - r-dev
     paths:
       - "dashboard/**"
+      - ".github/scripts/ci_summary.py"
+      - ".github/scripts/install_dashboard_dependencies.sh"
+      - ".github/actions/setup-dashboard/**"
       - ".github/workflows/check-webui.yml"
   workflow_dispatch:
+
+concurrency:
+  group: check-webui-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -22,35 +33,49 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          bun-version: "1.2.1"
+          persist-credentials: false
 
-      - name: Install dependencies
-        working-directory: dashboard
-        run: bash ../.github/scripts/install_dashboard_dependencies.sh
+      - name: Setup Dashboard (Bun + Cache)
+        id: setup
+        uses: ./.github/actions/setup-dashboard # zizmor: ignore[self-repository] -- use the checked-out action or same-revision workflow
 
       - name: Type check
+        id: types
         working-directory: dashboard
         run: bun run typecheck
 
       - name: Lint
+        id: lint
         working-directory: dashboard
         run: bun run lint
 
       - name: Test
+        id: tests
         working-directory: dashboard
-        run: bun run test:run
+        run: bun run test:run --reporter=default --reporter=junit --outputFile.junit=vitest-results.xml
 
       - name: Build
+        id: build
         working-directory: dashboard
         run: bun run build
 
       - name: Build Electron
+        id: electron
         working-directory: dashboard
         run: |
           bun run electron:build
           bun run electron:verify
+
+      - name: Summarize Dashboard
+        if: always()
+        env:
+          CI_STEPS: |
+            Setup Dashboard (Bun + Cache)|${{ steps.setup.outcome }}
+            Type check|${{ steps.types.outcome }}
+            Lint|${{ steps.lint.outcome }}
+            Test|${{ steps.tests.outcome }}
+            Build|${{ steps.build.outcome }}
+            Build Electron|${{ steps.electron.outcome }}
+        run: python .github/scripts/ci_summary.py "Dashboard" --junit "dashboard/vitest-results.xml"

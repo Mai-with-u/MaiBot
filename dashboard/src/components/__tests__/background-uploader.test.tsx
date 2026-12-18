@@ -6,12 +6,14 @@ import { BackgroundUploader } from '@/components/background-uploader'
 
 const mocks = vi.hoisted(() => ({
   addAsset: vi.fn(),
+  deleteAsset: vi.fn(),
   getAsset: vi.fn(),
   getAssetUrl: vi.fn(),
 }))
 
 vi.mock('@/lib/asset-store', () => ({
   addAsset: mocks.addAsset,
+  deleteAsset: mocks.deleteAsset,
   getAsset: mocks.getAsset,
 }))
 
@@ -41,6 +43,7 @@ describe('BackgroundUploader', () => {
       size: 128,
     })
     mocks.addAsset.mockResolvedValue('created-asset')
+    mocks.deleteAsset.mockResolvedValue(undefined)
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
   })
 

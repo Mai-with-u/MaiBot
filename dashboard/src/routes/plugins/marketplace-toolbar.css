@@ -19,7 +19,14 @@
     transition-timing-function: var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  [data-plugin-market-toolbar] :is(input, [role='combobox'], [data-dashboard-button], [data-plugin-market-count-badge], [data-plugin-market-compat] label) {
+  [data-plugin-market-toolbar]
+    :is(
+      input,
+      [role='combobox'],
+      [data-dashboard-button],
+      [data-plugin-market-count-badge],
+      [data-plugin-market-compat] label
+    ) {
     transition-property: background-color, color, box-shadow, opacity, transform;
     transition-duration: var(--motion-duration-normal, 240ms);
     transition-timing-function: var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1));
@@ -33,7 +40,8 @@
     gap: 8px;
   }
 
-  [data-plugin-market-toolbar][data-compact='true'] :is(input, [role='combobox'], [data-dashboard-button], [data-plugin-market-count-badge]) {
+  [data-plugin-market-toolbar][data-compact='true']
+    :is(input, [role='combobox'], [data-dashboard-button], [data-plugin-market-count-badge]) {
     height: 30px !important;
     min-height: 30px !important;
     padding-block: 2px !important;

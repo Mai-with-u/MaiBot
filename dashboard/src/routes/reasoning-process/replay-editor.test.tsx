@@ -7,7 +7,7 @@ import { useState, type ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
 
-import { getModelConfig } from '@/lib/config-api'
+import { getModelConfig, type ModelConfigData } from '@/lib/config-api'
 import {
   replayReasoningPrompt,
   type ReasoningPromptFile,
@@ -39,13 +39,7 @@ vi.mock('@/lib/reasoning-process-api', () => ({
 }))
 
 vi.mock('@/components/CodeEditor', () => ({
-  CodeEditor: ({
-    value,
-    onChange,
-  }: {
-    value: string
-    onChange?: (next: string) => void
-  }) => (
+  CodeEditor: ({ value, onChange }: { value: string; onChange?: (next: string) => void }) => (
     <textarea
       aria-label="可编辑编辑器"
       data-testid="replay-json-editor"
@@ -156,7 +150,9 @@ function EditorColumnHarness({
       selectedTitle="群聊记录"
       items={items}
       updateItem={(id, patch) => {
-        setItems((current) => current.map((item) => (item.id === id ? { ...item, ...patch } : item)))
+        setItems((current) =>
+          current.map((item) => (item.id === id ? { ...item, ...patch } : item))
+        )
       }}
       addItem={() => {
         setItems((current) => [...current, createBlankReplayItem()])
@@ -169,13 +165,19 @@ function EditorColumnHarness({
   )
 }
 
-function renderPanel(
-  props: Partial<ComponentProps<typeof ReasoningReplayPanel>> = {}
-) {
+function makeModelConfig(...names: string[]): ModelConfigData {
+  return {
+    models: names.map((name) => ({ name })),
+    api_providers: [],
+    _shared_catalog: { revision: 'catalog' },
+    _task_revision: 'tasks',
+  }
+}
+
+function renderPanel(props: Partial<ComponentProps<typeof ReasoningReplayPanel>> = {}) {
   const onClose = vi.fn()
   const view = render(
     <ReasoningReplayPanel
-      open
       onClose={onClose}
       selected={makeFile()}
       selectedTitle="测试记录"
@@ -194,19 +196,7 @@ async function waitUntilReplayEnabled() {
 }
 
 beforeEach(() => {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-
-  vi.mocked(getModelConfig).mockResolvedValue({
-    models: [{ name: 'gpt-test' }, { name: 'other-model' }],
-  })
+  vi.mocked(getModelConfig).mockResolvedValue(makeModelConfig('gpt-test', 'other-model'))
   vi.mocked(replayReasoningPrompt).mockResolvedValue(makeReplayResponse())
 })
 
@@ -291,6 +281,33 @@ describe('ReplayItemEditorColumn', () => {
     expect(screen.getByRole('textbox')).toHaveValue('系统')
   })
 
+  it('正文输入不逐键序列化通知父级，切 JSON 或失焦时才写回', async () => {
+    const user = userEvent.setup()
+    const updateItem = vi.fn()
+    render(
+      <ReplayItemEditorColumn
+        selectedTitle="性能测试"
+        items={[makeReplayItem()]}
+        updateItem={updateItem}
+        addItem={vi.fn()}
+        deleteItem={vi.fn()}
+        onClose={vi.fn()}
+      />
+    )
+
+    const textarea = screen.getByDisplayValue('你好')
+    fireEvent.change(textarea, { target: { value: '你好1' } })
+    fireEvent.change(textarea, { target: { value: '你好12' } })
+    expect(updateItem).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'JSON 编辑' }))
+    expect(updateItem).toHaveBeenCalledTimes(1)
+    expect(updateItem).toHaveBeenCalledWith(
+      'item-1',
+      expect.objectContaining({ jsonText: expect.stringContaining('"text": "你好12"') })
+    )
+  })
+
   it('没有可读正文时直接展示 JSON 编辑器，删除 Item 后回到空态', async () => {
     const user = userEvent.setup()
     render(
@@ -369,7 +386,9 @@ describe('ReplayResultItem', () => {
     )
     expect(screen.getByText('#1 完成')).toBeInTheDocument()
     expect(screen.getByText('gpt-test')).toBeInTheDocument()
-    expect(screen.getByText(/输入 10 · 输出 4 · 总计 14 · 缓存命中 3 · 耗时 1.50 s/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/输入 10 · 输出 4 · 总计 14 · 缓存命中 3 · 耗时 1.50 s/)
+    ).toBeInTheDocument()
     expect(screen.getByText('重放输出')).toBeInTheDocument()
     expect(screen.getByText('重放回答')).toBeInTheDocument()
     cleanup()
@@ -394,12 +413,6 @@ describe('ReplayResultItem', () => {
 })
 
 describe('ReasoningReplayPanel', () => {
-  it('关闭时隐藏边栏且不请求模型配置', () => {
-    renderPanel({ open: false })
-    expect(screen.getByRole('complementary', { hidden: true })).toHaveAttribute('aria-hidden', 'true')
-    expect(getModelConfig).not.toHaveBeenCalled()
-  })
-
   it('打开后加载模型并选中快照中的模型', async () => {
     const user = userEvent.setup()
     renderPanel()
@@ -412,10 +425,8 @@ describe('ReasoningReplayPanel', () => {
     expect(screen.getByRole('combobox', { name: '模型名称' })).toHaveTextContent('other-model')
   })
 
-  it('快照模型不在列表时回退到第一项，并支持包裹 config 的载荷', async () => {
-    vi.mocked(getModelConfig).mockResolvedValue({
-      config: { models: [{ name: 'first-model' }, { name: 'second-model' }] },
-    })
+  it('快照模型不在列表时选中第一项', async () => {
+    vi.mocked(getModelConfig).mockResolvedValue(makeModelConfig('first-model', 'second-model'))
     renderPanel({
       selected: makeFile({ model_name: 'missing-model' }),
       structuredPrompt: makePrompt({ metadata: { model_name: 'missing-model' } }),
@@ -434,7 +445,7 @@ describe('ReasoningReplayPanel', () => {
   })
 
   it('模型列表为空时禁用执行并展示提示', async () => {
-    vi.mocked(getModelConfig).mockResolvedValue({ models: [] })
+    vi.mocked(getModelConfig).mockResolvedValue(makeModelConfig())
     renderPanel()
     await waitFor(() => {
       expect(screen.getByText('model_config.toml 中没有可选模型。')).toBeInTheDocument()
@@ -462,45 +473,21 @@ describe('ReasoningReplayPanel', () => {
   })
 
   it('卸载后忽略迟到的模型配置成功', async () => {
-    const pending = deferred<Record<string, unknown>>()
+    const pending = deferred<ModelConfigData>()
     vi.mocked(getModelConfig).mockReturnValue(pending.promise)
     const { unmount } = renderPanel()
     unmount()
-    pending.resolve({ models: [{ name: 'late-model' }] })
+    pending.resolve(makeModelConfig('late-model'))
     await Promise.resolve()
     expect(toastMock).not.toHaveBeenCalled()
   })
 
   it('卸载后忽略迟到的模型配置失败', async () => {
-    const pending = deferred<Record<string, unknown>>()
+    const pending = deferred<ModelConfigData>()
     vi.mocked(getModelConfig).mockReturnValue(pending.promise)
     const { unmount } = renderPanel()
     unmount()
     pending.reject(new Error('too late'))
-    await Promise.resolve()
-    expect(toastMock).not.toHaveBeenCalled()
-  })
-
-  it('关闭边栏会取消进行中的模型加载', async () => {
-    const pending = deferred<Record<string, unknown>>()
-    vi.mocked(getModelConfig).mockReturnValue(pending.promise)
-    const { rerender, onClose } = renderPanel({
-      selected: makeFile({ model_name: null }),
-      structuredPrompt: makePrompt({ metadata: {} }),
-    })
-    expect(screen.getByText('加载模型中...')).toBeInTheDocument()
-
-    rerender(
-      <ReasoningReplayPanel
-        open={false}
-        onClose={onClose}
-        selected={makeFile({ model_name: null })}
-        selectedTitle="测试记录"
-        structuredPrompt={makePrompt({ metadata: {} })}
-        items={[makeReplayItem()]}
-      />
-    )
-    pending.resolve({ models: [{ name: 'late-model' }] })
     await Promise.resolve()
     expect(toastMock).not.toHaveBeenCalled()
   })
@@ -529,9 +516,7 @@ describe('ReasoningReplayPanel', () => {
 
     fireEvent.change(screen.getByLabelText('次数'), { target: { value: '21' } })
     await user.click(screen.getByRole('button', { name: '执行重放' }))
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '重放次数无效' })
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '重放次数无效' }))
 
     fireEvent.change(screen.getByLabelText('次数'), { target: { value: '1.5' } })
     await user.click(screen.getByRole('button', { name: '执行重放' }))
@@ -596,7 +581,8 @@ describe('ReasoningReplayPanel', () => {
         temperature: 0.2,
         max_tokens: 64,
         tool_definitions: [{ name: 'lookup' }],
-      })
+      }),
+      { signal: expect.any(AbortSignal) }
     )
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -651,7 +637,8 @@ describe('ReasoningReplayPanel', () => {
           stage: 'replyer',
           temperature: null,
           max_tokens: null,
-        })
+        }),
+        { signal: expect.any(AbortSignal) }
       )
     })
   })
@@ -684,42 +671,37 @@ describe('ReasoningReplayPanel', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it('切换记录时重置表单与结果', async () => {
-    const user = userEvent.setup()
-    const { rerender, onClose } = renderPanel()
-    await waitUntilReplayEnabled()
-    fireEvent.change(screen.getByLabelText('温度'), { target: { value: '0.9' } })
-    await user.click(screen.getByRole('button', { name: '执行重放' }))
-    await waitFor(() => {
-      expect(screen.getByText('#1 完成')).toBeInTheDocument()
-    })
-
-    rerender(
-      <ReasoningReplayPanel
-        open
-        onClose={onClose}
-        selected={makeFile({ stem: 'stem-2', json_path: '/tmp/b.json', model_name: 'other-model' })}
-        selectedTitle="另一条记录"
-        structuredPrompt={makePrompt({ metadata: { model_name: 'other-model' } })}
-        items={[makeReplayItem()]}
-      />
-    )
-    await waitUntilReplayEnabled()
-    expect(screen.getByLabelText('温度')).toHaveValue(null)
-    expect(screen.getByLabelText('次数')).toHaveValue(1)
-    expect(
-      screen.getByText('执行重放后，模型返回的完整 output Items 会显示在这里。')
-    ).toBeInTheDocument()
-    expect(screen.getByText('另一条记录')).toBeInTheDocument()
-  })
-
   it('快照为空时加载过程展示占位文案', () => {
-    const pending = deferred<Record<string, unknown>>()
+    const pending = deferred<ModelConfigData>()
     vi.mocked(getModelConfig).mockReturnValue(pending.promise)
     renderPanel({
       selected: makeFile({ model_name: null }),
       structuredPrompt: makePrompt({ metadata: {} }),
     })
     expect(screen.getByText('加载模型中...')).toBeInTheDocument()
+  })
+
+  it('卸载后中断批量重放循环，不再发起后续请求或弹完成提示', async () => {
+    const user = userEvent.setup()
+    const first = deferred<ReasoningReplayResponse>()
+    vi.mocked(replayReasoningPrompt).mockClear()
+    vi.mocked(replayReasoningPrompt).mockReturnValueOnce(first.promise)
+    toastMock.mockClear()
+
+    const { unmount } = renderPanel()
+    await waitUntilReplayEnabled()
+    fireEvent.change(screen.getByLabelText('次数'), { target: { value: '3' } })
+    await user.click(screen.getByRole('button', { name: '执行重放' }))
+    await waitFor(() => {
+      expect(replayReasoningPrompt).toHaveBeenCalledTimes(1)
+    })
+
+    unmount()
+    first.resolve(makeReplayResponse())
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(replayReasoningPrompt).toHaveBeenCalledTimes(1)
+    expect(toastMock).not.toHaveBeenCalled()
   })
 })

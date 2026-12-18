@@ -90,7 +90,7 @@ export async function createDataImportJob(
   file: File,
   options: DataImportOptions,
   onUploadProgress?: (progress: number) => void
-): Promise<{ job_id: string; status: DataTransferJobStatus }> {
+): Promise<DataTransferJob> {
   const formData = new FormData()
   formData.append('file', file)
   formData.append('import_config', String(options.import_config))
@@ -117,7 +117,7 @@ export async function createDataImportJob(
       }
 
       if (request.status >= 200 && request.status < 300) {
-        resolve(payload as { job_id: string; status: DataTransferJobStatus })
+        resolve(payload as DataTransferJob)
         return
       }
 

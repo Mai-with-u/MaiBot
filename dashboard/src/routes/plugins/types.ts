@@ -21,7 +21,7 @@ export const PLUGIN_TYPE_LABELS: Record<PluginType, string> = {
 
 export const PLUGIN_TYPE_OPTIONS: Array<{ value: PluginType; label: string }> = (
   Object.keys(PLUGIN_TYPE_LABELS) as PluginType[]
-).map(value => ({ value, label: PLUGIN_TYPE_LABELS[value] }))
+).map((value) => ({ value, label: PLUGIN_TYPE_LABELS[value] }))
 
 // 历史类型统一映射到当前分类；未声明类型不参与分类筛选。
 export function getPluginType(plugin: {
@@ -32,7 +32,7 @@ export function getPluginType(plugin: {
   if (value === 'knowledge') return 'data'
   if (value === 'entertainment') return 'game'
   if (value === 'search') return 'integration'
-  return Object.hasOwn(PLUGIN_TYPE_LABELS, value) ? value as PluginType : 'other'
+  return Object.hasOwn(PLUGIN_TYPE_LABELS, value) ? (value as PluginType) : 'other'
 }
 
 export function getPluginTypeLabel(plugin: {

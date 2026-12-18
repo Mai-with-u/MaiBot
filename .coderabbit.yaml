@@ -10,25 +10,72 @@ reviews:
   poem: false
   review_status: true
   commit_status: true
-  collapse_walkthrough: false
+  collapse_walkthrough: true
+  suggested_labels: true
+  auto_apply_labels: true
+  labeling_instructions:
+    - label: "enhancement"
+      instructions: "当 PR 新增功能、扩展配置能力、优化性能或改进现有能力时添加（通常对应 feat/perf 类改动）。"
+    - label: "BUG"
+      instructions: "当 PR 修复缺陷、崩溃、竞态条件、数据错误或回归问题时添加（通常对应 fix 类改动）。"
+    - label: "重构请求"
+      instructions: "当 PR 以代码结构重构、模块拆分或清理技术债为主且不改变核心外部行为时添加（通常对应 refactor 类改动）。"
+    - label: "documentation"
+      instructions: "当 PR 新增或更新文档、README、架构说明或使用指南时添加（如 docs/ 或 Markdown 文件改动）。"
+  mutually_exclusive_groups:
+    change_type:
+      - "enhancement"
+      - "BUG"
+      - "重构请求"
+  slop_detection:
+    enabled: true
+    label: "needs-human-verification"
   auto_review:
     enabled: true
     drafts: false
     base_branches:
       - "main"
       - "dev"
+    ignore_usernames:
+      - "dependabot[bot]"
+      - "crowdin-bot"
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
   path_filters:
     - "!logs/**"
     - "!data/**"
     - "!depends-data/**"
     - "!dashboard/dist-electron/**"
     - "!dashboard/node_modules/**"
+    - "!dashboard/package-lock.json"
+    - "!dashboard/bun.lock"
+    - "!pet-clients/**/Cargo.lock"
+    - "!locales/en-US/**"
+    - "!locales/ja-JP/**"
+    - "!locales/ko/**"
+    - "!dashboard/src/i18n/locales/en.json"
+    - "!dashboard/src/i18n/locales/ja.json"
+    - "!dashboard/src/i18n/locales/ko.json"
+    - "!dashboard/src/i18n/locales/zh-TW.json"
     - "!**/*.log"
     - "!**/*.jsonl"
     - "!**/*.db"
     - "!**/*.db-shm"
     - "!**/*.db-wal"
     - "!**/*.bak"
+  merge_risk_instructions: |
+    以下模块改动合并风险较高，请提高审查关注度并重点核验测试覆盖与回滚安全性：
+    - 数据库结构与迁移逻辑（如 `src/config/legacy_migration.py`、`src/common/database/`）
+    - ACP Agent 权限审批、策略判定、外部进程/连接生命周期与并发调度（`src/agent/`）
+    - WebUI 认证鉴权、Token/Cookie 安全与宿主管理（`src/webui/`、`src/host/`）
+    - GitHub Actions 治理工作流与权限边界（`.github/workflows/`、`.github/scripts/`）
+    - 上游同步目录 `src/A_memorix/`
+    纯文档（`docs/`、`*.md`）与纯补充测试（`pytests/`、`*.test.ts`）通常属于低风险改动。
+  security_risk_instructions: |
+    - WebUI 对外提供 HTTP 与 WebSocket 服务及配置编辑/宿主控制接口，认证鉴权、Cookie 安全与路径遍历校验须严格审查。
+    - `src/agent/policy.py` 与 `src/agent/acp_permissions.py` 管控外部工具命令执行与本机文件修改权限，默认策略要求 fail-closed；MCP 桥接令牌须通过环境变量传递而非命令行参数。
+    - `.github/workflows/pr-automation.yml` 使用 `pull_request_target` 仅处理只读元数据与标签，绝不可检出或执行 PR head 的不可信代码。
   path_instructions:
     - path: "src/**/*.py"
       instructions: |
@@ -38,12 +85,118 @@ reviews:
         - 异常处理是否覆盖了边界情况
         - import 顺序需遵循项目规范：标准库/第三方库在前，本地模块在后；本地同级模块使用相对导入，跨目录使用以 `from src` 开头的绝对导入
         - 避免硬编码的敏感信息（API Key、密码等）
+    - path: "src/webui/**/*.py"
+      instructions: |
+        - 仅执行同步阻塞工作（数据库查询、文件读写、纯计算）的 FastAPI 路由应写成普通 `def` 而非 `async def`，避免阻塞 WebUI 独立事件循环。
+        - `async def` 路由或协程内调用同步阻塞接口（如 `get_db_session()`、`session.exec()`、`find_messages()`、`metadata_store.query()`）须包裹 `asyncio.to_thread(...)`。
+        - 关注认证鉴权、请求参数校验与路径安全。
+    - path: "src/agent/**/*.py"
+      instructions: |
+        - 重点审查工具权限策略与审批边界，未知或异常分支须保持 fail-closed。
+        - 重点关注跨回合/超时的状态清理、`session/cancel` 确认、子进程退出回收与异步锁并发安全。
+    - path: "src/A_memorix/**/*.py"
+      instructions: |
+        - `src/A_memorix` 为上游同步维护目录，检查改动是否符合 `src/A_memorix/MODIFICATION_POLICY.md` 的归属与边界约束，不得引入无关本地实验文件。
+    - path: "dashboard/src/**/*.{ts,tsx}"
+      instructions: |
+        - 新增或修改的用户可见文案应接入 i18n，避免在源码中硬编码中文。
+        - 处理语言代码归一化时不得简单用 `.split('-')[0]` 截断区域子标签（否则会破坏 `zh-TW` 等带区域/脚本标签的语言），应复用 `@/i18n/languages` 工具。
+        - 展示聊天会话流时优先显示真实名称（群名称或私聊对象名），而不是原始 `session_id`。
+        - UI 开发优先复用公共组件库中的现有组件，注意无障碍与响应式布局。
     - path: "plugins/**/*.py"
       instructions: |
         插件目录，请关注插件接口的规范使用以及与核心模块的依赖隔离性。
     - path: "*.toml"
       instructions: |
         配置文件，请检查字段合法性和格式规范，注意不要泄露敏感默认值。
+  pre_merge_checks:
+    custom_checks:
+      - mode: "warning"
+        name: "Event Loop Blocking Guard"
+        uses_linked_issues: false
+        instructions: |
+          检查修改的 Python 异步代码（尤其是 `src/webui/` 与主循环相关代码）：
+          1. 只做同步数据库查询、文件读写或纯计算的 FastAPI 路由应当定义为普通 `def`，不要写成 `async def`。
+          2. 在 `async def` 函数体内调用 `get_db_session()`、`session.exec()`、`find_messages()`、`metadata_store.query()` 或批量文件读写等同步阻塞接口时，必须放入 `asyncio.to_thread(...)`。
+          若本次 PR 未修改 Python 异步/路由代码，或上述位置均正确使用了 `def` / `asyncio.to_thread`，则判定通过。
+      - mode: "warning"
+        name: "Config Template & Frozen Migration"
+        uses_linked_issues: false
+        instructions: |
+          1. 检查 `src/config/legacy_migration.py` 是否被修改或移动；该文件已冻结，禁止改动。
+          2. 若修改了配置模板（如 `bot_config` / `model_config` 模板或默认配置结构），检查是否同步递增了配置模板版本号，且未擅自新增未说明的 `ConfigUpgradeHook`。
+          未触及冻结文件且配置模板版本处理合规时判定通过。
+      - mode: "warning"
+        name: "Dependency Sync Check"
+        uses_linked_issues: false
+        instructions: |
+          若本次 PR 修改了 `pyproject.toml` 中的项目依赖列表（`dependencies` 等），检查是否同步更新了根目录 `requirements.txt`。未修改依赖定义或已同步更新时判定通过。
+      - mode: "warning"
+        name: "Prompt & i18n Alignment"
+        uses_linked_issues: false
+        instructions: |
+          1. 若修改了 `prompts/zh-CN/` 下的中文 Prompt 模板，检查是否同步更新对齐了对应的英文和日文模板目录。
+          2. 常规功能 PR 不应直接修改由 Crowdin 托管的非源语言译文（如 `locales/en-US/`、`locales/ja-JP/`、`locales/ko/` 或 `dashboard/src/i18n/locales/en.json` 等）。
+          未触及 Prompt/i18n 译文或均符合规范时判定通过。
+  tools:
+    languagetool:
+      enabled: false
+    flake8:
+      enabled: false
+    pylint:
+      enabled: false
+    biome:
+      enabled: false
+    oxc:
+      enabled: false
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - ".github/copilot-instructions.md"
+      - ".github/instructions/*.instructions.md"
+      - "src/A_memorix/MODIFICATION_POLICY.md"
+
+issue_enrichment:
+  auto_enrich:
+    enabled: false
+  labeling:
+    auto_apply_labels: true
+    labeling_instructions:
+      - label: "BUG"
+        instructions: "当 Issue 报告程序崩溃、功能异常、报错日志、竞态或回归缺陷时添加。"
+      - label: "新功能建议"
+        instructions: "当 Issue 提出新特性、能力增强、配置扩展或体验改进建议时添加。"
+      - label: "WebUI问题"
+        instructions: "当 Issue 主要涉及 WebUI 前端界面、控制台交互或 Dashboard 相关问题时添加。"
+      - label: "重构请求"
+        instructions: "当 Issue 明确提议代码架构重构或清理技术债时添加。"
+      - label: "documentation"
+        instructions: "当 Issue 涉及文档缺失、文档错误、README 或教程补充时添加。"
+      - label: "需要更多信息"
+        instructions: "当 Issue 缺少复现步骤、版本/环境信息或关键报错日志而无法排查时添加。"
+      - label: "area:webui"
+        instructions: "问题或需求涉及 WebUI（Dashboard 前端或 WebUI 后端路由）时添加。"
+      - label: "area:agent"
+        instructions: "问题或需求涉及独立 ACP Agent、工具策略、权限审批或 MCP 桥接时添加。"
+      - label: "area:maisaka"
+        instructions: "问题或需求涉及 MaiSaka 主循环、心流聊天链路或表达/黑话学习时添加。"
+      - label: "area:memory"
+        instructions: "问题或需求涉及记忆系统（A_memorix、记忆检索/迁移/导入）时添加。"
+      - label: "area:plugin"
+        instructions: "问题或需求涉及插件运行时、插件市场或插件开发 SDK 时添加。"
+      - label: "area:provider"
+        instructions: "问题或需求涉及 LLM 模型供应商接入、请求方言或生图/语音模型时添加。"
+      - label: "area:platform"
+        instructions: "问题或需求涉及平台适配器、消息 I/O 驱动或协议对接时添加。"
+      - label: "area:core"
+        instructions: "问题或需求涉及核心运行时、配置系统、宿主管理、数据库或通用基础服务时添加。"
+      - label: "area:pet"
+        instructions: "问题或需求涉及桌面宠物服务端或桌面/移动端桌宠客户端时添加。"
+      - label: "area:i18n"
+        instructions: "问题或需求涉及多语言翻译、Prompt 本地化或 Crowdin 同步时添加。"
 
 chat:
   auto_reply: true

@@ -1,6 +1,6 @@
 """在线聊天流复制的预览、冲突确认、执行与失败恢复。"""
 
-from typing import Any, Dict, Set
+from typing import Any, Dict, List, Set
 
 import asyncio
 
@@ -9,8 +9,9 @@ from src.common.runtime_loop import run_on_main_loop
 from src.config.config import BOT_CONFIG_PATH, config_manager
 
 from . import chat_migration_config as configuration
+from .chat_data_scopes import LABELS
 from .chat_migration_gate import chat_migration_gate, settled_thread
-from .chat_migration_store import LABELS, MigrationStore, digest
+from .chat_migration_store import MigrationStore, digest
 
 
 store = MigrationStore(engine)
@@ -43,25 +44,16 @@ async def memory(action: str, **kwargs: Any) -> Dict[str, Any]:
     return result
 
 
-async def preview(source: str, target: str) -> Dict[str, Any]:
-    from src.services.statistics_usage_hourly import refresh_usage_hourly
-
-    await asyncio.to_thread(store.initialize)
-    usage_state = await asyncio.to_thread(refresh_usage_hourly, time_budget_seconds=10)
-    if not usage_state.ready:
-        raise ValueError("模型用量统计仍在汇总，请稍后重新预览迁移")
-    snapshot = await asyncio.to_thread(store.snapshot, source, target)
-    config = await asyncio.to_thread(
-        configuration.snapshot, BOT_CONFIG_PATH, snapshot["identities"][source], snapshot["identities"][target]
-    )
-    mem = await memory("snapshot", source=source, target=target)
+def _compose_preview(
+    snapshot: Dict[str, Any], config: Dict[str, Any], mem: Dict[str, Any], source: str, target: str
+) -> Dict[str, Any]:
     conflicts = snapshot["conflicts"] + [section for section in config["sections"] if not section["automatic"]]
     source_groups = store.source_rows(snapshot, "sharing_group_members", source)
     target_groups = store.source_rows(snapshot, "sharing_group_members", target)
     if source_groups and {row["group_id"] for row in source_groups} != {row["group_id"] for row in target_groups}:
         from src.services.sharing_group_service import list_groups
 
-        groups = await asyncio.to_thread(list_groups)
+        groups = list_groups()
         group_names = {group["id"]: group["name"] for group in groups}
         conflicts.append(
             {
@@ -86,7 +78,7 @@ async def preview(source: str, target: str) -> Dict[str, Any]:
         }
         for name in snapshot["tables"]
     ]
-    payload = {
+    return {
         "fingerprint": snapshot["fingerprint"],
         "config": config,
         "memory": {"fingerprint": mem["fingerprint"], "counts": mem["counts"]},
@@ -94,6 +86,21 @@ async def preview(source: str, target: str) -> Dict[str, Any]:
         "counts": counts,
         "identities": snapshot["identities"],
     }
+
+
+async def preview(source: str, target: str) -> Dict[str, Any]:
+    from src.services.statistics_usage_hourly import refresh_usage_hourly
+
+    await asyncio.to_thread(store.initialize)
+    usage_state = await asyncio.to_thread(refresh_usage_hourly, time_budget_seconds=10)
+    if not usage_state.ready:
+        raise ValueError("模型用量统计仍在汇总，请稍后重新预览迁移")
+    snapshot = await asyncio.to_thread(store.snapshot, source, target)
+    config = await asyncio.to_thread(
+        configuration.snapshot, BOT_CONFIG_PATH, snapshot["identities"][source], snapshot["identities"][target]
+    )
+    mem = await memory("snapshot", source=source, target=target)
+    payload = await asyncio.to_thread(_compose_preview, snapshot, config, mem, source, target)
     job_id = await asyncio.to_thread(store.create, source, target, payload)
     return public_job(await asyncio.to_thread(store.get, job_id))
 
@@ -172,9 +179,17 @@ async def execute(job_id: str) -> None:
             expected=payload["memory"]["fingerprint"],
         )
         if payload["rendered_config"] != raw:
-            payload["config_started"] = True
-            await asyncio.to_thread(store.update, job_id, "configuration", payload)
-            await settled_thread(configuration.replace, BOT_CONFIG_PATH, digest(raw), payload["rendered_config"])
+            def mark_config_started() -> None:
+                store.update(job_id, "configuration", {**payload, "config_started": True})
+                payload["config_started"] = True
+
+            await settled_thread(
+                configuration.replace,
+                BOT_CONFIG_PATH,
+                payload["config"]["fingerprint"],
+                payload["rendered_config"],
+                before_write=mark_config_started,
+            )
             if not await config_manager.reload_config(changed_scopes=["bot"]):
                 raise RuntimeError("迁移配置热重载失败")
         await asyncio.to_thread(store.update, job_id, "database", payload)
@@ -208,35 +223,54 @@ async def finalize(job_id: str) -> None:
     from src.services.sharing_group_service import refresh as refresh_sharing_groups
 
     job = await asyncio.to_thread(store.get, job_id)
-    chat_manager.last_messages.pop(job["target"], None)
+    chat_manager.evict_last_message(job["target"])
     await asyncio.to_thread(refresh_sharing_groups)
     expression_vector_service._notify_index()
     await asyncio.to_thread(store.update, job_id, "completed", job["payload"])
 
 
 async def rollback(job_id: str, payload: Dict[str, Any]) -> None:
+    """分别撤销配置和记忆写入，重试时只处理尚未恢复的部分。"""
+    errors: List[Exception] = []
     if payload.get("config_started"):
-        raw = await asyncio.to_thread(BOT_CONFIG_PATH.read_text, encoding="utf-8")
-        if raw != payload["config"]["raw"]:
+        try:
             await settled_thread(
-                configuration.replace, BOT_CONFIG_PATH, digest(payload["rendered_config"]), payload["config"]["raw"]
+                configuration.restore, BOT_CONFIG_PATH, payload["config"]["raw"], payload["rendered_config"]
             )
             if not await config_manager.reload_config(changed_scopes=["bot"]):
                 raise RuntimeError("恢复配置热重载失败")
+            payload["config_started"] = False
+        except Exception as exc:
+            errors.append(exc)
     if payload.get("memory_started"):
-        await memory("restore", job_id=job_id)
+        try:
+            await memory("restore", job_id=job_id)
+            payload["memory_started"] = False
+        except Exception as exc:
+            errors.append(exc)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup(f"恢复配置失败 {errors[0]}，恢复记忆失败 {errors[1]}", errors)
 
 
 async def recover(job_id: str) -> Dict[str, Any]:
     job = await asyncio.to_thread(store.get, job_id)
     if job_id in running or job["status"] in {"preview", "completed", "failed"}:
         raise ValueError("该任务不需要恢复或仍在执行")
-    running[job_id] = asyncio.current_task()
+    task = asyncio.current_task()
+    if task is None:
+        raise RuntimeError("聊天迁移恢复必须在任务中执行")
+    running[job_id] = task
     try:
         if job["payload"].get("database_committed"):
             await finalize(job_id)
         else:
-            await rollback(job_id, job["payload"])
+            try:
+                await rollback(job_id, job["payload"])
+            except BaseException as exc:
+                await asyncio.to_thread(store.update, job_id, "recovery_required", job["payload"], f"恢复失败 {exc}")
+                raise
             await asyncio.to_thread(store.update, job_id, "failed", job["payload"], "迁移已恢复，请重新创建预览")
         chat_migration_gate.resume({job["source"], job["target"]})
         return {"success": True}

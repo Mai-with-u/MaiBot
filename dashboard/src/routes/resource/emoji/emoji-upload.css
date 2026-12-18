@@ -35,8 +35,8 @@
   height: clamp(12rem, 42vh, 24rem);
   overflow: auto;
   overscroll-behavior: contain;
-  gap: .5rem;
-  padding: .5rem;
+  gap: 0.5rem;
+  padding: 0.5rem;
 }
 
 .emoji-upload-screen,
@@ -49,7 +49,7 @@
   position: relative;
   aspect-ratio: 1;
   overflow: hidden;
-  padding: .25rem;
+  padding: 0.25rem;
   background: hsl(var(--background));
   cursor: pointer;
 }
@@ -81,9 +81,16 @@
 }
 
 @media (max-width: 639px) {
-  .emoji-upload-layout { grid-template-columns: minmax(0, 1fr); }
-  .emoji-upload-queue { border-inline-end: 0; padding-inline-end: 0; }
-  .emoji-upload-editor { padding: 0; }
+  .emoji-upload-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .emoji-upload-queue {
+    border-inline-end: 0;
+    padding-inline-end: 0;
+  }
+  .emoji-upload-editor {
+    padding: 0;
+  }
   .emoji-upload-strip {
     grid-template-columns: none;
     grid-auto-flow: column;

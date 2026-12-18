@@ -1,5 +1,5 @@
 import Joyride from 'react-joyride'
-import { useState, useEffect, useLayoutEffect, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { useTour } from './use-tour'
@@ -73,8 +73,7 @@ export function TourRenderer() {
   const steps = getCurrentSteps()
   const [targetReady, setTargetReady] = useState(false)
   const [seenStepIndex, setSeenStepIndex] = useState(state.stepIndex)
-  const cleanupRef = useRef<(() => void) | null>(null)
-  const [dialogSpotlight, setDialogSpotlight] = useState<{
+  const [measuredDialogSpotlight, setMeasuredDialogSpotlight] = useState<{
     top: number
     left: number
     width: number
@@ -90,10 +89,13 @@ export function TourRenderer() {
   }
 
   const currentStep = state.isRunning && steps.length > 0 ? steps[state.stepIndex] : undefined
-  const currentTarget = typeof currentStep?.target === 'string'
-    ? document.querySelector<HTMLElement>(currentStep.target)
-    : currentStep?.target
+  const currentTarget =
+    typeof currentStep?.target === 'string'
+      ? document.querySelector<HTMLElement>(currentStep.target)
+      : currentStep?.target
   const isDialogTarget = !!currentTarget?.closest('[data-dashboard-dialog-content]')
+  const dialogSpotlight =
+    targetReady && currentStep && isDialogTarget ? measuredDialogSpotlight : null
   if (!state.isRunning || steps.length === 0 || !currentStep) {
     if (targetReady) {
       setTargetReady(false)
@@ -105,17 +107,17 @@ export function TourRenderer() {
   // Joyride 对固定弹窗内的滚动目标使用 offsetTop，会丢失弹窗在视口中的偏移。
   // 用实际视口坐标覆盖高亮，并在滚动、缩放和字段尺寸变化后同步更新。
   useLayoutEffect(() => {
-    setDialogSpotlight(null)
     if (!targetReady || !currentStep) return
-    const target = typeof currentStep.target === 'string'
-      ? document.querySelector<HTMLElement>(currentStep.target)
-      : currentStep.target
+    const target =
+      typeof currentStep.target === 'string'
+        ? document.querySelector<HTMLElement>(currentStep.target)
+        : currentStep.target
     if (!target?.closest('[data-dashboard-dialog-content]')) return
 
     const padding = currentStep.spotlightPadding ?? 10
     const updateSpotlight = () => {
       const rect = target.getBoundingClientRect()
-      setDialogSpotlight({
+      setMeasuredDialogSpotlight({
         top: rect.top - padding,
         left: rect.left - padding,
         width: rect.width + padding * 2,
@@ -155,8 +157,39 @@ export function TourRenderer() {
       setTargetReady(false)
     })
 
+    let cancelled = false
+    let initialDelay: ReturnType<typeof setTimeout> | null = null
+    let intervalId: ReturnType<typeof setInterval> | null = null
+    let timeoutId: ReturnType<typeof setTimeout> | null = null
+    let settleTimer: ReturnType<typeof setTimeout> | null = null
+
+    const clearPolling = () => {
+      if (intervalId !== null) {
+        clearInterval(intervalId)
+        intervalId = null
+      }
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId)
+        timeoutId = null
+      }
+    }
+
+    const scheduleReady = () => {
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer)
+      }
+      // 找到元素后再等一小段时间，确保动画完成
+      settleTimer = setTimeout(() => {
+        settleTimer = null
+        if (!cancelled) setTargetReady(true)
+      }, 100)
+    }
+
     // 每次步骤变化时，先等待一段时间让 DOM 更新（弹窗关闭动画等）
-    const initialDelay = setTimeout(() => {
+    initialDelay = setTimeout(() => {
+      initialDelay = null
+      if (cancelled) return
+
       const checkTarget = () => {
         const elements = document.querySelectorAll(target as string)
 
@@ -172,41 +205,33 @@ export function TourRenderer() {
       }
 
       if (checkTarget()) {
-        // 找到元素后再等一小段时间，确保动画完成
-        setTimeout(() => setTargetReady(true), 100)
+        scheduleReady()
         return
       }
 
       // 使用轮询检测元素
-      const intervalId = setInterval(() => {
+      intervalId = setInterval(() => {
         if (checkTarget()) {
-          clearInterval(intervalId)
-          // 找到元素后再等一小段时间
-          setTimeout(() => setTargetReady(true), 100)
+          clearPolling()
+          scheduleReady()
         }
       }, 100)
 
-      const timeout = setTimeout(() => {
-        clearInterval(intervalId)
+      timeoutId = setTimeout(() => {
+        clearPolling()
         // 超时后设置 targetReady 为 true，让 Joyride 显示错误提示
-        setTargetReady(true)
+        if (!cancelled) setTargetReady(true)
       }, 5000)
-
-      // 保存清理函数
-      const cleanup = () => {
-        clearInterval(intervalId)
-        clearTimeout(timeout)
-      }
-      
-      // 将清理函数保存到 ref 中以便外部清理
-      cleanupRef.current = cleanup
     }, 150) // 等待 150ms 让 DOM 更新和动画完成
 
     return () => {
-      clearTimeout(initialDelay)
-      if (cleanupRef.current) {
-        cleanupRef.current()
-        cleanupRef.current = null
+      cancelled = true
+      if (initialDelay !== null) {
+        clearTimeout(initialDelay)
+      }
+      clearPolling()
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer)
       }
     }
   }, [state.isRunning, state.stepIndex, steps])
@@ -218,7 +243,8 @@ export function TourRenderer() {
     if (!container) {
       container = document.createElement('div')
       container.id = 'tour-portal-container'
-      container.style.cssText = 'position: fixed; top: 0; left: 0; z-index: 99999; pointer-events: none;'
+      container.style.cssText =
+        'position: fixed; top: 0; left: 0; z-index: 99999; pointer-events: none;'
       document.body.appendChild(container)
     }
     setPortalElement(container)

@@ -1,6 +1,6 @@
 """运行时控件的完整快照、操作白名单和配置隔离。"""
 
-from typing import Any, Dict
+from typing import Any, Dict, cast
 
 import pytest
 
@@ -67,12 +67,15 @@ async def test_runner_dispatch_rejects_missing_plugin_and_concurrent_action(monk
     from types import SimpleNamespace
 
     from src.plugin_runtime.protocol.envelope import Envelope, MessageType
+    from src.plugin_runtime.runner.plugin_loader import PluginLoader
     from src.plugin_runtime.runner.runner_main import PluginRunner
 
     runner = PluginRunner("unused", "test", [])
     provider = Provider()
     meta = SimpleNamespace(instance=provider, config_error="")
-    runner._loader = SimpleNamespace(get_plugin=lambda plugin_id: meta if plugin_id == "adapter.test" else None)
+    runner._loader = cast(
+        PluginLoader, SimpleNamespace(get_plugin=lambda plugin_id: meta if plugin_id == "adapter.test" else None),
+    )
     monkeypatch.setattr(runner, "_get_plugin_config_schema", lambda _: {"runtime_widgets": WIDGETS})
 
     def request(plugin_id="adapter.test", action_id=None):

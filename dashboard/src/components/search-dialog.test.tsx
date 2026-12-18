@@ -16,9 +16,15 @@ const onOpenChangeMock = vi.fn()
 
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => navigateMock,
-  Link: ({ to, search, children }: { to: string; search?: Record<string, string>; children: ReactNode }) => (
-    <a href={search ? `${to}?${new URLSearchParams(search)}` : to}>{children}</a>
-  ),
+  Link: ({
+    to,
+    search,
+    children,
+  }: {
+    to: string
+    search?: Record<string, string>
+    children: ReactNode
+  }) => <a href={search ? `${to}?${new URLSearchParams(search)}` : to}>{children}</a>,
 }))
 
 // t 必须是稳定引用，不能在每次 render 时新建函数
@@ -109,7 +115,9 @@ const modelConfigSchema: ConfigSchema = {
 const RECENT_SEARCH_ROUTES_KEY = 'maibot-search-recent-routes'
 
 function resultButtons() {
-  return screen.getAllByRole('button').filter((button) => button.getAttribute('title')?.includes(' · '))
+  return screen
+    .getAllByRole('button')
+    .filter((button) => button.getAttribute('title')?.includes(' · '))
 }
 
 /** 等配置索引异步写入完成，避免测试结束后的 act 警告 */
@@ -125,9 +133,12 @@ async function flushConfigIndex() {
 
 /** 先消耗语言切换 rAF 对索引的清空，再等到配置项真正写入 */
 async function settleSearchDialog() {
-  await waitFor(() => {
-    expect(getBotConfigSchemaMock).toHaveBeenCalled()
-  }, { timeout: 5000 })
+  await waitFor(
+    () => {
+      expect(getBotConfigSchemaMock).toHaveBeenCalled()
+    },
+    { timeout: 5000 }
+  )
   await act(async () => {
     await new Promise<void>((resolve) => {
       requestAnimationFrame(() => resolve())
@@ -148,7 +159,7 @@ describe('SearchDialog', () => {
   beforeEach(() => {
     navigateMock.mockReset()
     getBotConfigSchemaMock.mockResolvedValue(botConfigSchema)
-    getModelConfigSchemaMock.mockRejectedValue(new Error('模型配置不可用'))
+    getModelConfigSchemaMock.mockResolvedValue(modelConfigSchema)
     searchWithAIStreamMock.mockReset()
     onOpenChangeMock.mockReset()
     localStorage.clear()
@@ -208,7 +219,9 @@ describe('SearchDialog', () => {
       help_session_id: 'help-1',
       allow_plugin_config_write: true,
     })
-    expect(screen.getByRole('checkbox', { name: 'search.allowPluginConfigWrite' })).not.toBeChecked()
+    expect(
+      screen.getByRole('checkbox', { name: 'search.allowPluginConfigWrite' })
+    ).not.toBeChecked()
     fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => expect(onHelpSettled).toHaveBeenCalledTimes(3))
     expect(searchWithAIStreamMock.mock.calls[2][0]).not.toHaveProperty('allow_plugin_config_write')
@@ -217,9 +230,15 @@ describe('SearchDialog', () => {
   it('配置已经保存时，即使后续答案生成失败仍展示实际改动', async () => {
     searchWithAIStreamMock.mockImplementation(async (_request, onProgress) => {
       onProgress({
-        type: 'progress', stage: 'tool', tool: 'update_plugin_config', status: 'completed',
+        type: 'progress',
+        stage: 'tool',
+        tool: 'update_plugin_config',
+        status: 'completed',
         config_update: {
-          id: 'change-1', plugin_id: 'test.voice', name: 'Voice', message: '配置已保存',
+          id: 'change-1',
+          plugin_id: 'test.voice',
+          name: 'Voice',
+          message: '配置已保存',
           changes: [{ path: ['general', 'frequency'], before: 5, after: 8 }],
         },
       })
@@ -230,20 +249,22 @@ describe('SearchDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'search.aiSearch' }))
     expect(await screen.findByText('5 → 8')).toBeInTheDocument()
     expect(screen.getByText('配置已保存')).toBeInTheDocument()
-    expect(screen.getAllByText('答案生成失败').length).toBeGreaterThan(0)
+    expect((await screen.findAllByText('答案生成失败')).length).toBeGreaterThan(0)
   })
 
   it('独立答疑区只保留最新计划，并合并重复加载的技能', async () => {
     searchWithAIStreamMock.mockImplementation(async (_request, onProgress) => {
       onProgress({
-        type: 'progress', stage: 'plan',
+        type: 'progress',
+        stage: 'plan',
         plan: [{ title: '核对旧计划', status: 'pending' }],
       })
       onProgress({ type: 'progress', stage: 'skill', skill: 'plugin', status: 'started' })
       onProgress({ type: 'progress', stage: 'skill', skill: 'setup', status: 'completed' })
       onProgress({ type: 'progress', stage: 'skill', skill: 'setup', status: 'completed' })
       onProgress({
-        type: 'progress', stage: 'plan',
+        type: 'progress',
+        stage: 'plan',
         plan: [{ title: '检查插件说明', status: 'completed' }],
       })
       return {
@@ -420,7 +441,9 @@ describe('SearchDialog', () => {
     await flushConfigIndex()
     const recent = resultButtons().find((button) => button.textContent?.includes('search.recent'))
     expect(recent).toHaveTextContent('麦麦设置')
-    expect(resultButtons().filter((button) => button.textContent?.includes('search.recent'))).toHaveLength(1)
+    expect(
+      resultButtons().filter((button) => button.textContent?.includes('search.recent'))
+    ).toHaveLength(1)
   })
 
   it('最近访问不是合法 JSON 时按空列表处理', async () => {
@@ -618,7 +641,9 @@ describe('SearchDialog', () => {
       },
       { timeout: 5000 }
     )
-    expect(await screen.findByText('search.aiNoResults', undefined, { timeout: 5000 })).toBeInTheDocument()
+    expect(
+      await screen.findByText('search.aiNoResults', undefined, { timeout: 5000 })
+    ).toBeInTheDocument()
   })
 
   it('空查询或索引加载中时不发起 AI 搜索，并显示索引加载提示', async () => {
@@ -642,7 +667,7 @@ describe('SearchDialog', () => {
     })
     await user.type(input, '人格')
 
-    expect(await screen.findByText('search.noResults')).toBeInTheDocument()
+    expect(screen.queryByText('search.noResults')).not.toBeInTheDocument()
     expect(screen.getByText('search.indexLoading')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'search.aiSearch' })).toBeDisabled()
 
@@ -656,19 +681,39 @@ describe('SearchDialog', () => {
     expect(await screen.findByText('人格设定')).toBeInTheDocument()
   })
 
-  it('配置索引同步抛错后按空索引处理', async () => {
-    getBotConfigSchemaMock.mockImplementation(() => {
-      throw new Error('索引爆炸')
+  it('部分索引失败时保留可用匹配，再次打开会重试缺失的来源', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    getModelConfigSchemaMock.mockRejectedValueOnce(new Error('模型配置不可用'))
+    const { rerender } = render(<SearchDialog open query="人格" onOpenChange={onOpenChangeMock} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('模型配置不可用')
+    expect(screen.getByText('人格设定')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'search.aiSearch' })).toBeDisabled()
+    expect(getModelConfigSchemaMock).toHaveBeenCalledTimes(1)
+
+    rerender(<SearchDialog open={false} onOpenChange={onOpenChangeMock} />)
+    rerender(<SearchDialog open query="模型列表" onOpenChange={onOpenChangeMock} />)
+    expect(await screen.findByText('模型列表')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(getModelConfigSchemaMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('索引读取抛错时显示失败来源，重试成功后再执行待提交的问题', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    getBotConfigSchemaMock.mockImplementationOnce(() => {
+      throw new Error('索引读取超时')
     })
+    searchWithAIStreamMock.mockResolvedValue({ results: [], answer: '已找到' })
     const user = userEvent.setup()
-    render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
-
-    await user.type(screen.getByPlaceholderText('search.aiHint'), '人格')
-
-    expect(await screen.findByText('search.noResults')).toBeInTheDocument()
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'search.aiSearch' })).toBeEnabled()
-    })
+    render(
+      <SearchDialog open query="人格设定" aiSearchRequestId={1} onOpenChange={onOpenChangeMock} />
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent('Bot 配置 · 索引读取超时')
+    expect(screen.queryByText('search.noResults')).not.toBeInTheDocument()
+    fireEvent.keyDown(screen.getByPlaceholderText('search.aiHint'), { key: 'Enter', ctrlKey: true })
+    expect(searchWithAIStreamMock).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'common.retry' }))
+    await waitFor(() => expect(searchWithAIStreamMock).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('卸载时丢弃尚未完成的配置索引结果', async () => {
@@ -691,23 +736,34 @@ describe('SearchDialog', () => {
     })
   })
 
-  it('配置接口返回无法识别的 payload 时不生成配置搜索项', async () => {
-    getBotConfigSchemaMock.mockResolvedValue(null)
-    const user = userEvent.setup()
-    const firstView = render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
+  it('索引加载中提前关闭对话框会立即复位加载状态，不会在后续状态滞留 loading', async () => {
+    let resolveBot = (_value: unknown) => {}
+    getBotConfigSchemaMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveBot = resolve
+        })
+    )
+    const { rerender } = render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
+    await waitFor(() => {
+      expect(getBotConfigSchemaMock).toHaveBeenCalledTimes(1)
+    })
 
-    await user.type(screen.getByPlaceholderText('search.aiHint'), '人格')
-    expect(await screen.findByText('search.noResults')).toBeInTheDocument()
-    firstView.unmount()
+    // 提前关闭触发 cleanup 复位 loading
+    rerender(<SearchDialog open={false} onOpenChange={onOpenChangeMock} />)
+    await act(async () => {
+      resolveBot(botConfigSchema)
+      await Promise.resolve()
+    })
 
-    getBotConfigSchemaMock.mockResolvedValue({ foo: 1 })
-    render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
-    await userEvent.setup().type(screen.getByPlaceholderText('search.aiHint'), '人格')
-    expect(await screen.findByText('search.noResults')).toBeInTheDocument()
-    await flushConfigIndex()
+    // 再次打开可正常加载并显示索引结果（不卡 loading）
+    getBotConfigSchemaMock.mockResolvedValueOnce(botConfigSchema)
+    rerender(<SearchDialog open query="人格设定" onOpenChange={onOpenChangeMock} />)
+    expect(await screen.findByText('人格设定')).toBeInTheDocument()
+    expect(screen.queryByText('search.indexLoading')).not.toBeInTheDocument()
   })
 
-  it('从 schema 包裹结构与模型配置建立索引，选项描述可被搜索', async () => {
+  it('从主程序与模型配置建立索引，选项描述可被搜索', async () => {
     const modelSchema: ConfigSchema = {
       className: 'ModelConfig',
       classDoc: '',
@@ -726,8 +782,8 @@ describe('SearchDialog', () => {
         },
       ],
     }
-    getBotConfigSchemaMock.mockResolvedValue({ success: true, schema: botConfigSchema })
-    getModelConfigSchemaMock.mockResolvedValue({ success: true, schema: modelSchema })
+    getBotConfigSchemaMock.mockResolvedValue(botConfigSchema)
+    getModelConfigSchemaMock.mockResolvedValue(modelSchema)
     const user = userEvent.setup()
     render(<SearchDialog open onOpenChange={onOpenChangeMock} />)
     await settleSearchDialog()

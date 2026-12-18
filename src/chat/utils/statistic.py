@@ -1,7 +1,7 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
 from time import perf_counter
-from typing import TYPE_CHECKING, Callable, DefaultDict, Dict, List, Mapping, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, DefaultDict, Dict, List, Mapping, Tuple, cast
 
 import asyncio
 import concurrent.futures
@@ -10,14 +10,12 @@ import json
 from typing_extensions import TypedDict
 
 from src.common.logger import get_logger
-from src.manager.async_task_manager import AsyncTask
 from src.services.statistics_cache_files import full_statistics_cache
 from src.services.statistics_usage_rules import (
     UsageKey,
     UsageMetrics,
     ceil_hour,
     clamp_hour_range,
-    normalize_prompt_cache_tokens,
     normalize_usage_record,
 )
 from src.services.statistics_usage_rules import bucket_start as usage_bucket_start
@@ -79,7 +77,7 @@ def fetch_model_usage_since(*args, **kwargs):
     return impl(*args, **kwargs)
 
 
-def refresh_usage_hourly(*args, **kwargs):
+def refresh_usage_hourly(*args: Any, **kwargs: Any) -> "UsageHourlyState":
     from src.services.statistics_usage_hourly import refresh_usage_hourly as impl
 
     return impl(*args, **kwargs)
@@ -115,76 +113,10 @@ def fetch_model_duration_aggregates_since(*args, **kwargs):
     return impl(*args, **kwargs)
 
 
-def fetch_online_time_since(*args, **kwargs):
-    from src.services.statistics_service import fetch_online_time_since as impl
-
-    return impl(*args, **kwargs)
-
-
-def get_earliest_statistics_time(*args, **kwargs):
-    from src.services.statistics_service import get_earliest_statistics_time as impl
-
-    return impl(*args, **kwargs)
-
-
-async def refresh_dashboard_statistics_cache(*args, **kwargs):
-    from src.services.statistics_service import refresh_dashboard_statistics_cache as impl
-
-    return await impl(*args, **kwargs)
-
-
-def count_tool_records_since(*args, **kwargs):
-    from src.services.statistics_aggregation_service import count_tool_records_since as impl
-
-    return impl(*args, **kwargs)
-
-
-def fetch_message_count_by_chat_since(*args, **kwargs):
-    from src.services.statistics_aggregation_service import fetch_message_count_by_chat_since as impl
-
-    return impl(*args, **kwargs)
-
-
-def refresh_statistics_aggregates(*args, **kwargs):
-    from src.services.statistics_aggregation_service import refresh_statistics_aggregates as impl
-
-    return impl(*args, **kwargs)
-
-
-def count_chat_messages_between(*args, **kwargs):
-    from src.services.statistics_aggregation_service import count_chat_messages_between as impl
-
-    return impl(*args, **kwargs)
-
-
-def count_tool_records_between(*args, **kwargs):
-    from src.services.statistics_aggregation_service import count_tool_records_between as impl
-
-    return impl(*args, **kwargs)
-
-
-def fetch_window_usage_totals(*args, **kwargs):
-    from src.services.statistics_service import fetch_window_usage_totals as impl
-
-    return impl(*args, **kwargs)
-
-
 def fetch_model_task_usage_groups(*args, **kwargs):
     from src.services.model_task_usage_service import fetch_model_task_usage_groups as impl
 
     return impl(*args, **kwargs)
-
-
-def fetch_model_task_usage_minutes(*args, **kwargs):
-    from src.services.model_task_usage_service import fetch_model_task_usage_minutes as impl
-
-    return impl(*args, **kwargs)
-
-
-def get_model_task_usage_retention() -> timedelta:
-    from src.services.model_task_usage_service import MODEL_TASK_USAGE_RETENTION
-
-    return MODEL_TASK_USAGE_RETENTION
 
 
 # 详细统计各时段趋势的分桶粒度（分钟）；趋势明细最多覆盖 30 天，更早的时段会被标记为截断。
@@ -246,10 +178,6 @@ class StatPeriodData(TypedDict):
     cache_miss_tokens_by_model: defaultdict[str, int]
     cache_miss_tokens_by_module: defaultdict[str, int]
     cache_miss_tokens_by_task: DefaultDict[str, int]
-    time_costs_by_type: defaultdict[str, list[float]]
-    time_costs_by_user: defaultdict[str, list[float]]
-    time_costs_by_model: defaultdict[str, list[float]]
-    time_costs_by_module: defaultdict[str, list[float]]
     avg_time_costs_by_type: defaultdict[str, float]
     avg_time_costs_by_user: defaultdict[str, float]
     avg_time_costs_by_model: defaultdict[str, float]
@@ -311,10 +239,6 @@ CACHE_MISS_TOK_BY_USER = "cache_miss_tokens_by_user"
 CACHE_MISS_TOK_BY_MODEL = "cache_miss_tokens_by_model"
 CACHE_MISS_TOK_BY_MODULE = "cache_miss_tokens_by_module"
 CACHE_MISS_TOK_BY_TASK = "cache_miss_tokens_by_task"
-TIME_COST_BY_TYPE = "time_costs_by_type"
-TIME_COST_BY_USER = "time_costs_by_user"
-TIME_COST_BY_MODEL = "time_costs_by_model"
-TIME_COST_BY_MODULE = "time_costs_by_module"
 AVG_TIME_COST_BY_TYPE = "avg_time_costs_by_type"
 AVG_TIME_COST_BY_USER = "avg_time_costs_by_user"
 AVG_TIME_COST_BY_MODEL = "avg_time_costs_by_model"
@@ -331,75 +255,72 @@ MSG_CNT_BY_CHAT = "messages_by_chat"
 TOTAL_REPLY_CNT = "total_replies"
 
 
-class OnlineTimeRecordTask(AsyncTask):
+class OnlineTimeRecordTask:
     """在线时间记录任务"""
 
     def __init__(self):
-        super().__init__(task_name="Online Time Record Task", run_interval=60)
+        self.task_name = "Online Time Record Task"
+        self.run_interval = 60
 
         self.record_id: int | None = None  # Changed to int for Peewee's default ID
         """记录ID"""
+        self._record_lock = asyncio.Lock()
 
-        self._init_database()  # 初始化数据库
+    def _record_online_time_sync(self, current_time: datetime) -> None:
+        from sqlmodel import col, select
 
-    @staticmethod
-    def _init_database():
-        """初始化数据库"""
         from src.common.database.database import get_db_session
+        from src.common.database.database_model import OnlineTime
 
-        with get_db_session() as _:
-            return
+        extended_end_time = current_time + timedelta(minutes=1)
+        current_record_id = self.record_id
+
+        if current_record_id:
+            found_existing = False
+            with get_db_session() as session:
+                statement = select(OnlineTime).where(col(OnlineTime.id) == current_record_id).limit(1)
+                existing_record = session.exec(statement).first()
+                if existing_record:
+                    found_existing = True
+                    existing_record.end_timestamp = max(existing_record.end_timestamp, extended_end_time)
+                    session.add(existing_record)
+            if not found_existing:
+                current_record_id = None
+                self.record_id = None
+
+        if not current_record_id:
+            committed_record_id: int | None = None
+            with get_db_session() as session:
+                statement = (
+                    select(OnlineTime)
+                    .where(col(OnlineTime.end_timestamp) >= (current_time - timedelta(minutes=1)))
+                    .order_by(col(OnlineTime.end_timestamp).desc())
+                    .limit(1)
+                )
+                recent_record = session.exec(statement).first()
+
+                if recent_record:
+                    committed_record_id = recent_record.id
+                    recent_record.end_timestamp = max(recent_record.end_timestamp, extended_end_time)
+                    session.add(recent_record)
+                else:
+                    new_record = OnlineTime(
+                        timestamp=current_time,
+                        start_timestamp=current_time,
+                        end_timestamp=extended_end_time,
+                        duration_minutes=5,
+                    )
+                    session.add(new_record)
+                    session.flush()
+                    committed_record_id = new_record.id
+            self.record_id = committed_record_id
 
     async def run(self):  # sourcery skip: use-named-expression
+        if self._record_lock.locked():
+            return
         try:
-            current_time = datetime.now()
-            extended_end_time = current_time + timedelta(minutes=1)
-
-            if self.record_id:
-                # 如果有记录，则更新结束时间
-                from sqlmodel import col, select
-                from src.common.database.database import get_db_session
-                from src.common.database.database_model import OnlineTime
-
-                with get_db_session() as session:
-                    statement = select(OnlineTime).where(col(OnlineTime.id) == self.record_id).limit(1)
-                    existing_record = session.exec(statement).first()
-                    if existing_record:
-                        existing_record.end_timestamp = extended_end_time
-                        session.add(existing_record)
-                    else:
-                        self.record_id = None
-
-            if not self.record_id:  # Check again if record_id was reset or initially None
-                # 如果没有记录，检查一分钟以内是否已有记录
-                # Look for a record whose end_timestamp is recent enough to be considered ongoing
-                from sqlmodel import col, select
-                from src.common.database.database import get_db_session
-                from src.common.database.database_model import OnlineTime
-
-                with get_db_session() as session:
-                    statement = (
-                        select(OnlineTime)
-                        .where(col(OnlineTime.end_timestamp) >= (current_time - timedelta(minutes=1)))
-                        .order_by(col(OnlineTime.end_timestamp).desc())
-                        .limit(1)
-                    )
-                    recent_record = session.exec(statement).first()
-
-                    if recent_record:
-                        self.record_id = recent_record.id
-                        recent_record.end_timestamp = extended_end_time
-                        session.add(recent_record)
-                    else:
-                        new_record = OnlineTime(
-                            timestamp=current_time,
-                            start_timestamp=current_time,
-                            end_timestamp=extended_end_time,
-                            duration_minutes=5,
-                        )
-                        session.add(new_record)
-                        session.flush()
-                        self.record_id = new_record.id
+            async with self._record_lock:
+                await asyncio.to_thread(self._record_online_time_sync, datetime.now())
         except Exception as e:
             logger.error(f"在线时间记录失败，错误信息：{e}")
 
@@ -436,9 +357,6 @@ def _format_large_number(num: float | int) -> str:
     return str(num)
 
 
-_normalize_prompt_cache_tokens = normalize_prompt_cache_tokens
-
-
 def _format_cache_hit_rate(hit_tokens: int, miss_tokens: int) -> str:
     total_cache_tokens = hit_tokens + miss_tokens
     if total_cache_tokens <= 0:
@@ -467,21 +385,21 @@ def _build_llm_owner_distribution(values_by_type: Mapping[str, float]) -> Dict[s
     }
 
 
-class StatisticOutputTask(AsyncTask):
+class StatisticOutputTask:
     """统计输出任务"""
 
     SEP_LINE = "-" * 84
     RUN_INTERVAL_SECONDS = 15 * 60
     # 统计输出之后补做回填的时间上限；每 20 秒约 58 万条，足够一次补完百万级的历史
     BACKFILL_AFTER_OUTPUT_SECONDS = 120.0
+    _usage_hourly: "UsageHourlyState | None" = None
 
     def __init__(self):
         # 启动后立即运行，之后每15分钟输出一次统计数据
-        super().__init__(
-            task_name="Statistics Data Output Task",
-            wait_before_start=0,
-            run_interval=self.RUN_INTERVAL_SECONDS,
-        )
+        self.task_name = "Statistics Data Output Task"
+        self.wait_before_start = 0
+        self.run_interval = self.RUN_INTERVAL_SECONDS
+        self._usage_hourly = None
 
         self.name_mapping: dict[str, tuple[str, float]] = {}
         """
@@ -519,9 +437,10 @@ class StatisticOutputTask(AsyncTask):
 
     def _ensure_all_time_start_time(self, now: datetime) -> None:
         """首次输出统计前再查询真实最早统计时间。"""
-
         if self._all_time_start_resolved:
             return
+
+        from src.services.statistics_service import get_earliest_statistics_time
 
         self.all_time_start_time = get_earliest_statistics_time(self._deploy_time)
         self.stat_period = [item for item in self.stat_period if item[0] != "all_time"]
@@ -566,15 +485,18 @@ class StatisticOutputTask(AsyncTask):
 
             # 在线程池中收集数据，再并行输出控制台统计和刷新详细统计快照。
             with concurrent.futures.ThreadPoolExecutor() as executor:
+                from src.services.statistics_aggregation_service import refresh_statistics_aggregates
+                from src.services.statistics_service import refresh_dashboard_statistics_cache
+
                 logger.info("正在收集统计数据...")
 
                 stage_started_at = perf_counter()
                 await loop.run_in_executor(executor, refresh_statistics_aggregates)
-                self._usage_hourly = await loop.run_in_executor(executor, refresh_usage_hourly)
-                StatisticOutputTask._usage_hourly_for_comparison = self._usage_hourly
+                usage_hourly = await loop.run_in_executor(executor, refresh_usage_hourly)
+                self._usage_hourly = usage_hourly
                 logger.info(
                     f"统计阶段耗时: 增量汇总={perf_counter() - stage_started_at:.2f}s，"
-                    f"小时汇总{'已就绪' if self._usage_hourly.ready else '未就绪，本轮读明细'}"
+                    f"小时汇总{'已就绪' if usage_hourly.ready else '未就绪，本轮读明细'}"
                 )
 
                 # 数据收集任务
@@ -611,7 +533,7 @@ class StatisticOutputTask(AsyncTask):
         单轮开头的回填受时间预算限制，记录多时一轮回填不完；这里在统计输出之后补做，不影响本轮耗时。
         失败照常按退避重试，不抛出。
         """
-        usage_hourly = getattr(self, "_usage_hourly", None)
+        usage_hourly = self._usage_hourly
         if usage_hourly is None or usage_hourly.ready:
             return
         started_at = perf_counter()
@@ -628,10 +550,6 @@ class StatisticOutputTask(AsyncTask):
 
     @staticmethod
     def _build_stat_period_data() -> StatPeriodData:
-        time_costs_by_type: defaultdict[str, list[float]] = defaultdict(list)
-        time_costs_by_user: defaultdict[str, list[float]] = defaultdict(list)
-        time_costs_by_model: defaultdict[str, list[float]] = defaultdict(list)
-        time_costs_by_module: defaultdict[str, list[float]] = defaultdict(list)
         avg_time_costs_by_type: defaultdict[str, float] = defaultdict(float)
         avg_time_costs_by_user: defaultdict[str, float] = defaultdict(float)
         avg_time_costs_by_model: defaultdict[str, float] = defaultdict(float)
@@ -686,10 +604,6 @@ class StatisticOutputTask(AsyncTask):
             CACHE_MISS_TOK_BY_MODEL: defaultdict(int),
             CACHE_MISS_TOK_BY_MODULE: defaultdict(int),
             CACHE_MISS_TOK_BY_TASK: defaultdict(int),
-            TIME_COST_BY_TYPE: time_costs_by_type,
-            TIME_COST_BY_USER: time_costs_by_user,
-            TIME_COST_BY_MODEL: time_costs_by_model,
-            TIME_COST_BY_MODULE: time_costs_by_module,
             AVG_TIME_COST_BY_TYPE: avg_time_costs_by_type,
             AVG_TIME_COST_BY_USER: avg_time_costs_by_user,
             AVG_TIME_COST_BY_MODEL: avg_time_costs_by_model,
@@ -707,11 +621,11 @@ class StatisticOutputTask(AsyncTask):
         }
 
     @staticmethod
-    def _add_int_stat(stats_period: StatPeriodData, key: str, amount: int) -> None:
+    def _add_int_stat(stats_period: Dict[str, object], key: str, amount: int) -> None:
         stats_period[key] = cast(int, stats_period.get(key, 0)) + amount
 
     @staticmethod
-    def _add_defaultdict_int(stats_period: StatPeriodData, key: str, subkey: str, amount: int) -> None:
+    def _add_defaultdict_int(stats_period: Dict[str, object], key: str, subkey: str, amount: int) -> None:
         counter = cast(defaultdict[str, int], stats_period[key])
         counter[subkey] += amount
 
@@ -936,6 +850,8 @@ class StatisticOutputTask(AsyncTask):
             for period_key, _ in collect_period
         }
 
+        from src.services.statistics_service import fetch_online_time_since
+
         query_start_time = collect_period[-1][1]
         # Assuming OnlineTime.end_timestamp is a DateTimeField
         records = fetch_online_time_since(query_start_time)
@@ -978,8 +894,16 @@ class StatisticOutputTask(AsyncTask):
             for period_key, _ in collect_period
         }
 
-        for period_key, period_start_dt in collect_period:
-            for message_row in fetch_message_count_by_chat_since(period_start_dt):
+        from src.services.statistics_aggregation_service import (
+            count_tool_records_for_periods,
+            fetch_message_counts_for_periods,
+        )
+
+        rows_by_period = fetch_message_counts_for_periods(collect_period)
+        period_message_rows = [(period_key, rows_by_period.get(period_key, [])) for period_key, _ in collect_period]
+
+        for period_key, message_rows in period_message_rows:
+            for message_row in message_rows:
                 chat_id = cast(str, message_row["chat_id"])
                 chat_name = cast(str, message_row["chat_name"])
                 message_count = cast(int, message_row["message_count"])
@@ -1001,9 +925,9 @@ class StatisticOutputTask(AsyncTask):
 
         # 使用 ToolRecord 中的 reply 工具次数作为回复数基准
         try:
-            for period_key, period_start_dt in collect_period:
-                reply_count = count_tool_records_since(period_start_dt, "reply")
-                StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_REPLY_CNT, reply_count)
+            reply_counts = count_tool_records_for_periods(collect_period, "reply")
+            for period_key, _ in collect_period:
+                StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_REPLY_CNT, reply_counts.get(period_key, 0))
         except Exception as e:
             logger.warning(f"统计 reply 工具次数失败，将回复数视为 0，错误信息：{e}")
 
@@ -1060,9 +984,7 @@ class StatisticOutputTask(AsyncTask):
 
         stat = {item[0]: {} for item in self.stat_period}
 
-        model_req_stat = self._collect_model_request_for_period(
-            stat_start_timestamp, getattr(self, "_usage_hourly", None), now
-        )
+        model_req_stat = self._collect_model_request_for_period(stat_start_timestamp, self._usage_hourly, now)
         online_time_stat = self._collect_online_time_for_period(stat_start_timestamp, now)
         message_count_stat = self._collect_message_count_for_period(stat_start_timestamp)
 
@@ -1102,12 +1024,11 @@ class StatisticOutputTask(AsyncTask):
                     # 直接合并
                     stat["all_time"][key] += val
 
-        self._refresh_all_time_duration_stats(stat["all_time"])
+        self._refresh_all_time_duration_stats(cast(StatPeriodData, stat["all_time"]))
 
         # 更新上次完整统计数据的时间戳
         # 将所有defaultdict转换为普通dict以避免类型冲突
         clean_stat_data = self._convert_defaultdict_to_dict(stat["all_time"])
-        self._drop_cached_time_cost_lists(clean_stat_data)
 
         # 将 name_mapping 中的元组转换为列表，因为JSON不支持元组
         json_safe_name_mapping = {}
@@ -1126,7 +1047,7 @@ class StatisticOutputTask(AsyncTask):
 
     def _all_time_duration_records(self) -> list[dict[str, object]]:
         """全量耗时矩：小时汇总就绪时读汇总表（整点之后）加起点所在半小时的明细和尚未汇总的新记录。"""
-        usage_hourly = getattr(self, "_usage_hourly", None)
+        usage_hourly = self._usage_hourly
         start = self.all_time_start_time
         if usage_hourly is None or not usage_hourly.ready:
             return fetch_model_duration_aggregates_since(start)
@@ -1217,15 +1138,6 @@ class StatisticOutputTask(AsyncTask):
                 variance = max(item_stats["sum_sq"] / count - avg_time_cost * avg_time_cost, 0.0)
                 avg_data[item_name] = round(avg_time_cost, 3)
                 std_data[item_name] = round(variance**0.5, 3)
-
-    @staticmethod
-    def _drop_cached_time_cost_lists(stat_data: object) -> None:
-        """不把原始耗时列表写入 local_store；需要时从数据库重新统计。"""
-        if not isinstance(stat_data, dict):
-            return
-
-        for key in [TIME_COST_BY_TYPE, TIME_COST_BY_USER, TIME_COST_BY_MODEL, TIME_COST_BY_MODULE]:
-            stat_data.pop(key, None)
 
     def _convert_defaultdict_to_dict(self, data: object) -> object:
         # sourcery skip: dict-comprehension, extract-duplicate-method, inline-immediately-returned-variable, merge-duplicate-blocks
@@ -1451,7 +1363,7 @@ class StatisticOutputTask(AsyncTask):
         return sorted(rows, key=lambda row: (row.is_embedding, row.name))
 
     @staticmethod
-    def _build_distribution_items(values: dict[str, float | int]) -> list["DetailedDistributionItem"]:
+    def _build_distribution_items(values: Mapping[str, float | int]) -> list["DetailedDistributionItem"]:
         from src.webui.schemas.statistics import DetailedDistributionItem
 
         return [
@@ -1544,14 +1456,22 @@ class StatisticOutputTask(AsyncTask):
             tokens_per_hour=total_tokens / online_hours if online_hours > 0 else 0.0,
         )
 
-    # 上一周期环比在类方法里计算，由 run() 在每轮开头写入本轮的小时汇总状态
-    _usage_hourly_for_comparison: "UsageHourlyState | None" = None
-
     @classmethod
-    def _build_previous_summary(cls, start_time: datetime, end_time: datetime) -> "DetailedStatisticsSummary":
+    def _build_previous_summary(
+        cls,
+        start_time: datetime,
+        end_time: datetime,
+        usage_hourly: "UsageHourlyState | None" = None,
+    ) -> "DetailedStatisticsSummary":
         """按 [start_time, end_time) 直接汇总上一周期，口径与时段统计一致。"""
 
-        totals = fetch_window_usage_totals(start_time, end_time, usage_hourly=cls._usage_hourly_for_comparison)
+        from src.services.statistics_aggregation_service import (
+            count_chat_messages_between,
+            count_tool_records_between,
+        )
+        from src.services.statistics_service import fetch_window_usage_totals
+
+        totals = fetch_window_usage_totals(start_time, end_time, usage_hourly=usage_hourly)
         return cls._build_detailed_summary(
             total_cost=totals["total_cost"],
             total_requests=totals["total_requests"],
@@ -1571,9 +1491,10 @@ class StatisticOutputTask(AsyncTask):
     ) -> Tuple["DetailedReliabilityData", Dict[Tuple[str, str], Tuple[int, int]], Dict[Tuple[str, str], Tuple[int, int]]]:
         """汇总调用可靠性，并返回模型、任务组表格行使用的失败次数查找表。"""
 
+        from src.services.model_task_usage_service import MODEL_TASK_USAGE_RETENTION
         from src.webui.schemas.statistics import DetailedReliabilityData, DetailedReliabilityItem
 
-        retention_start = now - get_model_task_usage_retention()
+        retention_start = now - MODEL_TASK_USAGE_RETENTION
         coverage_start = max(period_start, retention_start)
         rows = fetch_model_task_usage_groups(coverage_start, now)
 
@@ -1658,7 +1579,7 @@ class StatisticOutputTask(AsyncTask):
         stat: StatPeriodMapping,
         now: datetime,
         chart_data: dict[str, dict[str, object]],
-        metrics_data: dict[str, object],
+        metrics_data: Mapping[str, object],
         period_trends: dict[str, dict[str, object]],
     ) -> "DetailedStatisticsData":
         """构造 WebUI 详细统计快照。"""
@@ -1681,7 +1602,11 @@ class StatisticOutputTask(AsyncTask):
             previous_summary = (
                 None
                 if period_key == "all_time"
-                else self._build_previous_summary(period_start_time - duration, period_start_time)
+                else self._build_previous_summary(
+                    period_start_time - duration,
+                    period_start_time,
+                    usage_hourly=self._usage_hourly,
+                )
             )
 
             periods.append(
@@ -1732,6 +1657,7 @@ class StatisticOutputTask(AsyncTask):
         )
 
     def _refresh_detailed_statistics_snapshot(self, stat: StatPeriodMapping, now: datetime) -> None:
+        from src.services.model_task_usage_service import MODEL_TASK_USAGE_RETENTION, fetch_model_task_usage_minutes
         from src.services.statistics_service import store_detailed_statistics_snapshot
 
         # 图表与指标趋势共用一次明细遍历。
@@ -1740,7 +1666,7 @@ class StatisticOutputTask(AsyncTask):
         chart_data, metrics_data = self._generate_time_series(
             now, period_trend_collector, self._usage_hourly
         )
-        task_usage_start = max(now - get_model_task_usage_retention(), now - PERIOD_TREND_MAX_RANGE)
+        task_usage_start = max(now - MODEL_TASK_USAGE_RETENTION, now - PERIOD_TREND_MAX_RANGE)
         for bucket in fetch_model_task_usage_minutes(task_usage_start, now):
             period_trend_collector.add_task_usage(
                 bucket["bucket_time"], bucket["attempt_count"], bucket["failure_count"],
@@ -1759,7 +1685,7 @@ class StatisticOutputTask(AsyncTask):
         usage_hourly: "UsageHourlyState | None" = None,
     ) -> Tuple[Dict[str, Dict[str, object]], Dict[str, Dict[str, object]]]:
         """为全部图表和指标填充时间桶；小时汇总就绪时，干净的小时读汇总，其余小时读明细。"""
-        from src.services.statistics_service import iter_messages_since
+        from src.services.statistics_service import fetch_online_time_since, iter_messages_since
 
         from .utils import is_bot_self
 

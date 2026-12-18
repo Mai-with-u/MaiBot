@@ -9,9 +9,7 @@ export function ComponentLibrary() {
     <Card className="flex flex-wrap items-center justify-between gap-4 p-4">
       <div className="space-y-1">
         <div className="font-medium">WebUI 公共组件库</div>
-        <p className="text-muted-foreground text-sm">
-          浏览公共组件，预览当前主题下的样式与交互。
-        </p>
+        <p className="text-muted-foreground text-sm">浏览公共组件，预览当前主题下的样式与交互。</p>
       </div>
       <Button variant="outline" asChild>
         <Link to="/settings/components">

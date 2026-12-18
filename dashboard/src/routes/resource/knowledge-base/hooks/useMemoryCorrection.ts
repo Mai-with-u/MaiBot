@@ -88,33 +88,18 @@ function normalizePositiveInteger(value: unknown): number | null {
   return Math.floor(parsed)
 }
 
-function readNestedValue(source: unknown, path: string[]): unknown {
-  let current = source
-  for (const key of path) {
-    if (!current || typeof current !== 'object') {
-      return undefined
-    }
-    current = (current as Record<string, unknown>)[key]
-  }
-  return current
-}
-
 function resolveConfiguredCandidateLimit(
   runtimeConfig?: MemoryRuntimeConfigPayload | null
 ): number | null {
-  return (
-    normalizePositiveInteger(runtimeConfig?.fuzzy_modify_candidate_limit) ??
-    normalizePositiveInteger(
-      readNestedValue(runtimeConfig?.config, ['integration', 'fuzzy_modify_candidate_limit'])
-    ) ??
-    normalizePositiveInteger(
-      readNestedValue(runtimeConfig?.config, [
-        'a_memorix',
-        'integration',
-        'fuzzy_modify_candidate_limit',
-      ])
-    )
-  )
+  return normalizePositiveInteger(runtimeConfig?.fuzzy_modify_candidate_limit)
+}
+
+async function fetchCorrectionPlanDetail(planId: string): Promise<MemoryCorrectionPlanPayload> {
+  const payload = await getMemoryCorrectionPlan(planId)
+  if (!payload.success || !payload.plan) {
+    throw new Error(payload.error || '未能加载记忆修正计划详情')
+  }
+  return payload.plan
 }
 
 function formatCandidateLimit(value: number | null): string {
@@ -171,6 +156,7 @@ export function useMemoryCorrection({
     queryFn: () => getMemoryCorrectionPlans({ limit: MEMORY_CORRECTION_FETCH_LIMIT }),
     enabled: active,
   })
+  const { refetch: refetchPlans } = plansQuery
   const chatTargetsQuery = useQuery({
     queryKey: ['memory-correction', 'chat-targets'],
     queryFn: getMemoryImportChatTargets,
@@ -182,7 +168,9 @@ export function useMemoryCorrection({
   const [scope, setScope] = useState<MemoryCorrectionScope>('person_profile')
   const [personId, setPersonId] = useState(initialPersonId)
   const [personKeyword, setPersonKeyword] = useState('')
-  const [personLookupMode, setPersonLookupMode] = useState<'id' | 'keyword'>(initialPersonId ? 'id' : 'keyword')
+  const [personLookupMode, setPersonLookupMode] = useState<'id' | 'keyword'>(
+    initialPersonId ? 'id' : 'keyword'
+  )
   const [chatId, setChatId] = useState(initialChatId)
   const [candidateLimit, setCandidateLimitValue] = useState(() =>
     formatCandidateLimit(configuredCandidateLimit)
@@ -194,11 +182,6 @@ export function useMemoryCorrection({
   const [planScopeFilter, setPlanScopeFilter] = useState('all')
   const [planPage, setPlanPage] = useState(1)
   const [selectedPlanId, setSelectedPlanId] = useState(initialPlanId)
-  const [selectedPlanDetail, setSelectedPlanDetail] = useState<MemoryCorrectionPlanPayload | null>(
-    null
-  )
-  const [selectedPlanLoading, setSelectedPlanLoading] = useState(false)
-  const [selectedPlanError, setSelectedPlanError] = useState('')
   const [previewPayload, setPreviewPayload] = useState<MemoryCorrectionPreviewPayload | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [executingPlanId, setExecutingPlanId] = useState('')
@@ -293,8 +276,6 @@ export function useMemoryCorrection({
       if (selectedPlanId && !initialPlanId) {
         setSelectedPlanId('')
       }
-      setSelectedPlanDetail(null)
-      setSelectedPlanError('')
       return
     }
     if (!selectedPlanId) {
@@ -302,50 +283,20 @@ export function useMemoryCorrection({
     }
   }, [initialPlanId, selectedPlanFromList, selectedPlanId])
 
-  useEffect(() => {
-    if (!active) {
-      return
-    }
-    const planId = selectedPlanFromList?.plan_id || selectedPlanId
-    if (!planId) {
-      setSelectedPlanDetail(null)
-      setSelectedPlanError('')
-      return
-    }
-
-    let cancelled = false
-    setSelectedPlanLoading(true)
-    setSelectedPlanError('')
-
-    void getMemoryCorrectionPlan(planId)
-      .then((payload) => {
-        if (cancelled) {
-          return
-        }
-        if (!payload.success || !payload.plan) {
-          setSelectedPlanDetail(null)
-          setSelectedPlanError(payload.error || '未能加载记忆修正计划详情')
-          return
-        }
-        setSelectedPlanDetail(payload.plan)
-      })
-      .catch((error) => {
-        if (cancelled) {
-          return
-        }
-        setSelectedPlanDetail(null)
-        setSelectedPlanError(error instanceof Error ? error.message : '未能加载记忆修正计划详情')
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setSelectedPlanLoading(false)
-        }
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [active, selectedPlanFromList?.plan_id, selectedPlanId])
+  const activePlanId = selectedPlanFromList?.plan_id || selectedPlanId
+  const selectedPlanDetailQuery = useQuery({
+    queryKey: ['memory-correction', 'plan', activePlanId],
+    queryFn: () => fetchCorrectionPlanDetail(activePlanId),
+    enabled: active && Boolean(activePlanId),
+  })
+  const selectedPlanDetail = activePlanId ? (selectedPlanDetailQuery.data ?? null) : null
+  const selectedPlanLoading = active && Boolean(activePlanId) && selectedPlanDetailQuery.isFetching
+  const selectedPlanError =
+    active && activePlanId && selectedPlanDetailQuery.error
+      ? selectedPlanDetailQuery.error instanceof Error
+        ? selectedPlanDetailQuery.error.message
+        : '未能加载记忆修正计划详情'
+      : ''
 
   const selectedPlan = useMemo<MemoryCorrectionPlanPayload | null>(() => {
     if (
@@ -373,8 +324,8 @@ export function useMemoryCorrection({
   }, [previewPayload, selectedPlan?.plan_id, selectedPlan?.preview])
 
   const refreshPlans = useCallback(async () => {
-    await plansQuery.refetch()
-  }, [plansQuery])
+    await refetchPlans()
+  }, [refetchPlans])
 
   const warnSyncFailure = useCallback(
     (title: string, error?: unknown) => {
@@ -435,10 +386,14 @@ export function useMemoryCorrection({
         description: planId ? `计划 ${planId} 等待确认` : '请检查预览结果后再确认执行',
       })
       try {
-        await plansQuery.refetch()
+        await refetchPlans()
         if (planId) {
-          const detailPayload = await getMemoryCorrectionPlan(planId)
-          setSelectedPlanDetail(detailPayload.plan ?? null)
+          await queryClient.fetchQuery({
+            queryKey: ['memory-correction', 'plan', planId],
+            queryFn: () => fetchCorrectionPlanDetail(planId),
+            staleTime: 0,
+            retry: false,
+          })
         }
       } catch (syncError) {
         warnSyncFailure('预览已生成，但界面同步失败', syncError)
@@ -460,7 +415,8 @@ export function useMemoryCorrection({
     personId,
     personKeyword,
     personLookupMode,
-    plansQuery,
+    queryClient,
+    refetchPlans,
     requestText,
     scope,
     toast,
@@ -489,17 +445,21 @@ export function useMemoryCorrection({
           description: `计划 ${targetPlanId} 已写入执行结果`,
         })
         if (payload.plan) {
-          setSelectedPlanDetail(payload.plan)
+          queryClient.setQueryData(['memory-correction', 'plan', targetPlanId], payload.plan)
         } else {
           try {
-            const detailPayload = await getMemoryCorrectionPlan(targetPlanId)
-            setSelectedPlanDetail(detailPayload.plan ?? null)
+            await queryClient.fetchQuery({
+              queryKey: ['memory-correction', 'plan', targetPlanId],
+              queryFn: () => fetchCorrectionPlanDetail(targetPlanId),
+              staleTime: 0,
+              retry: false,
+            })
           } catch (syncError) {
             warnSyncFailure('执行已完成，但详情同步失败', syncError)
           }
         }
         const syncResults = await Promise.allSettled([
-          plansQuery.refetch(),
+          refetchPlans(),
           onSourcesChanged?.(),
           onRuntimeChanged?.(),
           queryClient.invalidateQueries({ queryKey: ['memory-records'] }),
@@ -523,8 +483,8 @@ export function useMemoryCorrection({
       correctionReason,
       onRuntimeChanged,
       onSourcesChanged,
-      plansQuery,
       queryClient,
+      refetchPlans,
       selectedPlan?.plan_id,
       toast,
       warnSyncFailure,
@@ -551,17 +511,21 @@ export function useMemoryCorrection({
           description: `计划 ${targetPlanId} 的回滚结果已写入日志`,
         })
         if (payload.plan) {
-          setSelectedPlanDetail(payload.plan)
+          queryClient.setQueryData(['memory-correction', 'plan', targetPlanId], payload.plan)
         } else {
           try {
-            const detailPayload = await getMemoryCorrectionPlan(targetPlanId)
-            setSelectedPlanDetail(detailPayload.plan ?? null)
+            await queryClient.fetchQuery({
+              queryKey: ['memory-correction', 'plan', targetPlanId],
+              queryFn: () => fetchCorrectionPlanDetail(targetPlanId),
+              staleTime: 0,
+              retry: false,
+            })
           } catch (syncError) {
             warnSyncFailure('回滚已完成，但详情同步失败', syncError)
           }
         }
         const syncResults = await Promise.allSettled([
-          plansQuery.refetch(),
+          refetchPlans(),
           onSourcesChanged?.(),
           onRuntimeChanged?.(),
           queryClient.invalidateQueries({ queryKey: ['memory-records'] }),
@@ -585,61 +549,102 @@ export function useMemoryCorrection({
       correctionReason,
       onRuntimeChanged,
       onSourcesChanged,
-      plansQuery,
       queryClient,
+      refetchPlans,
       selectedPlan?.plan_id,
       toast,
       warnSyncFailure,
     ]
   )
 
-  return {
-    requestText,
-    setRequestText,
-    scope,
-    setScope,
-    personId,
-    setPersonId,
-    personKeyword,
-    setPersonKeyword,
-    personLookupMode,
-    setPersonLookupMode,
-    chatId,
-    setChatId,
-    candidateLimit,
-    setCandidateLimit,
-    candidateLimitMax: configuredCandidateLimit,
-    correctionReason,
-    setCorrectionReason,
-    planSearch,
-    setPlanSearch,
-    planStatusFilter,
-    setPlanStatusFilter,
-    planScopeFilter,
-    setPlanScopeFilter,
-    plans,
-    filteredPlans,
-    pagedPlans,
-    planPage,
-    setPlanPage,
-    planPageCount,
-    selectedPlanId,
-    setSelectedPlanId,
-    selectedPlan,
-    selectedPreview,
-    selectedPlanLoading,
-    selectedPlanError,
-    chatTargets,
-    chatTargetsLoading: chatTargetsQuery.isLoading,
-    chatTargetsErrorText,
-    correctionErrorText,
-    previewPayload,
-    previewing,
-    executingPlanId,
-    rollingBackPlanId,
-    submitPreview,
-    executePlan,
-    rollbackPlan,
-    refreshPlans,
-  }
+  const chatTargetsLoading = chatTargetsQuery.isLoading
+
+  return useMemo(
+    () => ({
+      requestText,
+      setRequestText,
+      scope,
+      setScope,
+      personId,
+      setPersonId,
+      personKeyword,
+      setPersonKeyword,
+      personLookupMode,
+      setPersonLookupMode,
+      chatId,
+      setChatId,
+      candidateLimit,
+      setCandidateLimit,
+      candidateLimitMax: configuredCandidateLimit,
+      correctionReason,
+      setCorrectionReason,
+      planSearch,
+      setPlanSearch,
+      planStatusFilter,
+      setPlanStatusFilter,
+      planScopeFilter,
+      setPlanScopeFilter,
+      plans,
+      filteredPlans,
+      pagedPlans,
+      planPage,
+      setPlanPage,
+      planPageCount,
+      selectedPlanId,
+      setSelectedPlanId,
+      selectedPlan,
+      selectedPreview,
+      selectedPlanLoading,
+      selectedPlanError,
+      chatTargets,
+      chatTargetsLoading,
+      chatTargetsErrorText,
+      correctionErrorText,
+      previewPayload,
+      previewing,
+      executingPlanId,
+      rollingBackPlanId,
+      submitPreview,
+      executePlan,
+      rollbackPlan,
+      refreshPlans,
+    }),
+    [
+      candidateLimit,
+      chatId,
+      chatTargets,
+      chatTargetsErrorText,
+      chatTargetsLoading,
+      configuredCandidateLimit,
+      correctionErrorText,
+      correctionReason,
+      executePlan,
+      executingPlanId,
+      filteredPlans,
+      pagedPlans,
+      personId,
+      personKeyword,
+      personLookupMode,
+      planPage,
+      planPageCount,
+      planScopeFilter,
+      planSearch,
+      planStatusFilter,
+      plans,
+      previewPayload,
+      previewing,
+      refreshPlans,
+      requestText,
+      rollbackPlan,
+      rollingBackPlanId,
+      scope,
+      selectedPlan,
+      selectedPlanError,
+      selectedPlanId,
+      selectedPlanLoading,
+      selectedPreview,
+      setCandidateLimit,
+      submitPreview,
+    ]
+  )
 }

@@ -7,10 +7,11 @@ from pytest import raises
 
 from src.config.config import Config
 from src.config.config_base import AttributeData, ConfigBase, Field
-from src.config.official_configs import AMemorixConfig, ChatConfig, MessageReceiveConfig
+from src.config.official_configs import AMemorixConfig, AMemorixImageMemoryConfig, ChatConfig, MessageReceiveConfig
 from src.webui.config_schema import (
     AMEMORIX_ADVANCED_FIELD_PATHS,
     AMEMORIX_BASIC_FIELD_PATHS,
+    AMEMORIX_CLASS_PATH_PREFIX,
     AMEMORIX_EXCLUDED_FIELD_PATHS,
     ConfigSchemaGenerator,
 )
@@ -193,10 +194,9 @@ def _schema_field_at_path(schema, field_path):
     return next((field for field in current_schema.get("fields", []) if field["name"] == path_parts[-1]), None)
 
 
-def _iter_config_leaf_paths(config_class, prefix):
-    internal_fields = {"field_docs", "_validate_any", "suppress_any_warning"}
+def _iter_config_leaf_paths(config_class, prefix, *, skip_fields=frozenset()):
     for field_name, field_info in config_class.model_fields.items():
-        if field_name in internal_fields:
+        if field_name in skip_fields:
             continue
         field_path = f"{prefix}.{field_name}" if prefix else field_name
         annotation = field_info.annotation
@@ -204,12 +204,12 @@ def _iter_config_leaf_paths(config_class, prefix):
         args = get_args(annotation)
 
         if inspect.isclass(annotation) and issubclass(annotation, ConfigBase):
-            yield from _iter_config_leaf_paths(annotation, field_path)
+            yield from _iter_config_leaf_paths(annotation, field_path, skip_fields=skip_fields)
             continue
         if origin in {list, set, tuple} and args:
             first_arg = args[0]
             if inspect.isclass(first_arg) and issubclass(first_arg, ConfigBase):
-                yield from _iter_config_leaf_paths(first_arg, f"{field_path}[]")
+                yield from _iter_config_leaf_paths(first_arg, f"{field_path}[]", skip_fields=skip_fields)
                 continue
 
         yield field_path
@@ -227,8 +227,9 @@ def test_a_memorix_visibility_policy_marks_and_filters_fields():
     integration_schema = schema["nested"]["integration"]
     assert _schema_field(integration_schema, "enable_memory_query_tool").get("advanced") is not True
     assert _schema_field(integration_schema, "heuristic_memory_recall_window_size")["advanced"] is True
-    assert "heuristic_memory_cross_chat_enabled" not in _field_names(integration_schema)
-    assert "heuristic_memory_private_to_group_enabled" not in _field_names(integration_schema)
+    assert _schema_field(integration_schema, "heuristic_memory_cross_chat_enabled")["advanced"] is True
+    assert _schema_field(integration_schema, "heuristic_memory_group_to_private_enabled")["advanced"] is True
+    assert _schema_field(integration_schema, "heuristic_memory_private_to_group_enabled")["advanced"] is True
 
     retrieval_schema = schema["nested"]["retrieval"]
     assert "alpha" not in _field_names(retrieval_schema)
@@ -249,23 +250,36 @@ def test_a_memorix_visibility_policy_marks_and_filters_fields():
 
 def test_a_memorix_source_attempt_budget_rejects_zero():
     with raises(ValueError, match="source_max_retry"):
-        AMemorixConfig(episode={"source_max_retry": 0})
+        AMemorixConfig.model_validate({"episode": {"source_max_retry": 0}})
 
 
 def test_a_memorix_visibility_policy_classifies_all_official_fields():
     """新增 A_Memorix 官方字段时，必须明确进入 basic、advanced 或 excluded。"""
     classified_paths = AMEMORIX_BASIC_FIELD_PATHS | AMEMORIX_ADVANCED_FIELD_PATHS | AMEMORIX_EXCLUDED_FIELD_PATHS
-    leaf_paths = set(_iter_config_leaf_paths(AMemorixConfig, "a_memorix"))
+    leaf_paths = set(
+        _iter_config_leaf_paths(
+            AMemorixConfig,
+            "a_memorix",
+            skip_fields=frozenset({"shared_memory_groups", "global_memory_sharing_enabled"}),
+        )
+    )
 
     assert not (AMEMORIX_BASIC_FIELD_PATHS & AMEMORIX_ADVANCED_FIELD_PATHS)
     assert not (AMEMORIX_BASIC_FIELD_PATHS & AMEMORIX_EXCLUDED_FIELD_PATHS)
     assert not (AMEMORIX_ADVANCED_FIELD_PATHS & AMEMORIX_EXCLUDED_FIELD_PATHS)
     assert leaf_paths - classified_paths == set()
-    assert {
-        path
-        for path in classified_paths - leaf_paths
-        if path not in {"a_memorix.shared_memory_groups", "a_memorix.shared_memory_groups[].targets"}
-    } == set()
+    assert classified_paths - leaf_paths == set()
+    assert "a_memorix.global_memory_sharing_enabled" not in AMEMORIX_BASIC_FIELD_PATHS
+    assert not any(path.startswith("a_memorix.shared_memory_groups") for path in AMEMORIX_BASIC_FIELD_PATHS)
+
+
+def test_a_memorix_image_memory_standalone_schema_inherits_advanced_policy():
+    """单独生成 AMemorixImageMemoryConfig schema 时应命中对应前缀的高级策略。"""
+    assert AMEMORIX_CLASS_PATH_PREFIX["AMemorixImageMemoryConfig"] == "a_memorix.image_memory"
+    schema = ConfigSchemaGenerator.generate_schema(AMemorixImageMemoryConfig)
+    assert _schema_field(schema, "enabled").get("advanced") is not True
+    assert _schema_field(schema, "job_batch_size")["advanced"] is True
+    assert _schema_field(schema, "min_train_threshold")["advanced"] is True
 
 
 def test_a_memorix_excluded_fields_are_still_loaded_by_official_model():
@@ -314,4 +328,6 @@ def test_compat_config_schema_route_keeps_a_memorix_visibility_policy():
     assert _schema_field_at_path(a_memorix_schema, "plugin.enabled") is not None
     assert _schema_field_at_path(a_memorix_schema, "storage.data_dir") is None
     assert _schema_field_at_path(a_memorix_schema, "retrieval.fusion.rrf_k") is None
-    assert _schema_field_at_path(a_memorix_schema, "retrieval.search.smart_fallback.enabled")["advanced"] is True
+    smart_fallback = _schema_field_at_path(a_memorix_schema, "retrieval.search.smart_fallback.enabled")
+    assert smart_fallback is not None
+    assert smart_fallback["advanced"] is True

@@ -1,0 +1,16 @@
+{
+  "include": [
+    "src",
+    "pytests",
+    ".github/scripts"
+  ],
+  "exclude": [
+    "**/__pycache__",
+    "src/A_memorix",
+    "src/config/legacy_migration.py"
+  ],
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.13",
+  "typeCheckingMode": "standard"
+}

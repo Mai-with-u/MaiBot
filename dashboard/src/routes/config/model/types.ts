@@ -9,6 +9,7 @@ export interface ModelPricePeriod {
   price_in: number
   price_out: number
   cache_price_in: number
+  weekdays_only?: boolean
 }
 
 /**
@@ -24,6 +25,7 @@ export interface ModelInfo {
   // cache 为后端遗留兼容字段，不再保存；是否启用缓存计价由 cache_price_in 是否填写决定
   cache_price_in?: number | null
   price_periods?: ModelPricePeriod[]
+  price_excluded_dates?: string[]
   temperature?: number | null // 模型级别温度，覆盖任务配置中的温度
   send_temperature?: boolean // 是否发送由 MaiBot 管理的 temperature 参数
   max_tokens?: number | null // 模型级别最大token数，覆盖任务配置中的max_tokens
@@ -73,4 +75,5 @@ export interface FormErrors {
   api_provider?: string
   model_identifier?: string
   price_periods?: string
+  price_excluded_dates?: string
 }

@@ -1,27 +1,20 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 import asyncio
 import random
 import re
-import time
 
-from src.chat.message_receive.chat_manager import chat_manager as _chat_manager
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import AtComponent
 from src.common.logger import get_logger
 from src.config.config import global_config
-from src.person_info.person_info import Person
-from src.services.bot_account_service import get_bot_accounts
-from src.services.embedding_service import EmbeddingServiceClient
+from src.services.bot_account_service import get_bot_accounts, get_online_bot_accounts
 
 from .llm_sentence_splitter import split_text_with_llm
 
-if TYPE_CHECKING:
-    from src.common.data_models.chat_target_info_data_model import ChatTargetInfo
-
 logger = get_logger("chat_utils")
-_warned_unconfigured_platforms: set[str] = set()
+_warned_unconfigured_platforms: Set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -75,6 +68,8 @@ def get_bot_account(platform: str, preferred_account_id: Optional[str] = None) -
     if preferred:
         return preferred
     accounts = get_bot_accounts(platform)
+    if not accounts:
+        accounts = get_online_bot_accounts(platform)
     if len(accounts) == 1:
         return next(iter(accounts))
     if len(accounts) > 1:
@@ -136,40 +131,13 @@ def is_bot_self(platform: str, user_id: str) -> bool:
 def _has_at_component_targeting_bot(message: SessionMessage, platform: str) -> bool:
     """检查消息中的结构化 @ 组件是否直接指向当前 bot。"""
 
-    raw_message = getattr(message, "raw_message", None)
-    for component in getattr(raw_message, "components", []) or []:
-        if isinstance(component, AtComponent) and is_bot_self(platform, component.target_user_id):
-            return True
-    return False
+    return any(
+        isinstance(component, AtComponent) and is_bot_self(platform, component.target_user_id)
+        for component in message.raw_message.components
+    )
 
 
-def is_mentioned_bot_in_message(message: SessionMessage, *, is_group_chat: bool = True) -> Tuple[bool, bool, float]:
-    """兼容统一多平台入口，识别行为由对应聊天场景负责。"""
-    from src.maisaka.scenes.factory import get_scene
-
-    return get_scene(is_group_chat).detect_mentions(message)
-
-
-async def get_embedding(text: str, request_type: str = "embedding") -> Optional[List[float]]:
-    """获取文本的嵌入向量。
-
-    Args:
-        text: 待编码的文本内容。
-        request_type: 当前请求的业务类型标识。
-
-    Returns:
-        Optional[List[float]]: 成功时返回嵌入向量，失败时返回 `None`。
-    """
-    embedding_client = EmbeddingServiceClient(task_name="embedding", request_type=request_type)
-    try:
-        embedding_result = await embedding_client.embed_text(text)
-        embedding = embedding_result.embedding
-    except Exception as e:
-        logger.error(f"获取embedding失败: {str(e)}")
-        embedding = None
-    return embedding
-
-def _split_into_sentence_segments(text: str) -> list[tuple[str, str]]:
+def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
     """将文本分割成 (句子, 尾随分隔符) 元组，并根据概率合并
     1. 识别分割点（, ， 。 ; 空格），但如果分割点左右都是英文字母则不分割。
     2. 将文本分割成 (内容, 分隔符) 的元组。
@@ -352,11 +320,6 @@ def _split_into_sentence_segments(text: str) -> list[tuple[str, str]]:
     return sentence_segments
 
 
-def split_into_sentences_w_remove_punctuation(text: str) -> list[str]:
-    """将文本分割成句子，并根据概率合并（不保留分隔符信息，仅返回句子内容）"""
-    return [sentence for sentence, _separator in _split_into_sentence_segments(text)]
-
-
 def _merge_processed_segments_to_max_count(
     segments: List[ProcessedResponseSegment],
     max_count: int,
@@ -436,6 +399,21 @@ class _PreparedResponse:
     kaomoji_mapping: Optional[Dict[str, str]] = None
 
 
+_CHINESE_BRACKET_CONTENT_PATTERN = re.compile(
+    r"[(\[（][^()\[\]（）\r\n]*[\u4e00-\u9fff][^()\[\]（）\r\n]*[)\]）]"
+)
+
+
+def _remove_chinese_bracket_content(text: str) -> str:
+    """移除括号内含中文的动作或旁白内容，保留纯符号、英文与数学括号。"""
+    cleaned = text
+    while True:
+        next_text = _CHINESE_BRACKET_CONTENT_PATTERN.sub("", cleaned)
+        if next_text == cleaned:
+            return cleaned
+        cleaned = next_text
+
+
 def _prepare_rule_response(text: str, enable_splitter: bool) -> _PreparedResponse:
     if not global_config.response_post_process.enable_response_post_process:
         return _PreparedResponse([ProcessedResponseSegment(text)])
@@ -449,11 +427,7 @@ def _prepare_rule_response(text: str, enable_splitter: bool) -> _PreparedRespons
         kaomoji_mapping = {}
     cleaned_text = protected_text
     if global_config.response_post_process.remove_bracket_content:
-        # 提取被 () 或 [] 或 （）包裹且包含中文的内容
-        pattern = re.compile(r"[(\[（](?=.*[一-鿿]).*?[)\]）]")
-        _extracted_contents = pattern.findall(protected_text)  # 在保护后的文本上查找
-        # 去除 () 和 [] 及其包裹的内容
-        cleaned_text = pattern.sub("", protected_text)
+        cleaned_text = _remove_chinese_bracket_content(protected_text)
 
     if cleaned_text == "":
         return _PreparedResponse([ProcessedResponseSegment("呃呃")])
@@ -625,7 +599,7 @@ def protect_kaomoji(sentence):
         r"("
         r"[(\[（【]"  # 左括号
         r"[^()\[\]（）【】]*?"  # 非括号字符（惰性匹配）
-        r"[^一-龥a-zA-Z0-9\s]"  # 非中文、非英文、非数字、非空格字符（必须包含至少一个）
+        r"[^一-龥a-zA-Z0-9\s()\[\]（）【】]"  # 非中文、非英文、非数字、非空白、非括号字符（必须包含至少一个）
         r"[^()\[\]（）【】]*?"  # 非括号字符（惰性匹配）
         r"[)\]）】"  # 右括号
         r"]"
@@ -684,110 +658,3 @@ def get_western_ratio(paragraph):
 
     western_count = sum(bool(is_english_letter(char)) for char in alnum_chars)
     return western_count / len(alnum_chars)
-
-
-def translate_timestamp_to_human_readable(timestamp: float, mode: str = "normal") -> str:
-    # sourcery skip: merge-comparisons, merge-duplicate-blocks, switch
-    """将时间戳转换为人类可读的时间格式
-
-    Args:
-        timestamp: 时间戳
-        mode: 转换模式，"normal"为标准格式，"relative"为相对时间格式
-
-    Returns:
-        str: 格式化后的时间字符串
-    """
-    if mode == "normal":
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
-    elif mode == "normal_no_YMD":
-        return time.strftime("%H:%M:%S", time.localtime(timestamp))
-    elif mode == "relative":
-        now = time.time()
-        diff = now - timestamp
-
-        if diff < 20:
-            return "刚刚"
-        elif diff < 60:
-            return f"{int(diff)}秒前"
-        elif diff < 3600:
-            return f"{int(diff / 60)}分钟前"
-        elif diff < 86400:
-            return f"{int(diff / 3600)}小时前"
-        elif diff < 86400 * 2:
-            return f"{int(diff / 86400)}天前"
-        else:
-            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp)) + ":"
-    else:  # mode = "lite" or unknown
-        # 只返回时分秒格式
-        return time.strftime("%H:%M:%S", time.localtime(timestamp))
-
-
-def get_chat_type_and_target_info(chat_id: str) -> Tuple[bool, Optional["ChatTargetInfo"]]:
-    """
-    获取聊天类型（是否群聊）和私聊对象信息。
-
-    Args:
-        chat_id: 聊天流ID
-
-    Returns:
-        Tuple[bool, Optional[Dict]]:
-            - bool: 是否为群聊 (True 是群聊, False 是私聊或未知)
-            - Optional[Dict]: 如果是私聊，包含对方信息的字典；否则为 None。
-            字典包含: platform, user_id, user_nickname, person_id, person_name
-    """
-    is_group_chat = False  # Default to private/unknown
-    chat_target_info = None
-
-    try:
-        if chat_stream := _chat_manager.get_session_by_session_id(chat_id):
-            if chat_stream.is_group_session:
-                is_group_chat = True
-                chat_target_info = None  # Explicitly None for group chat
-            elif chat_stream.user_id:  # It's a private chat
-                is_group_chat = False
-                platform: str = chat_stream.platform
-                user_id: str = chat_stream.user_id
-
-                # Try to get nickname from context
-                user_nickname = None
-                if (
-                    chat_stream.context
-                    and chat_stream.context.message
-                    and chat_stream.context.message.message_info.user_info
-                ):
-                    user_nickname = chat_stream.context.message.message_info.user_info.user_nickname
-
-                from src.common.data_models.chat_target_info_data_model import ChatTargetInfo  # 解决循环导入问题
-
-                # Initialize target_info with basic info
-                target_info = ChatTargetInfo(
-                    platform=platform,
-                    user_id=user_id,
-                    session_nickname=user_nickname or "",
-                    person_id=None,
-                    person_name=None,
-                )
-
-                # Try to fetch person info
-                try:
-                    person = Person(platform=platform, user_id=user_id)
-                    if not person.is_known:
-                        logger.warning(f"用户 {user_nickname} 尚未认识")
-                        # 如果用户尚未认识，则返回False和None
-                        return False, None
-                    target_info.is_known = True
-                    if person.person_id:
-                        target_info.person_id = person.person_id
-                        target_info.person_name = person.person_name
-                except Exception as person_e:
-                    logger.warning(
-                        f"获取 person_id 或 person_name 时出错 for {platform}:{user_id} in utils: {person_e}"
-                    )
-
-                chat_target_info = target_info
-        else:
-            logger.warning(f"无法获取 chat_stream for {chat_id} in utils")
-    except Exception as e:
-        logger.error(f"获取聊天类型和目标信息时出错 for {chat_id}: {e}", exc_info=True)
-
-    return is_group_chat, chat_target_info

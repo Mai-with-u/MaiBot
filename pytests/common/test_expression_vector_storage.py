@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import ModuleType
+from typing import Any, Dict, Optional, Protocol, cast
 import importlib.util
 import json
 import logging
@@ -9,6 +10,19 @@ import numpy as np
 import pytest
 
 from src.chat.replyer import expression_vector_storage as storage
+
+
+class _MappedArray(Protocol):
+    filename: Optional[str]
+    _mmap: Any
+
+    def __getitem__(self, key: Any) -> np.ndarray: ...
+
+
+def _mapped_array(array: object) -> _MappedArray:
+    if not isinstance(array, np.memmap):
+        raise TypeError("表达向量必须由 memmap 承载")
+    return cast(_MappedArray, array)
 
 
 @pytest.fixture
@@ -25,6 +39,8 @@ def component(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
     name = "src.chat.replyer._storage_test_index"
     spec = importlib.util.spec_from_file_location(name, Path("src/chat/replyer/expression_vector_index.py"))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("无法加载表达向量索引模块")
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
@@ -39,7 +55,7 @@ def fixture_index(path, *, legacy=False, bad=False):
     np.savez(path / "old.npz", vectors=vectors, cluster_centers=centers)
     rows = [dict(id=i+1, situation="context", style="style", count=1, cluster_id=i % 4,
                  vector_index=i, fingerprint=str(i), embedding_profile_marker="p") for i in range(200)]
-    payload = dict(version=1 if legacy else 2, vectors_file="old.npz", expressions=rows,
+    payload: Dict[str, Any] = dict(version=1 if legacy else 2, vectors_file="old.npz", expressions=rows,
                    embedding_profile_marker="p", embedding_model="test")
     if not legacy:
         payload["embedding_profiles"] = [dict(marker="p", vectors_key="vectors", cluster_centers_key="cluster_centers")]
@@ -289,7 +305,7 @@ def wait_reclaimed(path):
 
 def test_retirement_waits_for_last_numpy_view(tmp_path):
     manifest = storage.write_arrays(tmp_path, {"vectors": np.ones((10, 8), dtype=np.float32)})
-    array = storage.load_array(manifest, "vectors")
+    array = _mapped_array(storage.load_array(manifest, "vectors"))
     row = array[0].view(np.ndarray)
     mapping = array._mmap
     storage.retire_generation(manifest)
@@ -318,7 +334,7 @@ def test_query_cpu_work_runs_off_event_loop(component, monkeypatch, tmp_path):
         async def embed_text(self, *args, **kwargs):
             return SimpleNamespace(embedding=vectors[0].tolist(), model_name="test", model_identifier="test", api_provider="test")
     module = ModuleType("src.services.embedding_service")
-    module.EmbeddingServiceClient = Client
+    module.__dict__["EmbeddingServiceClient"] = Client
     monkeypatch.setitem(sys.modules, module.__name__, module)
     owner = threading.get_ident()
     invoked = []
@@ -453,7 +469,10 @@ def test_retirement_retries_external_file_lock(monkeypatch, tmp_path):
     def busy(path, *args, **kwargs):
         if path.suffix == ".npy" and path.parent == tmp_path:
             attempted.set()
-            error = PermissionError("external sharing violation")
+            class _SharingViolation(PermissionError):
+                winerror: int
+
+            error = _SharingViolation("external sharing violation")
             error.winerror = 32
             raise error
         return original(path, *args, **kwargs)
@@ -470,8 +489,11 @@ def test_retirement_retries_external_file_lock(monkeypatch, tmp_path):
 
 def test_scratch_mapping_waits_for_last_view(monkeypatch):
     monkeypatch.setattr(storage, "BLOCK_BYTES", 4)
-    array = storage.scratch((10, 8))
-    path = Path(array.filename).resolve()
+    array = _mapped_array(storage.scratch((10, 8)))
+    filename = array.filename
+    if filename is None:
+        raise TypeError("临时矩阵缺少文件名")
+    path = Path(filename).resolve()
     row = array[0]
     row[:] = 1
     mapping = array._mmap

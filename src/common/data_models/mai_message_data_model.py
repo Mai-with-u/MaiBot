@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 from maim_message import (
     BaseMessageInfo as MaimBaseMessageInfo,
@@ -102,7 +102,7 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
         obj.is_command = db_record.is_command
         obj.is_notify = db_record.is_notify
         obj.reply_to = db_record.reply_to
-        obj.reply_frequency = getattr(db_record, "reply_frequency", None)
+        obj.reply_frequency = db_record.reply_frequency
         obj.session_id = db_record.session_id
         obj.processed_plain_text = db_record.processed_plain_text
         obj.raw_message = MessageUtils.from_db_record_msg_to_MaiSeq(db_record.raw_content)
@@ -189,9 +189,10 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
         obj.message_info = MessageInfo(user_info=user_info, group_info=group_info, additional_config=add_cfg)
         if route_key is None:
             # 暂时兼容 maim_message 的旧归属格式；下个版本移除旧字段读取。
+            from src.chat.message_receive.message import SessionMessage
             from src.platform_io.route_key_factory import RouteKeyFactory
 
-            route_key = RouteKeyFactory.from_session_message(obj)
+            route_key = RouteKeyFactory.from_session_message(cast(SessionMessage, obj))
         obj.account_id = route_key.account_id
         obj.scope = route_key.scope
         return obj

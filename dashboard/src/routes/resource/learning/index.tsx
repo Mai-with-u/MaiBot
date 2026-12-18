@@ -36,9 +36,13 @@ export function LearningPage() {
   const jargonCreate = useRef<LearningCreateHandle>(null)
   // 新增和导入共用一个入口，放在标签行最右侧，三个页签都看得到。
   const importButton = (
-    <Button size="sm" data-learning-create="true" aria-label={addLabel}
-      onClick={() => tab === 'emoji' ? setUploadOpen(true) : setImportOpen(true)}
-      title={addLabel}>
+    <Button
+      size="sm"
+      data-learning-create="true"
+      aria-label={addLabel}
+      onClick={() => (tab === 'emoji' ? setUploadOpen(true) : setImportOpen(true))}
+      title={addLabel}
+    >
       <Plus className="h-4 w-4" />
       <span>{addLabel}</span>
     </Button>
@@ -119,7 +123,11 @@ export function LearningPage() {
         value="emoji"
         className="mt-0 min-h-0 flex-1 overflow-hidden max-lg:overflow-y-auto"
       >
-        <EmojiManagementPage browserTabs={folderTabs} uploadOpen={uploadOpen} onUploadOpenChange={setUploadOpen} />
+        <EmojiManagementPage
+          browserTabs={folderTabs}
+          uploadOpen={uploadOpen}
+          onUploadOpenChange={setUploadOpen}
+        />
       </TabsContent>
       <LearningImportDialog
         open={importOpen}

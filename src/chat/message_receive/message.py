@@ -1,14 +1,14 @@
 from asyncio import Task
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
-from rich.traceback import install
-from sqlmodel import select
+from sqlmodel import col, select
 
 import asyncio
 
 from src.common.logger import get_logger
 from src.common.database.database import get_db_session
-from src.common.database.database_model import Messages
+from src.common.database.database_model import Messages, PersonInfo
+from src.common.data_models.person_info_data_model import parse_group_cardname_json
 from src.common.data_models.mai_message_data_model import MaiMessage, UserInfo
 from src.common.data_models.message_component_data_model import (
     AtComponent,
@@ -22,9 +22,6 @@ from src.common.data_models.message_component_data_model import (
     TextComponent,
     VoiceComponent,
 )
-
-
-install(extra_lines=3)
 
 logger = get_logger("chat_message")
 
@@ -54,12 +51,81 @@ def get_command_text(message: "SessionMessage") -> str:
     return text
 
 
+class _MentionName(NamedTuple):
+    nickname: str
+    cardname: Optional[str]
+    configured_bot: bool = False
+
+
+def _missing_mention_ids(components: Sequence[StandardMessageComponents]) -> Iterator[str]:
+    """合并转发中的 @ 与正文共享一次人物查询。"""
+    for component in components:
+        if isinstance(component, AtComponent):
+            if not component.target_user_cardname and not component.target_user_nickname:
+                yield component.target_user_id
+        elif isinstance(component, ForwardNodeComponent):
+            for node in component.forward_components:
+                yield from _missing_mention_ids(node.content)
+
+
+def _load_mention_names(platform: str, group_id: Optional[str], user_ids: List[str]) -> Dict[str, _MentionName]:
+    """在工作线程中解析机器人身份和本群名片，只返回展示所需字段。"""
+    from src.config.config import global_config
+    from src.services.bot_account_service import is_bot_self
+
+    names: Dict[str, _MentionName] = {}
+    pending: List[str] = []
+    bot_nickname = global_config.bot.nickname.strip()
+    for user_id in user_ids:
+        if bot_nickname and is_bot_self(platform, user_id):
+            names[user_id] = _MentionName(bot_nickname, bot_nickname, configured_bot=True)
+        else:
+            pending.append(user_id)
+    if not pending:
+        return names
+
+    normalized_platform = platform.split("-", 1)[-1]
+    with get_db_session(auto_commit=False) as session:
+        for start in range(0, len(pending), 500):
+            statement = select(PersonInfo.user_id, PersonInfo.user_nickname, PersonInfo.group_cardname).where(
+                col(PersonInfo.platform) == normalized_platform,
+                col(PersonInfo.user_id).in_(pending[start : start + 500]),
+            )
+            for user_id, nickname, raw_cards in session.exec(statement):
+                cards = parse_group_cardname_json(raw_cards) if group_id is not None else None
+                cardname = None
+                if cards:
+                    cardname = next((card.group_cardname for card in cards if card.group_id == group_id), None)
+                names.setdefault(user_id, _MentionName(nickname, cardname))
+    return names
+
+
 class MsgIDMapping:
-    """回复消息内容缓存。"""
+    """单条消息及其转发节点共享的引用内容和 @ 名称缓存。"""
 
     def __init__(self) -> None:
         """初始化消息 ID 到内容的映射缓存。"""
         self.mapping: Dict[str, Tuple[str | Task[str], UserInfo]] = {}
+        self.mention_names: Optional[Dict[str, _MentionName]] = None
+
+
+async def _gather_component_texts(tasks: Sequence[Awaitable[str]]) -> List[str]:
+    """等并行组件完成后再报告失败，避免重试时上一轮仍在写入原件。"""
+    texts: List[str] = []
+    failures: List[BaseException] = []
+    for index, result in enumerate(await asyncio.gather(*tasks, return_exceptions=True)):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, BaseException):
+            result.add_note(f"消息组件或转发节点处理失败: index={index}")
+            failures.append(result)
+        else:
+            texts.append(result)
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise BaseExceptionGroup("多个消息组件处理失败", failures)
+    return texts
 
 
 class SessionMessage(MaiMessage):
@@ -72,6 +138,9 @@ class SessionMessage(MaiMessage):
     # 仅记录适配器成功回执明确提供的平台最终 ID；没有回执时保持 None，
     # 不得使用发送前生成的内部 message_id 代替。
     platform_message_id: Optional[str] = None
+
+    # 仅在内存中记录平台确认送达后失败的处理步骤，供调用方区分投递与后处理结果。
+    post_delivery_errors: Tuple[str, ...] = ()
 
     #便于调试的打印函数
     def __str__(self) -> str:
@@ -184,23 +253,15 @@ class SessionMessage(MaiMessage):
         """
         self._remove_voice_placeholder_text_components()
         id_content_map = MsgIDMapping()
-        tasks = [
-            self.process_single_component(
-                component,
-                id_content_map,
-                enable_heavy_media_analysis=enable_heavy_media_analysis,
-                enable_voice_transcription=enable_voice_transcription,
-            )
-            for component in self.raw_message.components
-        ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        processed_texts: List[str] = []
-        for result in results:
-            if isinstance(result, BaseException):
-                logger.error(f"处理消息组件时发生错误: {result}")
-            else:
-                processed_texts.append(result)
-        self.processed_plain_text = " ".join(processed_texts)
+        missing_ids = list(dict.fromkeys(_missing_mention_ids(self.raw_message.components)))
+        if missing_ids:
+            id_content_map.mention_names = await self._resolve_mention_names(missing_ids)
+        self.processed_plain_text = await self._process_multiple_components(
+            self.raw_message.components,
+            id_content_map,
+            enable_heavy_media_analysis=enable_heavy_media_analysis,
+            enable_voice_transcription=enable_voice_transcription,
+        )
 
     def _remove_voice_placeholder_text_components(self) -> None:
         """移除适配器随语音片段附带的文本占位，避免污染处理后的文本。"""
@@ -249,7 +310,7 @@ class SessionMessage(MaiMessage):
                 enable_heavy_media_analysis=enable_heavy_media_analysis,
             )
         elif isinstance(component, AtComponent):
-            return await self.process_at_component(component)
+            return await self.process_at_component(component, id_content_map.mention_names)
         elif isinstance(component, VoiceComponent):
             return await self.process_voice_component(
                 component,
@@ -279,40 +340,11 @@ class SessionMessage(MaiMessage):
         raw_type = str(component_data.get("type") or "dict").strip().lower()
         raw_payload = component_data.get("data", component_data)
 
-        if raw_type == "file" and isinstance(raw_payload, dict):
-            return self._build_file_component_text(raw_payload)
         if raw_type == "json" and isinstance(raw_payload, dict):
             return str(raw_payload.get("text") or raw_payload.get("prompt") or "[json]")
         if raw_type:
             return f"[{raw_type}]"
         return "[复杂消息]"
-
-    @staticmethod
-    def _build_file_component_text(payload: Dict[str, object]) -> str:
-        """构造文件字典组件的可读文本。"""
-
-        file_name = str(
-            payload.get("name")
-            or payload.get("file")
-            or payload.get("file_name")
-            or payload.get("filename")
-            or ""
-        ).strip()
-        file_size = str(payload.get("size") or payload.get("file_size") or "").strip()
-        file_url = str(payload.get("url") or payload.get("file_url") or "").strip()
-
-        text_parts: List[str] = []
-        if file_name:
-            text_parts.append(file_name)
-        if file_size:
-            text_parts.append(f"大小: {file_size}")
-
-        file_text = "[文件]"
-        if text_parts:
-            file_text = f"[文件] {'，'.join(text_parts)}"
-        if file_url:
-            file_text = f"{file_text}，链接: {file_url}"
-        return file_text
 
     async def process_image_component(
         self,
@@ -337,6 +369,7 @@ class SessionMessage(MaiMessage):
 
         # 先保存图片再获取描述；保存失败时上抛并保留原始字节，供调用方处理失败。
         desc = await image_manager.get_image_description(
+            image_hash=component.binary_hash or None,
             image_bytes=component.binary_data,
             wait_for_build=enable_heavy_media_analysis,
         )
@@ -366,55 +399,44 @@ class SessionMessage(MaiMessage):
         normalized_content = component.content.strip()
         if normalized_content:  # 先检查是否处理过
             component.content = normalized_content
+            component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
             return normalized_content
         from src.emoji_system.emoji_manager import emoji_manager
 
-        # 获取表情包描述
-        try:
-            tuple_content = await emoji_manager.get_emoji_description(
-                emoji_bytes=component.binary_data,
-                session_id=self.session_id,
-                wait_for_build=enable_heavy_media_analysis,
-            )
-        except Exception:
-            tuple_content = None  # 失败置空
+        # 获取表情包描述。原件缓存失败时保留字节，供入站重试。
+        tuple_content = await emoji_manager.get_emoji_description(
+            emoji_hash=component.binary_hash or None,
+            emoji_bytes=component.binary_data,
+            session_id=self.session_id,
+            wait_for_build=enable_heavy_media_analysis,
+        )
 
-        if tuple_content:
-            desc, _ = tuple_content
-            content = f"[表情包: {desc}]"
-        else:
-            content = "[表情包]"
+        desc = tuple_content[0].strip() if tuple_content else ""
+        content = f"[表情包: {desc}]" if desc else "[表情包]"
         component.content = content
         component.binary_data = b""  # 处理完就丢掉二进制数据，节省内存
         return content
 
-    async def process_at_component(self, component: AtComponent) -> str:
+    async def _resolve_mention_names(self, user_ids: List[str]) -> Dict[str, _MentionName]:
+        group_info = self.message_info.group_info
+        return await asyncio.to_thread(
+            _load_mention_names, self.platform, group_info.group_id if group_info else None, user_ids
+        )
+
+    async def process_at_component(
+        self, component: AtComponent, names: Optional[Dict[str, _MentionName]] = None
+    ) -> str:
         # 如果已经有昵称或备注了，直接使用
         if component.target_user_cardname:
             return f"@{component.target_user_cardname}"
         elif component.target_user_nickname:
             return f"@{component.target_user_nickname}"
-        from src.common.utils.system_utils import is_bot_self
-        from src.config.config import global_config
-
-        if is_bot_self(self.platform, component.target_user_id):
-            bot_nickname = global_config.bot.nickname.strip()
-            if bot_nickname:
-                component.target_user_nickname = bot_nickname
-                component.target_user_cardname = bot_nickname
-                component.uses_configured_bot_nickname = True
-                return f"@{bot_nickname}"
-
-        from src.common.utils.utils_person import PersonUtils
-
-        # 查询用户信息
-        if person_info := PersonUtils.get_person_info_by_user_id_and_platform(component.target_user_id, self.platform):
-            component.target_user_nickname = component.target_user_nickname or person_info.user_nickname
-            if self.message_info.group_info and person_info.group_cardname_list:
-                for group_card in person_info.group_cardname_list:
-                    if group_card.group_id == self.message_info.group_info.group_id:
-                        component.target_user_cardname = group_card.group_cardname
-                        break
+        if names is None:
+            names = await self._resolve_mention_names([component.target_user_id])
+        if name := names.get(component.target_user_id):
+            component.target_user_nickname = name.nickname
+            component.target_user_cardname = name.cardname
+            component.uses_configured_bot_nickname = name.configured_bot
         if component.target_user_cardname:  # 优先使用群备注
             return f"@{component.target_user_cardname}"
         elif component.target_user_nickname:  # 其次使用昵称
@@ -430,6 +452,9 @@ class SessionMessage(MaiMessage):
     ) -> str:
         """处理语音组件。
 
+        先将语音原件落盘并写入索引，再释放内存中的原始字节，避免后续入库、
+        WebUI 播放或 `VoiceComponent.to_seg()` 丢失音频原件。
+
         Args:
             component: 语音组件。
             enable_voice_transcription: 是否同步执行语音转写。
@@ -437,6 +462,13 @@ class SessionMessage(MaiMessage):
         Returns:
             str: 语音组件对应的文本表示。
         """
+        from src.common.utils.utils_message import MessageUtils
+
+        voice_bytes = component.binary_data
+        if voice_bytes:
+            # 先持久化原件再丢弃内存字节；保存失败时上抛并保留原始字节。
+            await MessageUtils.store_voice_component_async(component)
+
         normalized_content = component.content.strip()
         if normalized_content:  # 先检查是否处理过
             component.content = normalized_content
@@ -446,7 +478,7 @@ class SessionMessage(MaiMessage):
             return component.content
         from src.common.utils.utils_voice import get_voice_text
 
-        text = await get_voice_text(component.binary_data)
+        text = await get_voice_text(voice_bytes)
         content = "[语音消息，转录失败]" if text is None else f"[语音: {text}]"
         component.content = content
         return content
@@ -521,7 +553,7 @@ class SessionMessage(MaiMessage):
         Returns:
             str: 合并转发组件对应的文本表示。
         """
-        task_list: List[Task] = []
+        task_list: List[Task[str]] = []
         node_user_info_list: List[UserInfo] = []
         for node in component.forward_components:
             task = asyncio.create_task(
@@ -540,15 +572,11 @@ class SessionMessage(MaiMessage):
             task_list.append(task)
             node_user_info_list.append(node_user_info)
 
-        results = await asyncio.gather(*task_list, return_exceptions=True)  # 并行处理节点内容
+        results = await _gather_component_texts(task_list)  # 并行处理节点内容
         forward_texts = []
-        for idx, result in enumerate(results):
-            if isinstance(result, BaseException):
-                logger.error(f"处理转发消息组件时发生错误: {result}")
-            else:
-                usr_info = node_user_info_list[idx]
-                msg_sender_name = usr_info.user_cardname or usr_info.user_nickname or usr_info.user_id or "未知用户"
-                forward_texts.append(f"{'-' * recursion_depth * 2} 【{msg_sender_name}】: {result}")
+        for usr_info, result in zip(node_user_info_list, results, strict=True):
+            msg_sender_name = usr_info.user_cardname or usr_info.user_nickname or usr_info.user_id or "未知用户"
+            forward_texts.append(f"{'-' * recursion_depth * 2} 【{msg_sender_name}】: {result}")
         return "【合并转发消息: \n" + "\n".join(forward_texts) + "\n】"
 
     async def _process_multiple_components(
@@ -582,11 +610,4 @@ class SessionMessage(MaiMessage):
             )
             for component in components
         ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)  # 并行处理多个组件
-        processed_texts: List[str] = []
-        for result in results:
-            if isinstance(result, BaseException):
-                logger.error(f"处理消息组件时发生错误: {result}")
-            else:
-                processed_texts.append(result)
-        return " ".join(processed_texts)
+        return " ".join(await _gather_component_texts(tasks))

@@ -9,8 +9,8 @@ import { DataPagination } from '@/components/ui/data-pagination'
  * 4. 冲突检测（防止与并发审核操作冲突）
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { animate, motion, useMotionValue } from 'motion/react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { animate, motion, type MotionValue, useMotionValue, useTransform } from 'motion/react'
 import {
   Dialog,
   DialogContent,
@@ -23,10 +23,11 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { VirtualList } from '@/components/ui/virtual-list'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import {
   CheckCircle2,
   XCircle,
@@ -59,6 +60,141 @@ interface ExpressionReviewerProps {
   onReviewed?: () => void
 }
 
+const MAX_RECENT_QUICK_EXCLUDED_IDS = 60
+const QUICK_PAGE_SIZE = 20
+
+function appendBoundedIds(existing: number[], incoming: number[], limit: number): number[] {
+  if (incoming.length === 0) return existing.slice(-limit)
+  const next = existing.slice()
+  const seen = new Set(next)
+  for (const id of incoming) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    next.push(id)
+  }
+  return next.length > limit ? next.slice(-limit) : next
+}
+
+function getBehindCardBaseStyle(index: number) {
+  const randomRotate = (index * 7) % 5
+  const randomX = (index * 13) % 7
+  return {
+    scale: 1 - index * 0.05,
+    translateY: index * 12,
+    rotate: (index % 2 === 0 ? 1 : -1) * (index * 2) + randomRotate,
+    translateX: (index % 2 === 0 ? -1 : 1) * (index * 4) + randomX,
+  }
+}
+
+function QuickCardBody({
+  expr,
+  reviewBadge,
+  chatName,
+  formattedTime,
+}: {
+  expr: Expression
+  reviewBadge: ReactNode
+  chatName: string
+  formattedTime: string
+}) {
+  return (
+    <>
+      <div className="min-h-0 flex-1 space-y-3 overflow-hidden">
+        <div className="flex items-center justify-between">
+          <span className="text-muted-foreground font-mono text-sm">#{expr.id}</span>
+          <div className="flex items-center gap-2">{reviewBadge}</div>
+        </div>
+        <div className="space-y-1.5">
+          <div className="text-muted-foreground text-xs font-medium">情景</div>
+          <div
+            data-quick-review-situation="true"
+            className="bg-muted/30 border-border/50 rounded-lg border p-3"
+          >
+            <p className="line-clamp-3 text-base leading-relaxed font-medium break-words sm:text-lg">
+              {expr.situation}
+            </p>
+          </div>
+        </div>
+        <div className="min-h-0 space-y-1.5">
+          <div className="text-muted-foreground text-xs font-medium">风格</div>
+          <div className="flex max-h-24 flex-wrap gap-2 overflow-y-auto pr-1">
+            {expr.style.split(/[,，]/).map((s, i) => (
+              <Badge key={i} variant="secondary" className="font-normal">
+                {s.trim()}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="text-muted-foreground mt-3 flex shrink-0 items-center justify-between gap-3 border-t pt-3 text-xs">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="bg-primary/10 text-primary flex h-6 w-6 items-center justify-center rounded-full">
+            <User className="h-3 w-3" />
+          </div>
+          <span title={chatName} className="truncate font-medium">
+            {chatName}
+          </span>
+        </div>
+        <span className="shrink-0 tabular-nums">{formattedTime}</span>
+      </div>
+    </>
+  )
+}
+
+function BehindQuickCard({
+  expr,
+  index,
+  cardX,
+  reviewBadge,
+  chatName,
+  formattedTime,
+}: {
+  expr: Expression
+  index: number
+  cardX: MotionValue<number>
+  reviewBadge: ReactNode
+  chatName: string
+  formattedTime: string
+}) {
+  const base = getBehindCardBaseStyle(index)
+  const target = getBehindCardBaseStyle(index - 1)
+  const progress = useTransform(cardX, (x) => Math.min(Math.abs(x) / 200, 1))
+  const transform = useTransform(progress, (p) => {
+    const currentScale = base.scale + (target.scale - base.scale) * p
+    const currentTranslateY = base.translateY + (target.translateY - base.translateY) * p
+    const currentRotate = base.rotate + (target.rotate - base.rotate) * p
+    const currentTranslateX = base.translateX + (target.translateX - base.translateX) * p
+    return `translate3d(${currentTranslateX}px, ${currentTranslateY}px, 0) scale(${currentScale}) rotate(${currentRotate}deg)`
+  })
+  const filter = useTransform(progress, (p) => `blur(${Math.max(0, index * 1.5 - p)}px)`)
+
+  return (
+    <motion.div
+      role="option"
+      id={`quick-expr-${expr.id}`}
+      aria-selected={false}
+      data-quick-review-card="behind"
+      className="bg-card flex h-full min-h-0 flex-col overflow-hidden rounded-xl border p-5 shadow-xl select-none sm:p-6"
+      style={{
+        zIndex: 5 - index,
+        position: 'absolute',
+        width: '100%',
+        opacity: 1 - index * 0.15,
+        transform,
+        filter,
+        pointerEvents: 'none',
+      }}
+    >
+      <QuickCardBody
+        expr={expr}
+        reviewBadge={reviewBadge}
+        chatName={chatName}
+        formattedTime={formattedTime}
+      />
+    </motion.div>
+  )
+}
+
 export function ExpressionReviewer({
   open = true,
   onOpenChange = () => undefined,
@@ -78,31 +214,75 @@ export function ExpressionReviewer({
   const [quickFilterType, setQuickFilterType] = useState<'unchecked' | 'passed'>('unchecked')
   const [quickExpressions, setQuickExpressions] = useState<Expression[]>([])
   const quickExpressionsRef = useRef<Expression[]>([])
-  const quickExcludedIdsRef = useRef<Set<number>>(new Set())
+  const quickExcludedIdsRef = useRef<number[]>([])
+  const quickReviewedIdsRef = useRef<Set<number>>(new Set())
+  const quickPageRef = useRef(1)
   const [quickCurrentIndex, setQuickCurrentIndex] = useState(0)
   const [quickLoading, setQuickLoading] = useState(false)
   const quickLoadingRef = useRef(false)
   const [quickTotal, setQuickTotal] = useState(0)
   const [quickHasMore, setQuickHasMore] = useState(true)
-  const swipeDirectionRef = useRef<'left' | 'right' | null>(null)
+  const [isAnimating, setIsAnimating] = useState(false)
   const isAnimatingRef = useRef(false)
-  const { enabled: motionEnabled, profile: motionProfile, transitions: motionTransitions, duration: motionDuration } = useMotion()
+  const mountedRef = useRef(true)
+  const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+  const statsRequestIdRef = useRef(0)
+  const listRequestIdRef = useRef(0)
+  const chatNamesRequestIdRef = useRef(0)
+  const quickRequestIdRef = useRef(0)
+  const {
+    enabled: motionEnabled,
+    profile: motionProfile,
+    transitions: motionTransitions,
+    duration: motionDuration,
+  } = useMotion()
   const cardX = useMotionValue(0)
   const cardOpacity = useMotionValue(1)
   const cardRotate = useMotionValue(0)
-  const swipeOffsetRef = useRef(0)
+  const leftBadgeOpacity = useTransform(cardX, (x) => (x < -50 ? 1 : 0))
+  const leftBadgeScale = useTransform(cardX, (x) => (x < -50 ? 1.1 : 1))
+  const rightBadgeOpacity = useTransform(cardX, (x) => (x > 50 ? 1 : 0))
+  const rightBadgeScale = useTransform(cardX, (x) => (x > 50 ? 1.1 : 1))
+  const invalidLeftOpacity = useTransform(cardX, (x) => (x < -10 ? 1 : 0))
+  const invalidRightOpacity = useTransform(cardX, (x) => (x > 10 ? 1 : 0))
+  const invalidAnyOpacity = useTransform(cardX, (x) => (Math.abs(x) > 10 ? 1 : 0))
   const [conflictId, setConflictId] = useState<number | null>(null)
   const cardRef = useRef<HTMLDivElement>(null)
   const dragStartRef = useRef<{ x: number; y: number } | null>(null)
   const isDraggingRef = useRef(false)
 
+  const setAnimatingState = useCallback((next: boolean) => {
+    isAnimatingRef.current = next
+    setIsAnimating(next)
+  }, [])
+
+  const scheduleTimer = useCallback((callback: () => void, delayMs: number) => {
+    const timerId = setTimeout(() => {
+      timersRef.current.delete(timerId)
+      if (!mountedRef.current) return
+      callback()
+    }, delayMs)
+    timersRef.current.add(timerId)
+    return timerId
+  }, [])
+
+  const clearAllTimers = useCallback(() => {
+    for (const timerId of timersRef.current) {
+      clearTimeout(timerId)
+    }
+    timersRef.current.clear()
+  }, [])
+
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
+      clearAllTimers()
       cardX.stop()
       cardRotate.stop()
       cardOpacity.stop()
     }
-  }, [cardOpacity, cardRotate, cardX])
+  }, [cardOpacity, cardRotate, cardX, clearAllTimers])
 
   const setCardTransformImmediate = useCallback(
     (x: number, rotate: number, opacity: number) => {
@@ -123,7 +303,14 @@ export function ExpressionReviewer({
       animate(cardRotate, rotate, motionTransitions.spring)
       animate(cardOpacity, opacity, motionTransitions.spring)
     },
-    [cardOpacity, cardRotate, cardX, motionEnabled, motionTransitions.spring, setCardTransformImmediate]
+    [
+      cardOpacity,
+      cardRotate,
+      cardX,
+      motionEnabled,
+      motionTransitions.spring,
+      setCardTransformImmediate,
+    ]
   )
 
   useEffect(() => {
@@ -139,12 +326,13 @@ export function ExpressionReviewer({
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const [processingIds, setProcessingIds] = useState<Set<number>>(new Set())
   const [chatNameMap, setChatNameMap] = useState<Map<string, string>>(new Map())
-  const { toast } = useToast()
 
   // 加载统计数据
   const loadStats = useCallback(async () => {
+    const requestId = ++statsRequestIdRef.current
     try {
       const result = await getReviewStats()
+      if (!mountedRef.current || statsRequestIdRef.current !== requestId) return
       setStats(result)
     } catch (error) {
       console.error('加载统计失败:', error)
@@ -153,6 +341,7 @@ export function ExpressionReviewer({
 
   // 加载列表
   const loadList = useCallback(async () => {
+    const requestId = ++listRequestIdRef.current
     try {
       setLoading(true)
       const result = await getReviewList({
@@ -161,23 +350,29 @@ export function ExpressionReviewer({
         filter_type: filterType,
         search: search || undefined,
       })
+      if (!mountedRef.current || listRequestIdRef.current !== requestId) return
       setExpressions(result.data)
       setTotal(result.total)
     } catch (error) {
+      if (!mountedRef.current || listRequestIdRef.current !== requestId) return
       toast({
         title: '加载失败',
         description: error instanceof Error ? error.message : '无法加载列表',
         variant: 'destructive',
       })
     } finally {
-      setLoading(false)
+      if (mountedRef.current && listRequestIdRef.current === requestId) {
+        setLoading(false)
+      }
     }
-  }, [page, pageSize, filterType, search, toast])
+  }, [page, pageSize, filterType, search])
 
   // 加载聚天名称映射
   const loadChatNames = useCallback(async () => {
+    const requestId = ++chatNamesRequestIdRef.current
     try {
       const result = await getChatList()
+      if (!mountedRef.current || chatNamesRequestIdRef.current !== requestId) return
       const nameMap = new Map<string, string>()
       result.forEach((chat: ChatInfo) => {
         nameMap.set(chat.chat_id, chat.chat_name)
@@ -191,72 +386,122 @@ export function ExpressionReviewer({
   // 快速审核模式 - 加载数据
   const loadQuickList = useCallback(
     async (resetIndex = true, append = false) => {
-      if (quickLoadingRef.current) return
+      if (append && quickLoadingRef.current) return
 
+      const requestId = ++quickRequestIdRef.current
+      const isPassedMode = quickFilterType === 'passed'
+      const requestPage = isPassedMode ? (append ? quickPageRef.current + 1 : 1) : 1
       try {
         quickLoadingRef.current = true
         setQuickLoading(true)
-        const excludedIds = append ? Array.from(quickExcludedIdsRef.current) : []
+        const excludedIds = isPassedMode
+          ? []
+          : append
+            ? appendBoundedIds(
+                quickExcludedIdsRef.current,
+                quickExpressionsRef.current.map((e) => e.id),
+                MAX_RECENT_QUICK_EXCLUDED_IDS
+              )
+            : []
         const result = await getReviewList({
-          page: 1,
-          page_size: 20,
+          page: requestPage,
+          page_size: QUICK_PAGE_SIZE,
           filter_type: quickFilterType,
-          order: quickFilterType === 'unchecked' ? 'random' : 'latest',
+          order: isPassedMode ? 'latest' : 'random',
           exclude_ids: excludedIds.length > 0 ? excludedIds : undefined,
         })
+        if (!mountedRef.current || quickRequestIdRef.current !== requestId) return
+
+        if (isPassedMode) {
+          quickPageRef.current = requestPage
+        }
 
         if (append) {
-          const loadedCount = quickExpressionsRef.current.length
           const existingIds = new Set(quickExpressionsRef.current.map((e) => e.id))
-          const newItems = result.data.filter((e: Expression) => !existingIds.has(e.id))
-          newItems.forEach((expr: Expression) => quickExcludedIdsRef.current.add(expr.id))
+          const newItems = result.data.filter(
+            (e: Expression) => !existingIds.has(e.id) && !quickReviewedIdsRef.current.has(e.id)
+          )
 
           setQuickExpressions((prev) => [...prev, ...newItems])
-          setQuickTotal(loadedCount + result.total)
-          setQuickHasMore(newItems.length > 0 && result.total > newItems.length)
+          if (isPassedMode) {
+            setQuickTotal(result.total)
+            setQuickHasMore(result.data.length > 0 && requestPage * QUICK_PAGE_SIZE < result.total)
+          } else {
+            quickExcludedIdsRef.current = appendBoundedIds(
+              quickExcludedIdsRef.current,
+              newItems.map((expr: Expression) => expr.id),
+              MAX_RECENT_QUICK_EXCLUDED_IDS
+            )
+            const excludedSet = new Set(excludedIds)
+            const excludedLoadedCount = quickExpressionsRef.current.filter((e) =>
+              excludedSet.has(e.id)
+            ).length
+            setQuickTotal(excludedLoadedCount + result.total)
+            setQuickHasMore(newItems.length > 0 && result.total > newItems.length)
+          }
         } else {
-          quickExcludedIdsRef.current = new Set(
-            result.data.map((expr: Expression) => expr.id)
-          )
+          quickReviewedIdsRef.current.clear()
+          quickExcludedIdsRef.current = isPassedMode
+            ? []
+            : appendBoundedIds(
+                [],
+                result.data.map((expr: Expression) => expr.id),
+                MAX_RECENT_QUICK_EXCLUDED_IDS
+              )
           setQuickExpressions(result.data)
           setQuickTotal(result.total)
-          setQuickHasMore(result.total > result.data.length)
+          setQuickHasMore(
+            isPassedMode
+              ? result.data.length > 0 && requestPage * QUICK_PAGE_SIZE < result.total
+              : result.total > result.data.length
+          )
         }
 
         if (resetIndex) {
           setQuickCurrentIndex(0)
         }
       } catch (error) {
+        if (!mountedRef.current || quickRequestIdRef.current !== requestId) return
         toast({
           title: '加载失败',
           description: error instanceof Error ? error.message : '无法加载列表',
           variant: 'destructive',
         })
       } finally {
-        quickLoadingRef.current = false
-        setQuickLoading(false)
+        if (mountedRef.current && quickRequestIdRef.current === requestId) {
+          quickLoadingRef.current = false
+          setQuickLoading(false)
+        }
       }
     },
-    [quickFilterType, toast]
+    [quickFilterType]
   )
 
-  // 快速审核模式 - 切换筛选时重置
+  // 快速审核模式 - 切换筛选或审核模式时重置并清理定时器
   useEffect(() => {
+    clearAllTimers()
+    setAnimatingState(false)
+    setCardTransformImmediate(0, 0, 1)
+    setConflictId(null)
     if (reviewMode === 'quick') {
-      quickExcludedIdsRef.current = new Set()
+      quickRequestIdRef.current += 1
+      quickLoadingRef.current = false
+      setQuickLoading(false)
+      quickPageRef.current = 1
+      quickExcludedIdsRef.current = []
+      quickReviewedIdsRef.current.clear()
       setQuickCurrentIndex(0)
       setQuickHasMore(true)
       setQuickExpressions([])
     }
-  }, [quickFilterType, reviewMode])
+  }, [clearAllTimers, quickFilterType, reviewMode, setAnimatingState, setCardTransformImmediate])
 
   // 快速审核模式 - 加载数据
   useEffect(() => {
     if (open && reviewMode === 'quick') {
       loadQuickList()
-      loadStats()
     }
-  }, [open, reviewMode, quickFilterType, loadQuickList, loadStats])
+  }, [open, reviewMode, quickFilterType, loadQuickList])
 
   // 获取当前卡片允许的滑动方向
   const getAllowedDirections = useCallback(
@@ -284,8 +529,9 @@ export function ExpressionReviewer({
         return
       }
 
-      isAnimatingRef.current = true
-      swipeDirectionRef.current = approved ? 'right' : 'left'
+      const requestIdAtStart = quickRequestIdRef.current
+      const filterAtStart = quickFilterType
+      setAnimatingState(true)
       animateCardTransform(approved ? 400 : -400, approved ? 20 : -20, 0)
 
       try {
@@ -293,9 +539,10 @@ export function ExpressionReviewer({
           {
             id: currentExpr.id,
             approved,
-            require_unchecked: quickFilterType === 'unchecked',
+            require_unchecked: filterAtStart === 'unchecked',
           },
         ])
+        if (!mountedRef.current || quickRequestIdRef.current !== requestIdAtStart) return
 
         if (result.results[0]?.success) {
           toast({
@@ -305,15 +552,21 @@ export function ExpressionReviewer({
 
           // 从列表中移除当前项
           const finishRemoval = () => {
-            swipeDirectionRef.current = null
-            swipeOffsetRef.current = 0
+            if (quickRequestIdRef.current !== requestIdAtStart) return
             setCardTransformImmediate(0, 0, 1)
-            isAnimatingRef.current = false
+            setAnimatingState(false)
 
             const stillExists = quickExpressionsRef.current.some((e) => e.id === currentExpr.id)
             if (!stillExists) return
 
-            quickExcludedIdsRef.current.add(currentExpr.id)
+            quickReviewedIdsRef.current.add(currentExpr.id)
+            if (filterAtStart === 'unchecked') {
+              quickExcludedIdsRef.current = appendBoundedIds(
+                quickExcludedIdsRef.current,
+                [currentExpr.id],
+                MAX_RECENT_QUICK_EXCLUDED_IDS
+              )
+            }
             setQuickExpressions((prev) => prev.filter((e) => e.id !== currentExpr.id))
             setQuickTotal((prev) => Math.max(0, prev - 1))
 
@@ -326,7 +579,7 @@ export function ExpressionReviewer({
           if (exitDelayMs <= 0) {
             finishRemoval()
           } else {
-            setTimeout(finishRemoval, exitDelayMs)
+            scheduleTimer(finishRemoval, exitDelayMs)
           }
         } else {
           // 冲突处理
@@ -338,32 +591,28 @@ export function ExpressionReviewer({
           })
 
           // 播放冲突动画后刷新
-          setTimeout(() => {
+          scheduleTimer(() => {
             setConflictId(null)
-            swipeDirectionRef.current = null
-            swipeOffsetRef.current = 0
             setCardTransformImmediate(0, 0, 1)
-            isAnimatingRef.current = false
+            setAnimatingState(false)
             loadQuickList(false) // 重新加载当前页
             loadStats()
           }, 1500)
         }
       } catch (error) {
+        if (!mountedRef.current) return
         toast({
           title: '操作失败',
           description: error instanceof Error ? error.message : '未知错误',
           variant: 'destructive',
         })
-        swipeDirectionRef.current = null
-        swipeOffsetRef.current = 0
         setCardTransformImmediate(0, 0, 1)
-        isAnimatingRef.current = false
+        setAnimatingState(false)
       }
     },
     [
       animateCardTransform,
       getAllowedDirections,
-      isAnimatingRef,
       loadQuickList,
       loadStats,
       motionDuration,
@@ -371,6 +620,8 @@ export function ExpressionReviewer({
       quickCurrentIndex,
       quickExpressions,
       quickFilterType,
+      scheduleTimer,
+      setAnimatingState,
       setCardTransformImmediate,
       toast,
     ]
@@ -383,7 +634,7 @@ export function ExpressionReviewer({
       dragStartRef.current = { x: clientX, y: clientY }
       isDraggingRef.current = false
     },
-    [isAnimatingRef]
+    []
   )
 
   // 触发无效操作动画
@@ -394,20 +645,28 @@ export function ExpressionReviewer({
         setCardTransformImmediate(0, 0, 1)
         return
       }
-      isAnimatingRef.current = true
+      setAnimatingState(true)
       // 模拟向该方向移动一点
       cardX.jump(direction === 'left' ? -30 : 30)
 
       const nudgeHoldMs = Math.round(motionDuration(0.15) * 1000)
       const recoverMs = Math.round(motionDuration(0.3) * 1000)
-      setTimeout(() => {
+      scheduleTimer(() => {
         animate(cardX, 0, motionTransitions.snappy)
-        setTimeout(() => {
-          isAnimatingRef.current = false
+        scheduleTimer(() => {
+          setAnimatingState(false)
         }, recoverMs)
       }, nudgeHoldMs)
     },
-    [cardX, motionDuration, motionEnabled, motionTransitions.snappy, setCardTransformImmediate]
+    [
+      cardX,
+      motionDuration,
+      motionEnabled,
+      motionTransitions.snappy,
+      scheduleTimer,
+      setAnimatingState,
+      setCardTransformImmediate,
+    ]
   )
 
   // 拖拽移动
@@ -422,30 +681,15 @@ export function ExpressionReviewer({
       // 检查方向限制
       if (deltaX < 0 && !directions.left) {
         cardX.jump(deltaX * 0.2) // 提供阻力反馈
-        swipeOffsetRef.current = deltaX * 0.2
-        swipeDirectionRef.current = null
         return
       }
       if (deltaX > 0 && !directions.right) {
         cardX.jump(deltaX * 0.2)
-        swipeOffsetRef.current = deltaX * 0.2
-        swipeDirectionRef.current = null
         return
       }
 
       isDraggingRef.current = true
-      swipeOffsetRef.current = deltaX
-      setCardTransformImmediate(
-        deltaX,
-        deltaX * 0.05,
-        Math.max(0, 1 - Math.abs(deltaX) / 500)
-      )
-
-      if (Math.abs(deltaX) > 50) {
-        swipeDirectionRef.current = deltaX > 0 ? 'right' : 'left'
-      } else {
-        swipeDirectionRef.current = null
-      }
+      setCardTransformImmediate(deltaX, deltaX * 0.05, Math.max(0, 1 - Math.abs(deltaX) / 500))
     },
     [cardX, getAllowedDirections, quickCurrentIndex, quickExpressions, setCardTransformImmediate]
   )
@@ -456,18 +700,21 @@ export function ExpressionReviewer({
 
     const threshold = 100
     const currentX = cardX.get()
-    if (Math.abs(currentX) > threshold && swipeDirectionRef.current) {
-      handleQuickReview(swipeDirectionRef.current === 'right')
+    const currentExpr = quickExpressions[quickCurrentIndex]
+    const directions = getAllowedDirections(currentExpr)
+    const approved = currentX > 0
+    const canSubmit = Math.abs(currentX) > threshold && (approved ? directions.right : directions.left)
+
+    if (canSubmit) {
+      handleQuickReview(approved)
     } else {
       // 回弹
       animateCardTransform(0, 0, 1)
-      swipeOffsetRef.current = 0
-      swipeDirectionRef.current = null
     }
 
     dragStartRef.current = null
     isDraggingRef.current = false
-  }, [animateCardTransform, cardX, handleQuickReview])
+  }, [animateCardTransform, cardX, getAllowedDirections, handleQuickReview, quickCurrentIndex, quickExpressions])
 
   // 鼠标事件处理
   const handleMouseDown = useCallback(
@@ -569,7 +816,6 @@ export function ExpressionReviewer({
     reviewMode,
     quickExpressions,
     quickCurrentIndex,
-    isAnimatingRef,
     quickLoading,
     getAllowedDirections,
     handleQuickReview,
@@ -583,7 +829,7 @@ export function ExpressionReviewer({
     // 距离末尾还有5个或更少时，且还有更多数据时，自动加载
     const remaining = quickExpressions.length - quickCurrentIndex - 1
 
-    if (remaining <= 5 && quickHasMore) {
+    if (quickExpressions.length > 0 && remaining <= 5 && quickHasMore) {
       loadQuickList(false, true) // 追加模式
     }
   }, [
@@ -606,34 +852,42 @@ export function ExpressionReviewer({
     }
   }, [quickExpressions.length, quickCurrentIndex, quickLoading])
 
-  // 初始加载
+  // 初始加载：拆分元信息与列表请求，避免翻页重复拉取全量聊天列表与统计
   useEffect(() => {
     if (!open) {
+      clearAllTimers()
+      setAnimatingState(false)
       return
     }
+    void loadStats()
+  }, [open, loadStats, clearAllTimers, setAnimatingState])
 
-    loadStats()
-    if (reviewMode === 'list') {
-      loadList()
-      loadChatNames()
-    }
-  }, [open, reviewMode, loadStats, loadList, loadChatNames])
-
-  // 切换筛选时重置页码
   useEffect(() => {
-    setPage(1)
-    setSelectedIds(new Set())
-  }, [filterType, search])
+    if (!open || reviewMode !== 'list') return
+    void loadChatNames()
+  }, [open, reviewMode, loadChatNames])
+
+  useEffect(() => {
+    if (!open || reviewMode !== 'list') return
+    void loadList()
+  }, [open, reviewMode, loadList])
 
   // 列表加载时清空选择
   useEffect(() => {
     setSelectedIds(new Set())
   }, [expressions])
 
+  const handleFilterTypeChange = (nextFilterType: typeof filterType) => {
+    setFilterType(nextFilterType)
+    setPage(1)
+    setSelectedIds(new Set())
+  }
+
   // 搜索处理
   const handleSearch = () => {
     setSearch(searchInput)
     setPage(1)
+    setSelectedIds(new Set())
   }
 
   // 获取聊天名称
@@ -795,6 +1049,138 @@ export function ExpressionReviewer({
     }
   }
 
+  /** 不超过此条数时保持原列表 DOM。jsdom 行高为 0，虚拟列表测不出可视区。 */
+  const virtualExpressions = expressions.length > 50
+
+  const renderSelectableExpression = (expr: Expression, virtual = false) => (
+                  <div
+                    key={expr.id}
+                    className={cn(
+                      'rounded-lg border p-2.5 transition-colors sm:p-3',
+                      virtual && 'mb-2',
+                      selectedIds.has(expr.id) && 'bg-accent border-primary',
+                      processingIds.has(expr.id) && 'opacity-50'
+                    )}
+                  >
+                    <div className="flex items-start gap-2 sm:gap-3">
+                      {/* 选择框 */}
+                      <Checkbox
+                        checked={selectedIds.has(expr.id)}
+                        onCheckedChange={() => toggleSelect(expr.id)}
+                        disabled={processingIds.has(expr.id)}
+                        className="mt-1"
+                      />
+
+                      {/* 内容 */}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="grid gap-2 sm:grid-cols-2 sm:items-start">
+                          {/* 情景 */}
+                          <div className="min-w-0">
+                            <span className="text-muted-foreground text-xs">情景：</span>
+                            <p className="text-sm font-medium break-words">{expr.situation}</p>
+                          </div>
+
+                          {/* 风格 */}
+                          <div className="min-w-0">
+                            <span className="text-muted-foreground text-xs">风格：</span>
+                            <p className="text-muted-foreground text-sm break-words">
+                              {expr.style}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* 元信息 */}
+                        <div className="text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+                          <span className="tabular-nums">#{expr.id}</span>
+                          <span title={getChatName(expr)} className="max-w-24 truncate sm:max-w-32">
+                            {getChatName(expr)}
+                          </span>
+                          <span className="tabular-nums">{formatTime(expr.create_date)}</span>
+                          <div className="flex items-center gap-1">{getReviewBadge(expr)}</div>
+                        </div>
+                      </div>
+
+                      {/* 操作按钮 */}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {filterType === 'unchecked' ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
+                              onClick={() => handleReview(expr.id, true)}
+                              disabled={processingIds.has(expr.id)}
+                              title="通过"
+                            >
+                              <CheckCircle2 className="h-4 w-4" />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                              onClick={() => handleReview(expr.id, false)}
+                              disabled={processingIds.has(expr.id)}
+                              title="拒绝"
+                            >
+                              <XCircle className="h-4 w-4" />
+                            </Button>
+                          </>
+                        ) : filterType === 'passed' ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                            onClick={() => handleReview(expr.id, false)}
+                            disabled={processingIds.has(expr.id)}
+                            title="改为拒绝"
+                          >
+                            <XCircle className="h-4 w-4" />
+                          </Button>
+                        ) : (
+                          // all 模式下显示两个按钮
+                          <>
+                            {expr.checked ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                                onClick={() => handleReview(expr.id, false)}
+                                disabled={processingIds.has(expr.id)}
+                                title="改为拒绝"
+                              >
+                                <XCircle className="h-4 w-4" />
+                              </Button>
+                            ) : (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
+                                  onClick={() => handleReview(expr.id, true)}
+                                  disabled={processingIds.has(expr.id)}
+                                  title="通过"
+                                >
+                                  <CheckCircle2 className="h-4 w-4" />
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                                  onClick={() => handleReview(expr.id, false)}
+                                  disabled={processingIds.has(expr.id)}
+                                  title="拒绝"
+                                >
+                                  <XCircle className="h-4 w-4" />
+                                </Button>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+  )
+
   const reviewerContent = (
     <div
       className={cn(
@@ -878,7 +1264,7 @@ export function ExpressionReviewer({
             <div className="flex flex-col gap-2 md:flex-row md:items-center">
               <Tabs
                 value={filterType}
-                onValueChange={(v) => setFilterType(v as typeof filterType)}
+                onValueChange={(v) => handleFilterTypeChange(v as typeof filterType)}
                 className="w-full md:w-[24rem] md:shrink-0"
               >
                 <TabsList className="grid w-full grid-cols-3">
@@ -1004,182 +1390,101 @@ export function ExpressionReviewer({
             </div>
           </div>
 
-          {/* 列表区域 */}
-          <ScrollArea className="flex-1 px-4 sm:px-6">
-            {loading && expressions.length === 0 ? (
-              <div className="flex h-40 items-center justify-center">
-                <RefreshCw className="text-muted-foreground h-6 w-6 animate-spin" />
-              </div>
-            ) : expressions.length === 0 ? (
-              <div className="text-muted-foreground flex h-40 flex-col items-center justify-center">
-                <AlertCircle className="mb-2 h-8 w-8" />
-                <p>没有找到表达方式</p>
-              </div>
-            ) : (
-              <div className="space-y-2 py-2">
-                {/* 全选 */}
-                {expressions.length > 0 && (
-                  <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
-                    <div className="flex items-center gap-2">
-                      <Checkbox
-                        checked={selectedIds.size === expressions.length && expressions.length > 0}
-                        onCheckedChange={handleSelectAll}
-                      />
-                      <span className="text-muted-foreground text-sm">
-                        {selectedIds.size === expressions.length && expressions.length > 0
-                          ? `已全选当前页 (${expressions.length} 条)`
-                          : `全选当前页 (${expressions.length} 条)`}
-                      </span>
-                    </div>
-                    {selectedIds.size > 0 && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setSelectedIds(new Set())}
-                        className="h-7 text-xs"
-                      >
-                        取消选择
-                      </Button>
-                    )}
+          {/* 列表区域。弹窗本身是定高滚动容器；超过 50 条才换成虚拟列表。 */}
+          {virtualExpressions ? (
+            <div className="flex min-h-0 flex-1 flex-col px-4 sm:px-6">
+              <div className="shrink-0 py-2">
+                <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <Checkbox
+                      checked={selectedIds.size === expressions.length && expressions.length > 0}
+                      onCheckedChange={handleSelectAll}
+                    />
+                    <span className="text-muted-foreground text-sm">
+                      {selectedIds.size === expressions.length && expressions.length > 0
+                        ? `已全选当前页 (${expressions.length} 条)`
+                        : `全选当前页 (${expressions.length} 条)`}
+                    </span>
                   </div>
-                )}
-
-                {/* 表达方式列表 */}
-                {expressions.map((expr) => (
-                  <div
-                    key={expr.id}
-                    className={cn(
-                      'rounded-lg border p-2.5 transition-colors sm:p-3',
-                      selectedIds.has(expr.id) && 'bg-accent border-primary',
-                      processingIds.has(expr.id) && 'opacity-50'
-                    )}
-                  >
-                    <div className="flex items-start gap-2 sm:gap-3">
-                      {/* 选择框 */}
-                      <Checkbox
-                        checked={selectedIds.has(expr.id)}
-                        onCheckedChange={() => toggleSelect(expr.id)}
-                        disabled={processingIds.has(expr.id)}
-                        className="mt-1"
-                      />
-
-                      {/* 内容 */}
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="grid gap-2 sm:grid-cols-2 sm:items-start">
-                          {/* 情景 */}
-                          <div className="min-w-0">
-                            <span className="text-muted-foreground text-xs">情景：</span>
-                            <p className="text-sm font-medium break-words">{expr.situation}</p>
-                          </div>
-
-                          {/* 风格 */}
-                          <div className="min-w-0">
-                            <span className="text-muted-foreground text-xs">风格：</span>
-                            <p className="text-muted-foreground text-sm break-words">
-                              {expr.style}
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* 元信息 */}
-                        <div className="text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
-                          <span className="tabular-nums">#{expr.id}</span>
-                          <span title={getChatName(expr)} className="max-w-24 truncate sm:max-w-32">
-                            {getChatName(expr)}
-                          </span>
-                          <span className="tabular-nums">{formatTime(expr.create_date)}</span>
-                          <div className="flex items-center gap-1">{getReviewBadge(expr)}</div>
-                        </div>
-                      </div>
-
-                      {/* 操作按钮 */}
-                      <div className="flex shrink-0 items-center gap-1">
-                        {filterType === 'unchecked' ? (
-                          <>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
-                              onClick={() => handleReview(expr.id, true)}
-                              disabled={processingIds.has(expr.id)}
-                              title="通过"
-                            >
-                              <CheckCircle2 className="h-4 w-4" />
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                              onClick={() => handleReview(expr.id, false)}
-                              disabled={processingIds.has(expr.id)}
-                              title="拒绝"
-                            >
-                              <XCircle className="h-4 w-4" />
-                            </Button>
-                          </>
-                        ) : filterType === 'passed' ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                            onClick={() => handleReview(expr.id, false)}
-                            disabled={processingIds.has(expr.id)}
-                            title="改为拒绝"
-                          >
-                            <XCircle className="h-4 w-4" />
-                          </Button>
-                        ) : (
-                          // all 模式下显示两个按钮
-                          <>
-                            {expr.checked ? (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                                onClick={() => handleReview(expr.id, false)}
-                                disabled={processingIds.has(expr.id)}
-                                title="改为拒绝"
-                              >
-                                <XCircle className="h-4 w-4" />
-                              </Button>
-                            ) : (
-                              <>
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-8 w-8 border-green-600 p-0 text-green-600 hover:bg-green-50 hover:text-green-700"
-                                  onClick={() => handleReview(expr.id, true)}
-                                  disabled={processingIds.has(expr.id)}
-                                  title="通过"
-                                >
-                                  <CheckCircle2 className="h-4 w-4" />
-                                </Button>
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-8 w-8 border-red-600 p-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                                  onClick={() => handleReview(expr.id, false)}
-                                  disabled={processingIds.has(expr.id)}
-                                  title="拒绝"
-                                >
-                                  <XCircle className="h-4 w-4" />
-                                </Button>
-                              </>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  {selectedIds.size > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setSelectedIds(new Set())}
+                      className="h-7 text-xs"
+                    >
+                      取消选择
+                    </Button>
+                  )}
+                </div>
               </div>
-            )}
-          </ScrollArea>
+              <VirtualList
+                className="pb-2"
+                items={expressions}
+                getKey={(expr) => String(expr.id)}
+                estimateSize={() => 108}
+                renderItem={(expr) => renderSelectableExpression(expr, true)}
+              />
+            </div>
+          ) : (
+            <ScrollArea className="flex-1 px-4 sm:px-6">
+              {loading && expressions.length === 0 ? (
+                <div className="flex h-40 items-center justify-center">
+                  <RefreshCw className="text-muted-foreground h-6 w-6 animate-spin" />
+                </div>
+              ) : expressions.length === 0 ? (
+                <div className="text-muted-foreground flex h-40 flex-col items-center justify-center">
+                  <AlertCircle className="mb-2 h-8 w-8" />
+                  <p>没有找到表达方式</p>
+                </div>
+              ) : (
+                <div className="space-y-2 py-2">
+                  {/* 全选 */}
+                  {expressions.length > 0 && (
+                    <div className="bg-muted/50 flex items-center justify-between rounded-lg px-3 py-2">
+                      <div className="flex items-center gap-2">
+                        <Checkbox
+                          checked={selectedIds.size === expressions.length && expressions.length > 0}
+                          onCheckedChange={handleSelectAll}
+                        />
+                        <span className="text-muted-foreground text-sm">
+                          {selectedIds.size === expressions.length && expressions.length > 0
+                            ? `已全选当前页 (${expressions.length} 条)`
+                            : `全选当前页 (${expressions.length} 条)`}
+                        </span>
+                      </div>
+                      {selectedIds.size > 0 && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setSelectedIds(new Set())}
+                          className="h-7 text-xs"
+                        >
+                          取消选择
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 表达方式列表 */}
+                  {expressions.map((expr) => renderSelectableExpression(expr))}
+                </div>
+              )}
+            </ScrollArea>
+          )}
 
           {/* 公共分页处理首尾页、省略页码与跳转。 */}
-          <DataPagination total={total} page={page} pageSize={pageSize}
-            onPageChange={setPage} disabled={loading}
-            onPageSizeChange={(size) => { setPageSize(size); setPage(1) }} />
+          <DataPagination
+            total={total}
+            page={page}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            disabled={loading}
+            onPageSizeChange={(size) => {
+              setPageSize(size)
+              setPage(1)
+            }}
+          />
         </>
       )}
 
@@ -1253,30 +1558,34 @@ export function ExpressionReviewer({
                     const directions = getAllowedDirections(currentExpr)
                     return (
                       <>
-                        <div
+                        <motion.div
+                          style={
+                            directions.left
+                              ? { opacity: leftBadgeOpacity, scale: leftBadgeScale }
+                              : { opacity: 0 }
+                          }
                           className={cn(
-                            'flex items-center gap-2 rounded-lg px-4 py-2 transition-colors duration-300',
-                            swipeDirectionRef.current === 'left'
-                              ? 'scale-110 bg-red-500/20 text-red-500'
-                              : 'bg-muted/50 text-muted-foreground opacity-0',
+                            'flex items-center gap-2 rounded-lg bg-red-500/20 px-4 py-2 text-red-500',
                             !directions.left && 'invisible'
                           )}
                         >
                           <XCircle className="h-8 w-8" />
                           <span className="hidden text-lg font-bold sm:inline">拒绝</span>
-                        </div>
-                        <div
+                        </motion.div>
+                        <motion.div
+                          style={
+                            directions.right
+                              ? { opacity: rightBadgeOpacity, scale: rightBadgeScale }
+                              : { opacity: 0 }
+                          }
                           className={cn(
-                            'flex items-center gap-2 rounded-lg px-4 py-2 transition-colors duration-300',
-                            swipeDirectionRef.current === 'right'
-                              ? 'scale-110 bg-green-500/20 text-green-500'
-                              : 'bg-muted/50 text-muted-foreground opacity-0',
+                            'flex items-center gap-2 rounded-lg bg-green-500/20 px-4 py-2 text-green-500',
                             !directions.right && 'invisible'
                           )}
                         >
                           <span className="hidden text-lg font-bold sm:inline">通过</span>
                           <CheckCircle2 className="h-8 w-8" />
-                        </div>
+                        </motion.div>
                       </>
                     )
                   })()}
@@ -1300,62 +1609,35 @@ export function ExpressionReviewer({
                     .map((expr, reverseIndex, array) => {
                       const index = array.length - 1 - reverseIndex // 0 is current, 1 is next...
                       const isCurrent = index === 0
+                      const reviewBadge = getReviewBadge(expr)
+                      const chatName = getChatName(expr)
+                      const formattedTime = formatTime(expr.create_date)
 
-                      // 计算样式
-                      let style: React.CSSProperties = {
-                        zIndex: 5 - index,
-                        position: 'absolute',
-                        width: '100%',
-                        transition: 'none',
+                      if (!isCurrent) {
+                        return (
+                          <BehindQuickCard
+                            key={expr.id}
+                            expr={expr}
+                            index={index}
+                            cardX={cardX}
+                            reviewBadge={reviewBadge}
+                            chatName={chatName}
+                            formattedTime={formattedTime}
+                          />
+                        )
                       }
 
-                      if (isCurrent) {
-                        // 当前卡片：位姿由 MotionValue 控制，通过 motion.div 渲染
-                        // style 仅保留非动画属性
-                        style = {
-                          ...style,
-                          cursor: 'grab',
-                        }
-                      } else {
-                        // 后方卡片样式
-                        const progress = Math.min(Math.abs(swipeOffsetRef.current) / 200, 1) // 0 to 1
+                      const directions = getAllowedDirections(expr)
+                      const invalidOpacity =
+                        !directions.left && !directions.right
+                          ? invalidAnyOpacity
+                          : !directions.left
+                            ? invalidLeftOpacity
+                            : !directions.right
+                              ? invalidRightOpacity
+                              : 0
 
-                        // 计算指定索引的样式属性
-                        const getStyleForIndex = (i: number) => {
-                          // 增加一些伪随机的错位感，让堆叠看起来不那么死板
-                          const randomRotate = (i * 7) % 5
-                          const randomX = (i * 13) % 7
-
-                          return {
-                            scale: 1 - i * 0.05,
-                            translateY: i * 12,
-                            // 错位效果：奇偶交替旋转 + 伪随机偏移
-                            rotate: (i % 2 === 0 ? 1 : -1) * (i * 2) + randomRotate,
-                            translateX: (i % 2 === 0 ? -1 : 1) * (i * 4) + randomX,
-                          }
-                        }
-
-                        const base = getStyleForIndex(index)
-                        const target = getStyleForIndex(index - 1)
-
-                        // 插值计算：所有后方卡片都会跟随第一张卡片的滑动而向前移动
-                        const currentScale = base.scale + (target.scale - base.scale) * progress
-                        const currentTranslateY =
-                          base.translateY + (target.translateY - base.translateY) * progress
-                        const currentRotate = base.rotate + (target.rotate - base.rotate) * progress
-                        const currentTranslateX =
-                          base.translateX + (target.translateX - base.translateX) * progress
-
-                        style = {
-                          ...style,
-                          transform: `translate3d(${currentTranslateX}px, ${currentTranslateY}px, 0) scale(${currentScale}) rotate(${currentRotate}deg)`,
-                          opacity: 1 - index * 0.15,
-                          filter: `blur(${Math.max(0, index * 1.5 - progress)}px)`, // 模糊度也随之减小
-                          pointerEvents: 'none',
-                        }
-                      }
-
-                      return isCurrent ? (
+                      return (
                         <motion.div
                           key={expr.id}
                           ref={cardRef}
@@ -1369,7 +1651,15 @@ export function ExpressionReviewer({
                             // 冲突动效
                             conflictId === expr.id && 'bg-orange-50/10 ring-4 ring-orange-500/50'
                           )}
-                          style={{ ...style, x: cardX, rotate: cardRotate, opacity: cardOpacity }}
+                          style={{
+                            zIndex: 5,
+                            position: 'absolute',
+                            width: '100%',
+                            cursor: 'grab',
+                            x: cardX,
+                            rotate: cardRotate,
+                            opacity: cardOpacity,
+                          }}
                           onMouseDown={handleMouseDown}
                           onMouseMove={handleMouseMove}
                           onMouseUp={handleMouseUp}
@@ -1427,135 +1717,23 @@ export function ExpressionReviewer({
                             </motion.div>
                           )}
                           {/* 无效操作提示 */}
-                          <div
-                            className={cn(
-                              'pointer-events-none absolute inset-0 z-20 flex items-center justify-center transition-opacity duration-200',
-                              (swipeOffsetRef.current < -10 && !getAllowedDirections(expr).left) ||
-                                (swipeOffsetRef.current > 10 && !getAllowedDirections(expr).right)
-                                ? 'opacity-100'
-                                : 'opacity-0'
-                            )}
-                          >
-                            <div className="bg-background/80 border-border rounded-full border p-4 shadow-lg backdrop-blur-sm">
-                              <Ban className="text-muted-foreground h-12 w-12" />
-                            </div>
-                          </div>
-                          {/* 内容区 */}
-                          <div className="min-h-0 flex-1 space-y-3 overflow-hidden">
-                            {/* 状态和ID */}
-                            <div className="flex items-center justify-between">
-                              <span className="text-muted-foreground font-mono text-sm">
-                                #{expr.id}
-                              </span>
-                              <div className="flex items-center gap-2">{getReviewBadge(expr)}</div>
-                            </div>
-                            {/* 情景 */}
-                            <div className="space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-medium">
-                                情景
+                          {(!directions.left || !directions.right) && (
+                            <motion.div
+                              style={{ opacity: invalidOpacity }}
+                              className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
+                            >
+                              <div className="bg-background/80 border-border rounded-full border p-4 shadow-lg backdrop-blur-sm">
+                                <Ban className="text-muted-foreground h-12 w-12" />
                               </div>
-                              <div
-                                data-quick-review-situation="true"
-                                className="bg-muted/30 border-border/50 rounded-lg border p-3"
-                              >
-                                <p className="line-clamp-3 text-base leading-relaxed font-medium break-words sm:text-lg">
-                                  {expr.situation}
-                                </p>
-                              </div>
-                            </div>
-                            {/* 风格 */}
-                            <div className="min-h-0 space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-medium">
-                                风格
-                              </div>
-                              <div className="flex max-h-24 flex-wrap gap-2 overflow-y-auto pr-1">
-                                {expr.style.split(/[,，]/).map((s, i) => (
-                                  <Badge key={i} variant="secondary" className="font-normal">
-                                    {s.trim()}
-                                  </Badge>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-                          {/* 底部信息 */}
-                          <div className="text-muted-foreground mt-3 flex shrink-0 items-center justify-between gap-3 border-t pt-3 text-xs">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <div className="bg-primary/10 text-primary flex h-6 w-6 items-center justify-center rounded-full">
-                                <User className="h-3 w-3" />
-                              </div>
-                              <span title={getChatName(expr)} className="truncate font-medium">
-                                {getChatName(expr)}
-                              </span>
-                            </div>
-                            <span className="shrink-0 tabular-nums">
-                              {formatTime(expr.create_date)}
-                            </span>
-                          </div>
-                        </motion.div>
-                      ) : (
-                        <div
-                          key={expr.id}
-                          role="option"
-                          id={`quick-expr-${expr.id}`}
-                          aria-selected={false}
-                          data-quick-review-card="behind"
-                          className={cn(
-                            'bg-card flex h-full min-h-0 flex-col overflow-hidden rounded-xl border p-5 shadow-xl select-none sm:p-6'
+                            </motion.div>
                           )}
-                          style={style}
-                        >
-                          {/* 内容区 */}
-                          <div className="min-h-0 flex-1 space-y-3 overflow-hidden">
-                            {/* 状态和ID */}
-                            <div className="flex items-center justify-between">
-                              <span className="text-muted-foreground font-mono text-sm">
-                                #{expr.id}
-                              </span>
-                              <div className="flex items-center gap-2">{getReviewBadge(expr)}</div>
-                            </div>
-                            {/* 情景 */}
-                            <div className="space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-medium">
-                                情景
-                              </div>
-                              <div
-                                data-quick-review-situation="true"
-                                className="bg-muted/30 border-border/50 rounded-lg border p-3"
-                              >
-                                <p className="line-clamp-3 text-base leading-relaxed font-medium break-words sm:text-lg">
-                                  {expr.situation}
-                                </p>
-                              </div>
-                            </div>
-                            {/* 风格 */}
-                            <div className="min-h-0 space-y-1.5">
-                              <div className="text-muted-foreground text-xs font-medium">
-                                风格
-                              </div>
-                              <div className="flex max-h-24 flex-wrap gap-2 overflow-y-auto pr-1">
-                                {expr.style.split(/[,，]/).map((s, i) => (
-                                  <Badge key={i} variant="secondary" className="font-normal">
-                                    {s.trim()}
-                                  </Badge>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-                          {/* 底部信息 */}
-                          <div className="text-muted-foreground mt-3 flex shrink-0 items-center justify-between gap-3 border-t pt-3 text-xs">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <div className="bg-primary/10 text-primary flex h-6 w-6 items-center justify-center rounded-full">
-                                <User className="h-3 w-3" />
-                              </div>
-                              <span title={getChatName(expr)} className="truncate font-medium">
-                                {getChatName(expr)}
-                              </span>
-                            </div>
-                            <span className="shrink-0 tabular-nums">
-                              {formatTime(expr.create_date)}
-                            </span>
-                          </div>
-                        </div>
+                          <QuickCardBody
+                            expr={expr}
+                            reviewBadge={reviewBadge}
+                            chatName={chatName}
+                            formattedTime={formattedTime}
+                          />
+                        </motion.div>
                       )
                     })}
                 </div>
@@ -1582,7 +1760,7 @@ export function ExpressionReviewer({
                               : 'hover:border-red-200 hover:bg-red-50 hover:text-red-600'
                           )}
                           onClick={() => directions.left && handleQuickReview(false)}
-                          disabled={!directions.left || isAnimatingRef.current}
+                          disabled={!directions.left || isAnimating}
                         >
                           <XCircle className="h-8 w-8" />
                         </Button>
@@ -1598,7 +1776,7 @@ export function ExpressionReviewer({
                               : 'hover:border-green-200 hover:bg-green-50 hover:text-green-600'
                           )}
                           onClick={() => directions.right && handleQuickReview(true)}
-                          disabled={!directions.right || isAnimatingRef.current}
+                          disabled={!directions.right || isAnimating}
                         >
                           <CheckCircle2 className="h-8 w-8" />
                         </Button>

@@ -1,4 +1,11 @@
-export type WebAdapter = 'deepseek' | 'tavily' | 'stepsearch_mcp' | 'anysearch' | 'exa' | 'firecrawl' | `plugin:${string}/${string}`
+export type WebAdapter =
+  | 'deepseek'
+  | 'tavily'
+  | 'stepsearch_mcp'
+  | 'anysearch'
+  | 'exa'
+  | 'firecrawl'
+  | `plugin:${string}/${string}`
 
 export interface WebServiceConfig {
   adapter: WebAdapter

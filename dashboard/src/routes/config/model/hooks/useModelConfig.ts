@@ -1,15 +1,8 @@
 /**
  * useModelConfig —— Model 配置页面核心领域 hook（页面逻辑下沉）。
  *
- * 把 model.tsx 的状态机整体收编：models / apiProviders / model_task_config 三份「可编辑草稿」，
- * 以及围绕它们的加载（loadConfig）、手动保存（saveConfig）、模型/提供商 CRUD、搜索/分页/批量、
- * 表单校验、任务配置问题检查、提供商连接测试、提供商删除级联移除关联模型等全部编排。
- *
- * 设计判断：
- * - 不引入 useQuery —— 这三份是加载进本地态、autosave 回写的草稿，不是只读服务端态；
- *   保留「加载→本地草稿」与 updateModelConfig/Section 写回。
- * - models / providers / taskConfig / save 高度耦合（provider 删除连带删模型跨三份状态、
- *   手动保存需要三者），故合并为一个核心 hook，避免互相回调的脆弱接口。
+ * models / model_task_config 编辑草稿共用自动保存，提供商确认写入后再更新列表。
+ * - 模型与提供商改名、级联删除需要一并提交关联变更，所有写入共用队列。
  * - embedding 换模型警告单独收进 useEmbeddingWarning（usePendingOperation 包装），
  *   本 hook 通过 applyEmbeddingUpdate / detectChange 与其协调。
  */
@@ -19,7 +12,6 @@ import { ToastAction, type ToastActionElement } from '@/components/ui/toast'
 import {
   createModelConfigVersion,
   deleteModelConfigVersion,
-  getModelConfig,
   getModelConfigCached,
   getModelConfigSchema,
   getModelConfigVersions,
@@ -27,7 +19,6 @@ import {
   testModelCapability,
   testProviderConnection,
   updateModelConfig as saveModelConfig,
-  updateModelConfigSection as saveModelSection,
 } from '@/lib/config-api'
 import type {
   ModelConfigVersionInfo,
@@ -37,9 +28,15 @@ import type {
 import { useToast } from '@/hooks/use-toast'
 import type { ConfigSchema } from '@/types/config-schema'
 
-import type { ModelInfo, ModelPricePeriod, ModelTaskConfig, ProviderConfig, TaskConfig } from '../types'
+import type {
+  ModelInfo,
+  ModelPricePeriod,
+  ModelTaskConfig,
+  ProviderConfig,
+  TaskConfig,
+} from '../types'
 import { serializeModel } from '../serializeModel'
-import type { APIProvider, DeleteConfirmState } from '../../modelProvider/types'
+import type { APIProvider } from '../../modelProvider/types'
 import { cleanProviderData } from '../../modelProvider/utils'
 import { findTemplateByBaseUrl, PROVIDER_TEMPLATES } from '../../providerTemplates'
 import { useModelAutoSave } from './useModelAutoSave'
@@ -47,14 +44,6 @@ import { useEmbeddingWarning, type PendingEmbeddingUpdate } from './useEmbedding
 import { readWebSearchConfig, type WebSearchConfig } from '../../webSearch/types'
 
 const ADVANCED_MODEL_TASK_NAMES = new Set(['memory', 'learner', 'voice', 'tts'])
-
-/** Unwrap backend `{ success, config }` envelope to get the actual config */
-function unwrapModelConfig(data: unknown): Record<string, unknown> {
-  if (data && typeof data === 'object' && 'config' in data) {
-    return (data as { config: Record<string, unknown> }).config
-  }
-  return data as Record<string, unknown>
-}
 
 function getRequiredTaskNames(schema: ConfigSchema | null): Set<string> {
   return new Set(
@@ -73,6 +62,7 @@ export interface ModelFormErrors {
   api_provider?: string
   model_identifier?: string
   price_periods?: string
+  price_excluded_dates?: string
 }
 
 function validatePricePeriods(periods: ModelPricePeriod[] = []): string | undefined {
@@ -89,7 +79,11 @@ function validatePricePeriods(periods: ModelPricePeriod[] = []): string | undefi
       ['start_time', '开始时间'],
       ['end_time', '结束时间'],
     ] as const) {
-      if (typeof period[field] !== 'string' || period[field].length !== 5 || !timePattern.test(period[field])) {
+      if (
+        typeof period[field] !== 'string' ||
+        period[field].length !== 5 ||
+        !timePattern.test(period[field])
+      ) {
         return `时段 ${index + 1} 的${label}必须为 HH:MM（00:00-23:59）`
       }
     }
@@ -128,53 +122,112 @@ function validatePricePeriods(periods: ModelPricePeriod[] = []): string | undefi
   return undefined
 }
 
-interface ProviderSaveBarrierCheckpoint {
-  generation: number
-  sourceSnapshot: string
-  targetSnapshot: string
+function validatePriceExcludedDates(dates: string[] = []): string | undefined {
+  const datePattern = /^(\d{4})-(\d{2})-(\d{2})$/
+  for (const raw of dates) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : ''
+    if (!trimmed) continue
+    const match = datePattern.exec(trimmed)
+    if (!match) {
+      return `排除日期 "${trimmed}" 无效，请使用 YYYY-MM-DD 格式的有效日期`
+    }
+    const year = Number(match[1])
+    const month = Number(match[2])
+    const day = Number(match[3])
+    const parsed = new Date(Date.UTC(year, month - 1, day))
+    if (
+      parsed.getUTCFullYear() !== year ||
+      parsed.getUTCMonth() + 1 !== month ||
+      parsed.getUTCDate() !== day
+    ) {
+      return `排除日期 "${trimmed}" 无效，请使用 YYYY-MM-DD 格式的有效日期`
+    }
+  }
+  return undefined
 }
 
-interface ConfigDraftPersistResult {
-  applyModels: boolean
-  applyProviders: boolean
-  applyTaskConfig: boolean
+type BatchAddModelItem = {
+  model_identifier: string
+  name: string
+  model_type: ModelInfo['model_type']
+}
+
+function allocateBatchModelName(
+  desiredName: string,
+  providerName: string,
+  usedNames: Set<string>
+): string {
+  const base = desiredName.trim()
+  if (!usedNames.has(base.toLowerCase())) return base
+  const withProvider = `${base} (${providerName})`
+  if (!usedNames.has(withProvider.toLowerCase())) return withProvider
+  let suffix = 2
+  let candidate = `${withProvider} #${suffix}`
+  while (usedNames.has(candidate.toLowerCase())) {
+    suffix += 1
+    candidate = `${withProvider} #${suffix}`
+  }
+  return candidate
+}
+
+function createCleanBatchModel(
+  providerName: string,
+  item: BatchAddModelItem,
+  name: string
+): ModelInfo {
+  return serializeModel({
+    model_identifier: item.model_identifier,
+    model_type: item.model_type,
+    name,
+    api_provider: providerName,
+    price_in: 0,
+    price_out: 0,
+    cache_price_in: 0,
+    price_periods: [],
+    price_excluded_dates: [],
+    temperature: null,
+    send_temperature: true,
+    max_tokens: null,
+    visual: false,
+    max_images: 0,
+    image_max_side: 8000,
+    image_min_side: 1,
+    force_stream_mode: false,
+    extra_params: {},
+  })
 }
 
 export function useModelConfig() {
   const { toast } = useToast()
   const [configWarnings, setConfigWarnings] = useState<string[]>([])
-  const sharedRevision = useRef<string | undefined>(undefined)
-  const updateModelConfig = useCallback(async (data: Record<string, unknown>) => {
-    const result = await (sharedRevision.current === undefined ? saveModelConfig(data) : saveModelConfig(data, sharedRevision.current))
-    if (typeof result.catalog_revision === 'string') sharedRevision.current = result.catalog_revision
+  const revisions = useRef<{ catalog: string; tasks: string } | null>(null)
+  const updateModelConfig = useCallback(async (changes: Record<string, unknown>) => {
+    const current = revisions.current
+    if (!current) throw new Error('请先加载模型配置')
+    const wroteTasks = 'model_task_config' in changes
+    const data = wroteTasks ? { ...changes, _task_revision: current.tasks } : changes
+    const result = await saveModelConfig(data, current.catalog)
+    // 只推进本次编辑的版本，其他草稿仍基于原先加载的配置。
+    if ('models' in changes || 'api_providers' in changes || 'web' in changes) {
+      current.catalog = result.catalog_revision
+    }
+    if (wroteTasks) current.tasks = result.task_revision
     setConfigWarnings((result.warnings as string[] | undefined) ?? [])
-    return result
-  }, [])
-  const updateModelConfigSection = useCallback(async (section: string, data: unknown) => {
-    const result = await (sharedRevision.current === undefined ? saveModelSection(section, data) : saveModelSection(section, data, sharedRevision.current))
-    if (typeof result.catalog_revision === 'string') sharedRevision.current = result.catalog_revision
-    setConfigWarnings((result.warnings as string[] | undefined) ?? [])
-    return result
   }, [])
 
-  // ---- 三份可编辑草稿 + 派生态 ----
-  const [models, setModels] = useState<ModelInfo[]>([])
-  const [providers, setProviders] = useState<string[]>([])
-  const [providerConfigs, setProviderConfigs] = useState<ProviderConfig[]>([])
-  const [apiProviders, setApiProviders] = useState<APIProvider[]>([])
-  const [modelNames, setModelNames] = useState<string[]>([])
+  // ---- 模型和分工草稿、已保存的提供商 ----
+  const [models, setModelList] = useState<ModelInfo[]>([])
+  const [apiProviders, setApiProviders] = useState<ProviderConfig[]>([])
+  const providers = useMemo(() => apiProviders.map((provider) => provider.name), [apiProviders])
   const [taskConfig, setTaskConfig] = useState<ModelTaskConfig | null>(null)
   const [webConfig, setWebConfig] = useState<WebSearchConfig>(() => readWebSearchConfig(undefined))
 
   // ---- 加载 / 保存状态 ----
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  const [modelAutoSaving, setModelAutoSaving] = useState(false)
-  const [providerAutoSaving, setProviderAutoSaving] = useState(false)
-  const [modelHasUnsavedChanges, setModelHasUnsavedChanges] = useState(false)
-  const [providerHasUnsavedChanges, setProviderHasUnsavedChanges] = useState(false)
-  const autoSaving = modelAutoSaving || providerAutoSaving
-  const hasUnsavedChanges = modelHasUnsavedChanges || providerHasUnsavedChanges
+  const [autoSaving, setAutoSaving] = useState(false)
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false)
 
   // ---- 分工方案 ----
   const [activeConfigVersion, setActiveConfigVersion] = useState<ModelConfigVersionInfo | null>(
@@ -197,17 +250,25 @@ export function useModelConfig() {
   const [providerDialogOpen, setProviderDialogOpen] = useState(false)
   const [editingProvider, setEditingProvider] = useState<APIProvider | null>(null)
   const [editingProviderIndex, setEditingProviderIndex] = useState<number | null>(null)
-  const [providerDeleteDialogOpen, setProviderDeleteDialogOpen] = useState(false)
-  const [deletingProviderIndex, setDeletingProviderIndex] = useState<number | null>(null)
+  const [providerDeletion, setProviderDeletion] = useState<{
+    name: string
+    confirmImpact: boolean
+  } | null>(null)
 
-  // ---- 搜索 / 分页 / 批量选择 ----
+  // ---- 搜索 / 批量选择 ----
   const [searchQuery, setSearchQuery] = useState('')
   const [modelProviderFilter, setModelProviderFilter] = useState('')
-  const [selectedModels, setSelectedModels] = useState<Set<number>>(new Set())
+  const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set())
+  const setModels = useCallback((next: ModelInfo[]) => {
+    setModelList(next)
+    // 删除或改名后丢弃退出列表的名称，列表顺序变化不影响其余勾选项。
+    setSelectedModels((selected) => {
+      if (!selected.size) return selected
+      const names = new Set(next.map((model) => model.name))
+      return new Set([...selected].filter((name) => names.has(name)))
+    })
+  }, [])
   const [batchDeleteDialogOpen, setBatchDeleteDialogOpen] = useState(false)
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
-  const [jumpToPage, setJumpToPage] = useState('')
 
   // ---- 提供商连接测试 ----
   const [testingProviders, setTestingProviders] = useState<Set<string>>(new Set())
@@ -233,16 +294,6 @@ export function useModelConfig() {
     []
   )
 
-  // ---- 提供商删除级联确认 ----
-  const [deleteConfirmState, setDeleteConfirmState] = useState<DeleteConfirmState>({
-    isOpen: false,
-    providersToDelete: [],
-    affectedModels: [],
-    pendingProviders: [],
-    context: 'auto',
-    oldProviders: [],
-  })
-
   // ---- schema / 任务配置问题检查 ----
   const [taskConfigSchema, setTaskConfigSchema] = useState<ConfigSchema | null>(null)
   const taskConfigSchemaRef = useRef<ConfigSchema | null>(null)
@@ -251,16 +302,7 @@ export function useModelConfig() {
   >([])
   const [emptyTasks, setEmptyTasks] = useState<string[]>([])
 
-  // ---- provider 自动保存定时器 / 快照 ----
-  const providerAutoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const isMountedRef = useRef(true)
-  const providersSnapshotRef = useRef<string | null>(null)
-  const latestProvidersSnapshotRef = useRef('')
-  const providerGenerationRef = useRef(0)
-  const providerSaveCountRef = useRef(0)
   const configWriteChainRef = useRef<Promise<void>>(Promise.resolve())
-  latestProvidersSnapshotRef.current = JSON.stringify(apiProviders.map(cleanProviderData))
-
   const enqueueConfigWrite = useCallback((operation: () => Promise<void>): Promise<void> => {
     const operationPromise = configWriteChainRef.current.then(operation)
     // 单次写入失败不能阻断后续保存，但调用方仍会收到本次失败。
@@ -282,59 +324,18 @@ export function useModelConfig() {
   // 自动保存 models / taskConfig（沿用既有 hook）
   const {
     cancelPendingTimers: cancelModelAutoSaveTimers,
-    commitSaveBarrier,
     initialLoadRef,
-    prepareSaveBarrier,
     resetSnapshots,
+    runSaveBarrier,
   } = useModelAutoSave({
     models,
     taskConfig,
     enqueueWrite: enqueueConfigWrite,
-    saveSection: updateModelConfigSection,
-    onSavingChange: setModelAutoSaving,
-    onUnsavedChange: setModelHasUnsavedChanges,
+    saveChanges: updateModelConfig,
+    onSavingChange: setAutoSaving,
+    onUnsavedChange: setHasUnsavedChanges,
     onSaveError: handleAutoSaveError,
   })
-
-  const cancelProviderAutoSaveTimer = useCallback(() => {
-    if (providerAutoSaveTimerRef.current) {
-      clearTimeout(providerAutoSaveTimerRef.current)
-      providerAutoSaveTimerRef.current = null
-    }
-  }, [])
-
-  const prepareProviderSaveBarrier = useCallback(
-    (nextProviders: APIProvider[]): ProviderSaveBarrierCheckpoint => {
-      cancelProviderAutoSaveTimer()
-      return {
-        generation: providerGenerationRef.current,
-        sourceSnapshot: latestProvidersSnapshotRef.current,
-        targetSnapshot: JSON.stringify(nextProviders.map(cleanProviderData)),
-      }
-    },
-    [cancelProviderAutoSaveTimer]
-  )
-
-  const commitProviderSaveBarrier = useCallback(
-    (checkpoint: ProviderSaveBarrierCheckpoint): boolean => {
-      providersSnapshotRef.current = checkpoint.targetSnapshot
-      const applyProviders =
-        checkpoint.generation === providerGenerationRef.current &&
-        checkpoint.sourceSnapshot === latestProvidersSnapshotRef.current
-
-      if (applyProviders) {
-        latestProvidersSnapshotRef.current = checkpoint.targetSnapshot
-      }
-      setProviderHasUnsavedChanges(latestProvidersSnapshotRef.current !== checkpoint.targetSnapshot)
-      return applyProviders
-    },
-    []
-  )
-
-  const updateProviderSavingCount = useCallback((delta: number) => {
-    providerSaveCountRef.current += delta
-    setProviderAutoSaving(providerSaveCountRef.current > 0)
-  }, [])
 
   // 检查任务配置问题
   const checkTaskConfigIssues = useCallback(
@@ -414,132 +415,117 @@ export function useModelConfig() {
   }, [toast])
 
   // 加载配置
-  const loadConfig = useCallback(async () => {
-    try {
-      setLoading(true)
-      // 用 allSettled：模型配置为必需，schema 为可选，二者失败互不影响
-      const [result, schemaResult, versionsResult] = await Promise.allSettled([
-        getModelConfigCached(),
-        getModelConfigSchema(),
-        getModelConfigVersions(),
-      ])
-      if (result.status !== 'fulfilled') {
-        toast({
-          title: '加载失败',
-          description: result.reason instanceof Error ? result.reason.message : '加载模型配置失败',
-          variant: 'destructive',
-        })
-        setLoading(false)
-        return
-      }
-      const config = unwrapModelConfig(result.value)
-      const shared = config._shared_catalog as { revision: string } | undefined
-      sharedRevision.current = shared?.revision
-      setConfigWarnings((config._warnings as string[] | undefined) ?? [])
-      setWebConfig(readWebSearchConfig(config.web))
-      const modelList = (config.models as ModelInfo[]) || []
-      for (const model of modelList) {
-        if (!['llm', 'embedding', 'image_embedding', 'asr', 'tts'].includes(model.model_type)) {
-          throw new Error(`模型 ${model.name} 缺少或包含无效的 model_type，请检查配置升级是否完成`)
+  const loadConfig = useCallback(
+    async (refresh = false) => {
+      try {
+        setLoading(true)
+        // 模型配置为必需，schema 和方案列表可以独立加载失败。
+        const [result, schemaResult, versionsResult] = await Promise.allSettled([
+          getModelConfigCached(refresh),
+          getModelConfigSchema(),
+          getModelConfigVersions(),
+        ])
+        if (result.status === 'rejected') throw result.reason
+        const config = result.value
+        const modelList = config.models as ModelInfo[]
+        for (const model of modelList) {
+          if (!['llm', 'embedding', 'image_embedding', 'asr', 'tts'].includes(model.model_type)) {
+            throw new Error(
+              `模型 ${model.name} 缺少或包含无效的 model_type，请检查配置升级是否完成`
+            )
+          }
         }
-      }
-      setModels(modelList)
-      setModelNames(modelList.map((m) => m.name))
+        const providerList = (config.api_providers as APIProvider[]).map(cleanProviderData)
+        const taskConf = (config.model_task_config as ModelTaskConfig | undefined) ?? null
+        const loadedWeb = readWebSearchConfig(config.web)
 
-      const providerList = (config.api_providers as ProviderConfig[]) || []
-      setProviders(providerList.map((p) => p.name))
-      setProviderConfigs(providerList)
-      setApiProviders(providerList.map((provider) => cleanProviderData(provider as APIProvider)))
-      const providersSnapshot = JSON.stringify(
-        providerList.map((provider) => cleanProviderData(provider as APIProvider))
-      )
-      providersSnapshotRef.current = providersSnapshot
-      latestProvidersSnapshotRef.current = providersSnapshot
-      providerGenerationRef.current += 1
-
-      const taskConf = (config.model_task_config as ModelTaskConfig) || null
-      setTaskConfig(taskConf)
-      resetSnapshots(modelList, taskConf)
-
-      // 解析 model_task_config 的 schema
-      let nextTaskConfigSchema: ConfigSchema | null = null
-      if (schemaResult.status === 'fulfilled' && schemaResult.value) {
-        const schema = (schemaResult.value as unknown as Record<string, unknown>)
-          .schema as ConfigSchema
-        nextTaskConfigSchema = schema.nested?.model_task_config ?? null
+        // 解析 model_task_config 的 schema
+        const nextTaskConfigSchema =
+          schemaResult.status === 'fulfilled'
+            ? (schemaResult.value.nested?.model_task_config ?? null)
+            : null
+        if (schemaResult.status === 'rejected') {
+          console.error('加载模型配置架构失败:', schemaResult.reason)
+        }
         taskConfigSchemaRef.current = nextTaskConfigSchema
         setTaskConfigSchema(nextTaskConfigSchema)
-      }
-      if (versionsResult.status === 'fulfilled') {
-        setActiveConfigVersion(versionsResult.value.active_version)
-        setConfigVersions(versionsResult.value.versions)
-      } else {
-        console.error('加载分工方案失败:', versionsResult.reason)
-      }
+        if (versionsResult.status === 'fulfilled') {
+          setActiveConfigVersion(versionsResult.value.active_version)
+          setConfigVersions(versionsResult.value.versions)
+        } else {
+          console.error('加载分工方案失败:', versionsResult.reason)
+        }
 
-      // 检查任务配置问题
-      checkTaskConfigIssues(taskConf, modelList, nextTaskConfigSchema)
+        // 检查任务配置问题
+        checkTaskConfigIssues(taskConf, modelList, nextTaskConfigSchema)
 
-      // 初始化上一次的 embedding 模型列表
-      const embeddingModels = taskConf?.embedding?.model_list || []
-      setPreviousEmbedding(embeddingModels)
-      setModelHasUnsavedChanges(false)
-      setProviderHasUnsavedChanges(false)
-      initialLoadRef.current = false
-    } catch (error) {
-      console.error('加载配置失败:', error)
-    } finally {
-      setLoading(false)
-    }
-  }, [initialLoadRef, checkTaskConfigIssues, resetSnapshots, setPreviousEmbedding, toast])
+        revisions.current = {
+          catalog: config._shared_catalog.revision,
+          tasks: config._task_revision,
+        }
+        setConfigWarnings((config._warnings as string[] | undefined) ?? [])
+        setWebConfig(loadedWeb)
+        setModels(modelList)
+        setApiProviders(providerList)
+        setTaskConfig(taskConf)
+        resetSnapshots(modelList, taskConf)
+
+        // 初始化上一次的 embedding 模型列表
+        const embeddingModels = taskConf?.embedding?.model_list || []
+        setPreviousEmbedding(embeddingModels)
+        initialLoadRef.current = false
+        setLoadError(null)
+        return true
+      } catch (error) {
+        console.error('加载模型配置失败:', error)
+        revisions.current = null
+        setLoadError(error instanceof Error ? error.message : String(error))
+        return false
+      } finally {
+        setLoading(false)
+      }
+    },
+    [initialLoadRef, checkTaskConfigIssues, resetSnapshots, setModels, setPreviousEmbedding]
+  )
 
   // 初始加载
   useEffect(() => {
     loadConfig()
   }, [loadConfig])
 
-  // 获取指定提供商的配置
-  const getProviderConfig = useCallback(
-    (providerName: string): ProviderConfig | undefined => {
-      return providerConfigs.find((p) => p.name === providerName)
-    },
-    [providerConfigs]
+  const providerSnapshot = useMemo(
+    () => new Map(apiProviders.map((provider, index) => [provider.name, { provider, index }])),
+    [apiProviders]
   )
 
-  // ---- 提供商状态同步 / 级联删除 ----
-  const syncProviderState = useCallback((nextProviders: APIProvider[]) => {
-    const cleanedProviders = nextProviders.map(cleanProviderData)
-    setApiProviders(cleanedProviders)
-    setProviders(cleanedProviders.map((provider) => provider.name))
-    setProviderConfigs(
-      cleanedProviders.map((provider) => ({
-        name: provider.name,
-        base_url: provider.base_url,
-        api_key: provider.api_key,
-        client_type: provider.client_type,
-        default_headers: provider.default_headers,
-        max_retry: provider.max_retry,
-        timeout: provider.timeout,
-        retry_interval: provider.retry_interval,
-      }))
-    )
-  }, [])
+  const taskUsageMap = useMemo(() => {
+    const usage = new Map<string, string[]>()
+    if (!taskConfig) return usage
+    for (const [taskName, task] of Object.entries(taskConfig)) {
+      if (taskName === 'web_search' || !task?.model_list) continue
+      for (const modelName of task.model_list) {
+        const tasks = usage.get(modelName)
+        if (tasks) tasks.push(taskName)
+        else usage.set(modelName, [taskName])
+      }
+    }
+    return usage
+  }, [taskConfig])
+
+  // 获取指定提供商的配置
+  const getProviderConfig = useCallback(
+    (providerName: string): ProviderConfig | undefined =>
+      providerSnapshot.get(providerName)?.provider,
+    [providerSnapshot]
+  )
 
   const removeModelsAndTaskReferences = useCallback(
     (
       sourceModels: ModelInfo[],
       sourceTaskConfig: ModelTaskConfig | null,
-      removedModels: unknown[]
+      removedModels: ModelInfo[]
     ) => {
-      const removedModelNames = new Set(
-        removedModels
-          .map((model) =>
-            typeof model === 'object' && model !== null && 'name' in model
-              ? String((model as Record<string, unknown>).name)
-              : ''
-          )
-          .filter(Boolean)
-      )
+      const removedModelNames = new Set(removedModels.map((model) => model.name))
       if (removedModelNames.size === 0) {
         return { models: sourceModels, taskConfig: sourceTaskConfig }
       }
@@ -549,239 +535,86 @@ export function useModelConfig() {
         return { models: nextModels, taskConfig: sourceTaskConfig }
       }
 
+      let tasksChanged = false
       const nextTaskConfig: ModelTaskConfig = {}
       for (const [taskName, task] of Object.entries(sourceTaskConfig)) {
         if (taskName === 'web_search') {
           nextTaskConfig[taskName] = task
           continue
         }
-        nextTaskConfig[taskName] = {
-          ...task,
-          model_list: (task?.model_list || []).filter(
-            (modelName) => !removedModelNames.has(modelName)
-          ),
+        const currentList = task?.model_list || []
+        const filteredList = currentList.filter((modelName) => !removedModelNames.has(modelName))
+        if (filteredList.length !== currentList.length) {
+          tasksChanged = true
+          nextTaskConfig[taskName] = { ...task, model_list: filteredList }
+        } else {
+          nextTaskConfig[taskName] = task
         }
       }
-      return { models: nextModels, taskConfig: nextTaskConfig }
+      return { models: nextModels, taskConfig: tasksChanged ? nextTaskConfig : sourceTaskConfig }
     },
     []
-  )
-
-  const checkDeleteProviderImpact = useCallback(
-    async (nextProviders: APIProvider[], context: 'auto' | 'manual' = 'auto') => {
-      const oldProviderNames = new Set(apiProviders.map((provider) => provider.name))
-      const nextProviderNames = new Set(nextProviders.map((provider) => provider.name))
-      const deletedProviders = Array.from(oldProviderNames).filter(
-        (name) => !nextProviderNames.has(name)
-      )
-
-      if (deletedProviders.length === 0) {
-        return { shouldProceed: true }
-      }
-
-      const affectedModels = models.filter((model) => deletedProviders.includes(model.api_provider))
-      if (affectedModels.length === 0) {
-        return { shouldProceed: true }
-      }
-
-      setDeleteConfirmState({
-        isOpen: true,
-        providersToDelete: deletedProviders,
-        affectedModels,
-        pendingProviders: nextProviders,
-        context,
-        oldProviders: [...apiProviders],
-      })
-      return { shouldProceed: false }
-    },
-    [apiProviders, models]
   )
 
   const persistModelConfigDraft = useCallback(
     async (
       nextModels: ModelInfo[],
       nextTaskConfig: ModelTaskConfig | null,
-      nextApiProviders: APIProvider[]
-    ): Promise<ConfigDraftPersistResult> => {
-      const modelCheckpoint = prepareSaveBarrier(nextModels, nextTaskConfig)
-      const providerCheckpoint = prepareProviderSaveBarrier(nextApiProviders)
-
-      // 屏障在首次 await 前入队；此后产生的自动保存只能排在整份写入之后。
-      const savePromise = enqueueConfigWrite(async () => {
-        const config = unwrapModelConfig(await getModelConfig())
-        config.api_providers = nextApiProviders.map(cleanProviderData)
-        config.models = nextModels.map(serializeModel)
-        config.model_task_config = nextTaskConfig
-        await updateModelConfig(config)
+      nextProviders?: APIProvider[],
+      renames?: Record<string, string>
+    ) => {
+      // 与自动保存共用队列。跨小节的修改一次提交，未编辑的分工和提供商不随旧草稿回写。
+      const { applied } = await runSaveBarrier(nextModels, nextTaskConfig, async (checkpoint) => {
+        await enqueueConfigWrite(async () => {
+          const changes = checkpoint.changes()
+          const cleanedProviders = nextProviders?.map(cleanProviderData)
+          if (cleanedProviders) changes.api_providers = cleanedProviders
+          if (renames) changes._model_renames = renames
+          if (Object.keys(changes).length) await updateModelConfig(changes)
+          if (cleanedProviders) setApiProviders(cleanedProviders)
+        })
       })
-      await savePromise
 
-      const modelCommit = commitSaveBarrier(modelCheckpoint)
-      const applyProviders = commitProviderSaveBarrier(providerCheckpoint)
-      return {
-        applyModels: modelCommit.applyModels,
-        applyProviders,
-        applyTaskConfig: modelCommit.applyTaskConfig,
-      }
+      const { applyModels, applyTaskConfig } = applied
+      if (applyModels) setModels(nextModels)
+      if (applyTaskConfig) setTaskConfig(nextTaskConfig)
+      if (applyModels && applyTaskConfig) checkTaskConfigIssues(nextTaskConfig, nextModels)
+      return applyModels && applyTaskConfig
     },
     [
-      commitProviderSaveBarrier,
-      commitSaveBarrier,
+      checkTaskConfigIssues,
       enqueueConfigWrite,
-      prepareProviderSaveBarrier,
-      prepareSaveBarrier,
+      runSaveBarrier,
+      setModels,
+      updateModelConfig,
     ]
   )
 
   const saveProviders = useCallback(
-    async (nextProviders: APIProvider[], affectedModels: unknown[] = []) => {
-      const cleanedProviders = nextProviders.map(cleanProviderData)
+    async (nextProviders: APIProvider[], affectedModels: ModelInfo[] = []) => {
       if (affectedModels.length === 0) {
-        // 单独保存提供商，允许先配置提供商再添加模型；模型和任务草稿继续各自自动保存。
-        const providerCheckpoint = prepareProviderSaveBarrier(cleanedProviders)
+        // 单独保存提供商，允许先配置提供商再添加模型，保留模型和任务草稿的自动保存。
+        const cleanedProviders = nextProviders.map(cleanProviderData)
         await enqueueConfigWrite(async () => {
-          await updateModelConfigSection('api_providers', cleanedProviders)
+          await updateModelConfig({ api_providers: cleanedProviders })
+          setApiProviders(cleanedProviders)
         })
-        if (commitProviderSaveBarrier(providerCheckpoint)) {
-          syncProviderState(cleanedProviders)
-        }
         return
       }
 
-      // 级联删除涉及模型和任务引用，必须整份写入，避免产生不一致的中间状态。
-      const { models: nextModels, taskConfig: nextTaskConfig } = removeModelsAndTaskReferences(
-        models,
-        taskConfig,
-        affectedModels
-      )
-
-      const persistResult = await persistModelConfigDraft(
-        nextModels,
-        nextTaskConfig,
-        cleanedProviders
-      )
-      if (persistResult.applyProviders) {
-        syncProviderState(cleanedProviders)
-      }
-      if (persistResult.applyModels) {
-        setModels(nextModels)
-        setModelNames(nextModels.map((model) => model.name))
-      }
-      if (persistResult.applyTaskConfig) {
-        setTaskConfig(nextTaskConfig)
-      }
-      if (persistResult.applyModels && persistResult.applyTaskConfig) {
-        checkTaskConfigIssues(nextTaskConfig, nextModels)
-      }
+      // 级联删除涉及模型和任务引用，变更的小节必须一起写入。
+      const next = removeModelsAndTaskReferences(models, taskConfig, affectedModels)
+      await persistModelConfigDraft(next.models, next.taskConfig, nextProviders)
     },
     [
-      checkTaskConfigIssues,
-      commitProviderSaveBarrier,
       enqueueConfigWrite,
       models,
       persistModelConfigDraft,
-      prepareProviderSaveBarrier,
       removeModelsAndTaskReferences,
-      syncProviderState,
       taskConfig,
+      updateModelConfig,
     ]
   )
-
-  const autoSaveProviders = useCallback(
-    async (nextProviders: APIProvider[], snapshot: string, generation: number) => {
-      if (initialLoadRef.current) return
-      if (
-        generation !== providerGenerationRef.current ||
-        snapshot !== latestProvidersSnapshotRef.current
-      ) {
-        return
-      }
-
-      const { shouldProceed } = await checkDeleteProviderImpact(nextProviders, 'auto')
-      if (!shouldProceed) {
-        setProviderHasUnsavedChanges(true)
-        return
-      }
-      if (
-        generation !== providerGenerationRef.current ||
-        snapshot !== latestProvidersSnapshotRef.current
-      ) {
-        return
-      }
-
-      updateProviderSavingCount(1)
-      try {
-        await enqueueConfigWrite(async () => {
-          await updateModelConfigSection('api_providers', nextProviders.map(cleanProviderData))
-        })
-        if (
-          generation === providerGenerationRef.current &&
-          snapshot === latestProvidersSnapshotRef.current
-        ) {
-          providersSnapshotRef.current = snapshot
-          setProviderHasUnsavedChanges(false)
-        }
-      } catch (error) {
-        console.error('自动保存提供商失败:', error)
-        if (generation === providerGenerationRef.current) {
-          toast({
-            title: '自动保存失败',
-            description: (error as Error).message,
-            variant: 'destructive',
-          })
-          setProviderHasUnsavedChanges(true)
-        }
-      } finally {
-        updateProviderSavingCount(-1)
-      }
-    },
-    [
-      checkDeleteProviderImpact,
-      enqueueConfigWrite,
-      initialLoadRef,
-      toast,
-      updateProviderSavingCount,
-    ]
-  )
-
-  // 在定时器清理前标记卸载，让切换页面时的待保存改动立即入队。
-  useEffect(() => {
-    isMountedRef.current = true
-    return () => {
-      isMountedRef.current = false
-    }
-  }, [])
-
-  // 监听 apiProviders 变化，防抖自动保存
-  useEffect(() => {
-    if (initialLoadRef.current) return
-    const snapshot = JSON.stringify(apiProviders.map(cleanProviderData))
-    if (providersSnapshotRef.current === null) {
-      providersSnapshotRef.current = snapshot
-      return
-    }
-
-    providerGenerationRef.current += 1
-    const generation = providerGenerationRef.current
-    const dirty = snapshot !== providersSnapshotRef.current || providerSaveCountRef.current > 0
-    setProviderHasUnsavedChanges(dirty)
-    if (!dirty) return
-
-    providerAutoSaveTimerRef.current = setTimeout(() => {
-      providerAutoSaveTimerRef.current = null
-      void autoSaveProviders(apiProviders, snapshot, generation)
-    }, 2000)
-
-    return () => {
-      if (providerAutoSaveTimerRef.current) {
-        clearTimeout(providerAutoSaveTimerRef.current)
-        providerAutoSaveTimerRef.current = null
-        if (!isMountedRef.current) {
-          void autoSaveProviders(apiProviders, snapshot, generation)
-        }
-      }
-    }
-  }, [apiProviders, autoSaveProviders, initialLoadRef])
 
   // 一键删除所有无效模型引用
   const handleRemoveInvalidRefs = useCallback(() => {
@@ -816,37 +649,8 @@ export function useModelConfig() {
   }, [taskConfig, models, toast])
 
   const persistCurrentDraft = useCallback(async () => {
-    return persistModelConfigDraft(models, taskConfig, apiProviders)
-  }, [apiProviders, models, persistModelConfigDraft, taskConfig])
-
-  // 保存配置（手动保存）
-  const saveConfig = useCallback(async () => {
-    try {
-      setSaving(true)
-
-      const persistResult = await persistCurrentDraft()
-      toast({
-        title: '保存成功',
-        description: '模型配置已保存',
-      })
-      if (
-        persistResult.applyModels &&
-        persistResult.applyProviders &&
-        persistResult.applyTaskConfig
-      ) {
-        await loadConfig() // 保存期间没有新编辑时再重新加载，避免覆盖屏障后的草稿。
-      }
-    } catch (error) {
-      console.error('保存配置失败:', error)
-      toast({
-        title: '保存失败',
-        description: (error as Error).message,
-        variant: 'destructive',
-      })
-    } finally {
-      setSaving(false)
-    }
-  }, [loadConfig, persistCurrentDraft, toast])
+    return persistModelConfigDraft(models, taskConfig)
+  }, [models, persistModelConfigDraft, taskConfig])
 
   const handleCreateConfigVersion = useCallback(
     async (label: string) => {
@@ -887,12 +691,11 @@ export function useModelConfig() {
           await persistCurrentDraft()
         } else {
           cancelModelAutoSaveTimers()
-          cancelProviderAutoSaveTimer()
         }
         await enqueueConfigWrite(async () => {
           await switchModelConfigVersion(versionId)
         })
-        await loadConfig()
+        if (!(await loadConfig())) return
         toast({
           title: '分工方案已切换',
           description: '切换前的分工方案已自动保存',
@@ -910,7 +713,6 @@ export function useModelConfig() {
     },
     [
       cancelModelAutoSaveTimers,
-      cancelProviderAutoSaveTimer,
       enqueueConfigWrite,
       hasUnsavedChanges,
       loadConfig,
@@ -953,28 +755,32 @@ export function useModelConfig() {
       const defaultProvider = preferredProvider || providers[0] || ''
 
       setEditingModel(
-        model ? {
-          ...model,
-          price_periods: model.price_periods?.map((period) => ({ ...period })),
-        } : {
-          model_identifier: '',
-          model_type: modelType,
-          name: '',
-          api_provider: defaultProvider,
-          price_in: 0,
-          price_out: 0,
-          cache_price_in: 0,
-          price_periods: [],
-          temperature: null,
-          send_temperature: true,
-          max_tokens: null,
-          visual: false,
-          max_images: 0,
-          image_max_side: 8000,
-          image_min_side: 1,
-          force_stream_mode: false,
-          extra_params: {},
-        }
+        model
+          ? {
+              ...model,
+              price_periods: model.price_periods?.map((period) => ({ ...period })),
+              price_excluded_dates: [...(model.price_excluded_dates ?? [])],
+            }
+          : {
+              model_identifier: '',
+              model_type: modelType,
+              name: '',
+              api_provider: defaultProvider,
+              price_in: 0,
+              price_out: 0,
+              cache_price_in: 0,
+              price_periods: [],
+              price_excluded_dates: [],
+              temperature: null,
+              send_temperature: true,
+              max_tokens: null,
+              visual: false,
+              max_images: 0,
+              image_max_side: 8000,
+              image_min_side: 1,
+              force_stream_mode: false,
+              extra_params: {},
+            }
       )
       onOpened?.()
       setEditingIndex(index)
@@ -1014,7 +820,8 @@ export function useModelConfig() {
       try {
         setSaving(true)
         const template = PROVIDER_TEMPLATES.find((item) => item.id === templateId)
-        const presetModels = template?.base_url === providerToSave.base_url ? template.models : undefined
+        const presetModels =
+          template?.base_url === providerToSave.base_url ? template.models : undefined
         if (hasLinkedModels || presetModels?.length) {
           // 改名迁移供应商引用；预设模型与供应商一起写入，避免留下无效引用。
           const nextModels = models.map((model) =>
@@ -1025,9 +832,14 @@ export function useModelConfig() {
           // 重复保存只补齐缺失项，保留已有模型参数；全局重名时加供应商后缀。
           const usedNames = new Set(nextModels.map((model) => model.name.toLowerCase()))
           for (const preset of presetModels ?? []) {
-            if (nextModels.some((model) =>
-              model.api_provider === providerToSave.name && model.model_identifier === preset.model_identifier
-            )) continue
+            if (
+              nextModels.some(
+                (model) =>
+                  model.api_provider === providerToSave.name &&
+                  model.model_identifier === preset.model_identifier
+              )
+            )
+              continue
             let name = preset.name
             let suffix = 2
             while (usedNames.has(name.toLowerCase())) {
@@ -1037,20 +849,7 @@ export function useModelConfig() {
             usedNames.add(name.toLowerCase())
             nextModels.push({ ...preset, name, api_provider: providerToSave.name })
           }
-          const persistResult = await persistModelConfigDraft(nextModels, taskConfig, nextProviders)
-          if (persistResult.applyProviders) {
-            syncProviderState(nextProviders)
-          }
-          if (persistResult.applyModels) {
-            setModels(nextModels)
-            setModelNames(nextModels.map((model) => model.name))
-          }
-          if (persistResult.applyTaskConfig) {
-            setTaskConfig(taskConfig)
-          }
-          if (persistResult.applyModels && persistResult.applyTaskConfig) {
-            checkTaskConfigIssues(taskConfig, nextModels)
-          }
+          await persistModelConfigDraft(nextModels, taskConfig, nextProviders)
         } else {
           await saveProviders(nextProviders)
         }
@@ -1067,8 +866,8 @@ export function useModelConfig() {
           description: presetModels?.length
             ? '提供商及全部预设模型已保存，请在回复模型中选择使用'
             : hasLinkedModels
-            ? '供应商名称及关联模型已同步保存，任务分配已保留'
-            : '模型配置已保存',
+              ? '供应商名称及关联模型已同步保存，任务分配已保留'
+              : '模型配置已保存',
         })
         return providerToSave
       } catch (error) {
@@ -1081,16 +880,7 @@ export function useModelConfig() {
         setSaving(false)
       }
     },
-    [
-      apiProviders,
-      checkTaskConfigIssues,
-      models,
-      persistModelConfigDraft,
-      saveProviders,
-      syncProviderState,
-      taskConfig,
-      toast,
-    ]
+    [apiProviders, models, persistModelConfigDraft, saveProviders, taskConfig, toast]
   )
 
   const handleConfigureMaiReplier = useCallback(
@@ -1105,8 +895,10 @@ export function useModelConfig() {
         if (!taskConfig) throw new Error('任务配置尚未加载')
 
         // 按服务地址识别已改名的提供商，保留用户的密钥和连接参数。
-        let provider = apiProviders.find((item) => findTemplateByBaseUrl(item.base_url)?.id === template.id)
-        const nextProviders = [...apiProviders]
+        let provider = apiProviders.find(
+          (item) => findTemplateByBaseUrl(item.base_url)?.id === template.id
+        )
+        let nextProviders: APIProvider[] | undefined
         if (!provider) {
           let name = template.name
           let suffix = 2
@@ -1119,13 +911,13 @@ export function useModelConfig() {
             client_type: template.client_type,
             ...template.providerDefaults,
           }
-          nextProviders.push(provider)
+          nextProviders = [...apiProviders, provider]
         }
 
         const providerName = provider.name
         const nextModels = [...models]
-        let model = models.find((item) =>
-          item.api_provider === providerName && item.model_identifier === modelIdentifier
+        let model = models.find(
+          (item) => item.api_provider === providerName && item.model_identifier === modelIdentifier
         )
         if (!model) {
           let name = preset.name
@@ -1139,16 +931,7 @@ export function useModelConfig() {
           ...taskConfig,
           replyer: { ...taskConfig.replyer, model_list: [model.name] },
         }
-        const result = await persistModelConfigDraft(nextModels, nextTaskConfig, nextProviders)
-        if (result.applyProviders) syncProviderState(nextProviders)
-        if (result.applyModels) {
-          setModels(nextModels)
-          setModelNames(nextModels.map((item) => item.name))
-        }
-        if (result.applyTaskConfig) setTaskConfig(nextTaskConfig)
-        if (result.applyModels && result.applyTaskConfig) {
-          checkTaskConfigIssues(nextTaskConfig, nextModels)
-        }
+        await persistModelConfigDraft(nextModels, nextTaskConfig, nextProviders)
         toast({
           title: '麦麦特调回复已配置',
           description: `已选择「${model.name}」用于回复，配置已保存`,
@@ -1161,127 +944,166 @@ export function useModelConfig() {
         setSaving(false)
       }
     },
-    [apiProviders, checkTaskConfigIssues, models, persistModelConfigDraft, syncProviderState, taskConfig, toast]
+    [apiProviders, models, persistModelConfigDraft, taskConfig, toast]
+  )
+
+  const handleBatchAddModels = useCallback(
+    async (
+      providerName: string,
+      items: BatchAddModelItem[]
+    ): Promise<{ added: number; skipped: number }> => {
+      const usedNames = new Set(models.map((model) => model.name.trim().toLowerCase()))
+      const createdModels: ModelInfo[] = []
+      let skipped = 0
+
+      for (const item of items) {
+        const identifier = item.model_identifier
+        const exists =
+          models.some(
+            (model) => model.api_provider === providerName && model.model_identifier === identifier
+          ) || createdModels.some((model) => model.model_identifier === identifier)
+        if (exists) {
+          skipped += 1
+          continue
+        }
+        const desiredName = item.name.trim() || identifier.trim()
+        const name = allocateBatchModelName(desiredName, providerName, usedNames)
+        usedNames.add(name.toLowerCase())
+        createdModels.push(createCleanBatchModel(providerName, item, name))
+      }
+
+      if (createdModels.length === 0) return { added: 0, skipped }
+
+      const nextModels = [...models, ...createdModels]
+      try {
+        setSaving(true)
+        await persistModelConfigDraft(nextModels, taskConfig)
+        return { added: createdModels.length, skipped }
+      } finally {
+        setSaving(false)
+      }
+    },
+    [models, persistModelConfigDraft, taskConfig]
   )
 
   // 保存模型编辑
-  const handleSaveEdit = useCallback(async (newProvider?: APIProvider | null) => {
-    if (!editingModel) return
+  const handleSaveEdit = useCallback(
+    async (newProvider?: APIProvider | null) => {
+      if (!editingModel) return
 
-    // 验证必填项
-    const errors: ModelFormErrors = {}
-    if (!editingModel.name?.trim()) {
-      errors.name = '请输入模型名称'
-    } else {
-      // 检查名称是否与现有模型重复
-      const isDuplicate = models.some((m, index) => {
-        // 编辑时排除自身
-        if (editingIndex !== null && index === editingIndex) {
-          return false
+      // 验证必填项
+      const errors: ModelFormErrors = {}
+      if (!editingModel.name?.trim()) {
+        errors.name = '请输入模型名称'
+      } else {
+        // 检查名称是否与现有模型重复
+        const isDuplicate = models.some((m, index) => {
+          // 编辑时排除自身
+          if (editingIndex !== null && index === editingIndex) {
+            return false
+          }
+          return m.name.trim().toLowerCase() === editingModel.name.trim().toLowerCase()
+        })
+        if (isDuplicate) {
+          errors.name = '模型名称已存在，请使用其他名称'
         }
-        return m.name.trim().toLowerCase() === editingModel.name.trim().toLowerCase()
-      })
-      if (isDuplicate) {
-        errors.name = '模型名称已存在，请使用其他名称'
       }
-    }
-    if (!editingModel.api_provider?.trim()) {
-      errors.api_provider = '请选择 API 提供商'
-    }
-    if (!editingModel.model_identifier?.trim()) {
-      errors.model_identifier = '请输入模型标识符'
-    }
-    if (newProvider && !newProvider.api_key.trim()) errors.api_provider = '请输入 API Key'
-    if (newProvider && apiProviders.some((p) => p.name.toLowerCase() === newProvider.name.toLowerCase())) {
-      errors.api_provider = '厂商名称已存在，请重新选择提供商'
-    }
-    const pricePeriodsError = validatePricePeriods(editingModel.price_periods)
-    if (pricePeriodsError) errors.price_periods = pricePeriodsError
+      if (!editingModel.api_provider?.trim()) {
+        errors.api_provider = '请选择 API 提供商'
+      }
+      if (!editingModel.model_identifier?.trim()) {
+        errors.model_identifier = '请输入模型标识符'
+      }
+      if (newProvider && !newProvider.api_key.trim()) errors.api_provider = '请输入 API Key'
+      if (
+        newProvider &&
+        apiProviders.some((p) => p.name.toLowerCase() === newProvider.name.toLowerCase())
+      ) {
+        errors.api_provider = '厂商名称已存在，请重新选择提供商'
+      }
+      const pricePeriodsError = validatePricePeriods(editingModel.price_periods)
+      if (pricePeriodsError) errors.price_periods = pricePeriodsError
+      const priceExcludedDatesError = validatePriceExcludedDates(editingModel.price_excluded_dates)
+      if (priceExcludedDatesError) errors.price_excluded_dates = priceExcludedDatesError
 
-    if (Object.keys(errors).length > 0) {
-      setFormErrors(errors)
-      return
-    }
-
-    // 清除错误状态
-    setFormErrors({})
-
-    const modelToSave = serializeModel(editingModel)
-
-    let newModels: ModelInfo[]
-    let oldModelName: string | null = null
-
-    if (editingIndex !== null) {
-      // 记录旧的模型名称，用于更新任务配置
-      oldModelName = models[editingIndex].name
-      newModels = [...models]
-      newModels[editingIndex] = modelToSave
-    } else {
-      newModels = [...models, modelToSave]
-    }
-
-    // 如果模型名称发生变化，更新任务配置中对该模型的引用
-    const modelRenamed = oldModelName !== null && oldModelName !== modelToSave.name
-    let newTaskConfig = taskConfig
-    if (modelRenamed && taskConfig) {
-      const updateModelList = (list: string[]): string[] => {
-        return list.map((name) => (name === oldModelName ? modelToSave.name : name))
+      if (Object.keys(errors).length > 0) {
+        setFormErrors(errors)
+        return
       }
 
-      newTaskConfig = {}
-      for (const [key, task] of Object.entries(taskConfig)) {
-        newTaskConfig[key] = key === 'web_search' ? task : { ...task, model_list: updateModelList(task?.model_list || []) }
-      }
-    }
+      // 清除错误状态
+      setFormErrors({})
 
-    try {
-      setSaving(true)
-      // 模型名称与任务引用必须在同一次写入中保存，避免热重载读到不一致的中间状态。
-      const nextProviders = newProvider ? [...apiProviders, cleanProviderData(newProvider)] : apiProviders
-      const persistResult = await persistModelConfigDraft(newModels, newTaskConfig, nextProviders)
-      if (newProvider && persistResult.applyProviders) syncProviderState(nextProviders)
-      if (persistResult.applyModels) {
-        setModels(newModels)
-        setModelNames(newModels.map((model) => model.name))
-      }
-      if (persistResult.applyTaskConfig) {
-        setTaskConfig(newTaskConfig)
-      }
-      if (persistResult.applyModels && persistResult.applyTaskConfig) {
-        checkTaskConfigIssues(newTaskConfig, newModels)
-      }
-      setEditDialogOpen(false)
-      setEditingModel(null)
-      setEditingIndex(null)
-      toast({
-        title: editingIndex !== null ? '模型已更新' : '模型已添加',
-        description: modelRenamed ? '模型名称及任务引用已同步保存' : '模型配置已保存',
-      })
-    } catch (error) {
-      console.error('保存模型配置失败:', error)
-      toast({
-        title: '保存失败',
-        description: (error as Error).message,
-        variant: 'destructive',
-      })
-    } finally {
-      setSaving(false)
-    }
-  }, [
-    apiProviders,
-    checkTaskConfigIssues,
-    editingIndex,
-    editingModel,
-    models,
-    persistModelConfigDraft,
-    syncProviderState,
-    taskConfig,
-    toast,
-  ])
+      const modelToSave = serializeModel(editingModel)
 
-  // 处理编辑对话框关闭
+      let newModels: ModelInfo[]
+      const oldModelName = editingIndex === null ? null : models[editingIndex].name
+
+      if (editingIndex !== null) {
+        newModels = [...models]
+        newModels[editingIndex] = modelToSave
+      } else {
+        newModels = [...models, modelToSave]
+      }
+
+      // 如果模型名称发生变化，更新任务配置中对该模型的引用
+      const modelRenamed = oldModelName !== null && oldModelName !== modelToSave.name
+      let newTaskConfig = taskConfig
+      if (modelRenamed && taskConfig) {
+        const updateModelList = (list: string[]): string[] => {
+          return list.map((name) => (name === oldModelName ? modelToSave.name : name))
+        }
+
+        newTaskConfig = {}
+        for (const [key, task] of Object.entries(taskConfig)) {
+          newTaskConfig[key] =
+            key === 'web_search'
+              ? task
+              : { ...task, model_list: updateModelList(task?.model_list || []) }
+        }
+      }
+
+      try {
+        setSaving(true)
+        // 模型名称与任务引用必须在同一次写入中保存，避免热重载读到不一致的中间状态。
+        await persistModelConfigDraft(
+          newModels,
+          newTaskConfig,
+          newProvider ? [...apiProviders, newProvider] : undefined,
+          modelRenamed ? { [oldModelName]: modelToSave.name } : undefined
+        )
+        setEditDialogOpen(false)
+        setEditingModel(null)
+        setEditingIndex(null)
+        toast({
+          title: editingIndex !== null ? '模型已更新' : '模型已添加',
+          description: modelRenamed ? '模型名称及任务引用已同步保存' : '模型配置已保存',
+        })
+      } catch (error) {
+        console.error('保存模型配置失败:', error)
+        toast({
+          title: '保存失败',
+          description: (error as Error).message,
+          variant: 'destructive',
+        })
+      } finally {
+        setSaving(false)
+      }
+    },
+    [apiProviders, editingIndex, editingModel, models, persistModelConfigDraft, taskConfig, toast]
+  )
+
+  // 写入成功后才更新列表。保存期间保持弹窗打开，避免下一次编辑取到旧列表。
+  const handleProviderDialogOpenChange = useCallback(
+    (open: boolean) => {
+      if (!saving) setProviderDialogOpen(open)
+    },
+    [saving]
+  )
+
   const handleEditDialogClose = useCallback(
     (open: boolean) => {
+      if (saving) return
       if (!open && editingModel) {
         // 关闭时填充默认值
         const updatedModel = {
@@ -1293,7 +1115,7 @@ export function useModelConfig() {
       }
       setEditDialogOpen(open)
     },
-    [editingModel]
+    [editingModel, saving]
   )
 
   // 打开删除确认对话框
@@ -1311,7 +1133,6 @@ export function useModelConfig() {
         models.filter((_, i) => i === deletingIndex)
       )
       setModels(newModels)
-      setModelNames(newModels.map((m) => m.name))
       setTaskConfig(nextTaskConfig)
       // 重新检查任务配置问题
       checkTaskConfigIssues(nextTaskConfig, newModels)
@@ -1322,49 +1143,47 @@ export function useModelConfig() {
     }
     setDeleteDialogOpen(false)
     setDeletingIndex(null)
-  }, [checkTaskConfigIssues, deletingIndex, models, removeModelsAndTaskReferences, taskConfig, toast])
+  }, [
+    checkTaskConfigIssues,
+    deletingIndex,
+    models,
+    removeModelsAndTaskReferences,
+    setModels,
+    taskConfig,
+    toast,
+  ])
 
-  const openProviderDeleteDialog = useCallback((index: number) => {
-    setDeletingProviderIndex(index)
-    setProviderDeleteDialogOpen(true)
-  }, [])
+  const openProviderDeleteDialog = (index: number) => {
+    setProviderDeletion({ name: apiProviders[index].name, confirmImpact: false })
+  }
 
-  const handleConfirmProviderDelete = useCallback(async () => {
-    if (deletingProviderIndex !== null) {
-      const nextProviders = apiProviders.filter((_, index) => index !== deletingProviderIndex)
-      const { shouldProceed } = await checkDeleteProviderImpact(nextProviders, 'manual')
-      if (shouldProceed) {
-        syncProviderState(nextProviders)
-        toast({
-          title: '删除成功',
-          description: '提供商已从列表中移除',
-        })
-      }
+  const cancelProviderDelete = () => {
+    if (!saving) setProviderDeletion(null)
+  }
+
+  const affectedModels = providerDeletion
+    ? models.filter((model) => model.api_provider === providerDeletion.name)
+    : []
+
+  const handleConfirmProviderDelete = async () => {
+    if (!providerDeletion) return
+    if (affectedModels.length && !providerDeletion.confirmImpact) {
+      setProviderDeletion({ ...providerDeletion, confirmImpact: true })
+      return
     }
-    setProviderDeleteDialogOpen(false)
-    setDeletingProviderIndex(null)
-  }, [apiProviders, checkDeleteProviderImpact, deletingProviderIndex, syncProviderState, toast])
 
-  const handleConfirmDeleteProviderImpact = useCallback(async () => {
-    const isAutoSave = deleteConfirmState.context === 'auto'
     try {
-      if (isAutoSave) {
-        updateProviderSavingCount(1)
-      } else {
-        setSaving(true)
-      }
-      await saveProviders(deleteConfirmState.pendingProviders, deleteConfirmState.affectedModels)
+      setSaving(true)
+      await saveProviders(
+        apiProviders.filter((provider) => provider.name !== providerDeletion.name),
+        affectedModels
+      )
+      setProviderDeletion(null)
       toast({
         title: '删除成功',
-        description: `已删除 ${deleteConfirmState.providersToDelete.length} 个提供商和 ${deleteConfirmState.affectedModels.length} 个关联模型`,
-      })
-      setDeleteConfirmState({
-        isOpen: false,
-        providersToDelete: [],
-        affectedModels: [],
-        pendingProviders: [],
-        context: 'auto',
-        oldProviders: [],
+        description: affectedModels.length
+          ? `已删除 1 个提供商和 ${affectedModels.length} 个关联模型`
+          : '提供商已从列表中移除',
       })
     } catch (error) {
       toast({
@@ -1373,40 +1192,9 @@ export function useModelConfig() {
         variant: 'destructive',
       })
     } finally {
-      if (isAutoSave) {
-        updateProviderSavingCount(-1)
-      } else {
-        setSaving(false)
-      }
+      setSaving(false)
     }
-  }, [deleteConfirmState, saveProviders, toast, updateProviderSavingCount])
-
-  const handleCancelDeleteProviderImpact = useCallback(() => {
-    const currentSnapshot = JSON.stringify(apiProviders.map(cleanProviderData))
-    const pendingSnapshot = JSON.stringify(
-      deleteConfirmState.pendingProviders.map(cleanProviderData)
-    )
-    if (deleteConfirmState.oldProviders.length > 0 && currentSnapshot === pendingSnapshot) {
-      syncProviderState(deleteConfirmState.oldProviders)
-      const restoredSnapshot = JSON.stringify(
-        deleteConfirmState.oldProviders.map(cleanProviderData)
-      )
-      providersSnapshotRef.current = restoredSnapshot
-      latestProvidersSnapshotRef.current = restoredSnapshot
-      providerGenerationRef.current += 1
-      setProviderHasUnsavedChanges(false)
-    } else {
-      setProviderHasUnsavedChanges(currentSnapshot !== providersSnapshotRef.current)
-    }
-    setDeleteConfirmState({
-      isOpen: false,
-      providersToDelete: [],
-      affectedModels: [],
-      pendingProviders: [],
-      context: 'auto',
-      oldProviders: [],
-    })
-  }, [apiProviders, deleteConfirmState, syncProviderState])
+  }
 
   // ---- 提供商连接测试 ----
   const handleTestProviderConnection = useCallback(
@@ -1444,12 +1232,6 @@ export function useModelConfig() {
     [toast]
   )
 
-  const handleTestAllProviderConnections = useCallback(async () => {
-    for (const provider of apiProviders) {
-      await handleTestProviderConnection(provider.name)
-    }
-  }, [apiProviders, handleTestProviderConnection])
-
   const handleTestModelCapability = useCallback(
     async (modelName: string) => {
       setTestingModels((prev) => new Set(prev).add(modelName))
@@ -1465,7 +1247,12 @@ export function useModelConfig() {
           })
         } else {
           toast({
-            title: testResult.test_kind === 'replyer' ? '回复测试未通过' : testResult.tool_call_ok ? '模型响应异常' : '工具调用未通过',
+            title:
+              testResult.test_kind === 'replyer'
+                ? '回复测试未通过'
+                : testResult.tool_call_ok
+                  ? '模型响应异常'
+                  : '工具调用未通过',
             description: `${modelName} 未通过模型能力测试，请点击“详情”查看完整错误信息`,
             variant: 'destructive',
             duration: 10000,
@@ -1507,33 +1294,32 @@ export function useModelConfig() {
   )
 
   useEffect(() => {
-    setPage(1)
     setSelectedModels(new Set())
   }, [modelProviderFilter, searchQuery])
 
-  // 切换单个模型选择
-  const toggleModelSelection = useCallback((index: number) => {
+  const toggleModelSelection = useCallback((name: string) => {
     setSelectedModels((prev) => {
       const newSelected = new Set(prev)
-      if (newSelected.has(index)) {
-        newSelected.delete(index)
+      if (newSelected.has(name)) {
+        newSelected.delete(name)
       } else {
-        newSelected.add(index)
+        newSelected.add(name)
       }
       return newSelected
     })
   }, [])
 
-  // 全选/取消全选
-  const toggleSelectAll = useCallback(() => {
-    setSelectedModels((prev) => {
-      if (prev.size === filteredModels.length) {
-        return new Set()
-      }
-      const allIndices = filteredModels.map((fm) => models.findIndex((m) => m === fm))
-      return new Set(allIndices)
-    })
-  }, [filteredModels, models])
+  // 全选只作用于当前筛选出的模型。
+  const toggleSelectAll = useCallback(
+    (shown: ModelInfo[] = filteredModels) => {
+      setSelectedModels((selected) =>
+        shown.every((model) => selected.has(model.name))
+          ? new Set()
+          : new Set(shown.map((model) => model.name))
+      )
+    },
+    [filteredModels]
+  )
 
   // 打开批量删除确认对话框
   const openBatchDeleteDialog = useCallback(() => {
@@ -1554,10 +1340,9 @@ export function useModelConfig() {
     const { models: newModels, taskConfig: nextTaskConfig } = removeModelsAndTaskReferences(
       models,
       taskConfig,
-      models.filter((_, index) => selectedModels.has(index))
+      models.filter((model) => selectedModels.has(model.name))
     )
     setModels(newModels)
-    setModelNames(newModels.map((m) => m.name))
     setTaskConfig(nextTaskConfig)
     // 重新检查任务配置问题
     checkTaskConfigIssues(nextTaskConfig, newModels)
@@ -1567,7 +1352,15 @@ export function useModelConfig() {
       title: '批量删除成功',
       description: `已删除 ${deletedCount} 个模型，配置将在 2 秒后自动保存`,
     })
-  }, [checkTaskConfigIssues, models, removeModelsAndTaskReferences, selectedModels, taskConfig, toast])
+  }, [
+    checkTaskConfigIssues,
+    models,
+    removeModelsAndTaskReferences,
+    selectedModels,
+    setModels,
+    taskConfig,
+    toast,
+  ])
 
   // ---- 任务配置更新（与 embedding 警告协调）----
   const updateTaskConfig = useCallback(
@@ -1603,38 +1396,22 @@ export function useModelConfig() {
     [checkTaskConfigIssues, detectEmbeddingChange, models, setPreviousEmbedding, taskConfig]
   )
 
-  // ---- 分页 ----
-  const totalPages = Math.ceil(filteredModels.length / pageSize)
-  const paginatedModels = useMemo(
-    () => filteredModels.slice((page - 1) * pageSize, page * pageSize),
-    [filteredModels, page, pageSize]
-  )
-
-  // 页码跳转
-  const handleJumpToPage = useCallback(() => {
-    const targetPage = parseInt(jumpToPage)
-    if (targetPage >= 1 && targetPage <= totalPages) {
-      setPage(targetPage)
-      setJumpToPage('')
-    }
-  }, [jumpToPage, totalPages])
-
   // 检查模型是否被任务使用
   const isModelUsed = useCallback(
-    (modelName: string): boolean => {
-      if (!taskConfig) return false
-      return Object.entries(taskConfig).some(([name, task]) => name !== 'web_search' && task?.model_list?.includes(modelName))
-    },
-    [taskConfig]
+    (modelName: string): boolean => (taskUsageMap.get(modelName)?.length ?? 0) > 0,
+    [taskUsageMap]
   )
 
-  const saveWebConfig = useCallback(async (next: WebSearchConfig) => {
-    // 与模型自动保存共用写入队列，避免整份配置保存覆盖联网服务的修改。
-    await enqueueConfigWrite(async () => {
-      await updateModelConfigSection('web', next)
-      setWebConfig(next)
-    })
-  }, [enqueueConfigWrite])
+  const saveWebConfig = useCallback(
+    async (next: WebSearchConfig) => {
+      // 与模型自动保存共用写入队列，避免整份配置保存覆盖联网服务的修改。
+      await enqueueConfigWrite(async () => {
+        await updateModelConfig({ web: next })
+        setWebConfig(next)
+      })
+    },
+    [enqueueConfigWrite, updateModelConfig]
+  )
 
   return {
     // 草稿态
@@ -1643,11 +1420,11 @@ export function useModelConfig() {
     models,
     providers,
     apiProviders,
-    modelNames,
     taskConfig,
     taskConfigSchema,
     // 加载 / 保存
     loading,
+    loadError,
     saving,
     autoSaving,
     hasUnsavedChanges,
@@ -1658,7 +1435,6 @@ export function useModelConfig() {
     creatingConfigVersion,
     loadConfig,
     loadConfigVersions,
-    saveConfig,
     handleCreateConfigVersion,
     handleSwitchConfigVersion,
     handleDeleteConfigVersion,
@@ -1669,7 +1445,6 @@ export function useModelConfig() {
     handleRemoveInvalidRefs,
     // 模型编辑
     editDialogOpen,
-    setEditDialogOpen,
     editingModel,
     setEditingModel,
     editingIndex,
@@ -1677,6 +1452,7 @@ export function useModelConfig() {
     setFormErrors,
     openEditDialog,
     handleSaveEdit,
+    handleBatchAddModels,
     handleEditDialogClose,
     deleteDialogOpen,
     setDeleteDialogOpen,
@@ -1686,26 +1462,21 @@ export function useModelConfig() {
     getProviderConfig,
     // 提供商编辑
     providerDialogOpen,
-    setProviderDialogOpen,
+    handleProviderDialogOpenChange,
     editingProvider,
     editingProviderIndex,
     openProviderDialog,
     handleSaveProviderEdit,
     handleConfigureMaiReplier,
-    providerDeleteDialogOpen,
-    setProviderDeleteDialogOpen,
-    deletingProviderIndex,
+    providerDeletion,
+    affectedModels,
     openProviderDeleteDialog,
     handleConfirmProviderDelete,
-    // 级联删除确认
-    deleteConfirmState,
-    handleConfirmDeleteProviderImpact,
-    handleCancelDeleteProviderImpact,
+    cancelProviderDelete,
     // 连接测试
     testingProviders,
     testResults,
     handleTestProviderConnection,
-    handleTestAllProviderConnections,
     testingModels,
     modelTestResults,
     selectedModelTestResult,
@@ -1722,21 +1493,15 @@ export function useModelConfig() {
     handleConfirmBatchDelete,
     // 任务配置
     updateTaskConfig,
-    // 搜索 / 分页
+    // 搜索 / 筛选
     searchQuery,
     setSearchQuery,
     modelProviderFilter,
     setModelProviderFilter,
     filteredModels,
-    paginatedModels,
-    page,
-    setPage,
-    pageSize,
-    setPageSize,
-    jumpToPage,
-    setJumpToPage,
-    handleJumpToPage,
     isModelUsed,
+    providerSnapshot,
+    taskUsageMap,
     // embedding 警告
     embeddingWarning,
   }

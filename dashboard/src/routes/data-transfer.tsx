@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react'
 import { USER_DATA_MIGRATION_ENABLED } from '@/lib/release-features'
+import { BotUnavailable } from '@/components/bot-unavailable'
 import { UserDataInjection } from '@/components/user-data-injection'
 import { useHostRuntime } from '@/host/state'
 import { useNavigate, useSearch } from '@tanstack/react-router'
@@ -16,10 +18,15 @@ import { LocalCacheTab } from '@/routes/settings/LocalCacheTab'
 
 export function DataTransferPage() {
   const runtime = useHostRuntime()
-  return <BotDataTransferPage key={runtime.selected_bot_id} />
+  return (
+    <BotDataTransferPage
+      key={runtime.selected_bot_id}
+      botAvailable={!runtime.host || runtime.selected_bot_running}
+    />
+  )
 }
 
-function BotDataTransferPage() {
+function BotDataTransferPage({ botAvailable }: { botAvailable: boolean }) {
   const { t } = useTranslation()
   const {
     tab = 'transfer',
@@ -30,13 +37,44 @@ function BotDataTransferPage() {
   const navigate = useNavigate()
   const { flags } = useFeatureFlags()
   const viewModel = useDataTransfer()
+  const [cacheOpen, setCacheOpen] = useState(
+    () => typeof window !== 'undefined' && window.location.hash === '#local-cache'
+  )
+  const [hasOpenedLocalCache, setHasOpenedLocalCache] = useState(cacheOpen)
+
+  useEffect(() => {
+    const syncHashOpen = () => {
+      if (window.location.hash === '#local-cache') {
+        setCacheOpen(true)
+        setHasOpenedLocalCache(true)
+      }
+    }
+    syncHashOpen()
+    window.addEventListener('hashchange', syncHashOpen)
+    window.addEventListener('popstate', syncHashOpen)
+    return () => {
+      window.removeEventListener('hashchange', syncHashOpen)
+      window.removeEventListener('popstate', syncHashOpen)
+    }
+  }, [tab])
+
+  if (!botAvailable && tab !== 'transfer') return <BotUnavailable />
+
   const pageTabs = (
     <TabsList aria-label={t('sidebar.menu.dataTransfer')} className="shrink-0">
       <TabsTrigger value="transfer">{t('dataManagement.transfer')}</TabsTrigger>
-      <TabsTrigger value="chat-migration">聊天迁移</TabsTrigger>
-      {USER_DATA_MIGRATION_ENABLED && <TabsTrigger value="user-migration">用户数据灌注</TabsTrigger>}
+      <TabsTrigger value="chat-migration" disabled={!botAvailable}>
+        聊天迁移
+      </TabsTrigger>
+      {USER_DATA_MIGRATION_ENABLED && (
+        <TabsTrigger value="user-migration" disabled={!botAvailable}>
+          用户数据灌注
+        </TabsTrigger>
+      )}
       {(flags?.files || tab === 'files') && (
-        <TabsTrigger value="files">{t('files.title')}</TabsTrigger>
+        <TabsTrigger value="files" disabled={!botAvailable}>
+          {t('files.title')}
+        </TabsTrigger>
       )}
     </TabsList>
   )
@@ -74,25 +112,44 @@ function BotDataTransferPage() {
               viewModel={viewModel}
               headerActions={tab === 'transfer' ? pageTabs : undefined}
             />
-            <Separator variant="groove" />
-            <details id="local-cache" className="group">
-              <summary className="cursor-pointer py-2 text-sm font-medium">本地缓存管理</summary>
-              <div className="pt-4">
-                <LocalCacheTab />
-              </div>
-            </details>
+            {botAvailable && (
+              <>
+                <Separator variant="groove" />
+                <details
+                  id="local-cache"
+                  className="group"
+                  open={cacheOpen}
+                  onToggle={(event) => {
+                    const nextOpen = event.currentTarget.open
+                    setCacheOpen(nextOpen)
+                    if (nextOpen) {
+                      setHasOpenedLocalCache(true)
+                    }
+                  }}
+                >
+                  <summary className="cursor-pointer py-2 text-sm font-medium">
+                    本地缓存管理
+                  </summary>
+                  <div className="pt-4">
+                    {tab === 'transfer' && hasOpenedLocalCache ? <LocalCacheTab /> : null}
+                  </div>
+                </details>
+              </>
+            )}
           </TabsContent>
           <TabsContent value="chat-migration" className="mt-0">
             <ChatMigrationWorkspace headerActions={pageTabs} />
           </TabsContent>
-          {USER_DATA_MIGRATION_ENABLED && <TabsContent value="user-migration" className="mt-0 space-y-4">
-            {pageTabs}
-            <UserDataInjection
-              initialSource={source}
-              initialTarget={target}
-              fromMapping={fromMapping}
-            />
-          </TabsContent>}
+          {USER_DATA_MIGRATION_ENABLED && (
+            <TabsContent value="user-migration" className="mt-0 space-y-4">
+              {pageTabs}
+              <UserDataInjection
+                initialSource={source}
+                initialTarget={target}
+                fromMapping={fromMapping}
+              />
+            </TabsContent>
+          )}
           <TabsContent value="files" className="mt-0">
             <FilesPage headerActions={pageTabs} />
           </TabsContent>

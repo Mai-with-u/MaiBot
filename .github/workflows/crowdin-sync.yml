@@ -2,63 +2,69 @@ name: Crowdin Sync
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "同步模式：sync（常规源语言上传与译文 PR 回流）或 bootstrap（一次性目标语言灌库）"
+        required: false
+        default: "sync"
+        type: choice
+        options:
+          - sync
+          - bootstrap
+      base_branch:
+        description: "目标分支（手动触发时生效）"
+        required: false
+        default: "dev"
+        type: choice
+        options:
+          - main
+          - dev
+      confirm_bootstrap:
+        description: "仅当 mode=bootstrap 时必须选择 yes-bootstrap-current-target-translations 以显式确认"
+        required: false
+        default: "no"
+        type: choice
+        options:
+          - "no"
+          - "yes-bootstrap-current-target-translations"
   schedule:
     - cron: "17 */6 * * *"
   push:
     branches:
       - main
-      - r-dev
+      - dev
     paths:
       - "crowdin.yml"
       - "locales/zh-CN/*.json"
       - "prompts/zh-CN/**/*.prompt"
       - "dashboard/src/i18n/locales/zh.json"
 
-permissions:
-  contents: write
-  pull-requests: write
+concurrency:
+  group: crowdin-sync
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
-  sync-current-branch:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-
-    steps:
-      - uses: actions/checkout@v4
-      - name: Sync translations with Crowdin
-        uses: crowdin/github-action@v2
-        with:
-          config: crowdin.yml
-          upload_sources: true
-          upload_translations: false
-          download_translations: true
-          localization_branch_name: l10n_${{ github.ref_name }}
-          create_pull_request: true
-          pull_request_title: "chore(i18n): sync Crowdin translations"
-          pull_request_body: "Automated translation sync from Crowdin."
-          pull_request_base_branch_name: ${{ github.ref_name }}
-          commit_message: "chore(i18n): sync Crowdin translations"
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          CROWDIN_PROJECT_ID: ${{ secrets.CROWDIN_PROJECT_ID }}
-          CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
-
-  sync-scheduled-branches:
-    if: github.event_name == 'schedule'
+  sync:
+    permissions:
+      contents: write
+      pull-requests: write
+    name: Sync Translations (${{ matrix.base_branch }})
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'bootstrap'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        base_branch:
-          - main
-          - r-dev
-
+        base_branch: ${{ fromJSON(github.event_name == 'schedule' && '["main", "dev"]' || format('["{0}"]', inputs.base_branch || github.ref_name)) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.base_branch }}
-      - name: Sync scheduled translations with Crowdin
-        uses: crowdin/github-action@v2
+          persist-credentials: false
+
+      - name: Sync translations with Crowdin
+        uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
         with:
           config: crowdin.yml
           skip_ref_checkout: true
@@ -75,3 +81,47 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           CROWDIN_PROJECT_ID: ${{ secrets.CROWDIN_PROJECT_ID }}
           CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
+
+  bootstrap:
+    name: Bootstrap Target Translations (${{ inputs.base_branch }})
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'bootstrap'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Require explicit bootstrap confirmation
+        if: inputs.confirm_bootstrap != 'yes-bootstrap-current-target-translations'
+        run: |
+          echo "This mode uploads committed target translations into Crowdin." >&2
+          echo "Re-run with mode=bootstrap and confirm_bootstrap=yes-bootstrap-current-target-translations when you really want the bootstrap path." >&2
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base_branch }}
+          persist-credentials: false
+
+      - name: Bootstrap committed target translations into Crowdin
+        uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
+        with:
+          config: crowdin.yml
+          skip_ref_checkout: true
+          upload_sources: true
+          upload_translations: true
+          download_translations: false
+          create_pull_request: false
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CROWDIN_PROJECT_ID: ${{ secrets.CROWDIN_PROJECT_ID }}
+          CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
+
+      - name: Summarize bootstrap outcome
+        env:
+          BASE_BRANCH: ${{ inputs.base_branch }}
+        run: |
+          {
+            echo "## Crowdin bootstrap completed"
+            echo
+            echo "- Bootstrapped committed target-locale files from \`${BASE_BRANCH}\` into Crowdin."
+            echo "- Regular sync runs via \`crowdin-sync.yml\` (mode=\`sync\`), returning translations through \`l10n_${BASE_BRANCH}\` pull requests."
+          } >> "$GITHUB_STEP_SUMMARY"

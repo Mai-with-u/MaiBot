@@ -98,6 +98,12 @@ vi.mock('@/components/ui/alert-dialog', () => ({
 describe('SecurityTab', () => {
   const clipboardWrite = vi.fn()
   const fetchMock = vi.fn()
+  const mockJsonResponse = (ok: boolean, body: unknown, status = ok ? 200 : 400) => ({
+    ok,
+    status,
+    statusText: ok ? 'OK' : 'Bad Request',
+    text: vi.fn().mockResolvedValue(JSON.stringify(body)),
+  })
 
   beforeEach(() => {
     vi.stubGlobal('fetch', fetchMock)
@@ -122,10 +128,7 @@ describe('SecurityTab', () => {
   })
 
   it('展示格式校验与密文切换，并成功更新合法 Token 后跳转登录页', async () => {
-    fetchMock.mockResolvedValue({
-      ok: true,
-      json: vi.fn().mockResolvedValue({ success: true }),
-    })
+    fetchMock.mockResolvedValue(mockJsonResponse(true, { success: true }))
     render(<SecurityTab />)
 
     const input = screen.getByLabelText('settings.security.newTokenLabel')
@@ -147,14 +150,19 @@ describe('SecurityTab', () => {
     await act(async () => {
       await Promise.resolve()
       await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
     })
 
-    expect(fetchMock).toHaveBeenCalledWith('/api/webui/auth/update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ new_token: 'ValidToken!123' }),
-    })
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/webui/auth/update',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ new_token: 'ValidToken!123' }),
+      })
+    )
     expect(mocks.toast).toHaveBeenCalledWith(
       expect.objectContaining({ title: 'settings.security.updateSuccess' })
     )
@@ -168,10 +176,9 @@ describe('SecurityTab', () => {
     const input = screen.getByLabelText('settings.security.newTokenLabel')
     fireEvent.change(input, { target: { value: 'ValidToken!123' } })
 
-    fetchMock.mockResolvedValueOnce({
-      ok: false,
-      json: vi.fn().mockResolvedValue({ success: false, message: '后端拒绝更新' }),
-    })
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse(false, { success: false, message: '后端拒绝更新' })
+    )
     fireEvent.click(screen.getByRole('button', { name: 'settings.security.updateBtn' }))
     await waitFor(() =>
       expect(mocks.toast).toHaveBeenCalledWith(
@@ -193,20 +200,20 @@ describe('SecurityTab', () => {
   })
 
   it('重新生成 Token 后支持复制，并在关闭弹窗后清理并跳转', async () => {
-    fetchMock.mockResolvedValue({
-      ok: true,
-      json: vi.fn().mockResolvedValue({ success: true, token: 'generated-token' }),
-    })
+    fetchMock.mockResolvedValue(mockJsonResponse(true, { success: true, token: 'generated-token' }))
     clipboardWrite.mockResolvedValue(undefined)
     render(<SecurityTab />)
 
     fireEvent.click(screen.getByRole('button', { name: 'settings.security.confirmGenerate' }))
     expect(await screen.findByText('generated-token')).toBeInTheDocument()
-    expect(fetchMock).toHaveBeenCalledWith('/api/webui/auth/regenerate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-    })
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/webui/auth/regenerate',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+      })
+    )
 
     fireEvent.click(screen.getByRole('button', { name: 'settings.security.copyToken' }))
     await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith('generated-token'))
@@ -221,10 +228,9 @@ describe('SecurityTab', () => {
   })
 
   it('复制失败和重新生成失败均给出破坏性提示', async () => {
-    fetchMock.mockResolvedValueOnce({
-      ok: true,
-      json: vi.fn().mockResolvedValue({ success: true, token: 'generated-token' }),
-    })
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse(true, { success: true, token: 'generated-token' })
+    )
     clipboardWrite.mockRejectedValue(new Error('clipboard denied'))
     render(<SecurityTab />)
 
@@ -240,10 +246,9 @@ describe('SecurityTab', () => {
       )
     )
 
-    fetchMock.mockResolvedValueOnce({
-      ok: false,
-      json: vi.fn().mockResolvedValue({ success: false, message: '无法重新生成' }),
-    })
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse(false, { success: false, message: '无法重新生成' })
+    )
     fireEvent.click(screen.getByRole('button', { name: 'settings.security.confirmGenerate' }))
     await waitFor(() =>
       expect(mocks.toast).toHaveBeenCalledWith(
@@ -263,11 +268,24 @@ describe('SecurityTab', () => {
     expect(mocks.logout).toHaveBeenCalledTimes(1)
   })
 
+  it('登出失败时展示原因并留在当前页面', async () => {
+    mocks.logout.mockRejectedValue(new Error('会话撤销失败'))
+    render(<SecurityTab />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'header.logoutLabel' }))
+
+    await waitFor(() =>
+      expect(mocks.toast).toHaveBeenCalledWith({
+        title: 'settings.security.logoutFailed',
+        description: '会话撤销失败',
+        variant: 'destructive',
+      })
+    )
+    expect(mocks.navigate).not.toHaveBeenCalled()
+  })
+
   it('更新失败且无 message 时回退默认失败文案', async () => {
-    fetchMock.mockResolvedValue({
-      ok: false,
-      json: vi.fn().mockResolvedValue({ success: false }),
-    })
+    fetchMock.mockResolvedValue(mockJsonResponse(false, { success: false }))
     render(<SecurityTab />)
 
     fireEvent.change(screen.getByLabelText('settings.security.newTokenLabel'), {
@@ -286,10 +304,7 @@ describe('SecurityTab', () => {
   })
 
   it('通过 Dialog onOpenChange(false) 关闭生成弹窗后跳转登录页', async () => {
-    fetchMock.mockResolvedValue({
-      ok: true,
-      json: vi.fn().mockResolvedValue({ success: true, token: 'generated-token' }),
-    })
+    fetchMock.mockResolvedValue(mockJsonResponse(true, { success: true, token: 'generated-token' }))
     render(<SecurityTab />)
 
     fireEvent.click(screen.getByRole('button', { name: 'settings.security.confirmGenerate' }))
@@ -322,10 +337,7 @@ describe('SecurityTab', () => {
   })
 
   it('重新生成失败且无 message 时回退默认文案', async () => {
-    fetchMock.mockResolvedValue({
-      ok: false,
-      json: vi.fn().mockResolvedValue({ success: false }),
-    })
+    fetchMock.mockResolvedValue(mockJsonResponse(false, { success: false }))
     render(<SecurityTab />)
 
     fireEvent.click(screen.getByRole('button', { name: 'settings.security.confirmGenerate' }))

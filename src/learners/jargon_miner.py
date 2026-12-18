@@ -1,7 +1,6 @@
 from collections import OrderedDict
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypedDict
-
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 from weakref import WeakValueDictionary
 
 from sqlmodel import col, select
@@ -28,7 +27,7 @@ from src.plugin_runtime.host.hook_dispatcher import HookAbortedError
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.prompt.prompt_manager import prompt_manager
 from src.services.jargon_scope_service import (
-    collect_learning,
+    collect_learning_batch,
     deferred_chats,
     finish_deferred_inference,
     learning_material,
@@ -49,11 +48,6 @@ class JargonEntry(TypedDict):
     content: str
     raw_content: Set[str]
     evidence_messages: List[JargonEvidenceMessageGroup]
-
-
-class JargonMeaningEntry(TypedDict):
-    content: str
-    meaning: str
 
 
 def register_jargon_hook_specs(registry: HookSpecRegistry) -> List[HookSpec]:
@@ -148,8 +142,8 @@ class JargonMiner:
         # Cache 相关
         self.cache_limit = 50
         self.cache: OrderedDict[str, None] = OrderedDict()
-        # 黑话提取锁，防止并发执行
-        self._extraction_lock = asyncio.Lock()
+        self._active_tasks: Set[asyncio.Task[None]] = set()
+        self._inference_semaphore = asyncio.Semaphore(2)
 
     @staticmethod
     def _get_runtime_manager() -> Any:
@@ -244,74 +238,69 @@ class JargonMiner:
             f"【对话片段 {index}】\n{context_text}" for index, context_text in enumerate(context_texts, start=1)
         )
 
-    def _load_evidence_contexts(self, jargon_obj: MaiJargon) -> Tuple[List[str], Optional[str], bool]:
+    def _load_evidence_contexts(
+        self,
+        content: str,
+        raw_evidence_groups: Sequence[Any],
+    ) -> List[str]:
         """从证据消息还原本次文字正文，剔除无文字消息和包含缺失消息的证据组。"""
 
-        evidence_groups = normalize_evidence_message_groups(
-            self._load_json_list(jargon_obj.evidence_messages, "evidence_messages")
-        )
+        evidence_groups = normalize_evidence_message_groups(raw_evidence_groups)
         if not evidence_groups:
-            return [], jargon_obj.evidence_messages, False
+            return []
+
+        ids_by_platform: Dict[str, List[str]] = {}
+        for group in evidence_groups:
+            for ref in group:
+                ids_by_platform.setdefault(ref["platform"], []).append(ref["message_id"])
+
+        messages_by_key: Dict[Tuple[str, str], Messages] = {}
+        with get_db_session(auto_commit=False) as session:
+            for platform, message_ids in ids_by_platform.items():
+                unique_ids = list(dict.fromkeys(message_ids))
+                for start in range(0, len(unique_ids), 200):
+                    chunk = unique_ids[start : start + 200]
+                    rows = session.exec(
+                        select(Messages)
+                        .where(col(Messages.platform) == platform)
+                        .where(col(Messages.message_id).in_(chunk))
+                    ).all()
+                    for row in rows:
+                        messages_by_key.setdefault((row.platform, row.message_id), row)
 
         context_texts: List[str] = []
-        valid_groups: List[JargonEvidenceMessageGroup] = []
         removed_count = 0
+        for group in evidence_groups:
+            messages: List[Messages] = []
+            group_missing = False
+            for ref in group:
+                message = messages_by_key.get((ref["platform"], ref["message_id"]))
+                if message is None:
+                    group_missing = True
+                    break
+                messages.append(message)
 
-        with get_db_session() as session:
-            for group in evidence_groups:
-                messages: List[Messages] = []
-                group_missing = False
-                for ref in group:
-                    message = session.exec(
-                        select(Messages)
-                        .where(col(Messages.platform) == ref["platform"])
-                        .where(col(Messages.message_id) == ref["message_id"])
-                        .limit(1)
-                    ).first()
-                    if message is None:
-                        group_missing = True
-                        break
-                    messages.append(message)
+            if group_missing:
+                removed_count += 1
+                continue
 
-                if group_missing:
-                    removed_count += 1
-                    continue
+            context_lines: List[str] = []
+            for message in messages:
+                # 与候选提取共用文字白名单，避免完整渲染文本重新带入引用或媒体描述。
+                sequence = MessageUtils.from_db_record_msg_to_MaiSeq(message.raw_content)
+                message_text = extract_learning_text(sequence)
+                if message_text:
+                    context_lines.append(f"[{len(context_lines) + 1}] {message_text}")
 
-                context_lines: List[str] = []
-                valid_group: JargonEvidenceMessageGroup = []
-                for ref, message in zip(group, messages, strict=True):
-                    # 与候选提取共用文字白名单，避免完整渲染文本重新带入引用或媒体描述。
-                    sequence = MessageUtils.from_db_record_msg_to_MaiSeq(message.raw_content)
-                    message_text = extract_learning_text(sequence)
-                    if message_text:
-                        context_lines.append(f"[{len(context_lines) + 1}] {message_text}")
-                        valid_group.append(ref)
+            context_text = "\n".join(context_lines)
+            if context_text:
+                context_texts.append(context_text)
+            else:
+                removed_count += 1
 
-                context_text = "\n".join(context_lines)
-                if context_text:
-                    context_texts.append(context_text)
-                    valid_groups.append(valid_group)
-                else:
-                    removed_count += 1
-
-        cleaned_evidence_messages = json.dumps(valid_groups, ensure_ascii=False) if valid_groups else None
-        changed = removed_count > 0 or cleaned_evidence_messages != jargon_obj.evidence_messages
         if removed_count:
-            logger.info(f"jargon {jargon_obj.content} 移除了 {removed_count} 组缺失或无有效文本的证据消息引用")
-        return context_texts, cleaned_evidence_messages, changed
-
-    @staticmethod
-    def _load_json_list(value: Optional[str], field_name: str) -> List[Any]:
-        """读取 JSON 列表字段，格式错误时返回空列表并记录日志。"""
-
-        if not value:
-            return []
-        try:
-            parsed = json.loads(value)
-        except (json.JSONDecodeError, TypeError):
-            logger.warning(f"无法解析黑话 {field_name} 字段，按空列表处理")
-            return []
-        return parsed if isinstance(parsed, list) else []
+            logger.info(f"jargon {content} 移除了 {removed_count} 组缺失或无有效文本的证据消息引用")
+        return context_texts
 
     def _log_inference_prompt_preview(
         self,
@@ -363,9 +352,11 @@ class JargonMiner:
             logger.debug(f"jargon {content} 已暂停更新，跳过含义推断")
             return
 
-        excerpts, refs = await asyncio.to_thread(learning_material, jargon_obj.item_id)
-        jargon_obj.evidence_messages = json.dumps(refs, ensure_ascii=False)
-        resolved, _, _ = await asyncio.to_thread(self._load_evidence_contexts, jargon_obj)
+        jargon_id = jargon_obj.item_id
+        if jargon_id is None:
+            raise ValueError("黑话条目缺少 item_id，无法推断含义")
+        excerpts, refs = await asyncio.to_thread(learning_material, jargon_id)
+        resolved = await asyncio.to_thread(self._load_evidence_contexts, content, refs)
         raw_content_list = list(dict.fromkeys([*excerpts, *resolved]))
 
         if not raw_content_list:
@@ -535,25 +526,17 @@ class JargonMiner:
             # 不是黑话，输出格式：[聊天名]xxx 不是黑话
             logger.info(f"[{self.session_name}]{content} 不是黑话")
 
-    async def process_extracted_entries(
-        self, entries: List[JargonEntry], person_name_filter: Optional[Callable[[str], bool]] = None
-    ) -> Tuple[int, int, int]:
-        """
-        处理已提取的黑话条目（从 expression_learner 路由过来的）
+    async def process_extracted_entries(self, entries: List[JargonEntry]) -> Tuple[int, int, int]:
+        """处理已提取的黑话条目。
 
         Args:
             entries: 黑话条目列表
-            person_name_filter: 可选的过滤函数，用于检查内容是否包含人物名称
         """
         if not entries:
             return 0, 0, 0
         merged_entries: Dict[str, JargonEntry] = {}
         for entry in entries:
             content = entry["content"].strip()
-
-            if person_name_filter and person_name_filter(content):
-                logger.info(f"条目 '{content}' 包含人物名称，已过滤")
-                continue
             raw_list = entry["raw_content"] or set()
             evidence_groups = entry["evidence_messages"]
             if content in merged_entries:
@@ -590,22 +573,29 @@ class JargonMiner:
         saved = 0
         updated = 0
         deferred = 0
-        for entry in uniq_entries:
+        batch_items = [
+            (entry["content"], entry["evidence_messages"], entry["raw_content"])
+            for entry in uniq_entries
+        ]
+        persisted = await asyncio.to_thread(collect_learning_batch, self.session_id, batch_items)
+        for entry, (row, created, common) in zip(uniq_entries, persisted, strict=True):
             content = entry["content"]
-            evidence_messages = entry["evidence_messages"]
-            row, created, common = await asyncio.to_thread(
-                collect_learning, content, self.session_id, evidence_messages, entry["raw_content"]
-            )
             self._add_to_cache(content)
-            if common and should_infer_meaning(common):
-                asyncio.create_task(self._infer_meaning_by_id(common.id))
+            if common is not None and should_infer_meaning(common):
+                common_id = common.id
+                if common_id is None:
+                    raise ValueError("全局黑话缺少 id，无法安排推断")
+                self._schedule_inference(common_id)
             if row is None:
                 deferred += 1
                 continue
             saved += int(created)
             updated += int(not created)
             if should_infer_meaning(row):
-                asyncio.create_task(self._infer_meaning_by_id(row.id))
+                row_id = row.id
+                if row_id is None:
+                    raise ValueError("黑话缺少 id，无法安排推断")
+                self._schedule_inference(row_id)
         # 固定输出提取的jargon结果，格式化为可读形式（只要有提取结果就输出）
         if uniq_entries:
             # 收集所有提取的jargon内容
@@ -617,6 +607,28 @@ class JargonMiner:
             logger.debug(f"jargon写入: 新增 {saved} 条，更新 {updated} 条，session_id={self.session_id}")
 
         return saved, updated, deferred
+
+    def _schedule_inference(self, jargon_id: int) -> None:
+        """登记推断任务，限制同时推断数量，并消费后台任务异常。"""
+
+        async def _run() -> None:
+            async with self._inference_semaphore:
+                await self._infer_meaning_by_id(jargon_id)
+
+        def _on_done(finished: asyncio.Task[None]) -> None:
+            self._active_tasks.discard(finished)
+            if finished.cancelled():
+                return
+            exc = finished.exception()
+            if exc is not None:
+                logger.error(
+                    f"后台黑话含义推断任务异常: session_id={self.session_id} jargon_id={jargon_id}",
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+
+        task = asyncio.create_task(_run())
+        self._active_tasks.add(task)
+        task.add_done_callback(_on_done)
 
     def _add_to_cache(self, content: str):
         """将黑话内容添加到缓存，并维护缓存大小"""
@@ -651,15 +663,12 @@ class JargonMiner:
             merged_groups.append(group)
         return merged_groups
 
-    def _parse_result(self, response: str) -> Optional[Dict[str, str]]:
+    def _parse_result(self, response: str) -> Optional[Dict[str, Any]]:
         try:
-            result = parse_llm_json(response)
-        except Exception:
-            try:
-                result = parse_llm_json(response, repair=True)
-            except Exception as e2:
-                logger.error(f"推断结果解析失败: {e2}")
-                return None
+            result = parse_llm_json(response, repair=True)
+        except Exception as exc:
+            logger.error(f"推断结果解析失败: {exc}")
+            return None
         if not isinstance(result, dict):
             logger.warning("推断结果格式错误")
             return None
@@ -685,7 +694,10 @@ class JargonMiner:
                 db_record.updated_timestamp = datetime.now()
                 session.add(db_record)
                 if db_record.scope_kind != "global":
-                    finish_deferred_inference(session, db_record.id)
+                    record_id = db_record.id
+                    if record_id is None:
+                        raise ValueError("黑话记录缺少 id，无法结束延迟推断")
+                    finish_deferred_inference(session, record_id)
 
     async def _infer_meaning_by_id(self, jargon_id: int) -> None:
         def load() -> Optional[MaiJargon]:

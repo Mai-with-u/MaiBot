@@ -2,11 +2,10 @@
  * 主题配置的 localStorage 存储管理模块。
  */
 
-import { DEFAULT_ACCENT_COLOR_HSL, normalizeAccentColor } from './palette'
+import { normalizeAccentColor } from './palette'
 import {
   DASHBOARD_STYLES,
   DEFAULT_DASHBOARD_STYLE,
-  DEFAULT_DASHBOARD_STYLE_CONFIG,
   DEFAULT_FUTURE_RETRO_STYLE_CONFIG,
 } from './tokens'
 import type {
@@ -30,38 +29,32 @@ export const THEME_STORAGE_KEYS = {
   STYLE_CONFIG: 'maibot-theme-style-config',
 } as const
 
-const DEFAULT_THEME_CONFIG: UserThemeConfig = {
-  selectedPreset: 'light',
-  accentColor: DEFAULT_ACCENT_COLOR_HSL,
-  styleTokenOverrides: {},
-  styleCustomCSS: {},
-  styleBackgroundConfig: {},
-  dashboardStyle: DEFAULT_DASHBOARD_STYLE,
-  styleConfig: DEFAULT_DASHBOARD_STYLE_CONFIG,
-}
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null
+  typeof value === 'object' && value !== null && !Array.isArray(value)
 
-type ImportThemeConfigRecord = Record<string, unknown> &
-  Pick<UserThemeConfig, 'selectedPreset' | 'accentColor'>
+type ImportThemeConfigRecord = Record<string, unknown> & Pick<UserThemeConfig, 'accentColor'>
 
-function hasRequiredImportThemeFields(
+function validateImportTheme(
   config: Record<string, unknown>,
   errors: string[]
 ): config is ImportThemeConfigRecord {
-  let valid = true
-
-  if (typeof config.selectedPreset !== 'string') {
-    errors.push('selectedPreset must be a string')
-    valid = false
-  }
   if (typeof config.accentColor !== 'string') {
     errors.push('accentColor must be a string')
-    valid = false
   }
-
-  return valid
+  for (const key of [
+    'styleTokenOverrides',
+    'styleCustomCSS',
+    'styleBackgroundConfig',
+    'styleConfig',
+  ]) {
+    if (config[key] !== undefined && !isRecord(config[key])) {
+      errors.push(`${key} must be an object`)
+    }
+  }
+  if (config.dashboardStyle !== undefined && typeof config.dashboardStyle !== 'string') {
+    errors.push('dashboardStyle must be a string')
+  }
+  return errors.length === 0
 }
 
 function normalizeDashboardStyle(value: unknown): DashboardStyle {
@@ -124,20 +117,19 @@ function normalizeStyleConfig(value: unknown): DashboardStyleConfig {
       ? Math.max(0, Math.min(100, candidate))
       : fallback
   const legacyTextureStyle =
-    futureRetro.paperTexture === false
-      ? 'none'
-      : DEFAULT_FUTURE_RETRO_STYLE_CONFIG.textureStyle
+    futureRetro.paperTexture === false ? 'none' : DEFAULT_FUTURE_RETRO_STYLE_CONFIG.textureStyle
 
   return {
-    millennium: { colorfulIcons: isRecord(config.millennium) && config.millennium.colorfulIcons === true },
+    millennium: {
+      colorfulIcons: isRecord(config.millennium) && config.millennium.colorfulIcons === true,
+    },
     futureRetro: {
       paperWarmth: clampPercent(
         futureRetro.paperWarmth,
         DEFAULT_FUTURE_RETRO_STYLE_CONFIG.paperWarmth
       ),
       textureStyle:
-        typeof futureRetro.textureStyle === 'string' &&
-        textureStyles.has(futureRetro.textureStyle)
+        typeof futureRetro.textureStyle === 'string' && textureStyles.has(futureRetro.textureStyle)
           ? (futureRetro.textureStyle as DashboardStyleConfig['futureRetro']['textureStyle'])
           : legacyTextureStyle,
       textureIntensity: clampPercent(
@@ -152,95 +144,76 @@ function normalizeStyleConfig(value: unknown): DashboardStyleConfig {
   }
 }
 
-function parseJSONStorage(key: string): unknown {
-  const value = localStorage.getItem(key)
-  if (!value) {
-    return undefined
-  }
-
-  return JSON.parse(value)
-}
-
-export function loadThemeConfig(): UserThemeConfig {
-  const preset = localStorage.getItem(THEME_STORAGE_KEYS.PRESET)
-  const accent = localStorage.getItem(THEME_STORAGE_KEYS.ACCENT)
-  const dashboardStyle = localStorage.getItem(THEME_STORAGE_KEYS.DASHBOARD_STYLE)
-
-  let styleTokenOverrides: StyleTokenOverrides = {}
-  let styleCustomCSS: StyleCustomCSS = {}
-  let styleBackgroundConfig: StyleBackgroundConfigMap = {}
-  let styleConfig: DashboardStyleConfig = DEFAULT_THEME_CONFIG.styleConfig
-
-  try {
-    styleTokenOverrides = normalizeStyleTokenOverrides(
-      parseJSONStorage(THEME_STORAGE_KEYS.STYLE_OVERRIDES)
-    )
-  } catch {
-    styleTokenOverrides = {}
-  }
-
-  try {
-    styleCustomCSS = normalizeStyleCustomCSS(parseJSONStorage(THEME_STORAGE_KEYS.STYLE_CUSTOM_CSS))
-  } catch {
-    styleCustomCSS = {}
-  }
-
-  try {
-    styleBackgroundConfig = normalizeStyleBackgroundConfig(
-      parseJSONStorage(THEME_STORAGE_KEYS.STYLE_BACKGROUND_CONFIG)
-    )
-  } catch {
-    styleBackgroundConfig = {}
-  }
-
-  try {
-    styleConfig = normalizeStyleConfig(parseJSONStorage(THEME_STORAGE_KEYS.STYLE_CONFIG))
-  } catch {
-    styleConfig = DEFAULT_THEME_CONFIG.styleConfig
+export function loadThemeConfig(onError?: (error: Error) => void): UserThemeConfig {
+  // 页面可报告损坏的样式项并继续渲染其他项，导出时则必须读取完整配置。
+  function readStyle(key: string) {
+    const value = localStorage.getItem(key)
+    if (value === null) return
+    try {
+      const data: unknown = JSON.parse(value)
+      if (!isRecord(data)) throw new TypeError('主题样式必须是对象')
+      return data
+    } catch (cause) {
+      const error = new Error(`无法解析本地主题配置 ${key}`, { cause })
+      if (!onError) throw error
+      onError(error)
+    }
   }
 
   return {
-    selectedPreset: preset || DEFAULT_THEME_CONFIG.selectedPreset,
-    accentColor: normalizeAccentColor(accent),
-    styleTokenOverrides,
-    styleCustomCSS,
-    styleBackgroundConfig,
-    dashboardStyle: normalizeDashboardStyle(dashboardStyle),
-    styleConfig,
+    selectedPreset: localStorage.getItem(THEME_STORAGE_KEYS.PRESET) || 'light',
+    accentColor: normalizeAccentColor(localStorage.getItem(THEME_STORAGE_KEYS.ACCENT)),
+    styleTokenOverrides: normalizeStyleTokenOverrides(
+      readStyle(THEME_STORAGE_KEYS.STYLE_OVERRIDES)
+    ),
+    styleCustomCSS: normalizeStyleCustomCSS(readStyle(THEME_STORAGE_KEYS.STYLE_CUSTOM_CSS)),
+    styleBackgroundConfig: normalizeStyleBackgroundConfig(
+      readStyle(THEME_STORAGE_KEYS.STYLE_BACKGROUND_CONFIG)
+    ),
+    dashboardStyle: normalizeDashboardStyle(
+      localStorage.getItem(THEME_STORAGE_KEYS.DASHBOARD_STYLE)
+    ),
+    styleConfig: normalizeStyleConfig(readStyle(THEME_STORAGE_KEYS.STYLE_CONFIG)),
   }
 }
 
 export function saveThemeConfig(config: UserThemeConfig): void {
-  localStorage.setItem(THEME_STORAGE_KEYS.PRESET, config.selectedPreset)
-  localStorage.setItem(THEME_STORAGE_KEYS.ACCENT, normalizeAccentColor(config.accentColor))
-  localStorage.setItem(
-    THEME_STORAGE_KEYS.STYLE_OVERRIDES,
-    JSON.stringify(normalizeStyleTokenOverrides(config.styleTokenOverrides))
-  )
-  localStorage.setItem(
-    THEME_STORAGE_KEYS.STYLE_CUSTOM_CSS,
-    JSON.stringify(normalizeStyleCustomCSS(config.styleCustomCSS))
-  )
-  localStorage.setItem(
-    THEME_STORAGE_KEYS.STYLE_BACKGROUND_CONFIG,
-    JSON.stringify(normalizeStyleBackgroundConfig(config.styleBackgroundConfig))
-  )
-  localStorage.setItem(
-    THEME_STORAGE_KEYS.DASHBOARD_STYLE,
-    normalizeDashboardStyle(config.dashboardStyle)
-  )
-  localStorage.setItem(
-    THEME_STORAGE_KEYS.STYLE_CONFIG,
-    JSON.stringify(normalizeStyleConfig(config.styleConfig))
-  )
+  saveThemePartial({ ...config, styleBackgroundConfig: config.styleBackgroundConfig ?? {} })
 }
 
-export function saveThemePartial(partial: Partial<UserThemeConfig>): void {
-  const current = loadThemeConfig()
-  saveThemeConfig({
-    ...current,
-    ...partial,
-  })
+export function saveThemePartial(config: Partial<UserThemeConfig>): void {
+  const keys = THEME_STORAGE_KEYS
+  if (config.selectedPreset !== undefined) localStorage.setItem(keys.PRESET, config.selectedPreset)
+  if (config.accentColor !== undefined) {
+    localStorage.setItem(keys.ACCENT, normalizeAccentColor(config.accentColor))
+  }
+  if (config.dashboardStyle !== undefined) {
+    localStorage.setItem(keys.DASHBOARD_STYLE, normalizeDashboardStyle(config.dashboardStyle))
+  }
+  if (config.styleTokenOverrides !== undefined) {
+    localStorage.setItem(
+      keys.STYLE_OVERRIDES,
+      JSON.stringify(normalizeStyleTokenOverrides(config.styleTokenOverrides))
+    )
+  }
+  if (config.styleCustomCSS !== undefined) {
+    localStorage.setItem(
+      keys.STYLE_CUSTOM_CSS,
+      JSON.stringify(normalizeStyleCustomCSS(config.styleCustomCSS))
+    )
+  }
+  if (config.styleBackgroundConfig !== undefined) {
+    localStorage.setItem(
+      keys.STYLE_BACKGROUND_CONFIG,
+      JSON.stringify(normalizeStyleBackgroundConfig(config.styleBackgroundConfig))
+    )
+  }
+  if (config.styleConfig !== undefined) {
+    localStorage.setItem(
+      keys.STYLE_CONFIG,
+      JSON.stringify(normalizeStyleConfig(config.styleConfig))
+    )
+  }
 }
 
 export function exportThemeJSON(): string {
@@ -268,52 +241,18 @@ export function importThemeJSON(json: string): { success: boolean; errors: strin
     }
   }
 
-  const hasRequiredFields = hasRequiredImportThemeFields(config, errors)
-  if (
-    config.styleTokenOverrides !== undefined &&
-    (typeof config.styleTokenOverrides !== 'object' || config.styleTokenOverrides === null)
-  ) {
-    errors.push('styleTokenOverrides must be an object')
-  }
-  if (
-    config.styleCustomCSS !== undefined &&
-    (typeof config.styleCustomCSS !== 'object' || config.styleCustomCSS === null)
-  ) {
-    errors.push('styleCustomCSS must be an object')
-  }
-  if (
-    config.styleBackgroundConfig !== undefined &&
-    (typeof config.styleBackgroundConfig !== 'object' || config.styleBackgroundConfig === null)
-  ) {
-    errors.push('styleBackgroundConfig must be an object')
-  }
-  if (config.dashboardStyle !== undefined && typeof config.dashboardStyle !== 'string') {
-    errors.push('dashboardStyle must be a string')
-  }
-  if (
-    config.styleConfig !== undefined &&
-    (typeof config.styleConfig !== 'object' || config.styleConfig === null)
-  ) {
-    errors.push('styleConfig must be an object')
-  }
-
-  if (errors.length > 0) {
+  if (!validateImportTheme(config, errors)) {
     return { success: false, errors }
   }
-  const selectedPreset = config.selectedPreset
-  const accentColor = config.accentColor
-  if (!hasRequiredFields || typeof selectedPreset !== 'string' || typeof accentColor !== 'string') {
-    throw new Error('Theme import required fields were not narrowed after validation')
-  }
 
-  saveThemeConfig({
-    selectedPreset,
-    accentColor,
-    styleTokenOverrides: normalizeStyleTokenOverrides(config.styleTokenOverrides),
-    styleCustomCSS: normalizeStyleCustomCSS(config.styleCustomCSS),
-    styleBackgroundConfig: normalizeStyleBackgroundConfig(config.styleBackgroundConfig),
-    dashboardStyle: normalizeDashboardStyle(config.dashboardStyle),
-    styleConfig: normalizeStyleConfig(config.styleConfig),
+  // 宽容忽略旧 JSON 的 selectedPreset；字段归一化统一由 saveThemePartial 执行。
+  saveThemePartial({
+    accentColor: config.accentColor,
+    styleTokenOverrides: (config.styleTokenOverrides ?? {}) as StyleTokenOverrides,
+    styleCustomCSS: (config.styleCustomCSS ?? {}) as StyleCustomCSS,
+    styleBackgroundConfig: (config.styleBackgroundConfig ?? {}) as StyleBackgroundConfigMap,
+    dashboardStyle: (config.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE) as DashboardStyle,
+    styleConfig: (config.styleConfig ?? {}) as DashboardStyleConfig,
   })
 
   return { success: true, errors: [] }

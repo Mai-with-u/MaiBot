@@ -2,13 +2,14 @@
 
 from copy import deepcopy
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 from fastapi import FastAPI
 from openai import APIConnectionError, APIStatusError
 
 import asyncio
 import httpx
+import httpx2
 import importlib
 import json
 
@@ -159,8 +160,13 @@ async def test_upstream_rejection_does_not_leak_secrets_or_retry(
 
     async def fake_request(client, provider, request, mode, enabled, should_stop=None):
         calls.append((mode, enabled))
-        response = httpx.Response(status_code, request=httpx.Request("POST", "https://example.com/v1"))
-        raise APIStatusError("secret-test-key must not be echoed", response=response, body={"error": "secret-test-key"})
+        upstream_request = httpx.Request("POST", "https://example.com/v1")
+        response = httpx.Response(status_code, request=upstream_request)
+        raise APIStatusError(
+            "secret-test-key must not be echoed",
+            response=cast(httpx2.Response, response),
+            body={"error": "secret-test-key"},
+        )
 
     monkeypatch.setattr(probe, "_request_probe", fake_request)
     result = await probe.probe_thinking(provider, request)
@@ -314,9 +320,11 @@ async def test_fatal_failure_allows_inflight_completion_but_stops_following_requ
                 raise TimeoutError
             upstream_request = httpx.Request("POST", "https://example.com/v1")
             if failure == "connection":
-                raise APIConnectionError(request=upstream_request)
+                raise APIConnectionError(request=cast(httpx2.Request, upstream_request))
             response = httpx.Response(failure, request=upstream_request)
-            raise APIStatusError("do not expose upstream secrets", response=response, body={})
+            raise APIStatusError(
+                "do not expose upstream secrets", response=cast(httpx2.Response, response), body={},
+            )
         await finish_inflight.wait()
         return probe.ProbeObservation(text="10", reasoning=enabled, complete=True)
 
@@ -691,10 +699,8 @@ def probe_route(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.asyncio
 async def test_route_can_test_unsaved_model_with_saved_provider(probe_route, monkeypatch: pytest.MonkeyPatch) -> None:
     model_routes, app = probe_route
-    monkeypatch.setattr(model_routes, "_get_provider_config", lambda name: {
-        "name": name, "base_url": "https://example.com/v1", "api_key": "secret-test-key", "client_type": "openai",
-    })
-    monkeypatch.setattr(model_routes, "_get_model_config", lambda name: pytest.fail("不应要求模型已保存"))
+    provider = {"name": "saved-provider", "base_url": "https://example.com/v1", "api_key": "secret-test-key"}
+    monkeypatch.setattr(model_routes, "read_effective_config", lambda path: {"api_providers": [provider]})
 
     async def fake_probe(provider, request, **kwargs: Any):
         assert provider.name == "saved-provider"

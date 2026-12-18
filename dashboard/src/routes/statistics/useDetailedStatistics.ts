@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import i18n from '@/i18n'
 import { backendApi } from '@/lib/http'
 
 import type { DetailedStatisticsData } from './types'
 
+export const DEFAULT_STATISTICS_ERROR_MESSAGE = i18n.t('statisticsPage.error.description')
+
 let detailedStatisticsCache: DetailedStatisticsData | null = null
 
-function getErrorMessage(error: unknown): string | null {
+function getErrorMessage(error: unknown): string {
   if (error instanceof Error && error.message.trim()) {
     return error.message
   }
-  return null
+  return i18n.t('statisticsPage.error.description')
 }
 
 export function useDetailedStatistics() {

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -65,8 +66,8 @@ def test_shared_names_are_split_without_changing_totals(monkeypatch):
 class _MemoryCache:
     """替代统计缓存文件，只在内存里保存。"""
 
-    def __init__(self):
-        self.value = None
+    def __init__(self) -> None:
+        self.value: Any = None
 
     def load(self):
         return self.value
@@ -107,7 +108,13 @@ def test_incremental_cache_preserves_split_duration_statistics(monkeypatch):
     assert embedding.std_time_cost == 1
 
     # 旧缓存没有分类明细时必须重收历史，不能只统计升级后的新请求。
-    del cache.value["stat_data"]["classified_requests"]
+    saved = cache.value
+    if not isinstance(saved, dict):
+        raise AssertionError("统计缓存尚未写入")
+    stat_data = saved["stat_data"]
+    if not isinstance(stat_data, dict):
+        raise AssertionError("统计缓存缺少 stat_data")
+    del stat_data["classified_requests"]
     task.stat_period = [("all_time", now + timedelta(minutes=2) - start)]
     rebuilt = task._collect_all_statistics(now + timedelta(minutes=2))
     assert task._build_breakdown_rows(rebuilt["all_time"], "module") == [normal, embedding]

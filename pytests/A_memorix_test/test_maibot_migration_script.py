@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Callable, Protocol, cast
 
 import numpy as np
 import pytest
@@ -57,8 +58,11 @@ def _process_rss_bytes() -> int:
 
         counters = ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(ProcessMemoryCounters)
-        psapi = ctypes.WinDLL("Psapi.dll")
-        kernel32 = ctypes.WinDLL("Kernel32.dll")
+        windll_loader = vars(ctypes).get("WinDLL")
+        if windll_loader is None:
+            return 0
+        psapi = windll_loader("Psapi.dll")
+        kernel32 = windll_loader("Kernel32.dll")
         get_current_process = kernel32.GetCurrentProcess
         get_current_process.restype = wintypes.HANDLE
         get_process_memory_info = psapi.GetProcessMemoryInfo
@@ -142,6 +146,21 @@ class _NoopRelationWriteService:
         return SimpleNamespace(vector_state="none", vector_written=False)
 
 
+class _MigrationModule(Protocol):
+    compute_hash: Callable[..., str]
+    normalize_text: Callable[..., str]
+    VectorStore: type[VectorStore]
+    GraphStore: type[GraphStore]
+    MetadataStore: type[MetadataStore]
+    KnowledgeType: type[KnowledgeType]
+    QuantizationType: type[QuantizationType]
+    SparseMatrixFormat: Any
+
+
+def _migration_module(module: Any) -> _MigrationModule:
+    return cast(_MigrationModule, module)
+
+
 def _load_migration_module():
     script_dir = Path(__file__).resolve().parents[2] / "src" / "A_memorix" / "scripts"
     script_path = script_dir / "migrate_maibot_memory.py"
@@ -163,21 +182,23 @@ def _load_migration_module():
             sys.modules.pop(module_name, None)
         else:
             sys.modules[module_name] = previous_module
-    module.compute_hash = lambda text: f"hash:{text}"
-    module.normalize_text = lambda text: " ".join(str(text).split())
+    patched = _migration_module(module)
+    patched.compute_hash = lambda text: f"hash:{text}"
+    patched.normalize_text = lambda text: " ".join(str(text).split())
     return module
 
 
 def _load_real_migration_module():
     module = _load_migration_module()
-    module.compute_hash = compute_hash
-    module.normalize_text = normalize_text
-    module.VectorStore = VectorStore
-    module.GraphStore = GraphStore
-    module.MetadataStore = MetadataStore
-    module.KnowledgeType = KnowledgeType
-    module.QuantizationType = QuantizationType
-    module.SparseMatrixFormat = __import__(
+    patched = _migration_module(module)
+    patched.compute_hash = compute_hash
+    patched.normalize_text = normalize_text
+    patched.VectorStore = VectorStore
+    patched.GraphStore = GraphStore
+    patched.MetadataStore = MetadataStore
+    patched.KnowledgeType = KnowledgeType
+    patched.QuantizationType = QuantizationType
+    patched.SparseMatrixFormat = __import__(
         "src.A_memorix.core.storage.graph_store",
         fromlist=["SparseMatrixFormat"],
     ).SparseMatrixFormat

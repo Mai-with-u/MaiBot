@@ -1,4 +1,5 @@
 from contextlib import suppress
+from qrcode.image.pil import PilImage
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import asyncio
@@ -8,6 +9,8 @@ import secrets
 
 import aiohttp
 import qrcode
+
+from src.plugin_runtime.protocol.errors import RPCError
 
 from .client import APIError, Client, trusted_url
 from .codec import PLATFORM, inbound, message_id, outbound
@@ -20,7 +23,9 @@ if TYPE_CHECKING:
 
 def qr_image(content: str) -> str:
     output = io.BytesIO()
-    qrcode.make(content).save(output, format="PNG")
+    code = qrcode.QRCode()
+    code.add_data(content)
+    code.make_image(image_factory=PilImage).save(output, format="PNG")
     return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode()
 
 
@@ -158,6 +163,12 @@ class AccountConnection:
                     await self.set_ready(True)
                     self.status = "已连接：微信私聊"
                     await self.process_batch(data, client)
+                except RPCError as exc:
+                    if not exc.retryable_inbound:
+                        raise
+                    self.status = "麦麦尚未确认接收，等待重试"
+                    self.ctx.logger.warning("微信入站消息尚未确认，保留接收进度并重试: %s", exc)
+                    await asyncio.sleep(self.config.weixin.retry_seconds)
                 except APIError as exc:
                     await self.set_ready(False)
                     if exc.code in {-14, 401}:
@@ -179,7 +190,7 @@ class AccountConnection:
         except Exception as exc:
             self.qr = None
             self.status = str(exc) if isinstance(exc, ValueError) else "连接启动失败，请重新扫码"
-            self.ctx.logger.error("微信启动失败，类型=%s", type(exc).__name__)
+            self.ctx.logger.exception("微信接收任务停止，类型=%s", type(exc).__name__)
         finally:
             try:
                 await self.set_ready(False)
@@ -195,74 +206,80 @@ class AccountConnection:
         msgs = data.get("msgs") or []
         if not isinstance(msgs, list):
             raise ValueError("微信消息列表格式无效")
-        for msg in msgs:
-            if not isinstance(msg, dict) or not msg.get("from_user_id"):
-                continue
-            if msg.get("message_type", 1) != 1:
-                continue
-            user = str(msg["from_user_id"])
-            allowed = self.config.weixin.allowed_users
-            if allowed and user not in allowed:
-                continue
-            state = self.storage().state
-            key = message_id(state["account_id"], msg)
-            # Persist refreshed context even if the message was already processed.
-            if msg.get("context_token"):
-                state["contexts"][user] = str(msg["context_token"])
-                await self.storage().save()
-            if key in state["seen"]:
-                continue
-            segments = []
-            for item in msg.get("item_list") or []:
-                kind = item.get("type")
-                if kind == 1:
-                    segments.append({"type": "text", "data": str(item.get("text_item", {}).get("text", ""))})
-                elif kind == 2:
-                    try:
-                        binary = await client.download_image(item.get("image_item") or {})
-                    except ValueError:
-                        segments.append({"type": "text", "data": "[图片无法读取或超过适配器大小限制]"})
+        store = self.storage()
+        store.ensure_runtime_collections()
+        dirty = False
+        try:
+            for msg in msgs:
+                if not isinstance(msg, dict) or not msg.get("from_user_id"):
+                    continue
+                if msg.get("message_type", 1) != 1:
+                    continue
+                user = str(msg["from_user_id"])
+                allowed = self.config.weixin.allowed_users
+                if allowed and user not in allowed:
+                    continue
+                state = store.state
+                key = message_id(state["account_id"], msg)
+                # 上下文先写入内存；整批结束只原子落盘一次。
+                if msg.get("context_token"):
+                    store.remember_context(user, str(msg["context_token"]))
+                    dirty = True
+                if store.has_seen(key):
+                    continue
+                segments = []
+                for item in msg.get("item_list") or []:
+                    kind = item.get("type")
+                    if kind == 1:
+                        segments.append({"type": "text", "data": str(item.get("text_item", {}).get("text", ""))})
+                    elif kind == 2:
+                        try:
+                            binary = await client.download_image(item.get("image_item") or {})
+                        except ValueError:
+                            segments.append({"type": "text", "data": "[图片无法读取或超过适配器大小限制]"})
+                        else:
+                            segments.append(
+                                {"type": "image", "data": "[图片]", "binary_data_base64": base64.b64encode(binary).decode()}
+                            )
+                    elif kind == 3:
+                        text = item.get("voice_item", {}).get("text") or "[语音未提供转写，暂无法识别]"
+                        segments.append({"type": "text", "data": str(text)})
                     else:
-                        segments.append(
-                            {"type": "image", "data": "[图片]", "binary_data_base64": base64.b64encode(binary).decode()}
+                        label = {4: "文件", 5: "视频"}.get(kind, "消息类型")
+                        segments.append({"type": "text", "data": f"[适配器暂不支持读取此{label}]"})
+                if segments:
+                    try:
+                        message = await asyncio.to_thread(inbound, state["account_id"], msg, segments, self.nickname(user))
+                    except ValueError:
+                        # Do not let one oversized multi-image message permanently block polling.
+                        self.ctx.logger.warning("微信消息超过网关容量或时间戳无效：%s", key)
+                        safe_msg = {**msg, "create_time_ms": None, "create_time": None}
+                        message = inbound(
+                            state["account_id"],
+                            safe_msg,
+                            [
+                                {"type": "text", "data": "[消息过大或格式无效，适配器未读取内容，请拆分后重新发送]"},
+                            ],
+                            self.nickname(user),
                         )
-                elif kind == 3:
-                    text = item.get("voice_item", {}).get("text") or "[语音未提供转写，暂无法识别]"
-                    segments.append({"type": "text", "data": str(text)})
-                else:
-                    label = {4: "文件", 5: "视频"}.get(kind, "消息类型")
-                    segments.append({"type": "text", "data": f"[适配器暂不支持读取此{label}]"})
-            if segments:
-                try:
-                    message = await asyncio.to_thread(inbound, state["account_id"], msg, segments, self.nickname(user))
-                except ValueError:
-                    # Do not let one oversized multi-image message permanently block polling.
-                    self.ctx.logger.warning("微信消息超过网关容量或时间戳无效：%s", key)
-                    safe_msg = {**msg, "create_time_ms": None, "create_time": None}
-                    message = inbound(
-                        state["account_id"],
-                        safe_msg,
-                        [
-                            {"type": "text", "data": "[消息过大或格式无效，适配器未读取内容，请拆分后重新发送]"},
-                        ],
-                        self.nickname(user),
+                    accepted = await self.ctx.gateway.route_message(
+                        gateway_name=self.gateway_name,
+                        message=message,
+                        external_message_id=key,
+                        dedupe_key=key,
                     )
-                accepted = await self.ctx.gateway.route_message(
-                    gateway_name=self.gateway_name,
-                    message=message,
-                    external_message_id=key,
-                    dedupe_key=key,
-                )
-                if not accepted:
-                    # Host uses False for policy filtering AND duplicates, not just
-                    # errors. Replaying False forever would block the whole account.
-                    self.ctx.logger.info("麦麦过滤或去重了微信入站消息：%s", key)
-            state["seen"] = (state["seen"] + [key])[-2000:]
-            await self.storage().save()
-        # RPC exceptions leave the cursor unchanged; explicit filtering is acknowledged.
-        if "get_updates_buf" in data:
-            self.storage().state["cursor"] = str(data["get_updates_buf"])
-            await self.storage().save()
+                    if not accepted:
+                        # False 表示策略过滤或已确认的重复消息，均可推进游标。
+                        self.ctx.logger.info("麦麦过滤或去重了微信入站消息：%s", key)
+                store.mark_seen(key)
+                dirty = True
+            # RPC exceptions leave the cursor unchanged; explicit filtering is acknowledged.
+            if "get_updates_buf" in data:
+                store.state["cursor"] = str(data["get_updates_buf"])
+                dirty = True
+        finally:
+            if dirty:
+                await store.save()
 
     async def send_to_platform(self, message: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
         async with self.send_lock:

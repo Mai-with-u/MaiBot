@@ -34,7 +34,9 @@ export interface PluginStatsData {
 export type PluginStatsStatus = 'loading' | 'ready' | 'error'
 
 /** 批量读取官方统计；信息源和下载源不参与这个请求。 */
-export async function getPluginStatsSummary(forceRefresh = false): Promise<Record<string, PluginStatsData>> {
+export async function getPluginStatsSummary(
+  forceRefresh = false
+): Promise<Record<string, PluginStatsData>> {
   const result = await backendApi.get<{ stats: Record<string, PluginStatsData> }>(
     `${MARKET_API_BASE_URL}/stats/summary`,
     { query: { force_refresh: forceRefresh }, errorMessage: '加载插件统计失败' }
@@ -106,7 +108,7 @@ function getReadableError(data: unknown, fallback: string): string {
     return fallback
   }
 
-  return /[�閹缂鐠]/.test(error) ? fallback : error
+  return error.includes('\uFFFD') ? fallback : error
 }
 
 /** 从 ApiError 携带的后端原始错误体中提取 error 字段 */
@@ -127,28 +129,23 @@ export async function getPluginUserState(
   pluginId: string,
   userId: string = getUserId()
 ): Promise<PluginUserState | null> {
-  try {
-    const data = await backendApi.get<Partial<PluginUserState> & { success?: boolean }>(
-      `${MARKET_API_BASE_URL}/${encodeURIComponent(pluginId)}/user-state`,
-      {
-        query: { user_id: userId },
-      }
-    )
-    if (data.success === false) {
-      return null
+  const data = await backendApi.get<Partial<PluginUserState> & { success?: boolean }>(
+    `${MARKET_API_BASE_URL}/${encodeURIComponent(pluginId)}/user-state`,
+    {
+      query: { user_id: userId },
     }
-
-    return {
-      liked: data.liked === true,
-      disliked: data.disliked === true,
-      rating: data.rating == null ? null : Number(data.rating),
-      comment: typeof data.comment === 'string' ? data.comment : '',
-      ...(data.username !== undefined ? { username: data.username } : {}),
-      ...(data.anonymous !== undefined ? { anonymous: data.anonymous } : {}),
-    }
-  } catch (error) {
-    console.error('Error fetching plugin user state:', error)
+  )
+  if (data.success === false) {
     return null
+  }
+
+  return {
+    liked: data.liked === true,
+    disliked: data.disliked === true,
+    rating: data.rating == null ? null : Number(data.rating),
+    comment: typeof data.comment === 'string' ? data.comment : '',
+    ...(data.username !== undefined ? { username: data.username } : {}),
+    ...(data.anonymous !== undefined ? { anonymous: data.anonymous } : {}),
   }
 }
 
@@ -158,27 +155,22 @@ export async function getPluginUserState(
 export async function getPluginUserStates(
   userId: string = getUserId()
 ): Promise<Record<string, PluginVoteState>> {
-  try {
-    const data = await backendApi.get<{
-      success?: boolean
-      states?: Record<string, Partial<PluginVoteState>>
-    }>(`${MARKET_API_BASE_URL}/user-states`, {
-      query: { user_id: userId },
-    })
-    if (!data.success || !data.states || typeof data.states !== 'object') {
-      return {}
-    }
-
-    return Object.fromEntries(
-      Object.entries(data.states).map(([pluginId, state]) => [
-        pluginId,
-        { liked: state.liked === true, disliked: state.disliked === true },
-      ])
-    )
-  } catch (error) {
-    console.error('Error fetching plugin user states:', error)
+  const data = await backendApi.get<{
+    success?: boolean
+    states?: Record<string, Partial<PluginVoteState>>
+  }>(`${MARKET_API_BASE_URL}/user-states`, {
+    query: { user_id: userId },
+  })
+  if (!data.success || !data.states || typeof data.states !== 'object') {
     return {}
   }
+
+  return Object.fromEntries(
+    Object.entries(data.states).map(([pluginId, state]) => [
+      pluginId,
+      { liked: state.liked === true, disliked: state.disliked === true },
+    ])
+  )
 }
 
 export async function likePlugin(pluginId: string, userId?: string): Promise<VoteStatsResponse> {
@@ -209,7 +201,7 @@ export async function likePlugin(pluginId: string, userId?: string): Promise<Vot
 }
 
 /**
- * 閻愮淇幓鎺嶆
+ * 点踩插件
  */
 export async function dislikePlugin(pluginId: string, userId?: string): Promise<VoteStatsResponse> {
   try {
@@ -311,7 +303,7 @@ export async function ratePlugin(
 }
 
 /**
- * 记录插件下载
+ * 记录插件下载；429 限流保留成功语义，其余失败交由调用方 .catch 处理且不阻断安装。
  */
 export async function recordPluginDownload(pluginId: string): Promise<DownloadStatsResponse> {
   try {
@@ -324,29 +316,19 @@ export async function recordPluginDownload(pluginId: string): Promise<DownloadSt
       }
     )
 
-    const result: DownloadStatsResponse = { success: true, ...data }
-    return result
+    return { success: true, ...data }
   } catch (error) {
-    if (error instanceof ApiError) {
-      if (error.status === 429) {
-        // 下载计数受限不影响实际下载流程
-        console.warn('Download recording rate limited')
-        return { success: true }
-      }
-      if (error.status !== undefined) {
-        const detailError = getDetailError(error)
-        console.error('Failed to record download:', detailError)
-        return { success: false, error: detailError }
-      }
+    if (error instanceof ApiError && error.status === 429) {
+      // 下载计数受限不影响实际下载流程
+      console.warn('Download recording rate limited')
+      return { success: true }
     }
-    console.error('Error recording download:', error)
-    return { success: false, error: '网络请求失败' }
+    throw error
   }
 }
 
 /**
- * 閻㈢喐鍨氶悽銊﹀煕閹稿洨姹楅敍鍫濈唨娴滃孩绁荤憴鍫濇珤閻楃懓绶涢敍?
- * 閻劋绨崷銊︽弓閻ц缍嶉弮鎯扮槕閸掝偆鏁ら幋鍑ょ礉闂冨弶顒涢柌宥咁槻閹舵洜銈?
+ * 生成用户指纹（基于浏览器环境特征），用于在匿名统计中区分用户并减少重复计数。
  */
 export function generateUserFingerprint(): string {
   const nav = navigator as Navigator & { deviceMemory?: number }
@@ -366,7 +348,7 @@ export function generateUserFingerprint(): string {
     nav.deviceMemory || 0,
   ].join('|')
 
-  // 缁犫偓閸楁洖鎼辩敮灞藉毐閺?
+  // 简单字符串哈希
   let hash = 0
   for (let i = 0; i < features.length; i++) {
     const char = features.charCodeAt(i)
@@ -378,24 +360,23 @@ export function generateUserFingerprint(): string {
 }
 
 /**
- * 閻㈢喐鍨氶幋鏍箯閸欐牜鏁ら幋?UUID
- * 鐎涙ê鍋嶉崷?localStorage 娑擃厽瀵旀稊鍛
+ * 生成或读取匿名用户 ID，持久化在 localStorage 中以便复用。
  */
 export function getUserId(): string {
   const STORAGE_KEY = 'maibot_user_id'
 
-  // 鐏忔繆鐦禒?localStorage 閼惧嘲褰?
+  // 尝试从 localStorage 读取
   let userId = localStorage.getItem(STORAGE_KEY)
 
   if (!userId) {
-    // 閻㈢喐鍨氶弬鎵畱 UUID
+    // 生成新的用户 ID
     const fingerprint = generateUserFingerprint()
     const timestamp = Date.now().toString(36)
     const random = Math.random().toString(36).substring(2, 15)
 
     userId = `${fingerprint}_${timestamp}_${random}`
 
-    // 鐎涙ê鍋嶉崚?localStorage
+    // 保存到 localStorage
     localStorage.setItem(STORAGE_KEY, userId)
   }
 

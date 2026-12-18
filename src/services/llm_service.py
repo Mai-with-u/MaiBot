@@ -5,11 +5,9 @@
 """
 
 from dataclasses import replace
-from enum import Enum
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Dict, List, Tuple
 
-import hashlib
-import inspect
+import asyncio
 import json
 import uuid
 
@@ -30,18 +28,14 @@ from src.common.utils.utils_image import ImageUtils
 from src.llm_models.model_client.base_client import BaseClient, ResponseRequest
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
-    ContextImagePart,
     ContextItem,
     ContextItemBuilder,
     ContextItemMeta,
-    ContextTextPart,
     ContextToolCall,
     FunctionCallItem,
-    FunctionCallOutputItem,
     ReasoningItem,
     ReasoningRepresentation,
     RoleType,
-    get_item_text,
 )
 from src.llm_models.payload_content.tool_option import ToolCall
 from src.llm_models.utils_model import LLMOrchestrator
@@ -52,8 +46,6 @@ from src.services.service_task_resolver import (
 )
 
 logger = get_logger("llm_service")
-
-CACHE_STATS_BINARY_KEYS = frozenset({"base64", "encrypted_content", "image_base64", "thought_signature"})
 
 
 class LLMServiceClient:
@@ -87,186 +79,6 @@ class LLMServiceClient:
 
         return str(session_id or self.session_id or "").strip()
 
-    @staticmethod
-    def _normalize_generation_options(options: LLMGenerationOptions | None = None) -> LLMGenerationOptions:
-        """规范化文本生成选项。
-
-        Args:
-            options: 原始生成选项。
-
-        Returns:
-            LLMGenerationOptions: 可直接用于执行请求的完整选项对象。
-        """
-        if options is None:
-            return LLMGenerationOptions()
-        return options
-
-    @staticmethod
-    def _normalize_image_options(options: LLMImageOptions | None = None) -> LLMImageOptions:
-        """规范化图像理解选项。
-
-        Args:
-            options: 原始图像理解选项。
-
-        Returns:
-            LLMImageOptions: 可直接用于执行请求的完整选项对象。
-        """
-        if options is None:
-            return LLMImageOptions()
-        return options
-
-    @staticmethod
-    def _serialize_item_for_cache_stats(item: ContextItem) -> Dict[str, Any]:
-        """序列化 Context Item 的可移植投影，媒体仅记录摘要。"""
-
-        parts: list[dict[str, Any]] = []
-        for part in getattr(item, "parts", ()):
-            if isinstance(part, ContextTextPart):
-                parts.append({"type": "text", "text": part.text})
-                continue
-            if not isinstance(part, ContextImagePart):
-                continue
-            image_base64 = part.image_base64
-            image_digest = hashlib.sha256(image_base64.encode("utf-8")).hexdigest() if image_base64 else ""
-            parts.append(
-                {
-                    "type": "image",
-                    "format": part.image_format,
-                    "size": len(image_base64),
-                    "sha256": image_digest,
-                }
-            )
-
-        payload: Dict[str, Any] = {
-            "item_id": item.meta.item_id,
-            "item_type": item.__class__.__name__,
-            "parts": parts,
-        }
-        if isinstance(item, ReasoningItem):
-            payload["reasoning"] = get_item_text(item)
-            payload["representation"] = item.representation.value
-        elif isinstance(item, FunctionCallItem):
-            payload["tool_call"] = {
-                "id": item.tool_call.call_id,
-                "name": item.tool_call.func_name,
-                "arguments": item.tool_call.materialize_args(),
-            }
-        elif isinstance(item, FunctionCallOutputItem):
-            payload["call_id"] = item.call_id
-            payload["output"] = item.output
-            payload["tool_name"] = item.tool_name
-        return payload
-
-    @staticmethod
-    def _summarize_wire_binary_for_cache_stats(
-        value: str | bytes,
-        *,
-        media_type: str = "",
-    ) -> Dict[str, Any]:
-        """将 wire payload 中的二进制或 Base64 内容压缩为稳定摘要。"""
-
-        raw_bytes = value.encode("utf-8") if isinstance(value, str) else value
-        payload: Dict[str, Any] = {
-            "type": "omitted_binary",
-            "size_bytes": len(raw_bytes),
-            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
-        }
-        if isinstance(value, str):
-            payload["encoded_chars"] = len(value)
-        if media_type:
-            payload["media_type"] = media_type
-        return payload
-
-    @classmethod
-    def _sanitize_wire_value_for_cache_stats(
-        cls,
-        value: Any,
-        *,
-        key: str = "",
-    ) -> Any:
-        """保留 wire 请求结构，同时移除不适合进入 prompt cache 统计池的大块数据。"""
-
-        if value is None or isinstance(value, (bool, int, float)):
-            return value
-        if isinstance(value, Enum):
-            return cls._sanitize_wire_value_for_cache_stats(value.value, key=key)
-        if isinstance(value, bytes):
-            return cls._summarize_wire_binary_for_cache_stats(value)
-        if isinstance(value, str):
-            normalized_value = value.strip()
-            if normalized_value.startswith("data:") and ";base64," in normalized_value:
-                header, encoded_value = normalized_value.split(",", maxsplit=1)
-                media_type = header.removeprefix("data:").split(";", maxsplit=1)[0]
-                return cls._summarize_wire_binary_for_cache_stats(
-                    encoded_value,
-                    media_type=media_type,
-                )
-            normalized_key = key.strip().lower().replace("-", "_")
-            if normalized_key in CACHE_STATS_BINARY_KEYS:
-                return cls._summarize_wire_binary_for_cache_stats(value)
-            return value
-        if isinstance(value, Mapping):
-            return {
-                str(item_key): cls._sanitize_wire_value_for_cache_stats(item_value, key=str(item_key))
-                for item_key, item_value in value.items()
-            }
-        if isinstance(value, (list, tuple)):
-            return [cls._sanitize_wire_value_for_cache_stats(item, key=key) for item in value]
-
-        model_dump = getattr(value, "model_dump", None)
-        if callable(model_dump):
-            return cls._sanitize_wire_value_for_cache_stats(model_dump(exclude_none=True), key=key)
-        return {
-            "type": "wire_object",
-            "class": f"{value.__class__.__module__}.{value.__class__.__qualname__}",
-        }
-
-    @classmethod
-    def _build_cache_stats_prompt_text(
-        cls,
-        *,
-        context_items: List[ContextItem],
-        tool_options: Any,
-        response_format: Any,
-    ) -> str:
-        payload = {
-            "context_items": [cls._serialize_item_for_cache_stats(item) for item in context_items],
-            "tool_options": tool_options or [],
-            "response_format": response_format,
-        }
-        return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
-
-    def _record_cache_stats(
-        self,
-        result: LLMResponseResult,
-        prompt_text: str | None = None,
-        *,
-        session_id: str = "",
-    ) -> None:
-        """记录当前调用的 prompt cache 统计。"""
-
-        effective_prompt_text = prompt_text
-        if result.request_wire_payload is not None:
-            effective_prompt_text = json.dumps(
-                {
-                    "wire_protocol": result.wire_protocol,
-                    "request": self._sanitize_wire_value_for_cache_stats(result.request_wire_payload),
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-
-        record_llm_cache_usage(
-            task_name=self.task_name,
-            request_type=self.request_type,
-            model_name=result.model_name,
-            session_id=self._resolve_effective_session_id(session_id),
-            prompt_tokens=result.prompt_tokens,
-            prompt_cache_hit_tokens=result.prompt_cache_hit_tokens,
-            prompt_cache_miss_tokens=result.prompt_cache_miss_tokens,
-            prompt_text=effective_prompt_text,
-        )
-
     async def generate_response(
         self,
         prompt: str,
@@ -283,12 +95,8 @@ class LLMServiceClient:
         Returns:
             LLMResponseResult: 统一文本生成结果。
         """
-        active_options = self._normalize_generation_options(options)
-        prompt_text = self._build_cache_stats_prompt_text(
-            context_items=[ContextItemBuilder().add_text_content(prompt).build()],
-            tool_options=active_options.tool_options,
-            response_format=active_options.response_format,
-        )
+        active_options = options or LLMGenerationOptions()
+        session_id = self._resolve_effective_session_id(session_id)
         result = await self._orchestrator.generate_response_async(
             prompt=prompt,
             temperature=active_options.temperature,
@@ -296,18 +104,17 @@ class LLMServiceClient:
             model_name=active_options.model_name,
             tools=active_options.tool_options,
             response_format=active_options.response_format,
-            raise_when_empty=active_options.raise_when_empty,
             interrupt_flag=active_options.interrupt_flag,
             force_stream_mode=active_options.force_stream_mode,
-            session_id=self._resolve_effective_session_id(session_id),
+            session_id=session_id,
         )
-        self._record_cache_stats(result, prompt_text=prompt_text, session_id=session_id)
+        await record_llm_cache_usage(result, self.task_name, self.request_type, session_id)
         return result
 
     async def generate_response_from_snapshot(self, snapshot: ResponseRequest) -> LLMResponseResult:
         """复用已发送的模型、参数和工具定义，不重新选择任务默认模型。"""
         result = await self._orchestrator.generate_response_from_snapshot_async(snapshot)
-        self._record_cache_stats(result, prompt_text=None, session_id=self.session_id)
+        await record_llm_cache_usage(result, self.task_name, self.request_type, self.session_id)
         return result
 
     async def generate_response_with_context(
@@ -326,38 +133,20 @@ class LLMServiceClient:
         Returns:
             LLMResponseResult: 统一文本生成结果。
         """
-        active_options = self._normalize_generation_options(options)
-        prompt_text_holder: dict[str, str] = {}
-
-        async def cache_stats_context_factory(client: BaseClient, model_info: Any = None) -> List[ContextItem]:
-            if len(inspect.signature(context_factory).parameters) >= 2:
-                context_result = context_factory(client, model_info)
-            else:
-                context_result = context_factory(client)
-            if inspect.isawaitable(context_result):
-                context_items = await context_result
-            else:
-                context_items = context_result
-            prompt_text_holder["prompt_text"] = self._build_cache_stats_prompt_text(
-                context_items=context_items,
-                tool_options=active_options.tool_options,
-                response_format=active_options.response_format,
-            )
-            return context_items
-
+        active_options = options or LLMGenerationOptions()
+        session_id = self._resolve_effective_session_id(session_id)
         result = await self._orchestrator.generate_response_with_context_async(
-            context_factory=cache_stats_context_factory,
+            context_factory=context_factory,
             temperature=active_options.temperature,
             max_tokens=active_options.max_tokens,
             model_name=active_options.model_name,
             tools=active_options.tool_options,
             response_format=active_options.response_format,
-            raise_when_empty=active_options.raise_when_empty,
             interrupt_flag=active_options.interrupt_flag,
             force_stream_mode=active_options.force_stream_mode,
-            session_id=self._resolve_effective_session_id(session_id),
+            session_id=session_id,
         )
-        self._record_cache_stats(result, prompt_text=prompt_text_holder.get("prompt_text"), session_id=session_id)
+        await record_llm_cache_usage(result, self.task_name, self.request_type, session_id)
         return result
 
     async def generate_response_for_image(
@@ -380,9 +169,10 @@ class LLMServiceClient:
         Returns:
             LLMResponseResult: 统一文本生成结果。
         """
-        active_options = self._normalize_image_options(options)
+        active_options = options or LLMImageOptions()
         original_image_base64_size = len(image_base64)
-        image_base64, image_format, resized_for_model = ImageUtils.normalize_image_base64_for_model(
+        image_base64, image_format, resized_for_model = await asyncio.to_thread(
+            ImageUtils.normalize_image_base64_for_model,
             image_base64,
             image_format,
         )
@@ -393,29 +183,7 @@ class LLMServiceClient:
                 f"original_base64_size={original_image_base64_size}, normalized_base64_size={len(image_base64)}"
             )
 
-        image_digest = hashlib.sha256(image_base64.encode("utf-8")).hexdigest() if image_base64 else ""
-        prompt_text = json.dumps(
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {"type": "text", "text": prompt},
-                            {
-                                "type": "image",
-                                "format": image_format,
-                                "size": len(image_base64),
-                                "sha256": image_digest,
-                            },
-                        ],
-                    }
-                ],
-                "tool_options": [],
-                "response_format": None,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
+        session_id = self._resolve_effective_session_id(session_id)
         result = await self._orchestrator.generate_response_for_image(
             prompt=prompt,
             image_base64=image_base64,
@@ -424,9 +192,9 @@ class LLMServiceClient:
             temperature=active_options.temperature,
             max_tokens=active_options.max_tokens,
             interrupt_flag=active_options.interrupt_flag,
-            session_id=self._resolve_effective_session_id(session_id),
+            session_id=session_id,
         )
-        self._record_cache_stats(result, prompt_text=prompt_text, session_id=session_id)
+        await record_llm_cache_usage(result, self.task_name, self.request_type, session_id)
         return result
 
     async def transcribe_audio(self, voice_base64: str, *, session_id: str = "") -> LLMAudioTranscriptionResult:
@@ -450,18 +218,6 @@ def get_available_models() -> Dict[str, Any]:
         Dict[str, Any]: 以模型任务名为键的配置映射。
     """
     return _get_available_models()
-
-
-def resolve_task_name(task_name: str = "") -> str:
-    """根据名称解析任务配置名。
-
-    Args:
-        task_name: 目标任务配置名；为空时返回首个可用任务名。
-
-    Returns:
-        str: 解析得到的任务配置名。
-    """
-    return _resolve_task_name(task_name)
 
 
 def _normalize_role(role_name: str) -> RoleType:

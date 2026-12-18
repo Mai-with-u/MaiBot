@@ -6,10 +6,10 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from typing import Any, Dict, List, Literal, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Protocol, Set, Tuple, runtime_checkable
 import json
 import re
 
@@ -124,6 +124,15 @@ class ToolContentItem:
         return f"[{self.content_type} 内容]"
 
 
+class ToolIdentity(NamedTuple):
+    """工具的真实来源，与同名冲突时分配给模型的别名无关。"""
+
+    provider: str
+    original_name: str
+    plugin_id: str
+    server_name: str
+
+
 @dataclass(init=False, slots=True)
 class ToolSpec:
     """统一工具声明。"""
@@ -174,6 +183,15 @@ class ToolSpec:
         self.icons = list(icons or [])
         self.annotation = annotation
         self.metadata = dict(metadata or {})
+
+    @property
+    def identity(self) -> ToolIdentity:
+        return ToolIdentity(
+            self.metadata.get("registry_provider_name", self.provider_name),
+            self.metadata.get("registry_original_name", self.name),
+            str(self.metadata.get("plugin_id", "")),
+            str(self.metadata.get("server_name", "")),
+        )
 
     def build_llm_description(self) -> str:
         """构建供 LLM 使用的描述文本。
@@ -226,6 +244,21 @@ class ToolExecutionContext:
     platform: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
     is_focus: bool = False
+    # Planner 请求期间保存当时可见的目录，包括仅出现在按需工具列表中的声明。
+    planned_tools: Optional[Mapping[str, ToolSpec]] = None
+
+    def matches_planned_tool(self, spec: ToolSpec, call_id: str) -> bool:
+        """直接调用按当前目录解析，模型决策只能使用其请求时的工具来源。"""
+        if self.planned_tools is None:
+            return True
+        planned = self.planned_tools.get(spec.name)
+        if planned is not None and planned.identity == spec.identity:
+            return True
+        logger.warning(
+            "工具来源或可用范围已变化: tool=%s call_id=%s planned=%s current=%s",
+            spec.name, call_id, planned.identity if planned else None, spec.identity,
+        )
+        return False
 
 
 @dataclass(slots=True)
@@ -308,10 +341,14 @@ class ToolProvider(Protocol):
 class ToolRegistry:
     """统一工具注册表。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        blocked_tools: Optional[Callable[[Optional[ToolAvailabilityContext]], Set[Tuple[str, str]]]] = None,
+    ) -> None:
         """初始化统一工具注册表。"""
 
         self._providers: list[ToolProvider] = []
+        self._blocked_tools = blocked_tools
 
     def register_provider(self, provider: ToolProvider) -> None:
         """注册一个工具提供者。
@@ -342,7 +379,32 @@ class ToolRegistry:
             list[ToolSpec]: 名称唯一的工具列表。
         """
 
-        return [spec for _, spec in (await self._list_routes(context)).values()]
+        routes = await self._list_routes(context)
+        blocked_names = self._blocked_route_names(routes, self._get_blocked_tool_keys(context))
+        return [spec for name, (_, spec) in routes.items() if name not in blocked_names]
+
+    def _get_blocked_tool_keys(self, context: Optional[ToolAvailabilityContext]) -> Set[Tuple[str, str]]:
+        return self._blocked_tools(context) if self._blocked_tools is not None else set()
+
+    @staticmethod
+    def _blocked_route_names(
+        routes: Dict[str, Tuple[ToolProvider, ToolSpec]], keys: Set[Tuple[str, str]]
+    ) -> Set[str]:
+        if not keys:
+            return set()
+        # 命名后再过滤，避免禁用时让同名的其他来源接替原有调用入口。
+        return {
+            name for name, (provider, spec) in routes.items()
+            if (provider.provider_name, spec.metadata["registry_original_name"]) in keys
+        }
+
+    async def get_blocked_tool_names(self, context: Optional[ToolAvailabilityContext] = None) -> Set[str]:
+        """返回当前被禁用的工具路由名称。"""
+        blocked_keys = self._get_blocked_tool_keys(context)
+        if not blocked_keys:
+            return set()
+        routes = await self._list_routes(context)
+        return self._blocked_route_names(routes, blocked_keys)
 
     async def _list_routes(
         self,
@@ -352,12 +414,24 @@ class ToolRegistry:
         entries: List[Tuple[ToolProvider, ToolSpec]] = []
         for provider in self._providers:
             entries.extend((provider, spec) for spec in await provider.list_tools(context) if spec.enabled)
+        return self._build_routes(entries)
+
+    def _build_routes(
+        self,
+        entries: List[Tuple[ToolProvider, ToolSpec]],
+    ) -> Dict[str, Tuple[ToolProvider, ToolSpec]]:
+        """按来源分配唯一名称，并对 spec 与 metadata 做浅拷贝以防污染原始声明。"""
+
         reserved_names = {spec.name for _, spec in entries}
         routes: Dict[str, Tuple[ToolProvider, ToolSpec]] = {}
         for provider, original in entries:
             name = original.name
-            spec = deepcopy(original)
-            spec.metadata["registry_original_name"] = name
+            spec = copy(original)
+            spec.metadata = {
+                **original.metadata,
+                "registry_provider_name": provider.provider_name,
+                "registry_original_name": name,
+            }
             if name in routes:
                 source = str(
                     spec.metadata.get("server_name") or spec.metadata.get("plugin_id") or provider.provider_name
@@ -450,6 +524,19 @@ class ToolRegistry:
         route = (await self._list_routes(availability_context)).get(invocation.tool_name)
         if route is not None:
             provider, spec = route
+            original_name = spec.metadata["registry_original_name"]
+            if context is not None and not context.matches_planned_tool(spec, invocation.call_id):
+                return ToolExecutionResult(
+                    tool_name=invocation.tool_name,
+                    success=False,
+                    error_message=f"工具 {invocation.tool_name} 的来源或可用范围已变化，请重新查询工具。",
+                )
+            if (provider.provider_name, original_name) in self._get_blocked_tool_keys(availability_context):
+                return ToolExecutionResult(
+                    tool_name=invocation.tool_name,
+                    success=False,
+                    error_message=f"工具已被插件在当前会话禁用：{invocation.tool_name}",
+                )
             invocation.arguments = filter_tool_arguments(invocation.arguments, spec.parameters_schema)
             metadata = dict(invocation.metadata)
             if provider.provider_type == "mcp":
@@ -457,7 +544,7 @@ class ToolRegistry:
                 metadata["mcp_server_name"] = spec.metadata["server_name"]
             native_invocation = replace(
                 invocation,
-                tool_name=spec.metadata["registry_original_name"],
+                tool_name=original_name,
                 metadata=metadata,
             )
             try:

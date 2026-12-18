@@ -1,4 +1,4 @@
-from typing import Final
+from typing import Collection, Final
 
 
 PROMPT_EXAMPLE_EXPRESSION_STYLES: Final[frozenset[str]] = frozenset(
@@ -10,19 +10,13 @@ PROMPT_EXAMPLE_EXPRESSION_STYLES: Final[frozenset[str]] = frozenset(
 )
 
 
-def strip_expression_style_usage_prefix(style: str) -> str:
-    """移除表达学习 prompt 示例带出的“使用”前缀。"""
+def normalize_expression_style_for_learning(style: str, original_styles: Collection[str] = ()) -> str:
+    """仅从模型或插件新增的风格中移除一次 prompt 示例带出的“使用”前缀。"""
 
-    normalized_style = str(style or "").strip()
-    if normalized_style.startswith("使用"):
-        return normalized_style[len("使用") :].strip()
-    return normalized_style
-
-
-def normalize_expression_style_for_learning(style: str) -> str:
-    """规范化准备学习或使用的表达风格文本。"""
-
-    return strip_expression_style_usage_prefix(style)
+    style = style.strip()
+    if style in original_styles:
+        return style
+    return style.removeprefix("使用").strip()
 
 
 def is_prompt_example_expression_style(style: str) -> bool:

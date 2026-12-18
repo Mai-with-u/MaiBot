@@ -152,16 +152,6 @@ export const normalizeAccentColor = (accentColor?: string | null): string => {
   return DEFAULT_ACCENT_COLOR_HSL
 }
 
-export const adjustLightness = (hsl: string, amount: number): string => {
-  const { h, s, l } = parseHSL(hsl)
-  return formatHSL(h, s, l + amount)
-}
-
-export const adjustSaturation = (hsl: string, amount: number): string => {
-  const { h, s, l } = parseHSL(hsl)
-  return formatHSL(h, s + amount, l)
-}
-
 export const rotateHue = (hsl: string, degrees: number): string => {
   const { h, s, l } = parseHSL(hsl)
   return formatHSL(h + degrees, s, l)

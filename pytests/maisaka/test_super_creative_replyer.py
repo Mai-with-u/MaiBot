@@ -2,17 +2,18 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, cast
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import json
 import pytest
 
-from src.chat.replyer import maisaka_generator_base
+from src.chat.message_receive.chat_manager import BotChatSession
+from src.chat.replyer import maisaka_generator
 from src.chat.replyer.creative_language import load_reply_prompt
 from src.chat.replyer.document_generator import DocumentReplyGenerator
-from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator, MaisakaReplyContext
+from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator, MaisakaReplyContext
 from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.i18n import get_locale, use_locale
 from src.common.prompt_i18n import clear_prompt_cache, extract_prompt_placeholders, load_prompt, load_prompt_template
@@ -24,7 +25,7 @@ from src.llm_models.payload_content.tool_option import ToolCall
 from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
 from src.maisaka.display.reasoning_steps import reasoning_trace_id
 from src.maisaka.display.runtime_mixin import MaisakaRuntimeDisplayMixin
-from src.maisaka.scenes.private.prompting import PrivatePromptProfile
+from src.maisaka.scenes.private_scene import PrivatePromptProfile
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 from src.webui.routers import reasoning_process
 
@@ -42,7 +43,7 @@ def replyer(monkeypatch):
     monkeypatch.setattr(global_config.experimental, "super_creative_language", "ja-JP")
     monkeypatch.setattr(global_config.debug, "gemini_reply_compatibility", False)
     monkeypatch.setattr(global_config.personality, "multiple_probability", 0)
-    monkeypatch.setattr(maisaka_generator_base, "resolve_enable_visual_planner", lambda: False)
+    monkeypatch.setattr(maisaka_generator, "resolve_enable_visual_planner", lambda: False)
     monkeypatch.setattr(desktop_pet_service, "notify_thinking", AsyncMock())
     calls: List[Dict[str, Any]] = []
     responses = [_response("月が笑っています。"), _response("月亮正在微笑。")]
@@ -55,7 +56,7 @@ def replyer(monkeypatch):
     state.model_info = model_info
 
     async def generate_response_with_context(context_factory, options):
-        client = SimpleNamespace(api_provider=SimpleNamespace(client_type="openai"))
+        client = SimpleNamespace(supports_reasoning_continuation=False)
         items = await context_factory(client, state.model_info)
         calls.append({"items": items, "options": options})
         response = responses.pop(0)
@@ -64,8 +65,8 @@ def replyer(monkeypatch):
         return response
 
     model = SimpleNamespace(task_name="replyer", generate_response_with_context=generate_response_with_context)
-    generator = BaseMaisakaReplyGenerator(
-        chat_stream=SimpleNamespace(session_id="test-session", is_group_session=True),
+    generator = MaisakaReplyGenerator(
+        chat_stream=cast(BotChatSession, SimpleNamespace(session_id="test-session", is_group_session=True)),
         llm_client_cls=lambda **kwargs: model,
         load_prompt_func=load_prompt,
     )
@@ -80,7 +81,8 @@ def replyer(monkeypatch):
                 kwargs.update(retry=True, retry_reason="换个比喻")
         return HookDispatchResult(hook_name=name, kwargs=kwargs)
 
-    monkeypatch.setattr(generator, "_get_runtime_manager", lambda: SimpleNamespace(invoke_hook=invoke_hook))
+    runtime = SimpleNamespace(has_hook_handlers=lambda _name: True, invoke_hook=invoke_hook)
+    monkeypatch.setattr(generator, "_get_runtime_manager", lambda: runtime)
     return SimpleNamespace(
         generator=generator, calls=calls, responses=responses, after_responses=after_responses, state=state,
     )
@@ -131,6 +133,39 @@ def test_mai_replier_attachment_hints_follow_analysis(replyer, voice_mode: str) 
     ) in get_item_text(items[1])
 
 
+def test_emoji_attachment_prompt_does_not_use_collage_index(replyer):
+    with use_locale("zh-CN"):
+        prompt = replyer.generator._build_reply_attachment_prompt(
+            chat_history=[], reply_message=None, reply_tool_args={"attach_emoji": {"emotion": "开心"}},
+        )
+    assert "第 {" not in prompt
+    assert "号表情包" not in prompt
+    assert "当前文字回复后还会单独发送一张配套表情包，无需在正文中描写表情包或输出编号。" in prompt
+
+
+def test_reply_intent_is_separate_from_conversation_analysis(replyer):
+    intent = "追问对方那句没说完的话是什么意思"
+    with use_locale("zh-CN"):
+        both = replyer.generator._build_reply_template_context(
+            chat_history=[], reply_message=None, reply_reason="",
+            reply_tool_args={"reply_intent": intent, "chat_anlyze": "用户句子中断"},
+            expression_habits="", reply_requirements="",
+        )
+        intent_only = replyer.generator._build_reply_template_context(
+            chat_history=[], reply_message=None, reply_reason="",
+            reply_tool_args={"reply_intent": intent},
+            expression_habits="", reply_requirements="",
+        )
+    reasoning = both["planner_reasoning"]
+    assert "对话局面与关键事实" in reasoning
+    assert "本轮回复意图与核心方向" in reasoning
+    assert reasoning.index("对话局面与关键事实") < reasoning.index("本轮回复意图与核心方向")
+    intent_reasoning = intent_only["planner_reasoning"]
+    assert "本轮回复意图与核心方向" in intent_reasoning
+    assert intent in intent_reasoning
+    assert "对话局面与关键事实" not in intent_reasoning
+
+
 @pytest.mark.parametrize("locale, expected", [
     ("zh-CN", "表达重点是拒绝交换。"),
     ("en-US", "Focus on 拒绝交换."),
@@ -138,10 +173,41 @@ def test_mai_replier_attachment_hints_follow_analysis(replyer, voice_mode: str) 
 ])
 def test_expression_intent_omits_empty_fields(locale: str, expected: str) -> None:
     with use_locale(locale):
-        assert BaseMaisakaReplyGenerator._build_expression_intent_guidance({
+        assert MaisakaReplyGenerator._build_expression_intent_guidance({
             "focus": "拒绝交换", "avoid": [], "tone": " ",
         }) == expected
-        assert BaseMaisakaReplyGenerator._build_expression_intent_guidance(None) == ""
+        assert MaisakaReplyGenerator._build_expression_intent_guidance(None) == ""
+
+
+@pytest.mark.parametrize(
+    "raw_intent",
+    [
+        '\n{\n  "tone": "调皮反击",\n  "reply_act": "反过来"冤枉"对方"\n}\n',
+        '<parameter name="tone">调皮搞笑',
+        ["调皮"],
+        123,
+    ],
+)
+def test_expression_intent_ignores_non_dict_inputs(raw_intent: object) -> None:
+    with use_locale("zh-CN"):
+        assert MaisakaReplyGenerator._build_expression_intent_guidance(raw_intent) == ""
+
+
+def test_expression_intent_handles_list_and_non_string_field_values() -> None:
+    with use_locale("zh-CN"):
+        assert (
+            MaisakaReplyGenerator._build_expression_intent_guidance(
+                {"tone": ["轻松", " ", "调皮"], "reply_act": 42, "focus": {"bad": 1}}
+            )
+            == "可以用轻松、调皮的语气表达。"
+        )
+    with use_locale("en-US"):
+        assert (
+            MaisakaReplyGenerator._build_expression_intent_guidance(
+                {"tone": ["calm", " ", "playful"], "reply_act": None}
+            )
+            == "You may use a calm, playful tone."
+        )
 
 
 @pytest.mark.asyncio
@@ -221,7 +287,8 @@ async def test_creative_reply_and_translation_are_separate_reasoning_records(rep
             item["text_parts"] for item in payload["output_items"] if item["item_type"] == "ReasoningItem"
         ]
         assert reasoning_parts == [[reasoning]]
-        related = reasoning_process.list_related_reasoning_records("test-session", stage, record.stem).records
+        assert record.json_path is not None
+        related = reasoning_process.get_reasoning_prompt_file(record.json_path, include_related=True).related_records
         assert {item.stage for item in related} == expected_stages
 
 
@@ -567,3 +634,23 @@ async def test_classical_chinese_generates_then_translates_to_modern_chinese(rep
     assert "如果已经是中文，不用翻译。" not in get_item_text(translation[0])
     assert get_item_text(translation[0]).endswith("待翻译内容：月色甚美，何不共赏？")
     assert replyer.calls[1]["options"].model_name == "actual-replyer"
+
+
+@pytest.mark.parametrize("locale", ["zh-CN", "en-US", "ja-JP"])
+@pytest.mark.parametrize(
+    "template_name",
+    ["reply_group", "reply_private", "reply_private_followup"],
+)
+def test_generic_reply_prompts_place_dynamic_blocks_after_dialogue_history(
+    locale: str,
+    template_name: str,
+) -> None:
+    clear_prompt_cache()
+    with use_locale(locale):
+        template = load_prompt_template(template_name).template
+
+    assert template.count("{dialogue_prompt}") == 1
+    dialogue_pos = template.index("{dialogue_prompt}")
+    for dynamic_placeholder in ("{time_block}", "{extra_info_block}", "{expression_habits_block}"):
+        assert dynamic_placeholder in template
+        assert template.index(dynamic_placeholder) > dialogue_pos

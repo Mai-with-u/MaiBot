@@ -1,11 +1,12 @@
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 import pytest
 
 from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.storage.metadata_store import MetadataStore
+from src.A_memorix.core.utils.episode_segmentation_service import EpisodeSegmentationService
 from src.A_memorix.core.utils.episode_service import EpisodeService
-from src.A_memorix.core.utils.summary_importer import SummaryImportResult
+from src.A_memorix.core.utils.summary_importer import SummaryImportResult, SummaryImporter
 
 
 class _FakeSummaryImporter:
@@ -82,7 +83,7 @@ async def test_auto_chat_summary_relies_on_source_outbox(
 
     monkeypatch.setattr(kernel, "initialize", fake_initialize)
     monkeypatch.setattr(kernel, "_persist", fake_persist)
-    kernel.summary_importer = _FakeSummaryImporter()
+    kernel.summary_importer = cast(SummaryImporter, _FakeSummaryImporter())
 
     result = await kernel.summarize_chat_stream(chat_id="session-1")
 
@@ -104,7 +105,7 @@ async def test_auto_chat_summary_requires_paragraph_hash(
         return None
 
     monkeypatch.setattr(kernel, "initialize", fake_initialize)
-    kernel.summary_importer = _MissingHashSummaryImporter()
+    kernel.summary_importer = cast(SummaryImporter, _MissingHashSummaryImporter())
 
     with pytest.raises(RuntimeError, match="paragraph_hash"):
         await kernel.summarize_chat_stream(chat_id="session-1")
@@ -127,7 +128,7 @@ async def test_auto_chat_summary_accepts_explicit_no_increment(
 
     monkeypatch.setattr(kernel, "initialize", fake_initialize)
     monkeypatch.setattr(kernel, "_persist", fake_persist)
-    kernel.summary_importer = _NoIncrementSummaryImporter()
+    kernel.summary_importer = cast(SummaryImporter, _NoIncrementSummaryImporter())
 
     result = await kernel.summarize_chat_stream(
         chat_id="session-1",
@@ -153,7 +154,7 @@ def test_interval_sweep_keeps_overlapping_ranges_in_one_group() -> None:
                 "source_time_window_hours": 24,
             }
         },
-        segmentation_service=_FakeSegmentationService(),
+        segmentation_service=cast(EpisodeSegmentationService, _FakeSegmentationService()),
     )
     groups = episode_service.group_paragraphs(
         [
@@ -192,7 +193,7 @@ async def test_source_rebuild_reuses_unchanged_groups_and_only_recomputes_new_ta
                 "source_time_window_hours": 24,
             }
         },
-        segmentation_service=segmentation_service,
+        segmentation_service=cast(EpisodeSegmentationService, segmentation_service),
     )
     source = "chat_summary:cache-test"
     try:

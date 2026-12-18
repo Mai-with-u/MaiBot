@@ -2,7 +2,11 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
-import { BotPlatformAccountsHook, ExpressionGroupsHook, MultipleReplyStyleHook } from '../complexFieldHooks'
+import {
+  BotPlatformAccountsHook,
+  ExpressionGroupsHook,
+  MultipleReplyStyleHook,
+} from '../complexFieldHooks'
 import { createJsonFieldHook } from '../JsonFieldHookFactory'
 import { createListItemEditorHook } from '../ListItemEditorHookFactory'
 import { getChatStreams, type ChatStream } from '@/lib/chat-management-api'
@@ -84,7 +88,10 @@ const sharedMemorySchema: FieldSchema = {
 }
 
 const createChatStream = (index: number, chatType: 'group' | 'private'): ChatStream => {
-  const targetId = chatType === 'group' ? `10${index.toString().padStart(3, '0')}` : `20${index.toString().padStart(3, '0')}`
+  const targetId =
+    chatType === 'group'
+      ? `10${index.toString().padStart(3, '0')}`
+      : `20${index.toString().padStart(3, '0')}`
   const displayName = chatType === 'group' ? `测试群 ${index}` : `目标私聊 ${index}`
   return {
     id: index,
@@ -112,18 +119,6 @@ const createChatStream = (index: number, chatType: 'group' | 'private'): ChatStr
 
 describe('custom bot config hooks', () => {
   beforeAll(() => {
-    Object.defineProperty(HTMLElement.prototype, 'hasPointerCapture', {
-      configurable: true,
-      value: vi.fn(() => false),
-    })
-    Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', {
-      configurable: true,
-      value: vi.fn(),
-    })
-    Object.defineProperty(HTMLElement.prototype, 'releasePointerCapture', {
-      configurable: true,
-      value: vi.fn(),
-    })
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
       configurable: true,
       value: vi.fn(),
@@ -137,7 +132,7 @@ describe('custom bot config hooks', () => {
         onChange={vi.fn()}
         schema={advancedSchema}
         value={[]}
-      />,
+      />
     )
 
     expect(container.querySelector('label')).toHaveClass('text-sky-700')
@@ -157,7 +152,7 @@ describe('custom bot config hooks', () => {
           fields: [],
         }}
         value={[]}
-      />,
+      />
     )
 
     expect(getByText('Advanced field')).toHaveClass('text-sky-700')
@@ -171,12 +166,7 @@ describe('custom bot config hooks', () => {
     })
 
     const { getByText } = render(
-      <JsonHook
-        fieldPath="advanced.json"
-        onChange={vi.fn()}
-        schema={advancedSchema}
-        value={[]}
-      />,
+      <JsonHook fieldPath="advanced.json" onChange={vi.fn()} schema={advancedSchema} value={[]} />
     )
 
     expect(getByText('Advanced field')).toHaveClass('text-sky-700')
@@ -205,7 +195,7 @@ describe('custom bot config hooks', () => {
         parentValues={{ global_memory_sharing_enabled: true }}
         schema={sharedMemorySchema}
         value={sharedMemoryGroups}
-      />,
+      />
     )
 
     expect(screen.queryByDisplayValue('123456')).not.toBeInTheDocument()
@@ -220,7 +210,7 @@ describe('custom bot config hooks', () => {
         parentValues={{ global_memory_sharing_enabled: false }}
         schema={sharedMemorySchema}
         value={sharedMemoryGroups}
-      />,
+      />
     )
 
     expect(screen.queryByDisplayValue('123456')).not.toBeInTheDocument()
@@ -265,14 +255,14 @@ describe('custom bot config hooks', () => {
         parentValues={{ qq_account: 'fallback-qq', platforms: ['wx:fallback-wx'] }}
         schema={advancedSchema}
         value="qq"
-      />,
+      />
     )
 
     expect(await screen.findByText('bot-1')).toBeInTheDocument()
     expect(screen.getByText('在线')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '备用平台账号' })).toHaveAttribute(
       'aria-expanded',
-      'false',
+      'false'
     )
     expect(screen.queryByDisplayValue('fallback-qq')).not.toBeInTheDocument()
     expect(screen.queryByDisplayValue('fallback-wx')).not.toBeInTheDocument()
@@ -291,7 +281,6 @@ describe('custom bot config hooks', () => {
     await waitFor(() => expect(botAccountsApi.deleteDiscoveredBotAccount).toHaveBeenCalledWith(1))
     await waitFor(() => expect(screen.queryByText('bot-1')).not.toBeInTheDocument())
     expect(screen.queryByRole('button', { name: '已排除账号 1' })).not.toBeInTheDocument()
-
   })
 
   it('uses the shared scope selector while limiting memory groups to exact chats', async () => {
@@ -305,7 +294,7 @@ describe('custom bot config hooks', () => {
         parentValues={{ global_memory_sharing_enabled: false }}
         schema={sharedMemorySchema}
         value={[]}
-      />,
+      />
     )
 
     await user.click(screen.getByLabelText('添加共享记忆组'))
@@ -352,7 +341,7 @@ describe('custom bot config hooks', () => {
             ],
           },
         ]}
-      />,
+      />
     )
 
     await user.click(screen.getByLabelText('展开共享记忆组 1'))
@@ -436,7 +425,7 @@ describe('custom bot config hooks', () => {
             ],
           },
         ]}
-      />,
+      />
     )
 
     await user.click(screen.getByLabelText('展开共享记忆组 1'))
@@ -469,14 +458,16 @@ describe('custom bot config hooks', () => {
             ],
           },
         ]}
-      />,
+      />
     )
 
     await user.click(screen.getByLabelText('展开共享记忆组 1'))
     await user.click(await screen.findByRole('combobox', { name: '选择群聊或私聊' }))
 
     expect(await screen.findByText(/目标私聊 99 · 私聊/)).toBeInTheDocument()
-    expect(screen.getByText('群聊和私聊各最多显示 50 个匹配项，请输入关键词缩小范围。')).toBeInTheDocument()
+    expect(
+      screen.getByText('群聊和私聊各最多显示 50 个匹配项，请输入关键词缩小范围。')
+    ).toBeInTheDocument()
   })
 
   it('keeps expanded shared memory groups open when another group is added', async () => {
@@ -497,7 +488,7 @@ describe('custom bot config hooks', () => {
         parentValues={{ global_memory_sharing_enabled: false }}
         schema={sharedMemorySchema}
         value={[firstGroup]}
-      />,
+      />
     )
 
     await user.click(screen.getByLabelText('展开共享记忆组 1'))
@@ -521,7 +512,7 @@ describe('custom bot config hooks', () => {
             ],
           },
         ]}
-      />,
+      />
     )
 
     expect(screen.getByDisplayValue('123456')).toBeInTheDocument()
@@ -547,7 +538,7 @@ describe('custom bot config hooks', () => {
             ],
           },
         ]}
-      />,
+      />
     )
 
     await user.click(screen.getByLabelText('展开共享记忆组 1'))

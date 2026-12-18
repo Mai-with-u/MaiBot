@@ -10,10 +10,12 @@
 
 import {
   createContext,
-  useContext,
-  useState,
   useCallback,
+  useContext,
+  useEffect,
+  useMemo,
   useRef,
+  useState,
   type ReactElement,
   type ReactNode,
 } from 'react'
@@ -22,17 +24,10 @@ import { resolveApiPath } from './api-base'
 
 // ============ 类型定义 ============
 
-export type RestartStatus =
-  | 'idle'
-  | 'requesting'
-  | 'restarting'
-  | 'checking'
-  | 'success'
-  | 'failed'
+export type RestartStatus = 'idle' | 'restarting' | 'checking' | 'success' | 'failed'
 
 export interface RestartState {
   status: RestartStatus
-  progress: number
   elapsedTime: number
   checkAttempts: number
   maxAttempts: number
@@ -45,27 +40,18 @@ export interface RestartContextValue {
   /** 是否正在重启中（任何非 idle 状态） */
   isRestarting: boolean
   /** 触发重启 */
-  triggerRestart: (options?: TriggerRestartOptions) => Promise<void>
-  /** 重置状态（用于失败后重试） */
-  resetState: () => void
+  triggerRestart: () => Promise<void>
   /** 手动开始健康检查（用于重试） */
   retryHealthCheck: () => void
 }
 
-export interface TriggerRestartOptions {
-  /** 重启前延迟（毫秒），用于显示提示 */
-  delay?: number
-  /** 自定义重启消息 */
-  message?: string
-  /** 跳过 API 调用（用于后端已触发重启的情况） */
-  skipApiCall?: boolean
-  /** 本次重启的最大健康检查次数（用于自更新等耗时更长的重启） */
-  maxAttempts?: number
-}
-
 // ============ 配置常量 ============
 
+const HEALTH_CHECK_URL = '/api/webui/system/status'
+
 const CONFIG = {
+  /** 重启 API 超时（毫秒），超时也视为服务已关闭并继续健康检查 */
+  API_TIMEOUT: 5000,
   /** 初始等待时间（毫秒），给后端重启时间 */
   INITIAL_DELAY: 3000,
   /** 健康检查间隔（毫秒） */
@@ -74,11 +60,60 @@ const CONFIG = {
   CHECK_TIMEOUT: 3000,
   /** 最大检查次数 */
   MAX_ATTEMPTS: 60,
-  /** 进度条更新间隔（毫秒） */
-  PROGRESS_INTERVAL: 200,
   /** 成功后跳转延迟（毫秒） */
   SUCCESS_REDIRECT_DELAY: 1500,
 } as const
+
+// ============ 异步控制辅助 ============
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function startElapsedTimer(signal: AbortSignal, onTick: () => void): () => void {
+  const intervalId = setInterval(() => {
+    if (!signal.aborted) onTick()
+  }, 1000)
+  const stop = () => {
+    clearInterval(intervalId)
+    signal.removeEventListener('abort', stop)
+  }
+  signal.addEventListener('abort', stop, { once: true })
+  return stop
+}
+
+async function checkHealth(signal: AbortSignal): Promise<boolean> {
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort()
+  signal.addEventListener('abort', onParentAbort, { once: true })
+  const timeoutId = setTimeout(() => controller.abort(), CONFIG.CHECK_TIMEOUT)
+  try {
+    const response = await fetch(await resolveApiPath(HEALTH_CHECK_URL), {
+      method: 'GET',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      signal: controller.signal,
+    })
+    return response.ok
+  } catch {
+    // 网络错误、超时等都视为服务不可用，这是正常的
+    return false
+  } finally {
+    clearTimeout(timeoutId)
+    signal.removeEventListener('abort', onParentAbort)
+  }
+}
 
 // ============ Context ============
 
@@ -88,237 +123,121 @@ const RestartContext = createContext<RestartContextValue | null>(null)
 
 interface RestartProviderProps {
   children: ReactNode
-  /** 重启成功后的回调 */
-  onRestartComplete?: () => void
-  /** 重启失败后的回调 */
-  onRestartFailed?: (error: string) => void
-  /** 自定义健康检查 URL */
-  healthCheckUrl?: string
-  /** 自定义最大尝试次数 */
-  maxAttempts?: number
 }
 
-export function RestartProvider({
-  children,
-  onRestartComplete,
-  onRestartFailed,
-  healthCheckUrl = '/api/webui/system/status',
-  maxAttempts = CONFIG.MAX_ATTEMPTS,
-}: RestartProviderProps): ReactElement {
+export function RestartProvider({ children }: RestartProviderProps): ReactElement {
   const [state, setState] = useState<RestartState>({
     status: 'idle',
-    progress: 0,
     elapsedTime: 0,
     checkAttempts: 0,
-    maxAttempts,
+    maxAttempts: CONFIG.MAX_ATTEMPTS,
   })
 
-  // 使用 useRef 存储定时器引用，避免闭包陷阱
-  const timersRef = useRef<{
-    progress?: ReturnType<typeof setInterval>
-    elapsed?: ReturnType<typeof setInterval>
-    check?: ReturnType<typeof setTimeout>
-  }>({})
+  const abortControllerRef = useRef<AbortController | null>(null)
+  const statusRef = useRef<RestartStatus>('idle')
 
-  // 清理所有定时器
-  const clearAllTimers = useCallback(() => {
-    const timers = timersRef.current
-    if (timers.progress) {
-      clearInterval(timers.progress)
-      timers.progress = undefined
-    }
-    if (timers.elapsed) {
-      clearInterval(timers.elapsed)
-      timers.elapsed = undefined
-    }
-    if (timers.check) {
-      clearTimeout(timers.check)
-      timers.check = undefined
+  const resetController = useCallback(() => {
+    abortControllerRef.current?.abort()
+    const controller = new AbortController()
+    abortControllerRef.current = controller
+    return controller
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
     }
   }, [])
 
-  // 重置状态
-  const resetState = useCallback(() => {
-    clearAllTimers()
-    setState({
-      status: 'idle',
-      progress: 0,
-      elapsedTime: 0,
-      checkAttempts: 0,
-      maxAttempts,
-    })
-  }, [clearAllTimers, maxAttempts])
-
-  // 健康检查
-  const checkHealth = useCallback(
-    async (): Promise<boolean> => {
-      try {
-        const controller = new AbortController()
-        const timeoutId = setTimeout(
-          () => controller.abort(),
-          CONFIG.CHECK_TIMEOUT
-        )
-
-        const response = await fetch(await resolveApiPath(healthCheckUrl), {
-          method: 'GET',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          signal: controller.signal,
-        })
-
-        clearTimeout(timeoutId)
-        return response.ok
-      } catch {
-        // 网络错误、超时等都视为服务不可用，这是正常的
-        return false
-      }
-    },
-    [healthCheckUrl]
-  )
-
-  // 开始健康检查循环
-  const startHealthCheck = useCallback((attemptLimit: number = maxAttempts) => {
-    let currentAttempt = 0
-
-    const doCheck = async () => {
-      currentAttempt++
+  const runHealthChecks = useCallback(async (signal: AbortSignal, stopElapsed: () => void) => {
+    for (let attempt = 1; attempt <= CONFIG.MAX_ATTEMPTS; attempt += 1) {
+      if (signal.aborted) return
+      statusRef.current = 'checking'
       setState((prev) => ({
         ...prev,
         status: 'checking',
-        checkAttempts: currentAttempt,
+        checkAttempts: attempt,
+        error: undefined,
       }))
 
-      const isHealthy = await checkHealth()
+      const isHealthy = await checkHealth(signal)
+      if (signal.aborted) return
 
       if (isHealthy) {
-        // 成功
-        clearAllTimers()
-        setState((prev) => ({
-          ...prev,
-          status: 'success',
-          progress: 100,
-        }))
-
-        // 延迟后跳转
-        setTimeout(() => {
-          onRestartComplete?.()
+        stopElapsed()
+        statusRef.current = 'success'
+        setState((prev) => ({ ...prev, status: 'success' }))
+        if (await abortableDelay(CONFIG.SUCCESS_REDIRECT_DELAY, signal)) {
           // 重启后重新加载页面，清空旧连接并检查登录状态。
           window.location.href = '/auth'
-        }, CONFIG.SUCCESS_REDIRECT_DELAY)
-      } else if (currentAttempt >= attemptLimit) {
-        // 失败
-        clearAllTimers()
-        const error = `健康检查超时 (${currentAttempt}/${attemptLimit})`
-        setState((prev) => ({
-          ...prev,
-          status: 'failed',
-          error,
-        }))
-        onRestartFailed?.(error)
-      } else {
-        // 继续检查
-        const checkTimer = setTimeout(doCheck, CONFIG.CHECK_INTERVAL)
-        timersRef.current.check = checkTimer
-      }
-    }
-
-    doCheck()
-  }, [checkHealth, clearAllTimers, maxAttempts, onRestartComplete, onRestartFailed])
-
-  // 重试健康检查
-  const retryHealthCheck = useCallback(() => {
-    setState((prev) => ({
-      ...prev,
-      status: 'checking',
-      checkAttempts: 0,
-      error: undefined,
-    }))
-    startHealthCheck(state.maxAttempts)
-  }, [startHealthCheck, state.maxAttempts])
-
-  // 触发重启
-  const triggerRestart = useCallback(
-    async (options?: TriggerRestartOptions) => {
-      const { delay = 0, skipApiCall = false, maxAttempts: attemptLimit = maxAttempts } = options ?? {}
-
-      // 已经在重启中，忽略
-      if (state.status !== 'idle' && state.status !== 'failed') {
+        }
         return
       }
 
-      // 重置状态
-      clearAllTimers()
-      setState({
-        status: 'requesting',
-        progress: 0,
-        elapsedTime: 0,
-        checkAttempts: 0,
-        maxAttempts: attemptLimit,
-      })
-
-      // 可选延迟
-      if (delay > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delay))
+      if (attempt >= CONFIG.MAX_ATTEMPTS) {
+        stopElapsed()
+        statusRef.current = 'failed'
+        const error = `健康检查超时 (${attempt}/${CONFIG.MAX_ATTEMPTS})`
+        setState((prev) => ({ ...prev, status: 'failed', error }))
+        return
       }
 
-      // 调用重启 API
-      if (!skipApiCall) {
-        try {
-          setState((prev) => ({ ...prev, status: 'restarting' }))
-          // 重启 API 可能不返回响应（服务立即关闭）
-          await Promise.race([
-            restartMaiBot(),
-            // 5秒超时，超时也视为成功（服务已关闭）
-            new Promise((resolve) => setTimeout(resolve, 5000)),
-          ])
-        } catch {
-          // API 调用失败也是正常的（服务已关闭）
-          // 继续进行健康检查
-        }
-      } else {
-        setState((prev) => ({ ...prev, status: 'restarting' }))
-      }
+      if (!(await abortableDelay(CONFIG.CHECK_INTERVAL, signal))) return
+    }
+  }, [])
 
-      // 启动进度条动画
-      const progressTimer = setInterval(() => {
-        setState((prev) => ({
-          ...prev,
-          progress: prev.progress >= 90 ? prev.progress : prev.progress + 1,
-        }))
-      }, CONFIG.PROGRESS_INTERVAL)
+  const retryHealthCheck = useCallback(() => {
+    const { signal } = resetController()
+    const stopElapsed = startElapsedTimer(signal, () => {
+      setState((prev) => ({ ...prev, elapsedTime: prev.elapsedTime + 1 }))
+    })
+    void runHealthChecks(signal, stopElapsed)
+  }, [resetController, runHealthChecks])
 
-      // 启动计时器
-      const elapsedTimer = setInterval(() => {
-        setState((prev) => ({
-          ...prev,
-          elapsedTime: prev.elapsedTime + 1,
-        }))
-      }, 1000)
+  const triggerRestart = useCallback(async () => {
+    if (statusRef.current !== 'idle' && statusRef.current !== 'failed') {
+      return
+    }
 
-      timersRef.current.progress = progressTimer
-      timersRef.current.elapsed = elapsedTimer
+    const { signal } = resetController()
+    statusRef.current = 'restarting'
+    setState({
+      status: 'restarting',
+      elapsedTime: 0,
+      checkAttempts: 0,
+      maxAttempts: CONFIG.MAX_ATTEMPTS,
+    })
 
-      // 延迟后开始健康检查
-      setTimeout(() => {
-        startHealthCheck(attemptLimit)
-      }, CONFIG.INITIAL_DELAY)
-    },
-    [state.status, clearAllTimers, maxAttempts, startHealthCheck]
+    try {
+      // 重启 API 可能不返回响应（服务立即关闭），超时也视为已触发重启
+      await Promise.race([restartMaiBot(), abortableDelay(CONFIG.API_TIMEOUT, signal)])
+    } catch {
+      // API 调用失败也是正常的（服务已关闭），继续健康检查
+    }
+    if (signal.aborted) return
+
+    const stopElapsed = startElapsedTimer(signal, () => {
+      setState((prev) => ({ ...prev, elapsedTime: prev.elapsedTime + 1 }))
+    })
+
+    void (async () => {
+      if (!(await abortableDelay(CONFIG.INITIAL_DELAY, signal))) return
+      await runHealthChecks(signal, stopElapsed)
+    })()
+  }, [resetController, runHealthChecks])
+
+  const contextValue = useMemo<RestartContextValue>(
+    () => ({
+      state,
+      isRestarting: state.status !== 'idle',
+      triggerRestart,
+      retryHealthCheck,
+    }),
+    [state, triggerRestart, retryHealthCheck]
   )
 
-  const contextValue: RestartContextValue = {
-    state,
-    isRestarting: state.status !== 'idle',
-    triggerRestart,
-    resetState,
-    retryHealthCheck,
-  }
-
-  return (
-    <RestartContext value={contextValue}>
-      {children}
-    </RestartContext>
-  )
+  return <RestartContext value={contextValue}>{children}</RestartContext>
 }
 
 // ============ Hook ============
@@ -329,27 +248,4 @@ export function useRestart(): RestartContextValue {
     throw new Error('useRestart must be used within a RestartProvider')
   }
   return context
-}
-
-// ============ 便捷 Hook（无需 Provider） ============
-
-/**
- * 独立的重启 Hook，不依赖 Provider
- * 适用于只需要触发重启，不需要全局状态的场景
- */
-export function useRestartAction(): { isRestarting: boolean; triggerRestart: () => Promise<void> } {
-  const [isRestarting, setIsRestarting] = useState(false)
-
-  const triggerRestart = useCallback(async () => {
-    if (isRestarting) return
-
-    setIsRestarting(true)
-    try {
-      await restartMaiBot()
-    } catch {
-      // 忽略错误，服务可能已关闭
-    }
-  }, [isRestarting])
-
-  return { isRestarting, triggerRestart }
 }

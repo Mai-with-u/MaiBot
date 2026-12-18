@@ -1,11 +1,15 @@
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import asyncio
 
 import pytest
 
+from src.A_memorix.core.embedding.api_adapter import EmbeddingAPIAdapter
+from src.A_memorix.core.storage.graph_store import GraphStore
 from src.A_memorix.core.storage.metadata_store import MetadataStore
+from src.A_memorix.core.storage.vector_store import VectorStore
 from src.A_memorix.core.utils.summary_importer import SummaryImporter
 from src.services import memory_service
 from src.services.memory_flow_service import ChatSummaryWritebackService
@@ -23,29 +27,29 @@ def store(tmp_path):
 
 def importer_for(store):
     return SummaryImporter(
-        vector_store=None,
-        graph_store=None,
+        vector_store=cast(VectorStore, None),
+        graph_store=cast(GraphStore, None),
         metadata_store=store,
-        embedding_manager=None,
+        embedding_manager=cast(EmbeddingAPIAdapter, None),
         plugin_config={},
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("external_ids", [("window-1", "window-2"), (None, "window-2")])
-async def test_different_window_ids_still_serialize_same_stream(external_ids):
+async def test_different_window_ids_still_serialize_same_stream(external_ids, monkeypatch: pytest.MonkeyPatch):
     importer = importer_for(None)
     active = 0
     maximum = 0
 
-    async def generate(stream_id, **kwargs):
+    async def generate(stream_id: str, **kwargs: Any) -> None:
         nonlocal active, maximum
         active += 1
         maximum = max(maximum, active)
         await asyncio.sleep(0)
         active -= 1
 
-    importer._import_from_stream_unlocked = generate
+    monkeypatch.setattr(importer, "_import_from_stream_unlocked", generate)
     await asyncio.gather(
         *[importer.import_from_stream("chat-a", metadata={"external_id": value}) for value in external_ids]
     )
@@ -67,6 +71,8 @@ def test_shared_content_keeps_window_origin_on_retry_and_review(store):
         stream_id="chat-b",
         metadata={"external_id": "window-b", "trigger_message_count": 40},
     )
+    if result is None:
+        raise AssertionError("摘要结果不存在")
     assert result.success and result.paragraph_hash == paragraph
     assert store.get_summary_checkpoint_count("chat-b") == 40
     assert "周五验收" in importer._build_previous_summary_context("chat-b", limit=2)
@@ -88,6 +94,8 @@ def test_checkpoint_for_nonempty_window_keeps_paragraph_on_retry(store):
         stream_id="chat-a",
         metadata={"external_id": "window-a"},
     )
+    if result is None:
+        raise AssertionError("摘要结果不存在")
     assert result.paragraph_hash == paragraph
     assert not result.skipped
 

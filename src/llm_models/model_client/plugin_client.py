@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping
 
 import asyncio
 import base64
@@ -7,8 +7,8 @@ import uuid
 
 from src.common.logger import get_logger
 from src.config.model_configs import APIProvider
+from src.llm_models.exceptions import LLMRequestError, NetworkConnectionError, RespParseException
 from src.llm_models.generation_diagnostics import sanitize_generation_diagnostic
-from src.llm_models.exceptions import RespParseException
 from src.llm_models.model_client.base_client import (
     APIResponse,
     AudioTranscriptionRequest,
@@ -35,6 +35,7 @@ from src.llm_models.request_snapshot import (
     serialize_image_embedding_request_snapshot,
     serialize_response_request_snapshot,
 )
+from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
 from src.plugin_runtime.provider_formats import ProviderFormats
 
 logger = get_logger("plugin_llm_client")
@@ -66,7 +67,15 @@ class PluginLLMClient(BaseClient):
         self._client_type = client_type
         self.formats = formats or ProviderFormats()
 
-    async def synthesize_speech(self, model: str, text: str, voice_id: str | None) -> SpeechAudio:
+    async def synthesize_speech(
+        self,
+        model: str,
+        text: str,
+        voice_id: str | None,
+        *,
+        extra_params: Mapping[str, Any] | None = None,
+    ) -> SpeechAudio:
+        _ = extra_params
         preset = self.formats.tts.get(model)
         if preset is None:
             raise ValueError(f"{self._client_type} 没有声明语音合成模型 {model}")
@@ -101,8 +110,6 @@ class PluginLLMClient(BaseClient):
         Raises:
             RespParseException: 插件返回内容无法转换为统一响应时抛出。
         """
-        if request.stream_response_handler is not None or request.async_response_parser is not None:
-            raise RespParseException(message="插件 LLM Provider 暂不支持 Host 侧自定义流式处理器或响应解析器")
         validate_context_items(request.context_items, ContextProtocolMode.REQUEST_CONTEXT)
         payload = serialize_response_request_snapshot(request)
         result = await self._invoke_provider("response", payload)
@@ -113,7 +120,6 @@ class PluginLLMClient(BaseClient):
             logical_turn_id=request.logical_turn_id,
             require_output_items=True,
         )
-        validate_context_items(response.output_items, ContextProtocolMode.MODEL_OUTPUT)
         response.bind_logical_turn(request.logical_turn_id)
         response.attach_generation_trace(
             provider=self.api_provider.name,
@@ -190,7 +196,9 @@ class PluginLLMClient(BaseClient):
             Dict[str, Any]: 插件返回的响应字典。
 
         Raises:
-            RespParseException: 插件调用失败或返回格式不合法时抛出。
+            NetworkConnectionError: 插件 RPC 超时时抛出。
+            LLMRequestError: 插件 RPC 调用失败或返回错误时抛出。
+            RespParseException: 插件返回值不是合法字典时抛出。
         """
         try:
             response = await self._supervisor.invoke_llm_provider(
@@ -203,16 +211,22 @@ class PluginLLMClient(BaseClient):
                 },
                 timeout_ms=max(1000, int(self.api_provider.timeout) * 1000),
             )
+        except TimeoutError as exc:
+            raise NetworkConnectionError(f"插件 LLM Provider RPC 调用超时: {exc}") from exc
+        except RPCError as exc:
+            if exc.code == ErrorCode.E_TIMEOUT:
+                raise NetworkConnectionError(f"插件 LLM Provider RPC 调用超时: {exc}") from exc
+            raise LLMRequestError(f"插件 LLM Provider RPC 调用失败: {exc}") from exc
         except Exception as exc:
-            raise RespParseException(message=f"插件 LLM Provider RPC 调用失败: {exc}") from exc
+            raise LLMRequestError(f"插件 LLM Provider RPC 调用失败: {exc}") from exc
         if response.error:
-            raise RespParseException(message=str(response.error.get("message", "插件 LLM Provider 调用失败")))
+            raise LLMRequestError(str(response.error.get("message", "插件 LLM Provider 调用失败")))
 
         payload = response.payload if isinstance(response.payload, dict) else {}
         success = bool(payload.get("success", False))
         result = payload.get("result")
         if not success:
-            raise RespParseException(message=str(result or "插件 LLM Provider 返回失败"))
+            raise LLMRequestError(str(result or "插件 LLM Provider 返回失败"))
         if not isinstance(result, dict):
             raise RespParseException(message="插件 LLM Provider 返回值必须是字典")
         return result

@@ -80,12 +80,19 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
   const [searchOpen, setSearchOpen] = useState(false)
   const isDesktop = useMediaQuery('(min-width: 1024px)')
   const [mobileTabBarHidden, setMobileTabBarHidden] = useState(false)
-  const [mobileHeaderActionsElement, setMobileHeaderActionsElement] = useState<HTMLElement | null>(null)
+  const [mobileHeaderActionsElement, setMobileHeaderActionsElement] = useState<HTMLElement | null>(
+    null
+  )
   const [mobileTitleOverride, setMobileTitleOverride] = useState<string | null>(null)
 
   const isLogsPath = LOG_PATHS.some((path) => pathname === path || pathname.startsWith(`${path}/`))
   // 首页、聊天和日志自己管理滚动区域，其余设置页按内容撑高、由 main 滚动
-  const isScrollablePage = !isLogsPath && !CONVERSATION_PATHS.has(pathname) && pathname !== '/help-history' && pathname !== '/resource/person' && pathname !== '/chat-management'
+  const isScrollablePage =
+    !isLogsPath &&
+    !CONVERSATION_PATHS.has(pathname) &&
+    pathname !== '/help-history' &&
+    pathname !== '/resource/person' &&
+    pathname !== '/chat-management'
 
   const settingsItems = useMemo<MenuItem[]>(
     () => [
@@ -107,26 +114,34 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
   )
 
   // 移动端管理页按插件分别分组，保留每个插件的全部页面入口。
-  const mobileMenuSections = useMemo<MenuSection[]>(() => [
-    ...builtInMenuSections,
-    ...extensions.filter((extension) => extension.pages.length > 0).map((extension) => ({
-      title: extension.workspace_title ?? extension.plugin_id,
-      literalTitle: true,
-      items: extension.pages.map((page) => ({
-        icon: extensionIcons[page.icon],
-        label: page.title,
-        literalLabel: true,
-        path: extensionPath(extension.plugin_id, page.id),
-      })),
-    })),
-  ], [builtInMenuSections, extensions])
-  const mobileNavValue = useMemo(() => ({
-    menuSections: mobileMenuSections,
-    openSearch: () => setSearchOpen(true),
-    setTabBarHidden: setMobileTabBarHidden,
-    headerActionsElement: mobileHeaderActionsElement,
-    setTitleOverride: setMobileTitleOverride,
-  }), [mobileMenuSections, mobileHeaderActionsElement])
+  const mobileMenuSections = useMemo<MenuSection[]>(
+    () => [
+      ...builtInMenuSections,
+      ...extensions
+        .filter((extension) => extension.pages.length > 0)
+        .map((extension) => ({
+          title: extension.workspace_title ?? extension.plugin_id,
+          literalTitle: true,
+          items: extension.pages.map((page) => ({
+            icon: extensionIcons[page.icon],
+            label: page.title,
+            literalLabel: true,
+            path: extensionPath(extension.plugin_id, page.id),
+          })),
+        })),
+    ],
+    [builtInMenuSections, extensions]
+  )
+  const mobileNavValue = useMemo(
+    () => ({
+      menuSections: mobileMenuSections,
+      openSearch: () => setSearchOpen(true),
+      setTabBarHidden: setMobileTabBarHidden,
+      headerActionsElement: mobileHeaderActionsElement,
+      setTitleOverride: setMobileTitleOverride,
+    }),
+    [mobileMenuSections, mobileHeaderActionsElement]
+  )
 
   useEffect(() => {
     try {
@@ -188,18 +203,17 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
           data-observation-shell="true"
           data-mobile-mode={!isDesktop ? 'true' : 'false'}
           data-dashboard-page-background={pageBg.type}
-          className={cn(
-            'relative isolate flex h-[100dvh] overflow-hidden',
-            isElectron() && 'pt-8'
-          )}
+          className={cn('relative isolate flex h-[100dvh] overflow-hidden', isElectron() && 'pt-8')}
         >
           <BackgroundLayer config={pageBg} layerId="page" />
-          {isDesktop && <ObservationSidebar
-            collapsed={collapsed}
-            settingsItems={settingsItems}
-            onOpenSearch={() => setSearchOpen(true)}
-            onToggleCollapsed={() => setCollapsed((current) => !current)}
-          />}
+          {isDesktop && (
+            <ObservationSidebar
+              collapsed={collapsed}
+              settingsItems={settingsItems}
+              onOpenSearch={() => setSearchOpen(true)}
+              onToggleCollapsed={() => setCollapsed((current) => !current)}
+            />
+          )}
           <div className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <HttpWarningBanner />
             <main
@@ -207,7 +221,7 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
               data-dashboard-main="true"
               tabIndex={-1}
               className={cn(
-                'relative isolate min-h-0 flex-1 outline-none max-lg:pb-[var(--mobile-dock-height,0px)] max-lg:pt-[env(safe-area-inset-top)]',
+                'relative isolate min-h-0 flex-1 outline-none max-lg:pt-[env(safe-area-inset-top)] max-lg:pb-[var(--mobile-dock-height,0px)]',
                 isScrollablePage
                   ? 'overflow-x-hidden overflow-y-auto overscroll-contain'
                   : 'overflow-hidden'
@@ -221,29 +235,42 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
                   isScrollablePage && 'max-lg:not-has-[[data-plugin-viewport]]:h-auto'
                 )}
               >
-                {!isDesktop && pathname === '/' && <MobilePageHeader
-                  title={t('home.mobile.title')}
-                  trailing={<Link to="/settings" aria-label={t('home.mobile.openSettings')}
-                    data-mobile-header-button="true"
-                    className={cn(
-                      'text-foreground flex h-11 w-11 shrink-0 items-center justify-center rounded-full',
-                      MOBILE_GLASS_CLASS
-                    )}>
-                    <Settings aria-hidden="true" className="h-[22px] w-[22px]" strokeWidth={1.7} />
-                  </Link>}
-                  className="px-4 pt-3 pb-2"
-                />}
-                {!isDesktop && <MobileRouteHeader
-                  menuSections={mobileMenuSections}
-                  actionsRef={setMobileHeaderActionsElement}
-                  titleOverride={mobileTitleOverride}
-                />}
+                {!isDesktop && pathname === '/' && (
+                  <MobilePageHeader
+                    title={t('home.mobile.title')}
+                    trailing={
+                      <Link
+                        to="/settings"
+                        aria-label={t('home.mobile.openSettings')}
+                        data-mobile-header-button="true"
+                        className={cn(
+                          'text-foreground flex h-11 w-11 shrink-0 items-center justify-center rounded-full',
+                          MOBILE_GLASS_CLASS
+                        )}
+                      >
+                        <Settings
+                          aria-hidden="true"
+                          className="h-[22px] w-[22px]"
+                          strokeWidth={1.7}
+                        />
+                      </Link>
+                    }
+                    className="px-4 pt-3 pb-2"
+                  />
+                )}
+                {!isDesktop && (
+                  <MobileRouteHeader
+                    menuSections={mobileMenuSections}
+                    actionsRef={setMobileHeaderActionsElement}
+                    titleOverride={mobileTitleOverride}
+                  />
+                )}
                 <MotionPage
                   routeKey={pathname}
                   className={cn(
                     'min-w-0 lg:h-full',
                     isScrollablePage
-                      ? 'lg:min-h-full max-lg:not-has-[[data-plugin-viewport]]:flex-[1_0_auto] max-lg:has-[[data-plugin-viewport]]:min-h-0 max-lg:has-[[data-plugin-viewport]]:flex-1'
+                      ? 'max-lg:not-has-[[data-plugin-viewport]]:flex-[1_0_auto] max-lg:has-[[data-plugin-viewport]]:min-h-0 max-lg:has-[[data-plugin-viewport]]:flex-1 lg:min-h-full'
                       : 'min-h-0 flex-1'
                   )}
                 >

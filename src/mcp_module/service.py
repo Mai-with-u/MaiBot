@@ -7,18 +7,16 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, AsyncIterator, Optional, Sequence, Type
 
 import asyncio
+import copy
 import json
 import threading
 
 from src.common.logger import get_logger
 from src.common.startup_diagnostics import diagnostic_stage
 from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
-
-from .config import build_mcp_client_runtime_config, build_mcp_server_runtime_configs
 
 if TYPE_CHECKING:
     from src.config.official_configs import MCPConfig
@@ -68,30 +66,48 @@ class MCPService:
     def _build_config_signature(mcp_config: "MCPConfig") -> str:
         """仅按有效运行时配置生成签名，停用草稿变化不会重启连接。"""
 
-        server_configs = build_mcp_server_runtime_configs(mcp_config)
-        client_config = build_mcp_client_runtime_config(mcp_config)
+        enabled_servers = [server for server in mcp_config.servers if server.enabled] if mcp_config.enable else []
+        client_config = mcp_config.client
+        enabled_roots = [
+            {"uri": root.uri.strip(), "name": root.name.strip()}
+            for root in client_config.roots.items
+            if root.enabled and root.uri.strip()
+        ]
         return json.dumps(
             {
-                "servers": [asdict(server_config) for server_config in server_configs],
+                "servers": [
+                    {
+                        "name": server.name.strip(),
+                        "transport": server.transport,
+                        "command": server.command.strip(),
+                        "args": [str(argument) for argument in server.args],
+                        "env": {str(key): str(value) for key, value in server.env.items()},
+                        "url": server.url.strip(),
+                        "headers": {str(key): str(value) for key, value in server.headers.items()},
+                        "http_timeout_seconds": float(server.http_timeout_seconds),
+                        "read_timeout_seconds": float(server.read_timeout_seconds),
+                        "authorization": {
+                            "mode": server.authorization.mode,
+                            "bearer_token": server.authorization.bearer_token.strip(),
+                        },
+                    }
+                    for server in enabled_servers
+                ],
                 "client": (
                     {
-                        "client_name": client_config.client_name,
-                        "client_version": client_config.client_version,
-                        "roots": (
-                            [asdict(root_config) for root_config in client_config.roots]
-                            if client_config.enable_roots
-                            else []
-                        ),
+                        "client_name": client_config.client_name.strip() or "MaiBot",
+                        "client_version": client_config.client_version.strip() or "1.0.0",
+                        "roots": enabled_roots if client_config.roots.enable and enabled_roots else [],
                         "sampling": (
                             {
-                                "task_name": client_config.sampling_task_name,
-                                "tool_support": client_config.sampling_tool_support,
+                                "task_name": client_config.sampling.task_name.strip() or "planner",
+                                "tool_support": client_config.sampling.tool_support,
                             }
-                            if client_config.enable_sampling
+                            if client_config.sampling.enable
                             else None
                         ),
                     }
-                    if server_configs
+                    if enabled_servers
                     else None
                 ),
             },
@@ -160,7 +176,7 @@ class MCPService:
 
             self._closed = False
             new_manager: Optional[MCPManager] = None
-            if build_mcp_server_runtime_configs(mcp_config):
+            if mcp_config.enable and any(server.enabled for server in mcp_config.servers):
                 # 阶段包含线程排队和模块加载；SDK 首次导入另在工作线程单独计时。
                 # 后续配置重载只命中模块缓存，不应当作首次导入的性能数据。
                 with diagnostic_stage("mcp.prepare_manager"):
@@ -176,7 +192,6 @@ class MCPService:
                     new_manager = await manager_class.from_app_config(
                         mcp_config,
                         host_callbacks=host_callbacks,
-                        discover_extended_features=False,
                         allow_empty=True,
                     )
 
@@ -268,7 +283,7 @@ class MCPService:
         """返回不含异步连接对象的线程安全状态副本。"""
 
         with self._status_lock:
-            return json.loads(json.dumps(self._status_snapshot, ensure_ascii=False))
+            return copy.deepcopy(self._status_snapshot)
 
     def _refresh_manager_status(self, manager: MCPManager) -> None:
         """在主循环发布断连状态，避免旧连接清理覆盖新一代管理器快照。"""

@@ -1,19 +1,13 @@
 """插件进度实时推送支持。"""
 
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional
 import asyncio
-import json
-
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from src.common.logger import get_logger
 from src.webui.routers.websocket.manager import websocket_manager
 
 logger = get_logger("webui.plugin_progress")
 
-router = APIRouter()
-
-active_connections: Set[WebSocket] = set()
 current_progress: Dict[str, Any] = {
     "operation": "idle",
     "stage": "idle",
@@ -108,44 +102,3 @@ async def update_progress(
 
     await broadcast_progress(progress_data)
     logger.debug(f"进度更新: [{operation}] {stage} - {progress}% - {message}")
-
-
-@router.websocket("/ws/plugin-progress")
-async def websocket_plugin_progress(websocket: WebSocket) -> None:
-    """旧版插件进度 WebSocket 入口。
-
-    Args:
-        websocket: FastAPI WebSocket 对象。
-    """
-    # 登录与会话失效由宿主代理统一处理。
-    await websocket.accept()
-    active_connections.add(websocket)
-    logger.info(f"📡 插件进度 WebSocket 客户端已连接（已认证），当前连接数: {len(active_connections)}")
-
-    try:
-        await websocket.send_text(json.dumps(current_progress, ensure_ascii=False))
-
-        while True:
-            try:
-                data = await websocket.receive_text()
-                if data == "ping":
-                    await websocket.send_text("pong")
-            except Exception as exc:
-                logger.error(f"处理客户端消息时出错: {exc}")
-                break
-
-    except WebSocketDisconnect:
-        active_connections.discard(websocket)
-        logger.info(f"📡 插件进度 WebSocket 客户端已断开，当前连接数: {len(active_connections)}")
-    except Exception as exc:
-        logger.error(f"❌ WebSocket 错误: {exc}")
-        active_connections.discard(websocket)
-
-
-def get_progress_router() -> APIRouter:
-    """获取旧版插件进度路由对象。
-
-    Returns:
-        APIRouter: 插件进度路由对象。
-    """
-    return router

@@ -13,6 +13,12 @@ from src.plugins.built_in.qq_official_adapter.plugin import QQOfficialAdapterPlu
 from src.plugins.built_in.qq_official_adapter.settings import AdapterSettings
 
 
+def _settings(adapter: QQOfficialAdapterPlugin) -> AdapterSettings:
+    config = adapter.config
+    assert isinstance(config, AdapterSettings)
+    return config
+
+
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     (tmp_path / "data").mkdir()
@@ -58,7 +64,7 @@ def test_disable_preserves_sync_and_credentials(tmp_path: Path) -> None:
 async def test_finish_checks_backend_progress_before_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = QQOfficialAdapterPlugin()
     adapter._plugin_config_instance = AdapterSettings()
-    adapter.config.qq_official.enable_mapping = True
+    _settings(adapter).qq_official.enable_mapping = True
     adapter.webui_mapping_migrations = AsyncMock(return_value={"candidates": [{"status": "pending"}]})
     path = tmp_path / "config.toml"
     path.write_text('[plugin]\nconfig_version = "0.5.2"\n[qq_official]\nenable_mapping = true\n', encoding="utf-8")
@@ -68,7 +74,7 @@ async def test_finish_checks_backend_progress_before_writing(tmp_path: Path, mon
     assert "true" in path.read_text(encoding="utf-8")
     adapter.webui_mapping_migrations.return_value = {"candidates": [{"status": "migrated"}]}
     await adapter.webui_finish_mapping()
-    assert adapter.config.qq_official.enable_mapping is False
+    assert _settings(adapter).qq_official.enable_mapping is False
     assert "false" in path.read_text(encoding="utf-8")
 
 
@@ -82,8 +88,8 @@ async def test_mode_switch_persists_without_migrating(tmp_path: Path, monkeypatc
     adapter.webui_mapping_migrations = AsyncMock()
     for enabled in (True, False):
         assert await adapter.webui_set_mapping_mode(enabled) == {"mapping_enabled": enabled}
-        assert adapter.config.qq_official.enable_mapping is enabled
-        assert adapter.config.qq_official.silent_user_sync is True
+        assert _settings(adapter).qq_official.enable_mapping is enabled
+        assert _settings(adapter).qq_official.silent_user_sync is True
         assert f"enable_mapping = {str(enabled).lower()}" in path.read_text(encoding="utf-8")
     adapter.webui_mapping_migrations.assert_not_called()
 

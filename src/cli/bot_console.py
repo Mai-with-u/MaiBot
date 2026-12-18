@@ -3,24 +3,15 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
-from rich import box
+
 from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.text import Text
-from prompt_toolkit import PromptSession
-from prompt_toolkit.completion import DynamicCompleter, WordCompleter
-from prompt_toolkit.formatted_text import ANSI
-from prompt_toolkit.history import InMemoryHistory
-from prompt_toolkit.patch_stdout import patch_stdout
-
-import sys
 
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
 from src.chat.message_receive.chat_manager import chat_manager
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
 from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
-from src.common.logger import redirect_console_logs
 from src.config.config import global_config
 from src.core.local_operator import (
     BOT_CONSOLE_BOT_ID,
@@ -80,7 +71,7 @@ class BotConsoleDriver(PlatformIODriver):
 
 
 class BotConsole:
-    """读取本地终端输入，并交给 Bot 的正式消息处理链。"""
+    """处理宿主转发的本地终端输入，并交给 Bot 的正式消息处理链。"""
 
     _COMMAND_COMPLETIONS = [
         "/help",
@@ -130,11 +121,15 @@ class BotConsole:
     @staticmethod
     def completions() -> List[str]:
         """供宿主终端读取本 Bot 的指令与真实聊天名。"""
-        return [*BotConsole._COMMAND_COMPLETIONS, *[
-            f"/clear {name}" for name in chat_manager.get_named_session_options(
-                excluded_platforms={BOT_CONSOLE_PLATFORM},
-            )
-        ]]
+        return [
+            *BotConsole._COMMAND_COMPLETIONS,
+            *[
+                f"/clear {name}"
+                for name in chat_manager.get_named_session_options(
+                    excluded_platforms={BOT_CONSOLE_PLATFORM},
+                )
+            ],
+        ]
 
     async def start(self) -> None:
         """仅注册输出驱动；Worker 不创建终端或读取 stdin。"""
@@ -154,21 +149,6 @@ class BotConsole:
             runtime = heartflow_manager.heartflow_chat_list.pop(self._session_id, None)
             if runtime is not None:
                 await runtime.stop()
-
-    def _create_completer(self) -> WordCompleter:
-        """根据当前真实聊天流动态构造终端补全器。"""
-
-        chat_completions = [
-            f"/clear {chat_name}"
-            for chat_name in chat_manager.get_named_session_options(
-                excluded_platforms={BOT_CONSOLE_PLATFORM},
-            )
-        ]
-        return WordCompleter(
-            [*self._COMMAND_COMPLETIONS, *chat_completions],
-            ignore_case=True,
-            sentence=True,
-        )
 
     @staticmethod
     def _build_message(text: str) -> SessionMessage:
@@ -224,17 +204,6 @@ class BotConsole:
             self._platform_io.unregister_driver(self._driver.driver_id)
 
     @staticmethod
-    def _show_banner() -> None:
-        """显示本地管理终端说明。"""
-
-        banner = Text()
-        banner.append("MaiBot 管理终端\n", style="bold cyan")
-        banner.append("输入消息或管理指令，使用 /help 查看帮助\n", style="muted")
-        banner.append("Tab 补全 | ↑↓ 历史 | exit() 关闭终端输入 | Ctrl+C 退出 Bot", style="muted")
-        console.print(Panel(banner, box=box.DOUBLE_EDGE, border_style="cyan", padding=(1, 2)))
-        console.print()
-
-    @staticmethod
     def _show_help() -> None:
         """显示管理终端指令和快捷键帮助。"""
 
@@ -275,39 +244,3 @@ class BotConsole:
         message = self._build_message(text)
         await chat_bot.receive_message(message)
         self._session_id = message.session_id
-
-    async def run(self) -> None:
-        """运行管理终端，直至任务取消、stdin 关闭或收到 ``exit()``。"""
-
-        prompt_session: PromptSession[str] = PromptSession(
-            completer=DynamicCompleter(self._create_completer),
-            complete_while_typing=False,
-            history=InMemoryHistory(),
-        )
-        await self.start()
-        try:
-            self._show_banner()
-
-            with patch_stdout(raw=True), redirect_console_logs(sys.stdout):
-                while True:
-                    try:
-                        raw_input = await prompt_session.prompt_async(
-                            ANSI("\x1b[1;36m> \x1b[0m")
-                        )
-                    except EOFError:
-                        console.print("\n[muted]终端输入已关闭[/muted]")
-                        return
-
-                    text = raw_input.strip()
-                    if not text:
-                        continue
-                    if text.lower() == "exit()":
-                        console.print("[muted]终端输入已关闭，Bot 将继续运行[/muted]")
-                        return
-                    if text == "/help":
-                        self._show_help()
-                        continue
-
-                    await self._dispatch_input(text)
-        finally:
-            await self.close()

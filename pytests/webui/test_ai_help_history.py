@@ -1,8 +1,9 @@
 from collections import OrderedDict
+from collections.abc import AsyncGenerator
 from contextlib import contextmanager
 from threading import Event
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -73,10 +74,14 @@ def test_help_history_persists_and_only_reuses_context_for_the_selected_session(
 
         with TestClient(app) as client:
             ask(client, "Can you be more specific?", session_id)
-            assert agent.await_args.kwargs["history"] == [("Where do I set the model?", "Use the model settings")]
+            continued = agent.await_args
+            assert continued is not None
+            assert continued.kwargs["history"] == [("Where do I set the model?", "Use the model settings")]
             separate = ask(client, "Where do I set the model?", "new")
             assert separate[0]["id"] != session_id
-            assert agent.await_args.kwargs["history"] == []
+            fresh = agent.await_args
+            assert fresh is not None
+            assert fresh.kwargs["history"] == []
             assert ask(client, "Find model settings")[0]["type"] == "progress"
             assert len(client.get("/search/help/sessions").json()) == 2
 
@@ -142,9 +147,18 @@ async def test_help_session_remains_reserved_until_inflight_sqlite_write_finishe
     monkeypatch.setattr(search, "delete_help_session", delete)
 
     stream = search._stream_ai_search_events(request)
+    if not isinstance(stream, AsyncGenerator):
+        raise TypeError("答疑事件流必须是异步生成器")
     if interrupted_write == "finish":
         assert json.loads(await anext(stream))["type"] == "session"
-    consumer = asyncio.create_task(anext(stream))
+
+    async def next_event() -> str:
+        return await anext(stream)
+
+    session_id = request.help_session_id
+    if not isinstance(session_id, UUID):
+        raise TypeError("答疑会话 ID 必须是 UUID")
+    consumer = asyncio.create_task(next_event())
     try:
         await asyncio.wait_for(write_started.wait(), timeout=5)
         consumer.cancel()
@@ -153,9 +167,9 @@ async def test_help_session_remains_reserved_until_inflight_sqlite_write_finishe
         async with asyncio.timeout(2):
             conflict = [json.loads(event) async for event in search._stream_ai_search_events(request)]
         assert conflict[-1]["status"] == 409
-        assert str(request.help_session_id) in search._ACTIVE_HELP_SESSIONS
+        assert str(session_id) in search._ACTIVE_HELP_SESSIONS
         with pytest.raises(HTTPException) as rejected_delete:
-            await search.remove_help_session(request.help_session_id)
+            await search.remove_help_session(session_id)
         assert rejected_delete.value.status_code == 409
         delete.assert_not_called()
     finally:

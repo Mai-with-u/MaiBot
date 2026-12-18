@@ -9,6 +9,7 @@ import re
 
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 
+from . import plugin_config_service as _plugin_service
 from .ai_help_diagnostics import redact_diagnostic_message
 from .ai_search_local_config import LOCAL_CONFIG_REDACTED_VALUE, redact_config_value
 from .ai_search_models import AISearchConfigChange, AISearchConfigUpdate, PluginReference
@@ -26,22 +27,15 @@ class PluginConfigPatch(PluginReference):
 
 
 async def load_plugin_config(plugin_id: str) -> Dict[str, Any]:
-    from src.webui.routers.plugin.config_routes import get_plugin_config_bundle
-
-    return await get_plugin_config_bundle(plugin_id)
+    return await _plugin_service.get_plugin_config_bundle_data(plugin_id)
 
 
 async def save_plugin_config(plugin_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
-    from src.webui.routers.plugin.config_routes import update_plugin_config
-    from src.webui.routers.plugin.schemas import UpdatePluginConfigRequest
-
-    return await update_plugin_config(plugin_id, UpdatePluginConfigRequest(config=patch))
+    return await _plugin_service.update_plugin_config_data(plugin_id, config=patch)
 
 
 async def list_installed_plugins() -> Dict[str, Any]:
-    from src.webui.routers.plugin.management import get_installed_plugins
-
-    result = await get_installed_plugins()
+    result = await _plugin_service.get_installed_plugins_payload()
     return {
         "plugins": [
             {

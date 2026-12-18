@@ -26,18 +26,31 @@ import type {
 const API_BASE = '/api/webui/jargon'
 
 export const getJargonVersions = (content: string, includeHistory = true) =>
-  backendApi.get<Jargon[]>(`${API_BASE}/library/versions`, { query: { content, include_history: includeHistory } })
+  backendApi.get<Jargon[]>(`${API_BASE}/library/versions`, {
+    query: { content, include_history: includeHistory },
+  })
 
 export type JargonScopeAction = 'move' | 'merge' | 'split'
 export const changeJargonScope = (body: {
-  action: JargonScopeAction; kind: string; target: string; versions: Record<number, number>; inherit_id: number
+  action: JargonScopeAction
+  kind: string
+  target: string
+  versions: Record<number, number>
+  inherit_id: number
 }) => backendApi.post<{ id: number | null }>(`${API_BASE}/library/scope`, { body })
 
 export const getJargonEvidence = (id: number, offset: number) =>
-  backendApi.get<{ id: number; source_name: string; excerpt: string; recorded_at: string | null;
-    passages?: { sender: string; time: string; text: string }[][]; unavailable?: number; evidence?: string | null }[]>(
-    `${API_BASE}/library/evidence/${id}`, { query: { offset } }
-  )
+  backendApi.get<
+    {
+      id: number
+      source_name: string
+      excerpt: string
+      recorded_at: string | null
+      passages?: { sender: string; time: string; text: string }[][]
+      unavailable?: number
+      evidence?: string | null
+    }[]
+  >(`${API_BASE}/library/evidence/${id}`, { query: { offset } })
 
 /** 获取黑话配置中的共享组与已解析的聊天成员。 */
 export async function getJargonGroups(): Promise<JargonGroupListResponse> {
@@ -187,9 +200,11 @@ export async function batchDeleteJargons(jargonIds: number[]): Promise<JargonDel
 /**
  * 获取黑话统计数据
  */
-export const getJargonOverview = () => backendApi.get<{ total: number; confirmed_jargon: number; complete_count: number }>(
-  `${API_BASE}/stats/overview`, { errorMessage: '获取黑话概览失败' }
-)
+export const getJargonOverview = () =>
+  backendApi.get<{ total: number; confirmed_jargon: number; complete_count: number }>(
+    `${API_BASE}/stats/overview`,
+    { errorMessage: '获取黑话概览失败' }
+  )
 
 export async function getJargonStats(includeChatDistribution = true): Promise<JargonStatsResponse> {
   return backendApi.get<JargonStatsResponse>(`${API_BASE}/stats/summary`, {

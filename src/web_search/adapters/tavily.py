@@ -17,16 +17,22 @@ FETCH_OPTIONS = {
     "chunks_per_source": {"type": "integer", "minimum": 1, "maximum": 5, "description": "需要同时提供 query。"},
 }
 FETCH_DEPENDENCIES = {"chunks_per_source": ["query"]}
+_SEARCH_VALIDATOR = Draft202012Validator({"properties": SEARCH_OPTIONS, "additionalProperties": False})
+_FETCH_VALIDATOR = Draft202012Validator({
+    "properties": FETCH_OPTIONS,
+    "additionalProperties": False,
+    "dependentRequired": FETCH_DEPENDENCIES,
+})
+_DEFAULT_SEARCH_BODY = {
+    "include_answer": False,
+    "include_raw_content": False,
+    "include_published_date": True,
+}
 
 
 def validate_options(options: Dict[str, Any], *, search: bool) -> None:
-    schema = {
-        "properties": SEARCH_OPTIONS if search else FETCH_OPTIONS,
-        "additionalProperties": False,
-    }
-    if not search:
-        schema["dependentRequired"] = FETCH_DEPENDENCIES
-    for error in Draft202012Validator(schema).iter_errors(options):
+    validator = _SEARCH_VALIDATOR if search else _FETCH_VALIDATOR
+    for error in validator.iter_errors(options):
         raise WebSearchError(f"Tavily 参数格式错误：{error.json_path} {error.message}")
 
 
@@ -42,9 +48,7 @@ class TavilyAdapter(HTTPAdapter):
                 "query": query,
                 "max_results": max_results,
                 "search_depth": self.config.search_depth,
-                "include_answer": False,
-                "include_raw_content": False,
-                "include_published_date": True,
+                **_DEFAULT_SEARCH_BODY,
                 **options,
             },
         )

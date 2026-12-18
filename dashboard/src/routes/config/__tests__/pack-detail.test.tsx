@@ -5,10 +5,7 @@
  * 应用向导（冲突检测、三步流程、API Key 校验、应用成功与失败）。
  * pack-api 与路由全量打桩；页面状态由 useState/useEffect 真实驱动。
  */
-import type {
-  ApplyPackConflicts,
-  ModelPack,
-} from '@/lib/pack-api'
+import type { ApplyPackConflicts, ModelPack, PackPreview } from '@/lib/pack-api'
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -84,10 +81,20 @@ function makeConflicts(overrides: Partial<ApplyPackConflicts> = {}): ApplyPackCo
         local_providers: [{ name: 'local-a', base_url: 'https://api.a.com/v1' }],
       },
     ],
-    new_providers: [{ name: 'prov-new', base_url: 'https://api.new.com', client_type: 'openai' }],
+    providers_to_write: [
+      { provider: { name: 'prov-new', base_url: 'https://api.new.com', client_type: 'openai' } },
+    ],
     conflicting_models: [],
     ...overrides,
   }
+}
+
+const localConfig: PackPreview['config'] = {
+  _shared_catalog: { revision: 'catalog-1' },
+  _task_revision: 'tasks-1',
+  api_providers: [],
+  models: [],
+  model_task_config: {},
 }
 
 beforeEach(() => {
@@ -95,9 +102,12 @@ beforeEach(() => {
   vi.mocked(packApi.checkPackLike).mockResolvedValue(false)
   vi.mocked(packApi.getPackUserId).mockReturnValue('user-1')
   vi.mocked(packApi.togglePackLike).mockResolvedValue({ liked: true, likes: 4 })
-  vi.mocked(packApi.detectPackConflicts).mockResolvedValue(makeConflicts())
-  vi.mocked(packApi.applyPack).mockResolvedValue(undefined as never)
-  vi.mocked(packApi.recordPackDownload).mockResolvedValue(undefined as never)
+  vi.mocked(packApi.detectPackConflicts).mockResolvedValue({
+    config: localConfig,
+    conflicts: makeConflicts(),
+  })
+  vi.mocked(packApi.applyPack).mockResolvedValue(undefined)
+  vi.mocked(packApi.recordPackDownload).mockResolvedValue(undefined)
 })
 
 async function renderReady() {
@@ -238,8 +248,10 @@ describe('PackDetailPage 应用向导', () => {
     })
     nextStep(dialog)
     // 步骤 3 汇总文案
-    expect(within(dialog).getByText('应用 1 个提供商配置')).toBeInTheDocument()
-    expect(within(dialog).getByText('应用 1 个模型配置')).toBeInTheDocument()
+    expect(within(dialog).getByText('复用提供商 local-a')).toBeInTheDocument()
+    expect(within(dialog).getByText('新增提供商 prov-new')).toBeInTheDocument()
+    expect(within(dialog).getByText('新增 1 个模型配置')).toBeInTheDocument()
+    expect(within(dialog).queryByText('将覆盖同名配置')).not.toBeInTheDocument()
     expect(within(dialog).getByText(/追加 1 个任务配置/)).toBeInTheDocument()
 
     fireEvent.click(within(dialog).getByRole('button', { name: '应用模板' }))
@@ -249,6 +261,7 @@ describe('PackDetailPage 应用向导', () => {
     })
     expect(packApi.applyPack).toHaveBeenCalledWith(
       makePack(),
+      localConfig,
       {
         apply_providers: true,
         apply_models: true,
@@ -263,10 +276,77 @@ describe('PackDetailPage 应用向导', () => {
     )
     expect(packApi.recordPackDownload).toHaveBeenCalledWith('pack-1', 'user-1')
     // 下载数 +1，对话框关闭
-    expect(screen.getByText('11 次下载')).toBeInTheDocument()
+    expect(await screen.findByText('11 次下载')).toBeInTheDocument()
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     })
+  })
+
+  it('同名覆盖明确列出提供商与模型，取消勾选后移除相应提示', async () => {
+    vi.mocked(packApi.detectPackConflicts).mockResolvedValue({
+      config: localConfig,
+      conflicts: makeConflicts({
+        existing_providers: [],
+        providers_to_write: [
+          { provider: makePack().providers[0], previous_url: 'https://old.example.com' },
+        ],
+        conflicting_models: ['model-a'],
+      }),
+    })
+    await renderReady()
+    const wizard = within(await openWizard())
+    const advance = () => fireEvent.click(wizard.getByRole('button', { name: '下一步' }))
+    const back = () => fireEvent.click(wizard.getByRole('button', { name: '上一步' }))
+    advance()
+    expect(wizard.getByText('覆盖同名提供商')).toBeInTheDocument()
+    expect(wizard.getByText('https://old.example.com → https://api.a.com/v1')).toBeInTheDocument()
+    advance()
+    expect(wizard.getByText(/覆盖提供商 prov-a 的配置和 API Key/)).toBeInTheDocument()
+    expect(wizard.getByText(/覆盖模型 model-a/)).toBeInTheDocument()
+    expect(wizard.queryByText(/新增/)).not.toBeInTheDocument()
+    back()
+    back()
+    fireEvent.click(wizard.getByRole('checkbox', { name: /应用提供商配置/ }))
+    fireEvent.click(wizard.getByRole('checkbox', { name: /应用模型配置/ }))
+    advance()
+    advance()
+    expect(wizard.queryByText('将覆盖同名配置')).not.toBeInTheDocument()
+  })
+
+  it('统计失败仍关闭向导并保留真实下载数', async () => {
+    const error = new Error('统计服务不可用')
+    vi.mocked(packApi.recordPackDownload).mockRejectedValue(error)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await renderReady()
+      const dialog = await openWizard()
+      nextStep(dialog)
+      nextStep(dialog)
+      fireEvent.click(within(dialog).getByRole('button', { name: '应用模板' }))
+
+      await waitFor(() => expect(log).toHaveBeenCalledWith('记录 Pack 下载失败', 'pack-1', error))
+      expect(toastMock).toHaveBeenCalledTimes(1)
+      expect(toastMock).toHaveBeenCalledWith({ title: '配置模板应用成功！' })
+      expect(screen.getByText('10 次下载')).toBeInTheDocument()
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('本地配置保存失败时保留向导且不记录下载', async () => {
+    vi.mocked(packApi.applyPack).mockRejectedValue(new Error('目录版本已变更'))
+    await renderReady()
+    const dialog = await openWizard()
+    nextStep(dialog)
+    nextStep(dialog)
+    fireEvent.click(within(dialog).getByRole('button', { name: '应用模板' }))
+
+    await waitFor(() =>
+      expect(toastMock).toHaveBeenCalledWith({ title: '目录版本已变更', variant: 'destructive' })
+    )
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(packApi.recordPackDownload).not.toHaveBeenCalled()
   })
 
   it('步骤 1 取消应用任务配置后隐藏任务模式选项', async () => {

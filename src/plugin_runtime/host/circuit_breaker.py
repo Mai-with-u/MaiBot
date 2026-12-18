@@ -156,6 +156,16 @@ class PluginCircuitBreaker:
 
         self._open_circuit(permit, reason, state, now)
 
+    def release_permit(self, permit: CircuitPermit) -> None:
+        """释放未结算的 half_open 探测，避免取消或异常后永久占住 inflight。"""
+
+        if not permit.allowed or not permit.half_open:
+            return
+        state = self._states.get(permit.plugin_id)
+        if state is None or not state.half_open_inflight:
+            return
+        state.half_open_inflight = False
+
     def _open_circuit(self, permit: CircuitPermit, reason: str, state: _CircuitState, now: float) -> None:
         """打开指定插件的熔断状态。"""
 
@@ -241,3 +251,6 @@ def get_plugin_circuit_breaker() -> PluginCircuitBreaker:
     """返回插件运行时全局熔断器。"""
 
     return _plugin_circuit_breaker
+
+
+CircuitBreaker = PluginCircuitBreaker

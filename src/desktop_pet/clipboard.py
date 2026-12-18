@@ -5,6 +5,8 @@ from io import BytesIO
 from PIL import Image
 import ctypes
 
+from .win32_utils import last_error as _last_error, load_win_dll as _windll, win_error as _win_error
+
 
 def copy_image(image: Image.Image, hwnd: int) -> None:
     buffer = BytesIO()
@@ -18,8 +20,8 @@ def copy_text(text: str, hwnd: int) -> None:
 
 
 def _copy_data(dib: bytes, format_id: int, hwnd: int) -> None:
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel = _windll("kernel32")
+    user = _windll("user32")
     kernel.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     kernel.GlobalAlloc.restype = wintypes.HGLOBAL
     kernel.GlobalLock.argtypes = [wintypes.HGLOBAL]
@@ -31,20 +33,20 @@ def _copy_data(dib: bytes, format_id: int, hwnd: int) -> None:
     user.SetClipboardData.restype = wintypes.HANDLE
     handle = kernel.GlobalAlloc(0x0002, len(dib))
     if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise _win_error(_last_error())
     try:
         pointer = kernel.GlobalLock(handle)
         if not pointer:
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _win_error(_last_error())
         try:
             ctypes.memmove(pointer, dib, len(dib))
         finally:
             kernel.GlobalUnlock(handle)
         if not user.OpenClipboard(hwnd):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _win_error(_last_error())
         try:
             if not user.EmptyClipboard() or not user.SetClipboardData(format_id, handle):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _win_error(_last_error())
             handle = None  # 成功后内存归剪贴板所有，不能提前释放。
         finally:
             user.CloseClipboard()

@@ -2,7 +2,7 @@
 
 from threading import Event
 from types import FrameType
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator, Protocol, cast
 
 import contextlib
 import signal
@@ -34,22 +34,27 @@ def application_signal_handlers(handler: Callable[[int, FrameType | None], None]
     from uvicorn import Server
 
     signals = [signal.SIGINT, signal.SIGTERM]
-    if hasattr(signal, "SIGBREAK"):
-        signals.append(signal.SIGBREAK)
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if isinstance(sigbreak, signal.Signals):
+        signals.append(sigbreak)
     # 依赖 uvicorn 非公开调用链 Server.serve() → capture_signals()；已在 Uvicorn 0.45.0 验证。
     # maim_message 的额外 API 会自行创建 uvicorn.Server，无法只在本项目构造处子类化，因此替换类属性。
     # 先读取属性：未来版本移除该方法时，在修改任何信号处理器之前明确失败。
-    capture_signals = Server.capture_signals
+    class _ServerSignalCapture(Protocol):
+        capture_signals: Callable[..., Any]
+
+    server_type = cast(_ServerSignalCapture, Server)
+    capture_signals = server_type.capture_signals
     previous = {sig: signal.signal(sig, handler) for sig in signals}
 
     @contextlib.contextmanager
     def application_owned_signals(_server):
         yield
 
-    Server.capture_signals = application_owned_signals
+    server_type.capture_signals = application_owned_signals
     try:
         yield
     finally:
-        Server.capture_signals = capture_signals
+        server_type.capture_signals = capture_signals
         for sig, original in previous.items():
             signal.signal(sig, original)

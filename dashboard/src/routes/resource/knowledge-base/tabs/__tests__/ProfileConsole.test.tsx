@@ -282,7 +282,6 @@ describe('ProfileConsole 画像库加载', () => {
 })
 
 describe('ProfileConsole 查询流程', () => {
-
   it('没有任何查询条件时提交只弹提示，不发起请求', async () => {
     await renderManager()
     fireEvent.click(screen.getByRole('button', { name: '切换为精确查询' }))
@@ -491,6 +490,7 @@ describe('ProfileConsole 查询流程', () => {
       })
     })
     await waitFor(() => {
+      expect(memoryApi.getMemoryProfileEvidence).toHaveBeenCalledTimes(1)
       expect(memoryApi.getMemoryProfileEvidence).toHaveBeenCalledWith({
         personId: 'p-init',
         limit: 12,
@@ -498,7 +498,7 @@ describe('ProfileConsole 查询流程', () => {
       })
     })
     expect(memoryApi.getMemoryProfileEvidence).not.toHaveBeenCalledWith(
-      expect.objectContaining({ personId: 'p1' }),
+      expect.objectContaining({ personId: 'p1' })
     )
   })
 })
@@ -591,7 +591,9 @@ describe('ProfileConsole 画像覆写', () => {
     await renderManager()
     // 空库时列表给出空态；覆写卡提示需先选人
     expect(screen.getByText('还没有人物画像快照')).toBeInTheDocument()
-    expect(screen.getByText('请先在「记忆查询 → 人物画像」中选择或查询一个 person_id。')).toBeInTheDocument()
+    expect(
+      screen.getByText('请先在「记忆查询 → 人物画像」中选择或查询一个 person_id。')
+    ).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /保存画像覆写/ }))
     await waitFor(() => {
@@ -665,7 +667,8 @@ describe('ProfileConsole 画像覆写', () => {
 describe('ProfileConsole 别名维护', () => {
   it('切换人物后忽略前一个人物延迟返回的别名', async () => {
     let resolveFirstAliases:
-      ((value: Awaited<ReturnType<typeof memoryApi.getMemoryProfileAliases>>) => void) | undefined
+      | ((value: Awaited<ReturnType<typeof memoryApi.getMemoryProfileAliases>>) => void)
+      | undefined
     const firstAliases = new Promise<Awaited<ReturnType<typeof memoryApi.getMemoryProfileAliases>>>(
       (resolve) => {
         resolveFirstAliases = resolve
@@ -1468,5 +1471,56 @@ describe('ProfileConsole 展示边角', () => {
 
     fireEvent.click(screen.getByText('李四'))
     expect(await screen.findByDisplayValue(/"foo": "bar"/)).toBeInTheDocument()
+  })
+
+  it('慢速人物证据响应不会覆盖后续切换人物的证据', async () => {
+    vi.mocked(memoryApi.getMemoryProfiles).mockResolvedValue({
+      success: true,
+      items: [
+        makeProfile({ person_id: 'p1', person_name: '张三' }),
+        makeProfile({ person_id: 'p2', person_name: '李四' }),
+      ],
+    })
+    let resolveSlowP2!: (value: ReturnType<typeof makeEvidencePayload>) => void
+    vi.mocked(memoryApi.getMemoryProfileEvidence).mockImplementation(async ({ personId }) => {
+      if (personId === 'p2') {
+        return await new Promise((resolve) => {
+          resolveSlowP2 = resolve
+        })
+      }
+      return makeEvidencePayload(personId)
+    })
+
+    await renderManager()
+    expect(await screen.findByText('关系证据内容')).toBeInTheDocument()
+
+    // 切到李四触发慢请求，再立刻切回张三
+    fireEvent.click(screen.getByText('李四'))
+    const zhangSanRow = screen
+      .getAllByText('张三')
+      .find((element) => element.closest('[data-profile-person-row="true"]'))
+    expect(zhangSanRow).toBeDefined()
+    fireEvent.click(zhangSanRow as HTMLElement)
+
+    await waitFor(() => {
+      expect(screen.getByText('关系证据内容')).toBeInTheDocument()
+    })
+
+    await act(async () => {
+      resolveSlowP2({
+        ...makeEvidencePayload('p2'),
+        evidence: [
+          {
+            evidence_type: 'relation',
+            hash: 'h-late-p2',
+            content: '李四迟到证据',
+            deletable: false,
+          },
+        ],
+      })
+    })
+
+    expect(screen.queryByText('李四迟到证据')).not.toBeInTheDocument()
+    expect(screen.getByText('关系证据内容')).toBeInTheDocument()
   })
 })

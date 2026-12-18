@@ -57,6 +57,11 @@ class HeuristicMemoryInjector:
             request_type="heuristic_memory_impression",
         )
 
+    @staticmethod
+    def _enabled() -> bool:
+        config = global_config.a_memorix
+        return config.plugin.enabled and config.integration.heuristic_memory_recall_enabled
+
     async def build_injection_message(
         self,
         *,
@@ -64,9 +69,8 @@ class HeuristicMemoryInjector:
     ) -> str:
         """构造给 Planner/Replyer 共享的一次性启发式记忆参考。"""
 
-        config = global_config.a_memorix.integration
-        if not config.heuristic_memory_recall_enabled:
-            self.clear_session_reference(session_id)
+        if not self._enabled():
+            self.evict(session_id)
             return ""
 
         session = chat_manager.get_session_by_session_id(session_id)
@@ -78,27 +82,29 @@ class HeuristicMemoryInjector:
 
         state = self._states.setdefault(session.session_id, HeuristicMemoryRecallState())
         async with state.refresh_lock:
+            if not self._enabled():
+                self.evict(session.session_id)
+                return ""
             return await self._refresh_session_reference(session, state)
 
     async def _refresh_session_reference(self, session: BotChatSession, state: HeuristicMemoryRecallState) -> str:
         config = global_config.a_memorix.integration
-        window_size = config.heuristic_memory_recall_window_size
-        total_message_count = await asyncio.to_thread(count_messages, session_id=session.session_id)
-        if total_message_count < window_size:
-            self.clear_session_reference(session.session_id)
-            return ""
-
         now = time()
         cache_ttl = config.heuristic_memory_recall_cache_ttl_seconds
         if state.cached_reference and cache_ttl > 0 and now < state.cache_expires_at:
             return state.cached_reference
 
-        if not self._can_trigger(
-            state=state,
-            total_message_count=total_message_count,
-            now=now,
-            min_interval_seconds=config.heuristic_memory_recall_min_interval_seconds,
-            min_new_messages=config.heuristic_memory_recall_min_new_messages,
+        # 已有结果先按时间冷却，只有允许再次召回时才需要查询消息总数。
+        recalled = state.last_message_count > 0
+        if recalled and now - state.last_recall_at < config.heuristic_memory_recall_min_interval_seconds:
+            self.clear_session_reference(session.session_id)
+            return ""
+
+        window_size = config.heuristic_memory_recall_window_size
+        total_message_count = await asyncio.to_thread(count_messages, session_id=session.session_id)
+        if total_message_count < window_size or (
+            recalled
+            and total_message_count - state.last_message_count < config.heuristic_memory_recall_min_new_messages
         ):
             self.clear_session_reference(session.session_id)
             return ""
@@ -110,6 +116,9 @@ class HeuristicMemoryInjector:
             limit_mode="latest",
             filter_command=True,
         )
+        if not self._enabled():
+            self.evict(session.session_id)
+            return ""
         if len(recent_messages) < window_size:
             self.clear_session_reference(session.session_id)
             return ""
@@ -147,11 +156,13 @@ class HeuristicMemoryInjector:
                 hits,
                 max_chars=config.heuristic_memory_recall_max_chars,
             )
-        except Exception as exc:
+        except Exception:
             self.clear_session_reference(session.session_id)
-            logger.warning(f"启发式记忆自然拉起失败: {exc}", exc_info=True)
-            return ""
+            raise
 
+        if not self._enabled():
+            self.evict(session.session_id)
+            return ""
         state.last_recall_at = now
         state.last_message_count = total_message_count
         state.cached_reference = reference
@@ -172,20 +183,13 @@ class HeuristicMemoryInjector:
         state.cached_reference = ""
         state.cache_expires_at = 0.0
 
-    @staticmethod
-    def _can_trigger(
-        *,
-        state: HeuristicMemoryRecallState,
-        total_message_count: int,
-        now: float,
-        min_interval_seconds: int,
-        min_new_messages: int,
-    ) -> bool:
-        if state.last_message_count <= 0:
-            return True
-        if min_interval_seconds > 0 and now - state.last_recall_at < min_interval_seconds:
-            return False
-        return total_message_count - state.last_message_count >= min_new_messages
+    def evict(self, session_id: str) -> None:
+        """移除会话的启发式记忆运行时状态。"""
+
+        normalized_session_id = str(session_id or "").strip()
+        if not normalized_session_id:
+            return
+        self._states.pop(normalized_session_id, None)
 
     async def _build_chat_impression(self, context: HeuristicMemoryContext) -> str:
         prompt = load_prompt(
@@ -215,7 +219,11 @@ class HeuristicMemoryInjector:
             user_id=str(context.session.user_id or ""),
             group_id=str(context.session.group_id or ""),
         )
-        if not result.success or result.filtered:
+        if result.retrieval_status == "unavailable" and result.success:
+            return []
+        if not result.success:
+            raise RuntimeError(result.error or result.retrieval_status)
+        if result.filtered:
             return []
 
         return await self._filter_related_hits(result.hits, context, limit)
@@ -249,16 +257,12 @@ class HeuristicMemoryInjector:
         if not paragraph_hashes:
             return {}
 
-        try:
-            payload = await memory_service.delete_admin(
-                action="preview",
-                mode="paragraph",
-                selector={"hashes": paragraph_hashes},
-                timeout_ms=10000,
-            )
-        except Exception as exc:
-            logger.debug(f"启发式记忆命中来源解析失败，已按未知来源处理: {exc}")
-            return {}
+        payload = await memory_service.delete_admin(
+            action="preview",
+            mode="paragraph",
+            selector={"hashes": paragraph_hashes},
+            timeout_ms=10000,
+        )
         if not isinstance(payload, dict) or not bool(payload.get("success", False)):
             return {}
 
@@ -345,19 +349,18 @@ class HeuristicMemoryInjector:
     def _collect_active_person_ids(messages: Sequence[SessionMessage]) -> set[str]:
         person_ids: set[str] = set()
         for message in messages:
-            platform = str(getattr(message, "platform", "") or "").strip()
-            user_id = str(getattr(message.message_info.user_info, "user_id", "") or "").strip()
+            platform = message.platform.strip()
+            user_id = message.message_info.user_info.user_id.strip()
             if platform and user_id:
                 person_ids.add(get_person_id(platform, user_id))
 
-            raw_message = getattr(message, "raw_message", None)
-            for component in getattr(raw_message, "components", []) or []:
+            for component in message.raw_message.components:
                 if isinstance(component, AtComponent):
-                    target_user_id = str(component.target_user_id or "").strip()
+                    target_user_id = component.target_user_id.strip()
                     if platform and target_user_id:
                         person_ids.add(get_person_id(platform, target_user_id))
                 elif isinstance(component, ReplyComponent):
-                    target_user_id = str(component.target_message_sender_id or "").strip()
+                    target_user_id = (component.target_message_sender_id or "").strip()
                     if platform and target_user_id:
                         person_ids.add(get_person_id(platform, target_user_id))
         return person_ids
@@ -382,7 +385,7 @@ class HeuristicMemoryInjector:
         lines: list[str] = []
         for message in messages:
             sender = cls._message_sender_name(message)
-            text = str(getattr(message, "processed_plain_text", "") or "").strip()
+            text = (message.processed_plain_text or "").strip()
             if not text:
                 continue
             text = text.replace("\r", " ").replace("\n", " ")
@@ -394,10 +397,10 @@ class HeuristicMemoryInjector:
     @staticmethod
     def _message_sender_name(message: SessionMessage) -> str:
         user_info = message.message_info.user_info
-        return str(
-            getattr(user_info, "user_cardname", "")
-            or getattr(user_info, "user_nickname", "")
-            or getattr(user_info, "user_id", "")
+        return (
+            user_info.user_cardname
+            or user_info.user_nickname
+            or user_info.user_id
             or "unknown_user"
         ).strip()
 

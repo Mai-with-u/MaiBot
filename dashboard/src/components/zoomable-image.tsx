@@ -87,8 +87,9 @@ export function ZoomableImage({ src, alt, className, containerClassName }: Zooma
       event.preventDefault()
       // 按行滚动的设备 deltaY 以行为单位，折算成像素
       const delta = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY * 16 : event.deltaY
-      zoomAt({ x: event.clientX, y: event.clientY }, (scale) =>
-        scale * Math.exp(-delta * WHEEL_ZOOM_SPEED)
+      zoomAt(
+        { x: event.clientX, y: event.clientY },
+        (scale) => scale * Math.exp(-delta * WHEEL_ZOOM_SPEED)
       )
     }
     container.addEventListener('wheel', handleWheel, { passive: false })
@@ -115,11 +116,18 @@ export function ZoomableImage({ src, alt, className, containerClassName }: Zooma
       const currentDistance = Math.hypot(current.x - other.x, current.y - other.y)
       if (previousDistance > 0) {
         const ratio = currentDistance / previousDistance
-        zoomAt({ x: (current.x + other.x) / 2, y: (current.y + other.y) / 2 }, (scale) => scale * ratio)
+        zoomAt(
+          { x: (current.x + other.x) / 2, y: (current.y + other.y) / 2 },
+          (scale) => scale * ratio
+        )
       }
     } else if (pointers.size === 1) {
       setTransform((value) =>
-        clamp({ ...value, x: value.x + current.x - previous.x, y: value.y + current.y - previous.y })
+        clamp({
+          ...value,
+          x: value.x + current.x - previous.x,
+          y: value.y + current.y - previous.y,
+        })
       )
     }
     pointers.set(event.pointerId, current)
@@ -155,7 +163,11 @@ export function ZoomableImage({ src, alt, className, containerClassName }: Zooma
         src={src}
         alt={alt}
         draggable={false}
-        className={cn('will-change-transform', !dragging && 'transition-transform duration-75', className)}
+        className={cn(
+          'will-change-transform',
+          !dragging && 'transition-transform duration-75',
+          className
+        )}
         style={{
           transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
         }}

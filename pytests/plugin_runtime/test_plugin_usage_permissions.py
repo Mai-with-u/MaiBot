@@ -66,9 +66,12 @@ def test_default_and_empty_allowlist(runtime):
 ])
 async def test_tool_discovery_and_execution(runtime, session, user, is_group, expected):
     query, supervisor, _ = runtime
-    identity = dict(session_id=session, platform="qq", user_id=user, is_group_chat=is_group)
-    assert ("tool" in query.get_llm_available_tool_specs(ToolAvailabilityContext(**identity))) is expected
-    result = await query.invoke_tool_as_tool(ToolInvocation("tool"), ToolExecutionContext(**identity))
+    availability = ToolAvailabilityContext(
+        session_id=session, platform="qq", user_id=user, is_group_chat=is_group,
+    )
+    execution = ToolExecutionContext(session_id=session, platform="qq", user_id=user, is_group_chat=is_group)
+    assert ("tool" in query.get_llm_available_tool_specs(availability)) is expected
+    result = await query.invoke_tool_as_tool(ToolInvocation("tool"), execution)
     assert result.success is expected
     assert supervisor.invoke_plugin.await_count == int(expected)
 
@@ -106,8 +109,14 @@ async def test_public_command_executor_enforces_plugin_scope(runtime, user, sess
     executor = query._build_command_executor(supervisor, "test", "public", {"permission": "public"})
     # 模拟核心消息，不依赖插件声明权限。拒绝路径必须在序列化和 RPC 之前结束。
     message = SimpleNamespace(
-        platform="qq", session_id=session,
-        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=user), additional_config={}),
+        platform="qq",
+        session_id=session,
+        processed_plain_text="",
+        message_info=SimpleNamespace(
+            user_info=SimpleNamespace(user_id=user),
+            group_info=None,
+            additional_config={},
+        ),
     )
     if expected:
         # 允许路径由真实消息序列化负责；这里只断言权限检查已经放行至该边界。

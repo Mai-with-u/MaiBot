@@ -89,7 +89,8 @@ export function WebSearchDialog({
   const labels = { ...ADAPTER_LABELS }
   for (const plugin of plugins) {
     if (plugin.formats.web.length) {
-      labels[`plugin:${plugin.owner_plugin_id}/${plugin.client_type}`] = `${plugin.client_type} · ${plugin.owner_plugin_id}`
+      labels[`plugin:${plugin.owner_plugin_id}/${plugin.client_type}`] =
+        `${plugin.client_type} · ${plugin.owner_plugin_id}`
     }
   }
   if (initial?.adapter.startsWith('plugin:') && !labels[initial.adapter]) {
@@ -184,7 +185,9 @@ export function WebSearchDialog({
       return
     }
     if (
-      service.adapter === 'stepsearch_mcp' ? !service.server_ref?.trim() : !service.adapter.startsWith('plugin:') && !service.api_key?.trim()
+      service.adapter === 'stepsearch_mcp'
+        ? !service.server_ref?.trim()
+        : !service.adapter.startsWith('plugin:') && !service.api_key?.trim()
     ) {
       setError(
         service.adapter === 'stepsearch_mcp'
@@ -269,7 +272,12 @@ export function WebSearchDialog({
             保存连接后，需在“功能分配 → 联网搜索”中选用才能使用。
           </DialogDescription>
         </DialogHeader>
-        <DialogBody type="auto" data-form-scroll="true" className="max-h-[65vh]" viewportClassName="pr-0">
+        <DialogBody
+          type="auto"
+          data-form-scroll="true"
+          className="max-h-[65vh]"
+          viewportClassName="pr-0"
+        >
           <fieldset disabled={saving} className="space-y-4 py-1">
             <div className="grid gap-2">
               <Label htmlFor="web-service-name">服务名称</Label>
@@ -309,7 +317,11 @@ export function WebSearchDialog({
                   ))}
                 </SelectContent>
               </Select>
-              {pluginError && <p role="alert" className="text-xs text-destructive">无法加载插件协议：{pluginError}</p>}
+              {pluginError && (
+                <p role="alert" className="text-destructive text-xs">
+                  无法加载插件协议：{pluginError}
+                </p>
+              )}
             </div>
             {service.adapter === 'deepseek' && (
               <div className="grid gap-2">
@@ -398,7 +410,11 @@ export function WebSearchDialog({
                       onChange={(event) => patch({ base_url: event.target.value })}
                       placeholder={HTTP_BASE_URLS[service.adapter]}
                     />
-                    <p className="text-muted-foreground text-xs">{service.adapter.startsWith('plugin:') ? '地址和密钥按插件要求填写。' : '留空使用官方地址。'}</p>
+                    <p className="text-muted-foreground text-xs">
+                      {service.adapter.startsWith('plugin:')
+                        ? '地址和密钥按插件要求填写。'
+                        : '留空使用官方地址。'}
+                    </p>
                   </div>
                 </>
               )

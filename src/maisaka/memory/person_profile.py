@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
+import asyncio
+
 from src.chat.message_receive.message import SessionMessage
 from src.A_memorix.core.utils.profile_text import build_profile_injection_text
 from src.common.data_models.message_component_data_model import AtComponent, ReplyComponent
@@ -42,10 +44,6 @@ def _candidate_name(*values: object) -> str:
     return ""
 
 
-def _is_bot_user_id(platform: str, user_id: str) -> bool:
-    return is_bot_self(platform, user_id)
-
-
 def _resolve_candidate(
     *,
     platform: str,
@@ -56,24 +54,18 @@ def _resolve_candidate(
     clean_platform = _clean_text(platform)
     clean_user_id = _clean_text(user_id)
     clean_person_name = _clean_text(person_name)
-    if _is_bot_user_id(clean_platform, clean_user_id):
+    if is_bot_self(clean_platform, clean_user_id):
         return None
 
-    try:
-        if clean_user_id:
-            person_id = resolve_person_id_for_memory(
-                platform=clean_platform,
-                user_id=clean_user_id,
-            )
-        elif clean_person_name:
-            person_id = resolve_person_id_for_memory(person_name=clean_person_name)
-        else:
-            person_id = ""
-    except Exception as exc:
-        logger.debug(
-            f"解析人物画像候选失败: source={source} user_id={clean_user_id!r} name={clean_person_name!r} err={exc}"
+    if clean_user_id:
+        person_id = resolve_person_id_for_memory(
+            platform=clean_platform,
+            user_id=clean_user_id,
         )
-        return None
+    elif clean_person_name:
+        person_id = resolve_person_id_for_memory(person_name=clean_person_name)
+    else:
+        person_id = ""
 
     if not person_id:
         return None
@@ -85,7 +77,7 @@ def _resolve_candidate(
     )
 
 
-def _sender_candidate(message: SessionMessage, source: str) -> PersonProfileCandidate | None:
+def build_sender_candidate(message: SessionMessage, source: str) -> PersonProfileCandidate | None:
     user_info = message.message_info.user_info
     return _resolve_candidate(
         platform=message.platform,
@@ -95,7 +87,7 @@ def _sender_candidate(message: SessionMessage, source: str) -> PersonProfileCand
     )
 
 
-def _at_candidate(message: SessionMessage, component: AtComponent) -> PersonProfileCandidate | None:
+def build_at_candidate(message: SessionMessage, component: AtComponent) -> PersonProfileCandidate | None:
     return _resolve_candidate(
         platform=message.platform,
         user_id=component.target_user_id,
@@ -108,7 +100,7 @@ def _at_candidate(message: SessionMessage, component: AtComponent) -> PersonProf
     )
 
 
-def _reply_candidate(message: SessionMessage, component: ReplyComponent) -> PersonProfileCandidate | None:
+def build_reply_candidate(message: SessionMessage, component: ReplyComponent) -> PersonProfileCandidate | None:
     return _resolve_candidate(
         platform=message.platform,
         user_id=component.target_message_sender_id or "",
@@ -121,7 +113,7 @@ def _reply_candidate(message: SessionMessage, component: ReplyComponent) -> Pers
     )
 
 
-def _messages_current_first(
+def messages_current_first(
     anchor_message: SessionMessage,
     pending_messages: Sequence[SessionMessage] | None,
 ) -> list[SessionMessage]:
@@ -201,8 +193,9 @@ async def build_person_profile_injection_messages(
 ) -> list[str]:
     """构造注入 planner 的一次性人物画像内部参考消息。"""
 
-    integration_config = global_config.a_memorix.integration
-    if not integration_config.enable_person_profile_injection:
+    memory_config = global_config.a_memorix
+    integration_config = memory_config.integration
+    if not memory_config.plugin.enabled or not integration_config.enable_person_profile_injection:
         return []
 
     candidates = collect_person_profile_candidates(
@@ -214,27 +207,26 @@ async def build_person_profile_injection_messages(
         return []
 
     context_text = "\n".join(
-        str(message.processed_plain_text or "").strip()
+        (message.processed_plain_text or "").strip()
         for message in [anchor_message, *(pending_messages or ())]
-        if str(message.processed_plain_text or "").strip()
+        if (message.processed_plain_text or "").strip()
     )[:1000]
-    blocks: list[str] = []
-    for candidate in candidates:
-        try:
-            payload = await memory_service.profile_admin(
-                action="query",
-                person_id=candidate.person_id,
-                limit=PROFILE_QUERY_LIMIT,
-                context_text=context_text,
-            )
-        except Exception as exc:
-            logger.debug(f"查询人物画像注入内容失败: person_id={candidate.person_id!r} err={exc}")
-            continue
 
-        if not isinstance(payload, dict) or not bool(payload.get("success")):
-            error = payload.get("error") if isinstance(payload, dict) else "invalid_payload"
-            logger.debug(f"人物画像注入跳过: person_id={candidate.person_id!r} error={error}")
-            continue
+    async def query_candidate(candidate: PersonProfileCandidate) -> str:
+        payload = await memory_service.profile_admin(
+            action="query",
+            person_id=candidate.person_id,
+            limit=PROFILE_QUERY_LIMIT,
+            context_text=context_text,
+        )
+
+        if not isinstance(payload, dict):
+            raise TypeError(f"人物画像查询返回格式异常: {type(payload).__name__}")
+        if not bool(payload.get("success")):
+            error = _clean_text(payload.get("error") or payload.get("reason") or payload.get("retrieval_status"))
+            if error in {"unavailable", "a_memorix_disabled"} or payload.get("disabled") is True:
+                return ""
+            raise RuntimeError(f"人物画像查询失败: person_id={candidate.person_id!r} error={error or 'unknown'}")
 
         uncertain_candidates = [
             str(item.get("text", "")) for item in payload.get("uncertain_candidates", []) if isinstance(item, dict)
@@ -246,10 +238,13 @@ async def build_person_profile_injection_messages(
         )
         if not profile_text:
             logger.debug(f"人物画像注入跳过空画像: person_id={candidate.person_id!r}")
-            continue
+            return ""
 
         display_name = _profile_display_name(candidate, payload)
-        blocks.append(_format_profile_person_block(display_name, profile_text))
+        return _format_profile_person_block(display_name, profile_text)
+
+    queried_blocks = await asyncio.gather(*(query_candidate(candidate) for candidate in candidates))
+    blocks = [block for block in queried_blocks if block]
 
     reference_block = _format_profile_reference_block(blocks)
     return [reference_block] if reference_block else []

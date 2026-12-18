@@ -1,8 +1,10 @@
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, List, cast
 from unittest.mock import AsyncMock, Mock
+
+from maibot_sdk.context import PluginContext
 
 import asyncio
 import json
@@ -13,24 +15,48 @@ import pytest
 from src.plugins.built_in.qq_official_adapter.codec import decode_message
 from src.plugins.built_in.qq_official_adapter.identity_sync import UserProfile, text_fingerprint
 from src.plugins.built_in.qq_official_adapter.plugin import QQOfficialAdapterPlugin
-from src.plugins.built_in.qq_official_adapter.settings import AdapterSettings, GroupTarget
+from src.plugins.built_in.qq_official_adapter.settings import AdapterSettings, GroupTarget, UserTarget
 from src.plugins.built_in.qq_official_adapter.union_identity import UNION_IDENTITIES_FILE, UnionIdentities
+
+
+def _settings(plugin: QQOfficialAdapterPlugin) -> AdapterSettings:
+    config = plugin.config
+    assert isinstance(config, AdapterSettings)
+    return config
+
+
+def _ctx(plugin: QQOfficialAdapterPlugin) -> SimpleNamespace:
+    return cast(SimpleNamespace, plugin.ctx)
+
+
+def _api_post(plugin: QQOfficialAdapterPlugin) -> AsyncMock:
+    return cast(AsyncMock, plugin._api_post)
+
+
+def _claim(plugin: QQOfficialAdapterPlugin) -> AsyncMock:
+    return cast(AsyncMock, plugin._claim_passive_fields)
+
+
+def _posted(plugin: QQOfficialAdapterPlugin) -> Any:
+    call = _api_post(plugin).call_args
+    assert call is not None
+    return call
 
 
 @pytest.fixture
 def adapter(tmp_path: Path) -> QQOfficialAdapterPlugin:
     plugin = QQOfficialAdapterPlugin()
     plugin._plugin_config_instance = AdapterSettings()
-    plugin.config.qq_official.enable_mapping = True
-    plugin.config.qq_official.app_id = "app"
-    plugin.config.qq_official.unified_account_id = "999"
+    _settings(plugin).qq_official.enable_mapping = True
+    _settings(plugin).qq_official.app_id = "app"
+    _settings(plugin).qq_official.unified_account_id = "999"
     plugin._unified_account_id = "999"
     plugin._account_id = "bot"
     plugin._id_map = {"group": {"group-a": "123", "group-b": "124"}, "user": {}}
-    plugin._set_context(SimpleNamespace(
+    plugin._set_context(cast(PluginContext, SimpleNamespace(
         logger=Mock(), paths=SimpleNamespace(data_dir=tmp_path),
         gateway=SimpleNamespace(route_message=AsyncMock(return_value=True)), api=SimpleNamespace(call=AsyncMock()),
-    ))
+    )))
     plugin._build_attachments = AsyncMock(return_value=([], [], False, False))
     plugin._get_group_name = AsyncMock(return_value="测试群")
     plugin._api_post = AsyncMock(return_value={"id": "sent"})
@@ -53,7 +79,7 @@ def incoming(group: bool = True, **author: Any) -> Dict[str, Any]:
 async def test_identity_persistence_and_scene_specific_routes(adapter: QQOfficialAdapterPlugin) -> None:
     adapter._id_map["user"]["member-a"] = "456"
     await adapter._receive_message("GROUP_MESSAGE_CREATE", incoming(), account_id="bot", bot_name="麦麦")
-    info = adapter.ctx.gateway.route_message.call_args.kwargs["message"]["message_info"]
+    info = _ctx(adapter).gateway.route_message.call_args.kwargs["message"]["message_info"]
     assert info["user_info"]["user_id"] == "456"
     assert info["additional_config"]["qq_official_user_openid"] == "member-a"
     assert adapter._group_user_map("group-a") == {"member-a": "456"}
@@ -67,11 +93,11 @@ async def test_identity_persistence_and_scene_specific_routes(adapter: QQOfficia
     assert adapter._resolve_user_openid("member-a") == "private-openid"
     assert adapter._resolve_member_openid("union-user", None, "group-a") == "member-a"
     assert adapter._resolve_member_openid("private-openid", None, "group-a") == "member-a"
-    restored = UnionIdentities.load(adapter.ctx.paths.data_dir / UNION_IDENTITIES_FILE)
+    restored = UnionIdentities.load(_ctx(adapter).paths.data_dir / UNION_IDENTITIES_FILE)
     assert restored.reverse_map("app", "group-a") == {"union-user": "member-a"}
     assert restored.reverse_map("app") == {"union-user": "private-openid"}
     assert {row["source"] for row in restored.relations()} == {"member-a", "private-openid", "456"}
-    adapter.config.qq_official.app_id = "another-app"
+    _settings(adapter).qq_official.app_id = "another-app"
     assert adapter._group_user_map("group-a") == {"member-a": "456"}
 
 
@@ -81,12 +107,12 @@ async def test_private_reply_claims_union_window_and_sends_c2c_openid(adapter: Q
     outbound = {"message_info": {"group_info": None, "additional_config": {"platform_io_target_user_id": "union-user"}},
                 "raw_message": [{"type": "text", "data": "回复正文"}], "reply_to": "incoming"}
     assert (await adapter.handle_qq_official_gateway(outbound))["success"] is False
-    adapter._api_post.assert_not_awaited()
+    _api_post(adapter).assert_not_awaited()
     await adapter._record_union_identity("", "private-openid", "union-user")
     result = await adapter.handle_qq_official_gateway(outbound)
     assert result["success"] is True
-    adapter._claim_passive_fields.assert_awaited_with("private", "private-openid", "incoming")
-    assert adapter._api_post.call_args.args[0] == "/v2/users/private-openid/messages"
+    _claim(adapter).assert_awaited_with("private", "private-openid", "incoming")
+    assert _posted(adapter).args[0] == "/v2/users/private-openid/messages"
 
 
 @pytest.mark.asyncio
@@ -94,17 +120,17 @@ async def test_group_mentions_and_management_keep_legacy_qq_protection(adapter: 
     adapter._id_map["user"]["member-a"] = "456"
     await adapter._record_union_identity("group-a", "member-a", "union-user")
     await adapter._record_union_identity("group-b", "member-b", "union-user")
-    adapter.config.mute.admin_users = ["456"]
+    _settings(adapter).mute.admin_users = cast(List[UserTarget], ["456"])
     assert (await adapter.api_set_group_ban("123", "union-user", 60))["success"] is False
-    adapter._api_post.assert_not_awaited()
-    adapter.config.mute.admin_users = []
+    _api_post(adapter).assert_not_awaited()
+    _settings(adapter).mute.admin_users = []
     assert (await adapter.api_set_group_ban("124", "union-user", 60))["success"] is True
-    assert adapter._api_post.call_args.args[1]["members"][0]["member_openid"] == "member-b"
+    assert _posted(adapter).args[1]["members"][0]["member_openid"] == "member-b"
     message = {"message_info": {"group_info": {"group_id": "123"}, "additional_config": {}},
                "raw_message": [{"type": "at", "data": {"target_user_id": "union-user"}}, {"type": "text", "data": "你好"}],
                "reply_to": "incoming"}
     assert (await adapter.handle_qq_official_gateway(message))["success"] is True
-    assert 'id="member-a"' in adapter._api_post.call_args.args[1]["markdown"]["content"]
+    assert 'id="member-a"' in _posted(adapter).args[1]["markdown"]["content"]
 
 
 @pytest.mark.asyncio
@@ -112,7 +138,7 @@ async def test_group_mentions_and_management_keep_legacy_qq_protection(adapter: 
 async def test_silent_sync_associates_qq_without_replacing_union(
     adapter: QQOfficialAdapterPlugin, monkeypatch: pytest.MonkeyPatch, enable_mapping: bool,
 ) -> None:
-    adapter.config.qq_official.enable_mapping = enable_mapping
+    _settings(adapter).qq_official.enable_mapping = enable_mapping
     base = datetime.fromisoformat(incoming()["timestamp"]).timestamp()
     clock = {"monotonic": 200.0}
     monkeypatch.setattr("time.time", lambda: base + 10)
@@ -128,7 +154,7 @@ async def test_silent_sync_associates_qq_without_replacing_union(
                        "timestamp": base + index, "fingerprint": text_fingerprint(message["raw_message"]),
                        "nickname": "SL昵称", "cardname": "SL名片"})
     clock["monotonic"] += 6
-    adapter.ctx.api.call.return_value = {"protocol": 1, "observations": remote}
+    _ctx(adapter).api.call.return_value = {"protocol": 1, "observations": remote}
     await adapter._sync_identities_once()
     profile = adapter._identity_sync.get_profile(scope)
     assert profile is not None and profile.user_id == "456"
@@ -137,7 +163,7 @@ async def test_silent_sync_associates_qq_without_replacing_union(
     data = incoming()
     del data["author"]["username"]
     await adapter._receive_message("GROUP_MESSAGE_CREATE", data, account_id="bot", bot_name="麦麦")
-    info = adapter.ctx.gateway.route_message.call_args.kwargs["message"]["message_info"]
+    info = _ctx(adapter).gateway.route_message.call_args.kwargs["message"]["message_info"]
     assert info["user_info"] == {"user_id": "456" if enable_mapping else "member-a", "user_nickname": "SL昵称", "user_cardname": "SL名片"}
     expected_group = "123" if enable_mapping else "group-a"
     assert info["group_info"]["group_id"] == expected_group
@@ -162,7 +188,7 @@ async def test_manual_qq_disagreement_does_not_use_wrong_silent_profile(adapter:
     data = incoming()
     del data["author"]["username"]
     await adapter._receive_message("GROUP_MESSAGE_CREATE", data, account_id="bot", bot_name="麦麦")
-    user = adapter.ctx.gateway.route_message.call_args.kwargs["message"]["message_info"]["user_info"]
+    user = _ctx(adapter).gateway.route_message.call_args.kwargs["message"]["message_info"]["user_info"]
     assert user == {"user_id": "456", "user_nickname": "456"}
     assert adapter._union_identities.legacy_qq_ids("app", "union-user") == ["456"]
 
@@ -177,13 +203,13 @@ def test_one_union_with_different_qq_numbers_is_a_migration_conflict() -> None:
 @pytest.mark.parametrize("enable_mapping", [False, True])
 async def test_observed_union_never_switches_existing_qq_or_openid(adapter: QQOfficialAdapterPlugin, enable_mapping: bool) -> None:
     adapter._union_identities = UnionIdentities()
-    adapter.config.qq_official.enable_mapping = enable_mapping
+    _settings(adapter).qq_official.enable_mapping = enable_mapping
     adapter._id_map["user"]["member-a"] = "456"
     await adapter._receive_message("GROUP_MESSAGE_CREATE", incoming(), account_id="bot", bot_name="麦麦")
-    message = adapter.ctx.gateway.route_message.call_args.kwargs["message"]
+    message = _ctx(adapter).gateway.route_message.call_args.kwargs["message"]
     assert message["message_info"]["user_info"]["user_id"] == ("456" if enable_mapping else "member-a")
     await adapter._receive_message("C2C_MESSAGE_CREATE", incoming(False), account_id="bot", bot_name="麦麦")
-    message = adapter.ctx.gateway.route_message.call_args.kwargs["message"]
+    message = _ctx(adapter).gateway.route_message.call_args.kwargs["message"]
     assert message["message_info"]["user_info"]["user_id"] == "private-openid"
     assert adapter._id_map["user"] == {"member-a": "456"}
 
@@ -213,18 +239,18 @@ async def test_late_silent_conflict_revokes_qq_evidence_but_preserves_union(adap
 async def test_openid_mode_protection_only_matches_openid(
     adapter: QQOfficialAdapterPlugin, protected_id: str, blocked: bool,
 ) -> None:
-    adapter.config.qq_official.enable_mapping = False
+    _settings(adapter).qq_official.enable_mapping = False
     adapter._id_map["user"]["member-a"] = "456"
     await adapter._record_union_identity("group-a", "member-a", "union-user")
     # 即使操作参数来自旧 QQ 号身份，也只能使用解析出的 OpenID 匹配保护名单。
     assert adapter._member_identity_ids("group-a", "member-a", "456") == {"member-a"}
-    adapter.config.mute.admin_users = [protected_id]
+    _settings(adapter).mute.admin_users = cast(List[UserTarget], [protected_id])
     result = await adapter.api_set_group_ban("123", "member-a", 60)
     assert result["success"] is not blocked
     if blocked:
-        adapter._api_post.assert_not_awaited()
+        _api_post(adapter).assert_not_awaited()
     else:
-        adapter._api_post.assert_awaited_once()
+        _api_post(adapter).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -243,12 +269,12 @@ async def test_delete_binding_clears_persisted_related_identities(
     assert adapter._id_map["user"]["keep"] == "789"
     assert scope not in adapter._identity_sync.profiles
     assert not adapter._union_identities.bindings
-    restored = UnionIdentities.load(adapter.ctx.paths.data_dir / UNION_IDENTITIES_FILE)
+    restored = UnionIdentities.load(_ctx(adapter).paths.data_dir / UNION_IDENTITIES_FILE)
     assert not restored.bindings
-    assert json.loads((adapter.ctx.paths.data_dir / "auto_user_profiles.json").read_text(encoding="utf-8")) == []
-    stored = json.loads((adapter.ctx.paths.data_dir / "id_map.json").read_text(encoding="utf-8"))
+    assert json.loads((_ctx(adapter).paths.data_dir / "auto_user_profiles.json").read_text(encoding="utf-8")) == []
+    stored = json.loads((_ctx(adapter).paths.data_dir / "id_map.json").read_text(encoding="utf-8"))
     assert deleted not in stored[kind]
-    assert not (adapter.ctx.paths.data_dir / "binding_delete_pending.json").exists()
+    assert not (_ctx(adapter).paths.data_dir / "binding_delete_pending.json").exists()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("managed,limit", [(False, 5), (True, 50)])
@@ -257,25 +283,25 @@ async def test_group_and_private_replies_share_original_window(
 ) -> None:
     del adapter._claim_passive_fields  # 使用真实凭证分配逻辑。
     if managed:
-        adapter.config.qq_official.developer_admin_groups = [GroupTarget(id="123")]
+        _settings(adapter).qq_official.developer_admin_groups = [GroupTarget(id="123")]
     await adapter._record_union_identity("", "private-openid", "union-user")
     event = incoming()
     event["timestamp"] = datetime.fromtimestamp(time.time() - 3500).astimezone().isoformat()
     await adapter._receive_message("GROUP_MESSAGE_CREATE", event, account_id="bot", bot_name="麦麦")
-    source = dict(adapter.ctx.gateway.route_message.call_args.kwargs["message"], session_id="stream")
-    adapter.ctx.message = SimpleNamespace(get_by_id=AsyncMock(return_value=source))
+    source = dict(_ctx(adapter).gateway.route_message.call_args.kwargs["message"], session_id="stream")
+    _ctx(adapter).message = SimpleNamespace(get_by_id=AsyncMock(return_value=source))
     group_result = await adapter.handle_qq_official_gateway({
         "message_info": {"group_info": {"group_id": "123"}},
         "raw_message": [{"type": "text", "data": "群内回复"}], "reply_to": "incoming",
     })
     assert group_result["success"]
-    assert adapter._api_post.call_args.args[1]["msg_seq"] == 1
+    assert _posted(adapter).args[1]["msg_seq"] == 1
     results = await asyncio.gather(*(
         adapter._reply_group_message_privately("incoming", "私聊回复", stream_id="stream")
         for _ in range(limit)
     ))
     assert sum(result["success"] for result in results) == limit - 1
-    private_calls = adapter._api_post.call_args_list[1:]
+    private_calls = _api_post(adapter).call_args_list[1:]
     assert sorted(call.args[1]["msg_seq"] for call in private_calls) == list(range(2, limit + 1))
     assert all(call.args[0] == "/v2/users/private-openid/messages" and
                call.args[1]["msg_id"] == "incoming" for call in private_calls)
@@ -287,8 +313,8 @@ async def test_private_group_reply_requires_current_stream_and_live_credential(a
     event = incoming()
     event["timestamp"] = datetime.fromtimestamp(time.time() - 3601).astimezone().isoformat()
     await adapter._receive_message("GROUP_MESSAGE_CREATE", event, account_id="bot", bot_name="麦麦")
-    source = dict(adapter.ctx.gateway.route_message.call_args.kwargs["message"], session_id="stream")
-    adapter.ctx.message = SimpleNamespace(get_by_id=AsyncMock(return_value=source))
+    source = dict(_ctx(adapter).gateway.route_message.call_args.kwargs["message"], session_id="stream")
+    _ctx(adapter).message = SimpleNamespace(get_by_id=AsyncMock(return_value=source))
     for stream in ("", "other-stream", "stream"):
         assert not (await adapter._reply_group_message_privately("incoming", "正文", stream_id=stream))["success"]
-    adapter._api_post.assert_not_awaited()
+    _api_post(adapter).assert_not_awaited()

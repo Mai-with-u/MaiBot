@@ -58,6 +58,7 @@ function LoginPanel() {
     queryKey: ['qq-login', runtime.selected_bot_id],
     queryFn: async () => (await query('login_status')) as LoginState,
     refetchInterval: open ? 2000 : 10000,
+    refetchIntervalInBackground: false,
   })
   const state = login.data
   async function act(name: string) {
@@ -141,25 +142,50 @@ function LoginPanel() {
 
 function UserDirectory({ mapping }: { mapping: boolean }) {
   const runtime = useHostRuntime()
-  const [search, setSearch] = useState('')
+  const queryClient = useQueryClient()
+  const [searchInput, setSearchInput] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(30)
   const [copyError, setCopyError] = useState('')
   const viewport = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (searchInput === debouncedSearch) return
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchInput)
+      setPage(1)
+    }, 280)
+    return () => window.clearTimeout(timer)
+  }, [searchInput, debouncedSearch])
+
+  useEffect(() => {
+    return () => {
+      void queryClient.cancelQueries({
+        queryKey: ['qq-user-directory', runtime.selected_bot_id],
+      })
+    }
+  }, [queryClient, runtime.selected_bot_id])
+
   useEffect(() => {
     if (viewport.current) viewport.current.scrollTop = 0
-  }, [page, search, pageSize])
+  }, [page, debouncedSearch, pageSize])
+
   const users = useQuery({
-    queryKey: ['qq-user-directory', runtime.selected_bot_id, search, page, pageSize, mapping],
-    queryFn: () =>
-      getPersonList({
-        platform: 'qq',
-        search,
-        page,
-        page_size: pageSize,
-        exclude_numeric_user_ids: !mapping,
-      }),
+    queryKey: ['qq-user-directory', runtime.selected_bot_id, debouncedSearch, page, pageSize, mapping],
+    queryFn: ({ signal }) =>
+      getPersonList(
+        {
+          platform: 'qq',
+          search: debouncedSearch,
+          page,
+          page_size: pageSize,
+          exclude_numeric_user_ids: !mapping,
+        },
+        signal
+      ),
     refetchInterval: 30000,
+    refetchIntervalInBackground: false,
   })
   async function copy(id: string): Promise<boolean> {
     try {
@@ -177,10 +203,9 @@ function UserDirectory({ mapping }: { mapping: boolean }) {
         <Input
           aria-label="搜索用户"
           placeholder="搜索昵称、名称或 ID"
-          value={search}
+          value={searchInput}
           onChange={(event) => {
-            setSearch(event.target.value)
-            setPage(1)
+            setSearchInput(event.target.value)
           }}
           className="max-w-md"
         />
@@ -304,6 +329,7 @@ export function QQAdapterPage({ initialTab = 'users' }: { initialTab?: string })
     queryFn: async () => (await query('identity_mode')) as { mapping_enabled: boolean },
     enabled: runtime.selected_bot_running,
     refetchInterval: 10000,
+    refetchIntervalInBackground: false,
   })
   const mapping = mode.data?.mapping_enabled === true
   async function toggleMode() {

@@ -18,7 +18,7 @@ def avatar_mime(binary: bytes) -> str:
     if not binary or len(binary) > MAX_AVATAR_BYTES:
         raise ValueError("头像必须非空且不能超过 5 MB")
     with Image.open(BytesIO(binary)) as image:
-        mime = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}.get(image.format)
+        mime = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}.get(image.format or "")
         if mime is None:
             raise ValueError("Telegram 头像必须为 JPEG、PNG 或 WEBP")
         image.verify()

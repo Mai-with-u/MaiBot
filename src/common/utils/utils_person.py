@@ -2,15 +2,12 @@ from typing import Optional
 
 import hashlib
 
-from rich.traceback import install
 from sqlmodel import col, select
 
 from src.common.data_models.person_info_data_model import MaiPersonInfo
 from src.common.database.database import get_db_session
 from src.common.database.database_model import PersonInfo
 from src.common.logger import get_logger
-
-install(extra_lines=3)
 
 logger = get_logger("person_utils")
 
@@ -20,7 +17,7 @@ class PersonUtils:
     def get_person_info_by_id(person_id: str) -> Optional[MaiPersonInfo]:
         """根据person_id获取用户信息"""
         try:
-            with get_db_session() as session:
+            with get_db_session(auto_commit=False) as session:
                 statement = select(PersonInfo).filter_by(person_id=person_id).limit(1)
                 if result := session.exec(statement).first():
                     return MaiPersonInfo.from_db_instance(result)
@@ -41,7 +38,7 @@ class PersonUtils:
 
         normalized_platform = platform.split("-", 1)[1] if "-" in platform else platform
         try:
-            with get_db_session() as session:
+            with get_db_session(auto_commit=False) as session:
                 statement = (
                     select(PersonInfo)
                     .where(col(PersonInfo.platform) == normalized_platform)

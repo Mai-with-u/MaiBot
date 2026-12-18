@@ -12,7 +12,19 @@ import type { ChatTab } from './types'
 import { getChatTabDisplayName } from './utils'
 
 /** 本地与虚拟会话共用标题栏；清空仅作用于当前显示的消息。 */
-export function ChatConversationHeader({ tab, onClear, onObserve }: { tab: ChatTab; onClear: () => void; onObserve?: () => void }) {
+export function ChatConversationHeader({
+  tab,
+  onClear,
+  onObserve,
+  hasHiddenMessages,
+  onRestoreHidden,
+}: {
+  tab: ChatTab
+  onClear: () => void
+  onObserve?: () => void
+  hasHiddenMessages?: boolean
+  onRestoreHidden?: () => void
+}) {
   const { t } = useTranslation()
   const name = getChatTabDisplayName(tab, t('chat.botNameFallback'))
   const virtual = tab.type === 'virtual'
@@ -32,7 +44,11 @@ export function ChatConversationHeader({ tab, onClear, onObserve }: { tab: ChatT
       }
       actions={
         <>
-          {onObserve && <Button variant="outline" size="sm" onClick={onObserve}>观察</Button>}
+          {onObserve && (
+            <Button variant="outline" size="sm" onClick={onObserve}>
+              观察
+            </Button>
+          )}
           <Popover>
             <PopoverTrigger asChild>
               <Button variant="outline" size="icon-sm" aria-label="会话信息">
@@ -46,6 +62,16 @@ export function ChatConversationHeader({ tab, onClear, onObserve }: { tab: ChatT
                 <span>{connection}</span>
               </p>
               {!virtual && <LocalBotAvatarSettings botQq={tab.sessionInfo.bot_qq} />}
+              {hasHiddenMessages && onRestoreHidden && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="mt-3 w-full"
+                  onClick={onRestoreHidden}
+                >
+                  重新显示已隐藏的消息
+                </Button>
+              )}
             </PopoverContent>
           </Popover>
           <Button

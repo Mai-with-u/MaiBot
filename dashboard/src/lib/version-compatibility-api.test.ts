@@ -1,5 +1,7 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ApiError } from '@/lib/http'
 import { getVersionCompatibility } from './version-compatibility-api'
 import { APP_VERSION } from './version'
 
@@ -33,7 +35,7 @@ beforeEach(() => {
 })
 
 describe('getVersionCompatibility', () => {
-  it('请求免登录接口并在载荷合法时原样返回', async () => {
+  it('通过 authApi 请求免登录接口并在载荷合法时原样返回', async () => {
     const payload = {
       status: 'compatible' as const,
       main_program_version: '1.2.3',
@@ -44,11 +46,15 @@ describe('getVersionCompatibility', () => {
     const signal = new AbortController().signal
 
     await expect(getVersionCompatibility(signal)).resolves.toEqual(payload)
-    expect(fetchMock).toHaveBeenCalledWith(compatibilityUrl(), {
-      credentials: 'include',
-      signal,
-      cache: 'no-store',
-    })
+    expect(fetchMock).toHaveBeenCalledWith(
+      compatibilityUrl(),
+      expect.objectContaining({
+        method: 'GET',
+        credentials: 'include',
+        signal,
+        cache: 'no-store',
+      })
+    )
   })
 
   it.each(['webui_outdated', 'main_program_outdated'] as const)(
@@ -60,19 +66,33 @@ describe('getVersionCompatibility', () => {
         webui_version: '2.0.0',
         required_webui_version: '2.0.1',
       }
-      mockFetch(jsonResponse(payload, { headers: { 'content-type': 'application/json; charset=utf-8' } }))
+      mockFetch(
+        jsonResponse(payload, { headers: { 'content-type': 'application/json; charset=utf-8' } })
+      )
 
       await expect(getVersionCompatibility()).resolves.toEqual(payload)
     }
   )
 
-  it.each([404, 405])('HTTP %s 视为主程序未提供兼容性接口', async (status) => {
-    mockFetch(new Response('not found', { status }))
+  it('401 透传 ApiError 且不触发登录重定向', async () => {
+    mockFetch(jsonResponse({ detail: '未登录' }, { status: 401 }))
 
-    await expect(getVersionCompatibility()).rejects.toThrow('当前主程序未提供版本兼容性检查接口')
+    await expect(getVersionCompatibility()).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 401,
+      message: '未登录',
+    })
   })
 
-  it('200 但 Content-Type 是 HTML 时同样视为接口不存在', async () => {
+  it.each([404, 405, 500])('HTTP %s 抛出带状态码的 ApiError', async (status) => {
+    mockFetch(new Response('error', { status }))
+
+    await expect(getVersionCompatibility()).rejects.toSatisfy(
+      (error: unknown) => error instanceof ApiError && error.status === status
+    )
+  })
+
+  it('200 但响应体是前端 HTML 页面时抛出路由未命中 ApiError', async () => {
     mockFetch(
       new Response('<!doctype html><html><body>login</body></html>', {
         status: 200,
@@ -80,52 +100,17 @@ describe('getVersionCompatibility', () => {
       })
     )
 
-    await expect(getVersionCompatibility()).rejects.toThrow('当前主程序未提供版本兼容性检查接口')
+    await expect(getVersionCompatibility()).rejects.toThrow('未命中后端 API 路由')
   })
 
-  it('其他失败状态码抛出带 HTTP 码的检查失败错误', async () => {
-    mockFetch(new Response('boom', { status: 500 }))
-
-    await expect(getVersionCompatibility()).rejects.toThrow('版本兼容性检查失败（HTTP 500）')
-  })
-
-  it('响应不是合法 JSON 时把解析错误原样抛出', async () => {
+  it('响应不是合法 JSON 时抛出 ApiError', async () => {
     mockFetch(
-      new Response('<html>not json</html>', {
+      new Response('not-json', {
         status: 200,
         headers: { 'content-type': 'application/json' },
       })
     )
 
-    await expect(getVersionCompatibility()).rejects.toThrow(SyntaxError)
-  })
-
-  it.each([
-    ['非对象', 'compatible'],
-    ['缺少版本字段', { status: 'compatible', main_program_version: '1.0.0', webui_version: '1.0.0' }],
-    [
-      '版本字段不是字符串',
-      {
-        status: 'compatible',
-        main_program_version: 1,
-        webui_version: '1.0.0',
-        required_webui_version: '1.0.0',
-      },
-    ],
-    [
-      '未知状态',
-      {
-        status: 'unknown',
-        main_program_version: '1.0.0',
-        webui_version: '1.0.0',
-        required_webui_version: '1.0.0',
-      },
-    ],
-    ['空对象', {}],
-    ['null', null],
-  ] as const)('载荷 %s 视为无效数据', async (_label, payload) => {
-    mockFetch(jsonResponse(payload))
-
-    await expect(getVersionCompatibility()).rejects.toThrow('版本兼容性接口返回了无效数据')
+    await expect(getVersionCompatibility()).rejects.toThrow('接口响应不是合法 JSON')
   })
 })

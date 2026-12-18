@@ -23,7 +23,7 @@ import { MarkdownRenderer } from '@/components/markdown-renderer'
 import { SearchArtifacts } from '@/components/search-artifacts'
 import { SearchPluginActions } from '@/components/search-plugin-actions'
 import { HelpHarnessProgress, SearchProgress } from '@/components/search-progress'
-import { SearchSuggestions } from '@/components/search-suggestions'
+import { SearchIndexError, SearchSuggestions } from '@/components/search-suggestions'
 import { MOBILE_ONLY_GLASS_CLASS } from '@/components/layout/mobile-glass'
 import type { MenuIcon } from '@/components/layout/types'
 import { useAISearchRun } from '@/hooks/use-ai-search-run'
@@ -111,8 +111,14 @@ export function SearchWorkspace({
   const followLatest = useRef(true)
   const navigate = useNavigate()
   const { t } = useTranslation()
-  const { searchItems, configSearchItems, configIndexLoading, configIndexReady } =
-    useSearchIndex(open)
+  const {
+    searchItems,
+    configSearchItems,
+    configIndexLoading,
+    configIndexReady,
+    configIndexError,
+    retryConfigIndex,
+  } = useSearchIndex(open)
 
   const indexedItems = useMemo(
     () => [...searchItems, ...configSearchItems],
@@ -189,35 +195,38 @@ export function SearchWorkspace({
     [recentSearchRoutes, searchItemMap, t]
   )
 
-  // 过滤搜索结果
-  const normalizedQuery = searchQuery.trim().toLowerCase()
-  const candidateItems = normalizedQuery
-    ? indexedItems
-    : [...recentSearchItems, ...searchItems].filter(
-        (item, index, all) => all.findIndex((candidate) => candidate.path === item.path) === index
-      )
-  const filteredItems = matchSearchItems(candidateItems, normalizedQuery, 80)
-
-  const recommendations = aiSearchItems.map(({ item, reason }) => ({
-    ...item,
-    description: reason || item.description,
-    category: t('search.aiRecommendation'),
-  }))
-  const recommendedIds = new Set(recommendations.map(({ id }) => id))
-  const visibleItems = (
-    inline
-      ? recommendations
-      : [...recommendations, ...filteredItems.filter(({ id }) => !recommendedIds.has(id))]
-  ).slice(0, 80)
+  // 过滤搜索结果。派生值单独记忆，手动 useCallback 的依赖才不会被当成可变值。
+  const normalizedQuery = useMemo(() => searchQuery.trim().toLowerCase(), [searchQuery])
+  const filteredItems = useMemo(() => {
+    const candidateItems = normalizedQuery
+      ? indexedItems
+      : [...recentSearchItems, ...searchItems].filter(
+          (item, index, all) => all.findIndex((candidate) => candidate.path === item.path) === index
+        )
+    return matchSearchItems(candidateItems, normalizedQuery, 80)
+  }, [indexedItems, normalizedQuery, recentSearchItems, searchItems])
+  const visibleItems = useMemo(() => {
+    const recommendations = aiSearchItems.map(({ item, reason }) => ({
+      ...item,
+      description: reason || item.description,
+      category: t('search.aiRecommendation'),
+    }))
+    const recommendedIds = new Set(recommendations.map(({ id }) => id))
+    return (
+      inline
+        ? recommendations
+        : [...recommendations, ...filteredItems.filter(({ id }) => !recommendedIds.has(id))]
+    ).slice(0, 80)
+  }, [aiSearchItems, filteredItems, inline, t])
 
   const runAISearch = useCallback(
     (allowWrite = allowPluginConfigWrite) => {
-      if (!normalizedQuery || configIndexLoading) return
+      if (!normalizedQuery || !configIndexReady) return
       setAllowPluginConfigWrite(false)
       setSelectedIndex(0)
       void run(allowWrite)
     },
-    [allowPluginConfigWrite, configIndexLoading, normalizedQuery, run]
+    [allowPluginConfigWrite, configIndexReady, normalizedQuery, run]
   )
 
   // 等配置索引加载完成再消费顶栏提交，避免首次打开时漏搜配置项。
@@ -227,11 +236,7 @@ export function SearchWorkspace({
       const frameId = window.requestAnimationFrame(() => setAllowPluginConfigWrite(false))
       return () => window.cancelAnimationFrame(frameId)
     }
-    if (
-      aiSearchRequestId <= handledAISearchRequestRef.current ||
-      !configIndexReady ||
-      configIndexLoading
-    ) {
+    if (aiSearchRequestId <= handledAISearchRequestRef.current || !configIndexReady) {
       return
     }
     const frameId = window.requestAnimationFrame(() => {
@@ -239,7 +244,7 @@ export function SearchWorkspace({
       void runAISearch(false)
     })
     return () => window.cancelAnimationFrame(frameId)
-  }, [aiSearchRequestId, configIndexLoading, configIndexReady, open, runAISearch])
+  }, [aiSearchRequestId, configIndexReady, open, runAISearch])
 
   // 导航到页面
   const handleNavigate = useCallback(
@@ -265,7 +270,7 @@ export function SearchWorkspace({
       } else if (e.key === 'Enter' && (helpSessionId || e.ctrlKey || e.metaKey)) {
         if (e.nativeEvent.isComposing) return
         e.preventDefault()
-        if (!aiSearchLoading && (!helpSessionId || configIndexReady)) void runAISearch()
+        if (!aiSearchLoading) void runAISearch()
       } else if (inline) {
         return
       } else if (e.key === 'ArrowDown') {
@@ -289,7 +294,6 @@ export function SearchWorkspace({
     },
     [
       aiSearchLoading,
-      configIndexReady,
       handleNavigate,
       helpSessionId,
       inline,
@@ -358,12 +362,7 @@ export function SearchWorkspace({
             variant="outline"
             size="sm"
             className="h-12 shrink-0 gap-1.5 px-3"
-            disabled={
-              !normalizedQuery ||
-              aiSearchLoading ||
-              configIndexLoading ||
-              Boolean(helpSessionId && !configIndexReady)
-            }
+            disabled={!normalizedQuery || aiSearchLoading || !configIndexReady}
             onClick={() => void runAISearch()}
           >
             {aiSearchLoading
@@ -371,6 +370,9 @@ export function SearchWorkspace({
               : t(helpSessionId ? 'observation.ask' : 'search.aiSearch')}
           </Button>
         </div>
+        {configIndexError && (
+          <SearchIndexError message={configIndexError} onRetry={retryConfigIndex} />
+        )}
         {normalizedQuery && (
           <label
             className="text-muted-foreground flex w-fit cursor-pointer items-center gap-2 px-2 py-2 text-xs"
@@ -385,7 +387,7 @@ export function SearchWorkspace({
             {t('search.allowPluginConfigWrite')}
           </label>
         )}
-        {normalizedQuery && (
+        {normalizedQuery && !configIndexError && (
           <div className="flex min-h-10 flex-wrap items-center gap-2 border-t px-2 py-2">
             <span
               className={cn('text-muted-foreground min-w-0 flex-1 text-xs', !inline && 'truncate')}
@@ -607,7 +609,7 @@ export function SearchWorkspace({
                 )
               })}
             </div>
-          ) : !inline ? (
+          ) : !inline && (!normalizedQuery || configIndexReady) ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <StreamlineIcon
                 name="search-bar-solid"

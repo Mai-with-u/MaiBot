@@ -1,15 +1,34 @@
 """麦麦小工具：断句后注入错字，以及按关键词追加反应提示。纠正消息仍由主程序编排。"""
 
-from maibot_sdk import HookHandler, MaiBotPlugin
-from typing import Any, ClassVar, Dict, List, TypedDict, cast
+from functools import lru_cache
+from maibot_sdk import HookHandler, MaiBotPlugin, PluginConfigBase
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, TypedDict, cast
 
 import asyncio
 import random
 
-from .dictionary_typo import create_dictionary_typo
 from .keyword_reaction import build_reaction_prompt
 from .settings import ChineseTypoPluginConfig, TypoSettings
-from .typo_generator import ChineseTypoGenerator
+
+if TYPE_CHECKING:
+    from .typo_generator import ChineseTypoGenerator
+
+
+@lru_cache(maxsize=8)
+def _get_rule_generator(
+    error_rate: float,
+    min_freq: int,
+    tone_error_rate: float,
+    word_replace_rate: float,
+) -> "ChineseTypoGenerator":
+    from .typo_generator import ChineseTypoGenerator
+
+    return ChineseTypoGenerator(
+        error_rate=error_rate,
+        min_freq=min_freq,
+        tone_error_rate=tone_error_rate,
+        word_replace_rate=word_replace_rate,
+    )
 
 
 class ReplySegment(TypedDict):
@@ -23,16 +42,18 @@ def apply_typos(segments: List[ReplySegment], config: TypoSettings) -> List[Repl
     rule_generator = None
     dictionary_edit = None
     if config.mode == "dictionary":
+        from .dictionary_typo import create_dictionary_typo
+
         dictionary_edit = create_dictionary_typo(
             [(segment["text"], segment["separator"]) for segment in segments],
             config.dictionary_probability,
         )
     else:
-        rule_generator = ChineseTypoGenerator(
-            error_rate=config.error_rate,
-            min_freq=config.min_freq,
-            tone_error_rate=config.tone_error_rate,
-            word_replace_rate=config.word_replace_rate,
+        rule_generator = _get_rule_generator(
+            config.error_rate,
+            config.min_freq,
+            config.tone_error_rate,
+            config.word_replace_rate,
         )
     output: List[ReplySegment] = []
     for index, segment in enumerate(segments):
@@ -59,7 +80,7 @@ def apply_typos(segments: List[ReplySegment], config: TypoSettings) -> List[Repl
 
 
 class ChineseTypoPlugin(MaiBotPlugin):
-    config_model: ClassVar[type[ChineseTypoPluginConfig]] = ChineseTypoPluginConfig
+    config_model: ClassVar[type[PluginConfigBase] | None] = ChineseTypoPluginConfig
 
     async def on_load(self) -> None:
         pass

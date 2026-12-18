@@ -4,70 +4,51 @@
 提供从各个 AI 厂商 API 获取可用模型列表的代理接口
 """
 
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from contextlib import aclosing
+from typing import Annotated, Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import asyncio
 import io
 import math
-import os
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from PIL import Image
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 
 import httpx
 
 from src.chat.replyer.creative_language import GROUP_REPLY_GUIDANCE
+from src.chat.replyer.prompt_profiles import is_dedicated_replyer_model, select_dedicated_replyer_test_model
+from src.common.http_client import get_shared_ssl_context_async
 from src.common.i18n import get_locale
 from src.common.logger import get_logger
+from src.common.network_security import validate_public_url
+from src.common.prompt_i18n import load_prompt
 from src.common.runtime_loop import run_on_main_loop
-from src.config.config import CONFIG_DIR
+from src.config.config import MODEL_CONFIG_PATH
+from src.config.model_configs import APIProvider, ModelInfo, OpenAICompatibleAuthType, TaskConfig
 from src.config.shared_models import read_effective_config
-from src.config.model_configs import APIProvider, TaskConfig
-from src.llm_models.exceptions import RespNotOkException, RespParseException
-from src.llm_models.model_client import ensure_client_type_loaded
-from src.llm_models.model_client.anthropic_client import build_anthropic_endpoint, build_anthropic_http_options
+from src.llm_models.exceptions import LLMRequestError, RespNotOkException
+from src.llm_models.model_client import (
+    ensure_builtin_client_types_loaded,
+    ensure_client_type_loaded,
+    is_client_type_loaded,
+)
 from src.llm_models.model_client.base_client import BaseClient, SpeechAudio, client_registry
-from src.llm_models.model_client.openai_client import STEP_TTS_DEFAULT_VOICES, OpenaiClient
-from src.llm_models.openai_compat import build_openai_compatible_client_config, normalize_openai_base_url
+from src.llm_models.model_client.openai_dialects import resolve_tts_official_base_url
+from src.llm_models.openai_compat import normalize_openai_base_url
 from src.llm_models.payload_content.context_item import ContextItem, ContextItemBuilder, RoleType
-from src.llm_models.payload_content.tool_option import ToolCall
+from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionInput
 from src.llm_models.request_snapshot import format_request_snapshot_log_info
 from src.llm_models.utils_model import LLMOrchestrator, LLMResponseResult
 from src.webui.services.thinking_probe import ThinkingProbeRequest, ThinkingProbeResponse, probe_thinking
-from src.common.http_client import get_shared_ssl_context_async
-from src.common.network_security import validate_public_url
-from src.common.prompt_i18n import load_prompt
 
 logger = get_logger("webui")
 
 router = APIRouter(prefix="/models", tags=["models"])
-# 模型获取器配置
-MODEL_FETCHER_CONFIG = {
-    # OpenAI 兼容格式的提供商
-    "openai": {
-        "endpoint": "/models",
-        "parser": "openai",
-    },
-    # OpenAI Responses API 与 Chat Completions 共用模型列表格式
-    "openai_responses": {
-        "endpoint": "/models",
-        "parser": "openai",
-    },
-    "anthropic": {
-        "endpoint": "/models",
-        "parser": "openai",
-    },
-    # Gemini 格式
-    "gemini": {
-        "endpoint": "/models",
-        "parser": "gemini",
-    },
-}
 
 MODEL_TEST_IMAGE_BASE64 = (
     "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARn"
@@ -128,9 +109,11 @@ class ModelTestResponse(BaseModel):
 class _SingleModelTestOrchestrator(LLMOrchestrator):
     """复用 LLM 调度器，但将 WebUI 测试请求限制到单个模型。"""
 
-    def __init__(self, model_name: str, *, replyer_test: bool = False) -> None:
+    def __init__(self, model: ModelInfo, client: BaseClient, *, replyer_test: bool) -> None:
+        self._model = model
+        self._client = client
         self._model_test_task_config = TaskConfig(
-            model_list=[model_name],
+            model_list=[model.name],
             max_tokens=512,
             temperature=0.7,
             selection_strategy="sequential",
@@ -144,12 +127,20 @@ class _SingleModelTestOrchestrator(LLMOrchestrator):
     def _get_task_config_or_raise(self) -> TaskConfig:
         return self._model_test_task_config
 
+    async def _select_model(
+        self,
+        exclude_models: Optional[Set[str]] = None,
+        model_name: Optional[str] = None,
+    ) -> Tuple[ModelInfo, APIProvider, BaseClient]:
+        """同一次测试只使用已保存的模型和厂商，避免热重载前的同名缓存影响结果。"""
+        self._adjust_model_usage(self._model.name, usage_penalty_delta=1)
+        return self._model, self._client.api_provider, self._client
+
 
 @router.get("/client-types")
 def get_registered_client_types():
     """返回当前主程序与插件已注册的 LLM Provider client_type。"""
-    for client_type in MODEL_FETCHER_CONFIG:
-        ensure_client_type_loaded(client_type)
+    ensure_builtin_client_types_loaded()
 
     client_types = []
     for registration in client_registry.client_registry.copy().values():
@@ -175,9 +166,7 @@ def get_registered_client_types():
 @router.post("/probe-thinking", response_model=ThinkingProbeResponse)
 async def probe_model_thinking(request: ThinkingProbeRequest, http_request: Request) -> ThinkingProbeResponse:
     """探测未保存模型的思考开关，凭证仅从已保存的厂商配置读取。"""
-    provider_config = await asyncio.to_thread(_get_provider_config, request.api_provider)
-    if provider_config is None:
-        raise HTTPException(status_code=404, detail="未找到 API 提供商，请先保存厂商配置")
+    provider_config = _get_provider_config(await _read_model_config(), request.api_provider)
     if provider_config.get("client_type", "openai") not in {"openai", "openai_responses"}:
         raise HTTPException(status_code=400, detail="自动测试仅支持 OpenAI Chat Completions 和 Responses 兼容客户端")
     try:
@@ -202,16 +191,19 @@ class SpeechPreviewRequest(BaseModel):
 
 async def _preview_audio(provider: APIProvider, request: SpeechPreviewRequest) -> SpeechAudio:
     text = "你好，我是麦麦，很高兴和你聊天。"
-    if provider.client_type in {"openai", "openai_responses"}:
-        client = await asyncio.to_thread(OpenaiClient, provider)
+    if not is_client_type_loaded(provider.client_type):
+        await asyncio.to_thread(ensure_client_type_loaded, provider.client_type)
+    registration = client_registry.client_registry.get(provider.client_type)
+    if registration is not None and registration.builtin:
+        client = await asyncio.to_thread(registration.factory, provider)
         try:
             return await client.synthesize_speech(request.model_identifier, text, request.voice_id)
         finally:
-            await client.client.close()
+            await client.aclose()
 
     async def invoke_plugin() -> SpeechAudio:
-        registration = client_registry.client_registry.get(provider.client_type)
-        if registration is None or request.model_identifier not in registration.formats.tts:
+        plugin_reg = client_registry.client_registry.get(provider.client_type)
+        if plugin_reg is None or request.model_identifier not in plugin_reg.formats.tts:
             raise ValueError("插件未加载或没有声明此语音合成模板")
         plugin = await client_registry.get_client_class_instance_async(provider)
         return await plugin.synthesize_speech(request.model_identifier, text, request.voice_id)
@@ -222,28 +214,23 @@ async def _preview_audio(provider: APIProvider, request: SpeechPreviewRequest) -
 @router.post("/preview-speech", response_class=Response)
 async def preview_speech(request: SpeechPreviewRequest) -> Response:
     """直接试听当前表单音色，新连接仅向模板的官方地址发送密钥。"""
-    if (request.api_provider is None) == (request.draft_api_key is None):
-        raise HTTPException(status_code=400, detail="请选择已有提供商，或填写新连接的 API Key")
-    if request.draft_api_key is not None:
-        if request.model_identifier == "deepseek-tts":
-            official_url = "https://api.deepseek.com"
-        elif request.model_identifier in STEP_TTS_DEFAULT_VOICES:
-            official_url = "https://api.stepfun.com/v1"
-        else:
-            raise HTTPException(status_code=400, detail="插件模板请使用已保存的提供商连接")
+    if request.api_provider is not None and request.draft_api_key is None:
+        saved = _get_provider_config(await _read_model_config(), request.api_provider)
+        provider = APIProvider(**saved)
+    elif request.api_provider is None and request.draft_api_key is not None:
+        official_url = resolve_tts_official_base_url(request.model_identifier)
+        if official_url is None:
+            raise HTTPException(status_code=400, detail="插件或未知模板请使用已保存的提供商连接")
         key = request.draft_api_key.get_secret_value().strip()
         if not key:
             raise HTTPException(status_code=400, detail="请填写 API Key")
         provider = APIProvider(name="语音试听", base_url=official_url, api_key=key)
     else:
-        saved = await asyncio.to_thread(_get_provider_config, request.api_provider)
-        if saved is None:
-            raise HTTPException(status_code=404, detail="找不到所选提供商")
-        provider = APIProvider(**saved)
+        raise HTTPException(status_code=400, detail="请选择已有提供商，或填写新连接的 API Key")
     try:
         async with asyncio.timeout(60):
             audio = await _preview_audio(provider, request)
-    except RespParseException as exc:
+    except LLMRequestError as exc:
         raise HTTPException(status_code=502, detail="插件语音合成失败，请查看插件日志") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -260,51 +247,79 @@ async def preview_speech(request: SpeechPreviewRequest) -> Response:
 async def test_model_capability(request: ModelTestRequest):
     """测试单个模型的文本、tool call 与可选视觉能力。"""
     model_name = request.model_name.strip()
-    model_config = await asyncio.to_thread(_get_model_config, model_name)
-    if model_config is None:
-        raise HTTPException(status_code=404, detail=f"未找到模型: {model_name}")
+    config = await _read_model_config()
+    for model in config.get("models", []):
+        if model["name"] == model_name:
+            if model["model_type"] == "tts":
+                raise HTTPException(status_code=400, detail="请在模型编辑卡片中试听音色")
+            if model["model_type"] == "asr":
+                raise HTTPException(status_code=400, detail="请在语音识别任务中选用该服务并发送语音消息验证转写")
+            return await _test_configured_model(model, _get_provider_config(config, model["api_provider"]))
+    raise HTTPException(status_code=404, detail=f"未找到模型: {model_name}")
 
+
+async def _test_configured_model(
+    model_config: Mapping[str, Any], provider_config: Mapping[str, Any]
+) -> ModelTestResponse:
     # 按升级后持久化的显式类型选择测试接口，缺失或非法类型直接报错。
-    model_type = model_config["model_type"]
-    if model_type == "tts":
-        raise HTTPException(status_code=400, detail="请在模型编辑卡片中试听音色")
-    if model_type == "asr":
-        raise HTTPException(status_code=400, detail="请在语音识别任务中选用该服务并发送语音消息验证转写")
-    if model_type == "image_embedding":
-        return await _test_image_embedding_model(model_name)
-    if model_type == "embedding":
-        return await _test_text_embedding_model(model_name)
-    if model_type != "llm":
-        raise ValueError(f"模型 {model_name} 的 model_type 无效: {model_type}")
+    try:
+        model = ModelInfo.model_validate(model_config)
+        provider = APIProvider.model_validate(provider_config)
+    except ValidationError as exc:
+        detail = "；".join(item["msg"] for item in exc.errors(include_input=False, include_context=False))
+        raise HTTPException(400, f"模型或提供商配置无效：{detail}") from exc
 
-    replyer_test = _is_replyer_test_model(model_config)
-    visual_enabled = not replyer_test and bool(model_config.get("visual", False))
+    # 按统一档位注册表识别专用回复模型，允许修改显示名称或提供商名称。
+    model_name = model.name
+    replyer_test = model.model_type == "llm" and is_dedicated_replyer_model(model)
+    visual_enabled = model.model_type == "llm" and not replyer_test and model.visual
+    test_kind = {"embedding": "text_embedding", "image_embedding": "image_embedding"}.get(
+        model.model_type, "replyer" if replyer_test else "chat"
+    )
     start_time = time.time()
     try:
-        orchestrator = (
-            _SingleModelTestOrchestrator(model_name=model_name, replyer_test=True)
-            if replyer_test
-            else _SingleModelTestOrchestrator(model_name=model_name)
-        )
+        if not is_client_type_loaded(provider.client_type):
+            await asyncio.to_thread(ensure_client_type_loaded, provider.client_type)
+        registration = client_registry.client_registry.get(provider.client_type)
+        is_plugin_provider = registration is not None and not registration.builtin
         context_factory = (
-            await asyncio.to_thread(_build_replyer_test_context_factory)
-            if replyer_test
-            else _build_model_test_context_factory(visual_enabled)
+            (
+                await asyncio.to_thread(_build_replyer_test_context_factory)
+                if replyer_test
+                else _build_model_test_context_factory(visual_enabled)
+            )
+            if model.model_type == "llm"
+            else None
         )
-        result = await orchestrator.generate_response_with_context_async(
-            context_factory=context_factory,
-            max_tokens=512,
-            model_name=model_name,
-            tools=None if replyer_test else _build_model_test_tools(),
-        )
-        latency_ms = round((time.time() - start_time) * 1000, 2)
-        return _build_model_test_response(
-            model_name=model_name,
-            visual_tested=visual_enabled,
-            latency_ms=latency_ms,
-            result=result,
-            test_kind="replyer" if replyer_test else "chat",
-        )
+
+        async def execute_test() -> ModelTestResponse:
+            client = (
+                client_registry.get_client_class_instance(provider, force_new=True)
+                if is_plugin_provider
+                else await asyncio.to_thread(client_registry.get_client_class_instance, provider, force_new=True)
+            )
+            async with aclosing(client):
+                orchestrator = _SingleModelTestOrchestrator(model, client, replyer_test=replyer_test)
+                if model.model_type != "llm":
+                    return await _test_embedding_model(orchestrator, model_name, test_kind, start_time)
+                assert context_factory is not None
+                result = await orchestrator.generate_response_with_context_async(
+                    context_factory=context_factory,
+                    max_tokens=512,
+                    tools=None if replyer_test else _build_model_test_tools(),
+                )
+            latency_ms = round((time.time() - start_time) * 1000, 2)
+            return _build_model_test_response(
+                model_name=model_name,
+                visual_tested=visual_enabled,
+                latency_ms=latency_ms,
+                result=result,
+                test_kind=test_kind,
+            )
+
+        if is_plugin_provider:
+            return await run_on_main_loop(execute_test())
+        return await execute_test()
     except HTTPException:
         raise
     except Exception as e:
@@ -315,7 +330,7 @@ async def test_model_capability(request: ModelTestRequest):
             visual_tested=visual_enabled,
             latency_ms=latency_ms,
             error=_format_model_test_error(e),
-            test_kind="replyer" if replyer_test else "chat",
+            test_kind=test_kind,
         )
 
 
@@ -324,73 +339,11 @@ def _normalize_url(url: str) -> str:
     return normalize_openai_base_url(url) if url else ""
 
 
-def _parse_openai_response(data: Dict) -> List[Dict]:
-    """
-    解析 OpenAI 格式的模型列表响应
-
-    格式: { "data": [{ "id": "gpt-4", "object": "model", ... }] }
-    """
-    if "data" not in data or not isinstance(data["data"], list):
-        return []
-
-    return [
-        {
-            "id": model["id"],
-            "name": model.get("name") or model.get("display_name") or model["id"],
-            "owned_by": model.get("owned_by", ""),
-        }
-        for model in data["data"]
-        if isinstance(model, dict) and "id" in model
-    ]
-
-
-def _parse_gemini_response(data: Dict) -> List[Dict]:
-    """
-    解析 Gemini 格式的模型列表响应
-
-    格式: { "models": [{ "name": "models/gemini-pro", "displayName": "Gemini Pro", ... }] }
-    """
-    models = []
-    if "models" in data and isinstance(data["models"], list):
-        for model in data["models"]:
-            if isinstance(model, dict) and "name" in model:
-                # Gemini 的 name 格式是 "models/gemini-pro"，我们只取后面部分
-                model_id = model["name"]
-                if model_id.startswith("models/"):
-                    model_id = model_id[7:]  # 去掉 "models/" 前缀
-                models.append(
-                    {
-                        "id": model_id,
-                        "name": model.get("displayName") or model_id,
-                        "owned_by": "google",
-                    }
-                )
-    return models
-
-
-def _provider_models_url(base_url: str, endpoint: str, client_type: str) -> str | httpx.URL:
-    if client_type != "anthropic":
-        return f"{base_url}{endpoint}"
-
-    base = httpx.URL(base_url)
-    if (
-        endpoint == "/models"
-        and base.scheme == "https"
-        and base.host == "api.deepseek.com"
-        and base.port is None
-        and base.path.rstrip("/") in {"/anthropic", "/anthropic/v1"}
-    ):
-        # DeepSeek 的 Messages 模型共用官方 /models 接口。
-        return base.copy_with(path="/models")
-
-    return build_anthropic_endpoint(base_url, endpoint)
-
-
 async def _fetch_models_from_provider(
     base_url: str,
     api_key: str,
     endpoint: str,
-    parser: str,
+    parser: Optional[str] = None,
     client_type: str = "openai",
     auth_type: str = "bearer",
     auth_header_name: str = "Authorization",
@@ -399,40 +352,26 @@ async def _fetch_models_from_provider(
     default_headers: Optional[Dict[str, str]] = None,
     default_query: Optional[Dict[str, str]] = None,
 ) -> List[Dict]:
-    """从提供商 API 获取模型列表。
-
-    Args:
-        base_url: 提供商的基础 URL。
-        api_key: API 密钥。
-        endpoint: 获取模型列表的端点。
-        parser: 响应解析器类型。
-        client_type: 客户端类型。
-        auth_type: OpenAI 兼容接口的鉴权方式。
-        auth_header_name: Header 鉴权时使用的请求头名称。
-        auth_header_prefix: Header 鉴权时使用的请求头前缀。
-        auth_query_name: Query 鉴权时使用的查询参数名称。
-        default_headers: 默认附带的请求头。
-        default_query: 默认附带的查询参数。
-
-    Returns:
-        List[Dict]: 解析后的模型列表。
-    """
+    """从提供商 API 获取模型列表（通过对应 `BaseClient` 子类多态构造与解析）。"""
     try:
         base_url = validate_public_url(_normalize_url(base_url), require_public_network=False)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    url = _provider_models_url(base_url, endpoint, client_type)
+    try:
+        client_cls = await client_registry.resolve_client_class_async(client_type)
+    except (KeyError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=f"不支持的客户端类型: {client_type}") from e
 
-    # 根据客户端类型设置请求头
-    headers = {}
-    params = {}
-
-    if client_type == "gemini":
-        # Gemini 使用 URL 参数传递 API Key
-        if api_key:
-            params["key"] = api_key
+    if parser is None:
+        parser_cls = client_cls
     else:
+        try:
+            parser_cls = await client_registry.resolve_client_class_async(parser)
+        except (KeyError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=f"不支持的解析器类型: {parser}") from e
+
+    try:
         provider = APIProvider(
             name="webui-model-fetcher",
             base_url=base_url,
@@ -445,20 +384,18 @@ async def _fetch_models_from_provider(
             default_headers=default_headers or {},
             default_query=default_query or {},
         )
-        if client_type == "anthropic":
-            headers, params = build_anthropic_http_options(provider)
-        else:
-            client_config = build_openai_compatible_client_config(provider)
-            headers.update(client_config.default_headers)
-            params.update(client_config.default_query)
-            # httpx 不像 OpenAI SDK 自动注入默认 Bearer 认证头。
-            if client_config.api_key and "Authorization" not in headers:
-                headers["Authorization"] = f"Bearer {client_config.api_key}"
+        request_spec = client_cls.build_model_list_request(provider, endpoint)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     try:
         # 复用共享 SSLContext，避免每次获取模型列表都重新加载整套 CA 证书（实测约 5s/次）
         async with httpx.AsyncClient(verify=await get_shared_ssl_context_async(), timeout=30.0) as client:
-            response = await client.get(url, headers=headers, params=params)
+            response = await client.get(
+                request_spec.url,
+                headers=request_spec.headers,
+                params=request_spec.params,
+            )
             response.raise_for_status()
             data = response.json()
     except httpx.TimeoutException as e:
@@ -480,63 +417,23 @@ async def _fetch_models_from_provider(
         logger.error(f"获取模型列表失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取模型列表失败: {str(e)}") from e
 
-    # 根据解析器类型解析响应
-    if parser == "openai":
-        return _parse_openai_response(data)
-    elif parser == "gemini":
-        return _parse_gemini_response(data)
-    else:
-        raise HTTPException(status_code=400, detail=f"不支持的解析器类型: {parser}")
+    return parser_cls.parse_model_list_response(data)
 
 
-def _get_provider_config(provider_name: str) -> Optional[Dict]:
-    """
-    从 model_config.toml 获取指定提供商的配置
-
-    Args:
-        provider_name: 提供商名称
-
-    Returns:
-        提供商配置，如果未找到则返回 None
-    """
-    config_path = os.path.join(CONFIG_DIR, "model_config.toml")
-    if not os.path.exists(config_path):
-        return None
-
+async def _read_model_config() -> Dict[str, Any]:
+    """在线程中读取当前实例与共享目录合并后的模型配置。"""
     try:
-        config_data = read_effective_config(Path(config_path))
-
-        providers = config_data.get("api_providers", [])
-        provider = next((provider for provider in providers if provider.get("name") == provider_name), None)
-        return dict(provider) if provider is not None else None
-    except Exception as e:
-        logger.error(f"读取提供商配置失败: {e}")
-        return None
+        return await asyncio.to_thread(read_effective_config, MODEL_CONFIG_PATH)
+    except (OSError, ValueError) as exc:
+        logger.exception("读取模型配置失败")
+        raise HTTPException(status_code=500, detail="读取模型配置失败，请检查模型配置文件和共享模型目录") from exc
 
 
-def _get_model_config(model_name: str) -> Optional[Dict]:
-    """
-    从 model_config.toml 获取指定模型的配置。
-
-    Args:
-        model_name: 模型名称。
-
-    Returns:
-        模型配置，如果未找到则返回 None。
-    """
-    config_path = os.path.join(CONFIG_DIR, "model_config.toml")
-    if not os.path.exists(config_path):
-        return None
-
-    try:
-        config_data = read_effective_config(Path(config_path))
-
-        models = config_data.get("models", [])
-        model = next((model for model in models if model.get("name") == model_name), None)
-        return dict(model) if model is not None else None
-    except Exception as e:
-        logger.error(f"读取模型配置失败: {e}")
-        return None
+def _get_provider_config(config: Dict[str, Any], provider_name: str) -> Dict[str, Any]:
+    for provider in config.get("api_providers", []):
+        if provider["name"] == provider_name:
+            return provider
+    raise HTTPException(status_code=404, detail=f"未找到提供商: {provider_name}")
 
 
 _EMBEDDING_TEST_TEXTS = ("今天天气真好", "今日天气十分晴朗", "猫在键盘上散步")
@@ -562,107 +459,44 @@ def _cosine_similarity(left: List[float], right: List[float]) -> float:
     return round(dot_product / (left_norm * right_norm), 4)
 
 
-async def _test_text_embedding_model(model_name: str) -> ModelTestResponse:
-    """对文本嵌入模型执行嵌入测试，并对比相近/无关文本的相似度。"""
-    start_time = time.time()
-    try:
-        orchestrator = _SingleModelTestOrchestrator(model_name=model_name)
-        embeddings = []
+async def _test_embedding_model(
+    orchestrator: LLMOrchestrator, model_name: str, test_kind: str, start_time: float
+) -> ModelTestResponse:
+    """以第一份输入为基准，分别对比相近和无关文本，或相同和不同图片。"""
+    embeddings: List[List[float]] = []
+    if test_kind == "image_embedding":
+        red = await asyncio.to_thread(_build_solid_png, (196, 42, 42))
+        blue = await asyncio.to_thread(_build_solid_png, (42, 68, 196))
+        for image in (red, red, blue):
+            result = await orchestrator.get_image_embedding(
+                image, mime_type="image/png", preprocess_version="webui_model_test_v1"
+            )
+            embeddings.append(result.embedding)
+        labels = ("相同图片（一致性）", "不同图片（区分度）")
+        title = "图片嵌入向量维度"
+    else:
         for text in _EMBEDDING_TEST_TEXTS:
             result = await orchestrator.get_embedding(text)
             embeddings.append(result.embedding)
-        dimension = len(embeddings[0])
-        return ModelTestResponse(
-            success=True,
-            model_name=model_name,
-            visual_tested=False,
-            tool_call_ok=False,
-            response=f"嵌入向量维度: {dimension}",
-            latency_ms=round((time.time() - start_time) * 1000, 2),
-            test_kind="text_embedding",
-            embedding_dimension=dimension,
-            embedding_pairs=[
-                ModelTestEmbeddingPair(
-                    label=f"相近文本：「{_EMBEDDING_TEST_TEXTS[0]}」×「{_EMBEDDING_TEST_TEXTS[1]}」",
-                    similarity=_cosine_similarity(embeddings[0], embeddings[1]),
-                ),
-                ModelTestEmbeddingPair(
-                    label=f"无关文本：「{_EMBEDDING_TEST_TEXTS[0]}」×「{_EMBEDDING_TEST_TEXTS[2]}」",
-                    similarity=_cosine_similarity(embeddings[0], embeddings[2]),
-                ),
-            ],
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"嵌入模型测试失败: model={model_name}, error={e}", exc_info=True)
-        return ModelTestResponse(
-            success=False,
-            model_name=model_name,
-            visual_tested=False,
-            tool_call_ok=False,
-            latency_ms=round((time.time() - start_time) * 1000, 2),
-            error=_format_model_test_error(e),
-            test_kind="text_embedding",
-        )
+        first, similar, unrelated = _EMBEDDING_TEST_TEXTS
+        labels = (f"相近文本：「{first}」×「{similar}」", f"无关文本：「{first}」×「{unrelated}」")
+        title = "嵌入向量维度"
 
-
-async def _test_image_embedding_model(model_name: str) -> ModelTestResponse:
-    """对图片嵌入模型发送测试图片，并对比相同/不同图片的相似度。"""
-    start_time = time.time()
-    try:
-        orchestrator = _SingleModelTestOrchestrator(model_name=model_name)
-        red_png = _build_solid_png((196, 42, 42))
-        blue_png = _build_solid_png((42, 68, 196))
-        red_first = await orchestrator.get_image_embedding(
-            red_png,
-            mime_type="image/png",
-            preprocess_version="webui_model_test_v1",
-        )
-        red_second = await orchestrator.get_image_embedding(
-            red_png,
-            mime_type="image/png",
-            preprocess_version="webui_model_test_v1",
-        )
-        blue = await orchestrator.get_image_embedding(
-            blue_png,
-            mime_type="image/png",
-            preprocess_version="webui_model_test_v1",
-        )
-        dimension = len(red_first.embedding)
-        return ModelTestResponse(
-            success=True,
-            model_name=model_name,
-            visual_tested=False,
-            tool_call_ok=False,
-            response=f"图片嵌入向量维度: {dimension}",
-            latency_ms=round((time.time() - start_time) * 1000, 2),
-            test_kind="image_embedding",
-            embedding_dimension=dimension,
-            embedding_pairs=[
-                ModelTestEmbeddingPair(
-                    label="相同图片（一致性）",
-                    similarity=_cosine_similarity(red_first.embedding, red_second.embedding),
-                ),
-                ModelTestEmbeddingPair(
-                    label="不同图片（区分度）",
-                    similarity=_cosine_similarity(red_first.embedding, blue.embedding),
-                ),
-            ],
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"图片嵌入模型测试失败: model={model_name}, error={e}", exc_info=True)
-        return ModelTestResponse(
-            success=False,
-            model_name=model_name,
-            visual_tested=False,
-            tool_call_ok=False,
-            latency_ms=round((time.time() - start_time) * 1000, 2),
-            error=_format_model_test_error(e),
-            test_kind="image_embedding",
-        )
+    dimension = len(embeddings[0])
+    return ModelTestResponse(
+        success=True,
+        model_name=model_name,
+        visual_tested=False,
+        tool_call_ok=False,
+        response=f"{title}: {dimension}",
+        latency_ms=round((time.time() - start_time) * 1000, 2),
+        test_kind=test_kind,
+        embedding_dimension=dimension,
+        embedding_pairs=[
+            ModelTestEmbeddingPair(label=label, similarity=_cosine_similarity(embeddings[0], vector))
+            for label, vector in zip(labels, embeddings[1:], strict=True)
+        ],
+    )
 
 
 def _format_model_test_error(error: Exception) -> str:
@@ -691,12 +525,6 @@ def _format_model_test_error(error: Exception) -> str:
     return "\n".join(lines)
 
 
-def _is_replyer_test_model(model_config: Dict[str, Any]) -> bool:
-    """按模型标识识别专用回复模型，允许修改显示名称或提供商名称。"""
-    identifier = model_config["model_identifier"].lower().replace("-", "_")
-    return identifier in {"v2p1_raw", "v2p1_contract"} or "mai_replier" in identifier
-
-
 def _build_replyer_test_context_factory() -> Callable[[BaseClient], List[ContextItem]]:
     """用 Mai Replier 专用模板模拟一轮群聊，只验证文本回复。"""
     prompt = load_prompt(
@@ -713,7 +541,7 @@ def _build_replyer_test_context_factory() -> Callable[[BaseClient], List[Context
         )["简短表达"],
         reply_style="用日常口语简短回复。",
     )
-    items = [
+    items: List[ContextItem] = [
         ContextItemBuilder().set_role(RoleType.System).add_text_content(
             "你叫麦麦，是一个说话自然、随和的群友。"
         ).build(),
@@ -742,7 +570,7 @@ def _build_model_test_prompt(visual_enabled: bool) -> str:
     )
 
 
-def _build_model_test_tools() -> List[Dict[str, Any]]:
+def _build_model_test_tools() -> List[ToolDefinitionInput]:
     """构造模型测试使用的工具定义。"""
     return [
         {
@@ -786,7 +614,8 @@ def _build_model_test_context_factory(visual_enabled: bool):
                 image_base64=MODEL_TEST_IMAGE_BASE64,
                 support_formats=client.get_support_image_formats(),
             )
-        return [builder.build()]
+        message: ContextItem = builder.build()
+        return [message]
 
     return context_factory
 
@@ -841,19 +670,15 @@ def _build_model_test_response(
 
 @router.get("/list")
 async def get_provider_models(
-    provider_name: str = Query(..., description="提供商名称"),
-    parser: str = Query("openai", description="响应解析器类型 (openai | gemini)"),
-    endpoint: str = Query("/models", description="获取模型列表的端点"),
+    provider_name: Annotated[str, Query(description="提供商名称")],
+    parser: Annotated[Optional[str], Query(description="响应解析器类型（默认按 client_type 自动选择）")] = None,
+    endpoint: Annotated[str, Query(description="获取模型列表的端点")] = "/models",
 ):
     """获取指定提供商的可用模型列表。
 
     通过提供商名称查找配置，然后请求对应的模型列表端点。
     """
-    # 获取提供商配置
-    provider_config = _get_provider_config(provider_name)
-    if not provider_config:
-        raise HTTPException(status_code=404, detail=f"未找到提供商: {provider_name}")
-
+    provider_config = _get_provider_config(await _read_model_config(), provider_name)
     base_url = provider_config.get("base_url")
     api_key = provider_config.get("api_key", "")
     client_type = provider_config.get("client_type", "openai")
@@ -861,9 +686,13 @@ async def get_provider_models(
     if not base_url:
         raise HTTPException(status_code=400, detail="提供商配置缺少 base_url")
 
-    resolved_endpoint = provider_config.get("model_list_endpoint", endpoint) if endpoint == "/models" else endpoint
+    configured_endpoint = provider_config.get("model_list_endpoint")
+    resolved_endpoint = (
+        (configured_endpoint if configured_endpoint is not None else endpoint)
+        if endpoint == "/models"
+        else endpoint
+    )
 
-    # 获取模型列表
     models = await _fetch_models_from_provider(
         base_url=base_url,
         api_key=api_key,
@@ -888,15 +717,15 @@ async def get_provider_models(
 
 @router.get("/list-by-url")
 async def get_models_by_url(
-    base_url: str = Query(..., description="提供商的基础 URL"),
-    api_key: str = Query("", description="API Key（无鉴权服务可留空）"),
-    parser: str = Query("openai", description="响应解析器类型 (openai | gemini)"),
-    endpoint: str = Query("/models", description="获取模型列表的端点"),
-    client_type: str = Query("openai", description="客户端类型"),
-    auth_type: str = Query("bearer", description="鉴权方式 (bearer | header | query | none)"),
-    auth_header_name: str = Query("Authorization", description="Header 鉴权名称"),
-    auth_header_prefix: str = Query("Bearer", description="Header 鉴权前缀"),
-    auth_query_name: str = Query("api_key", description="Query 鉴权参数名"),
+    base_url: Annotated[str, Query(description="提供商的基础 URL")],
+    api_key: Annotated[str, Query(description="API Key（无鉴权服务可留空）")] = "",
+    parser: Annotated[Optional[str], Query(description="响应解析器类型（默认按 client_type 自动选择）")] = None,
+    endpoint: Annotated[str, Query(description="获取模型列表的端点")] = "/models",
+    client_type: Annotated[str, Query(description="客户端类型")] = "openai",
+    auth_type: Annotated[str, Query(description="鉴权方式 (bearer | header | query | none)")] = "bearer",
+    auth_header_name: Annotated[str, Query(description="Header 鉴权名称")] = "Authorization",
+    auth_header_prefix: Annotated[str, Query(description="Header 鉴权前缀")] = "Bearer",
+    auth_query_name: Annotated[str, Query(description="Query 鉴权参数名")] = "api_key",
 ):
     """通过 URL 直接获取模型列表。"""
     models = await _fetch_models_from_provider(
@@ -919,10 +748,12 @@ async def get_models_by_url(
 
 
 async def _test_provider_connection(
-    base_url: str,
-    api_key: Optional[str],
-    client_type: str,
-):
+    base_url: str = "",
+    api_key: Optional[str] = None,
+    client_type: str = "openai",
+    *,
+    provider: Optional[APIProvider] = None,
+) -> Dict[str, Any]:
     """
     测试提供商连接状态
 
@@ -936,18 +767,28 @@ async def _test_provider_connection(
     - latency_ms: 响应延迟（毫秒）
     - error: 错误信息（如果有）
     """
-    import time
-
-    base_url = _normalize_url(base_url)
-    if not base_url:
+    raw_base_url = provider.base_url if provider is not None else base_url
+    normalized_base_url = _normalize_url(raw_base_url)
+    if not normalized_base_url:
         raise HTTPException(status_code=400, detail="base_url 不能为空")
 
     try:
-        base_url = validate_public_url(base_url, require_public_network=False)
+        validated_base_url = validate_public_url(normalized_base_url, require_public_network=False)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    result = {
+    resolved_provider = (
+        provider.model_copy(update={"base_url": validated_base_url})
+        if provider is not None
+        else APIProvider(
+            name="webui-connection-test",
+            base_url=validated_base_url,
+            api_key=api_key or "",
+            client_type=client_type,
+        )
+    )
+
+    result: Dict[str, Any] = {
         "network_ok": False,
         "api_key_valid": None,
         "latency_ms": None,
@@ -955,61 +796,48 @@ async def _test_provider_connection(
         "http_status": None,
     }
 
-    # 第一步：测试网络连通性
-    try:
-        start_time = time.time()
-        # 复用共享 SSLContext，避免连接测试新建客户端时重新加载整套 CA 证书（实测约 5s/次）
-        async with httpx.AsyncClient(
-            verify=await get_shared_ssl_context_async(), timeout=10.0, follow_redirects=False
-        ) as client:
+    # 复用共享 SSLContext 与单一连接客户端，避免重复加载 CA 证书及重复建连
+    async with httpx.AsyncClient(
+        verify=await get_shared_ssl_context_async(),
+        timeout=httpx.Timeout(15.0, connect=10.0),
+        follow_redirects=False,
+    ) as client:
+        # 第一步：测试网络连通性
+        try:
+            start_time = time.time()
             # 尝试 GET 请求 base_url（不需要 API Key）
-            response = await client.get(base_url)
+            response = await client.get(resolved_provider.base_url)
             latency = (time.time() - start_time) * 1000
 
             result["network_ok"] = True
             result["latency_ms"] = round(latency, 2)
             result["http_status"] = response.status_code
 
-    except httpx.ConnectError as e:
-        result["error"] = f"连接失败：无法连接到服务器 ({str(e)})"
-        return result
-    except httpx.TimeoutException:
-        result["error"] = "连接超时：服务器响应时间过长"
-        return result
-    except httpx.RequestError as e:
-        result["error"] = f"请求错误：{str(e)}"
-        return result
-    except Exception as e:
-        result["error"] = f"未知错误：{str(e)}"
-        return result
+        except httpx.ConnectError as e:
+            result["error"] = f"连接失败：无法连接到服务器 ({str(e)})"
+            return result
+        except httpx.TimeoutException:
+            result["error"] = "连接超时：服务器响应时间过长"
+            return result
+        except httpx.RequestError as e:
+            result["error"] = f"请求错误：{str(e)}"
+            return result
+        except Exception as e:
+            result["error"] = f"未知错误：{str(e)}"
+            return result
 
-    # 第二步：如果提供了 API Key，验证其有效性
-    if api_key:
-        try:
-            start_time = time.time()
-            # 复用共享 SSLContext，避免校验 API Key 新建客户端时重新加载整套 CA 证书（实测约 5s/次）
-            async with httpx.AsyncClient(
-                verify=await get_shared_ssl_context_async(), timeout=15.0, follow_redirects=False
-            ) as client:
-                headers = {"Content-Type": "application/json"}
-                params = {}
-
-                if client_type == "gemini":
-                    # Gemini 使用 URL 参数传递 API Key
-                    params["key"] = api_key
-                elif client_type == "anthropic":
-                    headers, params = build_anthropic_http_options(
-                        APIProvider(
-                            name="webui-connection-test", base_url=base_url, api_key=api_key, client_type=client_type
-                        )
-                    )
-                else:
-                    # OpenAI 兼容格式使用 Authorization 头
-                    headers["Authorization"] = f"Bearer {api_key}"
-
-                # 尝试获取模型列表
-                models_url = _provider_models_url(base_url, "/models", client_type)
-                response = await client.get(models_url, headers=headers, params=params)
+        # 第二步：如果提供了 API Key，按已保存配置透传鉴权方式、自定义头与查询参数验证有效性
+        if resolved_provider.api_key.strip() and resolved_provider.auth_type != OpenAICompatibleAuthType.NONE.value:
+            try:
+                client_cls = await client_registry.resolve_client_class_async(resolved_provider.client_type)
+                endpoint = resolved_provider.model_list_endpoint.strip() or "/models"
+                request_spec = client_cls.build_model_list_request(resolved_provider, endpoint)
+                headers = {"Content-Type": "application/json", **request_spec.headers}
+                response = await client.get(
+                    request_spec.url,
+                    headers=headers,
+                    params=request_spec.params,
+                )
 
                 if response.status_code == 200:
                     result["api_key_valid"] = True
@@ -1020,26 +848,12 @@ async def _test_provider_connection(
                     # 其他状态码，可能是端点不支持，但 Key 可能是有效的
                     result["api_key_valid"] = None
 
-        except Exception as e:
-            # API Key 验证失败不影响网络连通性结果
-            logger.warning(f"API Key 验证失败: {e}")
-            result["api_key_valid"] = None
+            except Exception as e:
+                # API Key 验证失败不影响网络连通性结果
+                logger.warning(f"API Key 验证失败: {e}")
+                result["api_key_valid"] = None
 
     return result
-
-
-@router.get("/test-connection")
-async def test_provider_connection(
-    base_url: str = Query(..., description="提供商的基础 URL"),
-    api_key: Optional[str] = Query(None, description="API Key（可选，用于验证 Key 有效性）"),
-    client_type: str = Query("openai", description="客户端类型"),
-):
-    """测试指定厂商地址，支持本机与内网服务。"""
-    return await _test_provider_connection(
-        base_url=base_url,
-        api_key=api_key,
-        client_type=client_type,
-    )
 
 
 @router.post("/test-connection-by-name")
@@ -1049,41 +863,27 @@ async def test_provider_connection_by_name(
     """
     通过提供商名称测试连接（从配置文件读取信息）
     """
-    # 配置文件读取交给线程，避免阻塞 WebUI 事件循环。
-    def read_config() -> Dict[str, Any]:
-        model_config_path = os.path.join(CONFIG_DIR, "model_config.toml")
-        if not os.path.exists(model_config_path):
-            raise HTTPException(status_code=404, detail="配置文件不存在")
-        return read_effective_config(Path(model_config_path))
+    config = await _read_model_config()
+    provider_config = _get_provider_config(config, provider_name)
+    try:
+        provider = APIProvider.model_validate(provider_config)
+    except ValidationError as exc:
+        detail = "；".join(item["msg"] for item in exc.errors(include_input=False, include_context=False))
+        raise HTTPException(status_code=400, detail=f"API 提供商配置无效：{detail}") from exc
 
-    config = await asyncio.to_thread(read_config)
-
-    # 查找提供商
-    providers = config.get("api_providers", [])
-    provider = next((item for item in providers if item.get("name") == provider_name), None)
-
-    if not provider:
-        raise HTTPException(status_code=404, detail=f"未找到提供商: {provider_name}")
-
-    base_url = provider.get("base_url", "")
-    api_key = provider.get("api_key", "")
-    client_type = provider.get("client_type", "openai")
-
-    if not base_url:
+    if not provider.base_url:
         raise HTTPException(status_code=400, detail="提供商配置缺少 base_url")
 
-    if _normalize_url(base_url).lower() == "https://openzako.ai/v1":
-        # 专用回复服务通过实际生成验证连接，不依赖 /models 或工具调用能力。
-        candidates = [
-            model for model in config.get("models", [])
-            if model.get("api_provider") == provider_name
-            and model.get("model_type") == "llm"
-            and _is_replyer_test_model(model)
-        ]
-        if not candidates:
-            raise HTTPException(status_code=400, detail="请先为麦麦特调回复添加一个回复模型")
-        model = next((item for item in candidates if item["model_identifier"] == "mai_replier"), candidates[0])
-        result = await test_model_capability(ModelTestRequest(model_name=model["name"]))
+    provider_models = [model for model in config.get("models", []) if model.get("api_provider") == provider_name]
+    dedicated = select_dedicated_replyer_test_model(provider.base_url, provider_models)
+    if dedicated is not None:
+        profile_spec, selected_model = dedicated
+        if selected_model is None:
+            raise HTTPException(
+                status_code=400,
+                detail=profile_spec.dedicated_connection_test_empty_error or "请先为专用回复服务添加一个回复模型",
+            )
+        result = await _test_configured_model(selected_model, provider_config)
         return {
             "network_ok": result.success,
             "api_key_valid": result.success,
@@ -1093,8 +893,4 @@ async def test_provider_connection_by_name(
         }
 
     # 调用测试接口
-    return await _test_provider_connection(
-        base_url=base_url,
-        api_key=api_key if api_key else None,
-        client_type=client_type,
-    )
+    return await _test_provider_connection(provider=provider)
