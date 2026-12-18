@@ -1031,7 +1031,7 @@ def _is_store_closed_error(exc: Exception) -> bool:
 
 
 def _get_memory_metadata_store() -> Any:
-    if a_memorix_host_service._runtime_state == "stopping":
+    if a_memorix_host_service.is_stopping():
         return None
     kernel = get_runtime_kernel()
     if kernel is None:
@@ -5374,7 +5374,7 @@ async def search_image_memories(
 def get_image_memory_content(asset_id: str) -> FileResponse:
     """从内容寻址资产库返回已登记图片，不接受客户端提供文件路径。"""
 
-    if a_memorix_host_service._runtime_state == "stopping":
+    if a_memorix_host_service.is_stopping():
         raise HTTPException(status_code=503, detail="图片记忆正在关闭或重载")
     kernel = get_runtime_kernel()
     if kernel is None or kernel.image_memory_runtime is None:

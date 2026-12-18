@@ -1,17 +1,31 @@
+from datetime import datetime
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from src.chat.debounce import MessageDebouncer
 from src.chat.heart_flow.heartFC_utils import CycleDetail
-from src.core.tooling import ToolAvailabilityContext, ToolInvocation
-from src.llm_models.payload_content.tool_option import ToolOption
+from src.core.tooling import ToolAvailabilityContext, ToolExecutionResult, ToolInvocation
+from src.llm_models.payload_content.context_item import (
+    ContextItemMeta,
+    ContextToolCall,
+    FunctionCallItem,
+    UserMessageItem,
+)
+from src.llm_models.payload_content.tool_option import ToolCall, ToolOption
 from src.maisaka.builtin_tool import get_builtin_tools
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.wait import handle_tool
 from src.maisaka.chat_loop_service import ChatResponse
+from src.maisaka.context.history import normalize_tool_call_result_pairs
+from src.maisaka.context.messages import (
+    InternalContextMessage,
+    LLMContextMessage,
+    ModelOutputContextMessage,
+    ToolResultMessage,
+)
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
 from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.maisaka.scenes.group_scheduling import GroupTurnScheduler
@@ -50,14 +64,17 @@ async def test_stale_wait_decision_is_not_executed(tool):
     engine._turn_passive_replyer = False
     engine._active_logical_turn_id = "turn"
     engine._build_tool_availability_context = Mock(return_value=ToolAvailabilityContext())
-    runtime = SimpleNamespace(_has_pending_messages=lambda: True,
-                             _wait_for_message_quiet_period=AsyncMock(), _chat_history=[])
+    runtime = SimpleNamespace(
+        _has_pending_messages=lambda: True, _wait_for_message_quiet_period=AsyncMock(), _chat_history=[]
+    )
     engine._runtime = cast(MaisakaHeartFlowChatting, runtime)
     response = SimpleNamespace(tool_calls=[] if tool is None else [SimpleNamespace(func_name=tool)])
     state = SimpleNamespace()
     assert not await engine._handle_planner_response_actions(
-        response=cast(ChatResponse, response), cycle_detail=cast(CycleDetail, None),
-        state=cast(CycleRuntimeState, state), planner_extra_lines=[],
+        response=cast(ChatResponse, response),
+        cycle_detail=cast(CycleDetail, None),
+        state=cast(CycleRuntimeState, state),
+        planner_extra_lines=[],
     )
     runtime._wait_for_message_quiet_period.assert_awaited_once()
     assert state.cycle_end.reason == "tool_continue"
@@ -96,8 +113,10 @@ async def test_untimed_wait_ends_ordinary_planner_turn(private_screen: bool) -> 
     state = CycleRuntimeState()
 
     assert await engine._handle_planner_response_actions(
-        response=cast(ChatResponse, response), cycle_detail=cast(CycleDetail, None),
-        state=state, planner_extra_lines=[],
+        response=cast(ChatResponse, response),
+        cycle_detail=cast(CycleDetail, None),
+        state=state,
+        planner_extra_lines=[],
     )
     runtime._enter_stop_state.assert_called_once_with()
     assert state.cycle_end == engine._cycle_end_for_pause_tool("wait:end")
@@ -141,8 +160,9 @@ async def test_blocked_wait_does_not_take_the_shortcut(monkeypatch: pytest.Monke
 @pytest.mark.asyncio
 async def test_wait_seconds_and_validation():
     runtime = SimpleNamespace(_enter_counted_wait_state=Mock(return_value=1))
-    ctx = SimpleNamespace(runtime=runtime, engine=SimpleNamespace(active_logical_turn_id="turn"),
-                          build_success_result=Mock())
+    ctx = SimpleNamespace(
+        runtime=runtime, engine=SimpleNamespace(active_logical_turn_id="turn"), build_success_result=Mock()
+    )
     invocation = SimpleNamespace(arguments={"seconds": 60}, call_id="call", tool_name="wait")
     await handle_tool(cast(BuiltinToolRuntimeContext, ctx), cast(ToolInvocation, invocation))
     assert runtime._enter_counted_wait_state.call_args.kwargs["seconds"] == 60
@@ -207,3 +227,131 @@ async def test_private_resume_wait_filters_self_messages_and_defers_running_stat
     runtime._enter_running_state.assert_not_called()
     runtime._cancel_wait_timeout_task.assert_called_once_with()
     runtime._enqueue_message_turn.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_pause_execution_completes_remaining_batch_receipts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.maisaka.reasoning_engine.global_config.capabilities.tool_result_condense", False)
+    history: list[LLMContextMessage] = [
+        ModelOutputContextMessage(
+            output_item=FunctionCallItem(
+                meta=ContextItemMeta.create(logical_turn_id="turn-1", timestamp=datetime.now()),
+                tool_call=ContextToolCall(call_id="call-wait", func_name="wait", args_json=b"{}"),
+            )
+        ),
+        ModelOutputContextMessage(
+            output_item=FunctionCallItem(
+                meta=ContextItemMeta.create(logical_turn_id="turn-1", timestamp=datetime.now()),
+                tool_call=ContextToolCall(call_id="call-after", func_name="remember_fact", args_json=b"{}"),
+            )
+        ),
+    ]
+    invoke = AsyncMock(
+        return_value=ToolExecutionResult(
+            tool_name="wait",
+            success=True,
+            content="waiting",
+            metadata={"pause_execution": True},
+        )
+    )
+    runtime = SimpleNamespace(
+        _tool_registry=SimpleNamespace(invoke=invoke),
+        _update_stage_status=Mock(),
+        _reset_consecutive_wait_count=Mock(),
+        is_action_tool_currently_available=lambda _: True,
+        log_prefix="test",
+    )
+    engine = MaisakaReasoningEngine(cast(MaisakaHeartFlowChatting, runtime))
+    engine._turn_passive_replyer = False
+    engine._active_logical_turn_id = "turn-1"
+    engine._build_tool_execution_context = Mock()
+    engine._build_tool_availability_context = Mock()
+    engine._log_tool_call_source = Mock()
+    engine._build_tool_invocation = lambda tool_call, latest_thought: ToolInvocation(
+        tool_name=tool_call.func_name, arguments={}
+    )
+    engine._record_tool_execution_effects = AsyncMock()
+    engine._append_tool_post_history_messages = Mock()
+    engine._emit_planner_progress = AsyncMock()
+
+    async def display(**kwargs: Any) -> None:
+        kwargs["tool_monitor_results"].append({})
+
+    engine._append_tool_display_results = display
+
+    def append_result(tool_call: ToolCall, result: ToolExecutionResult, **_kwargs: Any) -> None:
+        history.append(
+            ToolResultMessage(
+                content=result.get_history_content(),
+                timestamp=datetime.now(),
+                tool_call_id=tool_call.call_id,
+                logical_turn_id="turn-1",
+                tool_name=tool_call.func_name,
+                success=result.success,
+            )
+        )
+
+    engine._append_tool_execution_result = append_result  # type: ignore[method-assign]
+    calls = [
+        ToolCall(call_id="call-wait", func_name="wait", args={}),
+        ToolCall(call_id="call-after", func_name="remember_fact", args={}),
+    ]
+    paused, reason, _, _ = await engine._handle_tool_calls(
+        calls,
+        "thought",
+        cast(CycleDetail, SimpleNamespace()),
+        CycleRuntimeState(),
+    )
+    assert paused is True
+    assert reason == "wait"
+    assert invoke.await_count == 1
+    result_ids = [msg.tool_call_id for msg in history if isinstance(msg, ToolResultMessage)]
+    assert result_ids == ["call-wait", "call-after"]
+
+    normalized, stats = normalize_tool_call_result_pairs(history, pending_call_ids=set())
+    assert stats["removed_messages"] == 0
+    assert len(normalized) == 4
+
+
+@pytest.mark.asyncio
+async def test_planner_replan_appends_user_role_internal_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.maisaka.reasoning_engine.load_prompt", lambda _name: "新消息已到达，重新规划")
+    runtime = SimpleNamespace(
+        _has_pending_messages=Mock(return_value=True),
+        _wait_for_message_quiet_period=AsyncMock(),
+        _chat_history=[],
+        _enter_stop_state=Mock(),
+        _end_planner_continuation=Mock(),
+        _update_stage_status=Mock(),
+    )
+    engine = MaisakaReasoningEngine(cast(MaisakaHeartFlowChatting, runtime))
+    engine._turn_passive_replyer = False
+    engine._active_logical_turn_id = "turn-replan"
+    engine._should_replace_reasoning = lambda current_content: False
+    state = CycleRuntimeState(
+        response=ChatResponse(
+            output_items=(),
+            request_messages=[],
+            selected_history_count=0,
+            tool_count=0,
+            prompt_tokens=1,
+            built_message_count=1,
+            completion_tokens=1,
+            total_tokens=2,
+        )
+    )
+
+    assert state.response is not None
+    should_continue = await engine._handle_planner_response_actions(
+        response=state.response,
+        cycle_detail=cast(CycleDetail, SimpleNamespace(time_records={})),
+        state=state,
+        planner_extra_lines=[],
+    )
+    assert should_continue is False
+    assert state.cycle_end.reason == "tool_continue"
+    replan_msg = runtime._chat_history[0]
+    assert isinstance(replan_msg, InternalContextMessage)
+    assert replan_msg.role == "user"
+    assert replan_msg.source == "planner_replan"
+    assert isinstance(replan_msg.to_context_item(), UserMessageItem)

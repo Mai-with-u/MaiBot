@@ -32,6 +32,7 @@ from src.llm_models.payload_content.context_item import (
     ContextItem,
     ContextItemBuilder,
     ContextItemMeta,
+    ContextToolCall,
     FunctionCallOutputItem,
     ModelOutputItem,
     ProviderActivityItem,
@@ -171,14 +172,15 @@ def _append_emoji_component(
         )
         return True
 
-    image_format = _guess_image_format(component.binary_data)
-    if enable_visual_message and image_format and component.binary_data:
+    if enable_visual_message and component.binary_data:
+        def encode_raw_emoji() -> Tuple[str, str]:
+            image_format = _guess_image_format(component.binary_data)
+            if not image_format:
+                raise VisualDataError(f"无法识别表情格式: {component.binary_hash}")
+            return _encode_image_for_context(component.binary_data, image_format)
+
         builder.add_text_content("[消息类型]表情包")
-        append_context_image(
-            builder,
-            lambda: _encode_image_for_context(component.binary_data, image_format),
-            replacement_text=replacement_text,
-        )
+        append_context_image(builder, encode_raw_emoji, replacement_text=replacement_text)
         return True
 
     builder.add_text_content(replacement_text)
@@ -206,13 +208,14 @@ def _append_image_component(
         append_context_image(builder, encode_stored_image, replacement_text=replacement_text)
         return True
 
-    image_format = _guess_image_format(component.binary_data)
-    if enable_visual_message and image_format and component.binary_data:
-        append_context_image(
-            builder,
-            lambda: _encode_image_for_context(component.binary_data, image_format, max_image_side),
-            replacement_text=replacement_text,
-        )
+    if enable_visual_message and component.binary_data:
+        def encode_raw_image() -> Tuple[str, str]:
+            image_format = _guess_image_format(component.binary_data)
+            if not image_format:
+                raise VisualDataError(f"无法识别图片格式: {component.binary_hash}")
+            return _encode_image_for_context(component.binary_data, image_format, max_image_side)
+
+        append_context_image(builder, encode_raw_image, replacement_text=replacement_text)
         return True
 
     if normalized_content:
@@ -830,6 +833,12 @@ class ModelOutputContextMessage(LLMContextMessage):
         return get_item_text(self.output_item)
 
     @property
+    def tool_call_refs(self) -> list[ContextToolCall]:
+        """返回免参数解码的工具调用引用列表。"""
+
+        return list(get_response_tool_calls((self.output_item,)))
+
+    @property
     def tool_calls(self) -> list[ToolCall]:
         return [
             ToolCall(
@@ -838,7 +847,7 @@ class ModelOutputContextMessage(LLMContextMessage):
                 args=tool_call.materialize_args(),
                 extra_content=tool_call.materialize_extra_content(),
             )
-            for tool_call in get_response_tool_calls((self.output_item,))
+            for tool_call in self.tool_call_refs
         ]
 
     @property

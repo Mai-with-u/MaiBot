@@ -1,13 +1,15 @@
 """独立于 Agent 和电脑的附件服务；所有归属来自真实聊天流。"""
 
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import secrets
@@ -29,6 +31,9 @@ if TYPE_CHECKING:
 
 # 保持既有模块导入兼容，统一复用 common.async_work.run_sync_work
 disk_call = run_sync_work
+_ACCESS_REFRESH_INTERVAL_SECONDS = 300.0
+_TEXT_CACHE_MAX_ENTRIES = 16
+_TEXT_CACHE_MAX_CHARS = 8 * 1024 * 1024
 
 
 class FileService:
@@ -40,6 +45,8 @@ class FileService:
         self._lock = threading.Lock()
         self._tickets: Dict[str, Dict[str, Any]] = {}
         self._active_readers = 0
+        self._text_cache: "OrderedDict[Tuple[str, str, str], Tuple[int, int, str]]" = OrderedDict()
+        self._text_cache_chars = 0
 
     @property
     def enabled(self) -> bool:
@@ -153,7 +160,8 @@ class FileService:
         self.require_enabled()
         asset = await disk_call(self.store.get, file_ref, session_id, admin=admin)
         if asset.state == "ready":
-            await disk_call(self.store.touch, file_ref, session_id, admin=admin)
+            if time.time() - asset.accessed_at >= _ACCESS_REFRESH_INTERVAL_SECONDS:
+                await disk_call(self.store.touch, file_ref, session_id, admin=admin)
             return asset
         asset = await disk_call(self.store.begin_download, file_ref, session_id, admin=admin)
         if asset.state == "ready":
@@ -198,6 +206,46 @@ class FileService:
         finally:
             self.release_read()
 
+    def _evict_cached_text(self, cache_key: Tuple[str, str, str]) -> None:
+        with self._lock:
+            removed = self._text_cache.pop(cache_key, None)
+            if removed is not None:
+                self._text_cache_chars = max(0, self._text_cache_chars - len(removed[2]))
+
+    def _get_cached_text(self, cache_key: Tuple[str, str, str], asset: FileAsset) -> Optional[str]:
+        with self._lock:
+            entry = self._text_cache.get(cache_key)
+            if entry is None:
+                return None
+            self._text_cache.move_to_end(cache_key)
+        cached_size, cached_mtime_ns, cached_text = entry
+        try:
+            file_stat = self.store.path(asset.file_ref).stat()
+        except OSError:
+            self._evict_cached_text(cache_key)
+            return None
+        if file_stat.st_size != asset.size or file_stat.st_size != cached_size or file_stat.st_mtime_ns != cached_mtime_ns:
+            self._evict_cached_text(cache_key)
+            return None
+        return cached_text
+
+    def _put_cached_text(self, cache_key: Tuple[str, str, str], asset: FileAsset, text: str) -> None:
+        if len(text) > _TEXT_CACHE_MAX_CHARS:
+            return
+        with contextlib.suppress(OSError):
+            file_stat = self.store.path(asset.file_ref).stat()
+            if file_stat.st_size != asset.size:
+                return
+            with self._lock:
+                previous = self._text_cache.pop(cache_key, None)
+                if previous is not None:
+                    self._text_cache_chars = max(0, self._text_cache_chars - len(previous[2]))
+                self._text_cache[cache_key] = (file_stat.st_size, file_stat.st_mtime_ns, text)
+                self._text_cache_chars += len(text)
+                while len(self._text_cache) > _TEXT_CACHE_MAX_ENTRIES or self._text_cache_chars > _TEXT_CACHE_MAX_CHARS:
+                    _evicted_key, evicted_value = self._text_cache.popitem(last=False)
+                    self._text_cache_chars = max(0, self._text_cache_chars - len(evicted_value[2]))
+
     def _read_text(self, file_ref: str, session_id: Optional[str], *, admin: bool,
                    offset: int, limit: int, encoding: str) -> Dict[str, Any]:
         if offset < 0 or not 1 <= limit <= 32000:
@@ -209,18 +257,31 @@ class FileService:
             raise ValueError(f"文本解析超过 {self.store.config.max_text_mib} MiB 上限，仍可下载原文件")
         if Path(asset.name).suffix.lower() not in (".txt", ".md", ".markdown", ".csv", ".json"):
             raise ValueError("第一期仅解析 TXT、Markdown、CSV、JSON 文本")
-        try:
-            data = self.store.read_bytes(file_ref, session_id, admin=admin)
-            text = data.decode(encoding)
-            if "\x00" in text:
-                raise ValueError("文件包含二进制内容")
-            self.store.record_parse(file_ref, encoding)
-            return {"file_ref": file_ref, "text": text[offset:offset + limit], "offset": offset,
-                    "next_offset": min(offset + limit, len(text)), "total_characters": len(text),
-                    "untrusted_content": True}
-        except (UnicodeError, ValueError) as exc:
-            self.store.record_parse(file_ref, encoding, str(exc))
-            raise
+        if asset.state != "ready":
+            raise FileNotFoundError("附件内容尚未就绪")
+        cache_key = (file_ref, asset.sha256, encoding)
+        text = self._get_cached_text(cache_key, asset)
+        cache_hit = text is not None
+        if text is None:
+            try:
+                data = self.store.read_bytes(file_ref, session_id, admin=admin)
+                text = data.decode(encoding)
+                if "\x00" in text:
+                    raise ValueError("文件包含二进制内容")
+            except (UnicodeError, ValueError) as exc:
+                self.store.record_parse(file_ref, encoding, str(exc))
+                raise
+        self.store.record_parse(file_ref, encoding)
+        if not cache_hit:
+            self._put_cached_text(cache_key, asset, text)
+        return {
+            "file_ref": file_ref,
+            "text": text[offset:offset + limit],
+            "offset": offset,
+            "next_offset": min(offset + limit, len(text)),
+            "total_characters": len(text),
+            "untrusted_content": True,
+        }
 
     async def send(self, file_ref: str, session_id: str, *, admin: bool = False) -> Dict[str, Any]:
         from src.services.send_service import custom_to_stream_with_message

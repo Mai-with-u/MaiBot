@@ -192,6 +192,7 @@ async def _run_sub_agent_rounds(
     tool_registry = runtime._tool_registry
     granted_tools = {tool_spec.name: tool_spec for tool_spec in granted_specs}
     tool_definitions = [tool_spec.to_llm_definition() for tool_spec in granted_specs]
+    tool_provider_types = [tool_spec.provider_type for tool_spec in granted_specs]
     sub_agent_history: List[LLMContextMessage] = [
         ReferenceMessage(
             content=task,
@@ -222,6 +223,7 @@ async def _run_sub_agent_rounds(
             system_prompt=load_prompt("maisaka_subagent").strip(),
             extra_messages=sub_agent_history,
             tool_definitions=[] if is_final_round else tool_definitions,
+            tool_provider_types=[] if is_final_round else tool_provider_types,
             include_parent_context=False,
         )
         is_concluding_round = not response.tool_calls or is_final_round
@@ -344,21 +346,46 @@ async def handle_tool(
     if tool_registry is None:
         return tool_ctx.build_failure_result(invocation.tool_name, "统一工具注册表尚未初始化。")
 
+    availability_context = engine._build_tool_availability_context()
+    if context is not None and context.is_focus and hasattr(availability_context, "is_focus"):
+        availability_context.is_focus = True
     available_specs = {
         tool_spec.name: tool_spec
-        for tool_spec in await tool_registry.list_tools(engine._build_tool_availability_context())
+        for tool_spec in await tool_registry.list_tools(availability_context)
     }
     granted_specs: List[ToolSpec] = []
     rejected_tool_names: List[str] = []
+    planned_tools = context.planned_tools if context is not None else None
     for tool_name in dict.fromkeys(requested_tool_names):
-        tool_spec = available_specs.get(tool_name)
-        if tool_spec is None or not _is_grantable(tool_spec):
-            rejected_tool_names.append(tool_name)
-            continue
-        if context is not None and not context.matches_planned_tool(tool_spec, invocation.call_id):
-            return tool_ctx.build_failure_result(
-                invocation.tool_name, f"工具 {tool_name} 的来源或可用范围已变化，请重新查询后再授权。",
-            )
+        if planned_tools is not None:
+            planned_spec = planned_tools.get(tool_name)
+            if planned_spec is None:
+                available_spec = available_specs.get(tool_name)
+                if available_spec is not None and not _is_grantable(available_spec):
+                    rejected_tool_names.append(tool_name)
+                    continue
+                if available_spec is not None:
+                    return tool_ctx.build_failure_result(
+                        invocation.tool_name, f"工具 {tool_name} 的来源或可用范围已变化，请重新查询后再授权。",
+                    )
+                rejected_tool_names.append(tool_name)
+                continue
+            if not _is_grantable(planned_spec):
+                rejected_tool_names.append(tool_name)
+                continue
+            tool_spec = available_specs.get(planned_spec.name)
+            if tool_spec is None or tool_spec.identity != planned_spec.identity:
+                return tool_ctx.build_failure_result(
+                    invocation.tool_name, f"工具 {tool_name} 的来源或可用范围已变化，请重新查询后再授权。",
+                )
+            if not _is_grantable(tool_spec):
+                rejected_tool_names.append(tool_name)
+                continue
+        else:
+            tool_spec = available_specs.get(tool_name)
+            if tool_spec is None or not _is_grantable(tool_spec):
+                rejected_tool_names.append(tool_name)
+                continue
         granted_specs.append(tool_spec)
     if not granted_specs:
         return tool_ctx.build_failure_result(

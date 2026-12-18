@@ -66,6 +66,14 @@ def process_chat_history_after_cycle(
             target_context_count=target_context_count,
             pending_call_ids=pending_call_ids,
         )
+        if not removed_messages and max_context_tokens is not None:
+            # Token 超限时可能只有少数真实消息夹带大量工具轮次，允许下探保留最后 1 条真实消息。
+            removed_messages = _trim_history_to_context_target(
+                processed_history,
+                target_context_count=1,
+                pending_call_ids=pending_call_ids,
+                min_retained_chat_messages=1,
+            )
         processed_history, removed_after_trim_count, moved_after_trim_count = _normalize_history_structure(
             processed_history,
             pending_call_ids=pending_call_ids,
@@ -108,8 +116,9 @@ def _trim_history_to_context_target(
     *,
     target_context_count: int,
     pending_call_ids: Optional[Set[str]] = None,
+    min_retained_chat_messages: int = MIN_RETAINED_CHAT_MESSAGES,
 ) -> list[LLMContextMessage]:
-    """选择连续历史前缀，保留最近五条真实聊天消息、最近用户回合和未完成的工具调用。"""
+    """选择连续历史前缀，保留最近几条真实聊天消息、最近用户回合和未完成的工具调用。"""
 
     remaining_count = sum(message.count_in_context for message in chat_history)
     if remaining_count <= target_context_count:
@@ -121,7 +130,7 @@ def _trim_history_to_context_target(
         call.call_id: turn_id
         for message in chat_history if isinstance(message, ModelOutputContextMessage)
         if (turn_id := get_logical_turn_id(message)) in tool_turn_ids
-        for call in message.tool_calls
+        for call in message.tool_call_refs
     }
     protected_start = max(0, len(chat_history) - 1)
     chat_message_indices: List[int] = []
@@ -135,10 +144,10 @@ def _trim_history_to_context_target(
         )
         if turn_id in tool_turn_ids:
             turn_indexes.setdefault(turn_id, []).append(index)
-    # 用户与麦麦实际收发的消息合计至少保留五条，工具结果和内部思考不占这个最低数量。
-    # 不足五条时全部保留，裁切不能越过这条保护边界。
+    # 用户与麦麦实际收发的消息合计至少保留下界条数，工具结果和内部思考不占这个最低数量。
+    # 不足下界时全部保留，裁切不能越过这条保护边界。
     if chat_message_indices:
-        oldest_retained_index = chat_message_indices[max(0, len(chat_message_indices) - MIN_RETAINED_CHAT_MESSAGES)]
+        oldest_retained_index = chat_message_indices[max(0, len(chat_message_indices) - min_retained_chat_messages)]
         protected_start = min(protected_start, oldest_retained_index)
     anchors = collect_tool_turn_anchor_indices(chat_history, tool_turn_ids)
     spans: List[Tuple[int, int]] = []
@@ -150,7 +159,7 @@ def _trim_history_to_context_target(
     # function call 开始，违反部分模型的消息顺序要求。
     for index, message in enumerate(chat_history):
         if isinstance(message, ModelOutputContextMessage) and any(
-            call.call_id in (pending_call_ids or set()) for call in message.tool_calls
+            call.call_id in (pending_call_ids or set()) for call in message.tool_call_refs
         ):
             turn_id = get_logical_turn_id(message)
             anchor_index = index if turn_id is None else anchors.get(turn_id, index)
@@ -198,5 +207,5 @@ def _collect_tool_turn_ids(chat_history: list[LLMContextMessage]) -> set[str]:
         for message in chat_history
         if isinstance(message, (ModelOutputContextMessage, ToolResultMessage))
         if (logical_turn_id := get_logical_turn_id(message))
-        if isinstance(message, ToolResultMessage) or bool(message.tool_calls)
+        if isinstance(message, ToolResultMessage) or bool(message.tool_call_refs)
     }

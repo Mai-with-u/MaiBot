@@ -143,7 +143,8 @@ class GroupTurnScheduler(MessageTurnScheduler):
             self._round_debt -= 1
             self._arm_silence_check()
             return TurnGateResult(decision="wait", detail=f"本批查看抵扣 1 轮欠债 剩余={self._round_debt}")
-        self._arm_silence_check()
+        if not accepted:
+            self._arm_silence_check()
         return TurnGateResult(
             decision="trigger" if accepted else "wait",
             detail=f"概率查看 外部频率={frequency:.3f} 放行概率={probability:.3f}",

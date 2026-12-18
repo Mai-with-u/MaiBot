@@ -32,9 +32,12 @@ def test_shared_names_are_split_without_changing_totals(monkeypatch):
         usage(now - timedelta(hours=2), "embedding", 10, 0.05, 0),
     ]
     monkeypatch.setattr(statistic, "fetch_model_usage_since", lambda start: iter(records))
-    periods = statistic.StatisticOutputTask._collect_model_request_for_period([
-        ("all_time", now - timedelta(days=1)), ("last_hour", now - timedelta(hours=1)),
-    ])
+    periods = statistic.StatisticOutputTask._collect_model_request_for_period(
+        [
+            ("all_time", now - timedelta(days=1)),
+            ("last_hour", now - timedelta(hours=1)),
+        ]
+    )
 
     for dimension in ("model", "module", "request_type"):
         normal, embedding = statistic.StatisticOutputTask._build_breakdown_rows(periods["last_hour"], dimension)
@@ -54,7 +57,9 @@ def test_shared_names_are_split_without_changing_totals(monkeypatch):
 
     tasks = statistic.StatisticOutputTask._build_breakdown_rows(periods["last_hour"], "task")
     assert {row.name: row.is_embedding for row in tasks} == {
-        "replyer": False, "embedding": True, "image_embedding": True,
+        "replyer": False,
+        "embedding": True,
+        "image_embedding": True,
     }
     all_embeddings = statistic.StatisticOutputTask._build_breakdown_rows(periods["all_time"], "model")[1]
     assert all_embeddings.request_count == 3
@@ -83,11 +88,13 @@ def test_incremental_cache_preserves_split_duration_statistics(monkeypatch):
     records = [usage(now - timedelta(minutes=1), "embedding", 20, 0.1, 1)]
     cache = _MemoryCache()
     monkeypatch.setattr(statistic, "full_statistics_cache", cache)
-    monkeypatch.setattr(statistic, "fetch_model_usage_since", lambda since: (
-        record for record in records if record["timestamp"] >= since
-    ))
+    monkeypatch.setattr(
+        statistic,
+        "fetch_model_usage_since",
+        lambda since: (record for record in records if record["timestamp"] >= since),
+    )
     task = object.__new__(statistic.StatisticOutputTask)
-    task.stat_period = [("all_time", now - start)]
+    task.stat_period = (("all_time", now - start),)
     task.all_time_start_time = start
     task.name_mapping = {}
     monkeypatch.setattr(task, "_collect_online_time_for_period", lambda periods, now: {key: {} for key, _ in periods})
@@ -95,10 +102,12 @@ def test_incremental_cache_preserves_split_duration_statistics(monkeypatch):
     monkeypatch.setattr(task, "_refresh_all_time_duration_stats", lambda data: None)
     task._collect_all_statistics(now)
 
-    records.extend([
-        usage(now + timedelta(seconds=1), "embedding", 40, 0.2, 3),
-        usage(now + timedelta(seconds=2), "replyer", 100, 0.3, 5),
-    ])
+    records.extend(
+        [
+            usage(now + timedelta(seconds=1), "embedding", 40, 0.2, 3),
+            usage(now + timedelta(seconds=2), "replyer", 100, 0.3, 5),
+        ]
+    )
     stats = task._collect_all_statistics(now + timedelta(minutes=1))
     normal, embedding = task._build_breakdown_rows(stats["all_time"], "module")
     assert normal.request_count == 1
@@ -115,7 +124,7 @@ def test_incremental_cache_preserves_split_duration_statistics(monkeypatch):
     if not isinstance(stat_data, dict):
         raise AssertionError("统计缓存缺少 stat_data")
     del stat_data["classified_requests"]
-    task.stat_period = [("all_time", now + timedelta(minutes=2) - start)]
+    task.stat_period = (("all_time", now + timedelta(minutes=2) - start),)
     rebuilt = task._collect_all_statistics(now + timedelta(minutes=2))
     assert task._build_breakdown_rows(rebuilt["all_time"], "module") == [normal, embedding]
 

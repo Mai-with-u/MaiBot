@@ -292,3 +292,28 @@ def test_scoped_jargon_copy_keeps_original_observations_and_checkpoints(store):
             == 10
         )
         assert db.exec_driver_sql("SELECT session_id FROM jargon_learning_records").all() == [("A",)]
+
+
+def test_snapshot_filters_ledger_by_target_and_avoids_python_blob_sort(
+    store: MigrationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.common.database.chat_migration_models import copies
+    from src.services import chat_migration_store
+
+    with store.engine.begin() as conn:
+        conn.execute(
+            copies.insert().values(
+                [
+                    {"table_name": "mai_messages", "origin": "X:1", "target": "C", "target_key": "99", "amounts": "{}"},
+                    {"table_name": "mai_messages", "origin": "X:2", "target": "B", "target_key": "1", "amounts": "{}"},
+                ]
+            )
+        )
+
+    monkeypatch.setattr(
+        chat_migration_store, "dumps", lambda _v: (_ for _ in ()).throw(AssertionError("unexpected dumps"))
+    )
+    snapshot = store.snapshot("A", "B")
+    assert all(item["target"] in {"A", "B"} for item in snapshot["ledger"])
+    assert [item["origin"] for item in snapshot["ledger"]] == ["X:2"]

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, BinaryIO, Dict, Iterator, List, Tuple
 
 from fastapi import FastAPI
+from sqlalchemy import event
 from sqlmodel import SQLModel, create_engine
 from starlette.types import Message, Scope
 
@@ -13,6 +14,7 @@ import asyncio
 import json
 import pytest
 import threading
+import time
 
 from src.common import runtime_loop
 from src.files.config import FilesConfig
@@ -298,3 +300,72 @@ async def test_webui_file_router_endpoints_bridge_via_file_service_to_main_loop(
         thread.join(timeout=5)
         main_loop.close()
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_file_store_list_skips_bindings_for_non_admin_and_read_text_throttles_writes(
+    download: Download,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _app, service, ref, _scope = download
+    store = service.store
+    executed_sql: List[str] = []
+
+    def capture_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        executed_sql.append(statement)
+
+    event.listen(store.engine, "before_cursor_execute", capture_sql)
+    try:
+        user_items = store.list("chat", admin=False)
+        assert len(user_items) == 1
+        assert "session_ids" not in user_items[0]
+        assert sum("file_bindings" in sql for sql in executed_sql) == 1
+
+        executed_sql.clear()
+        admin_items = store.list("chat", admin=True)
+        assert admin_items[0]["session_ids"] == ["chat"]
+        assert sum("file_bindings" in sql for sql in executed_sql) == 2
+
+        executed_sql.clear()
+        await service.ensure(ref, "chat")
+        assert not any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "BEGIN IMMEDIATE")) for sql in executed_sql)
+
+        original_read_bytes = store.read_bytes
+        read_calls = 0
+
+        def counting_read_bytes(*args: Any, **kwargs: Any) -> bytes:
+            nonlocal read_calls
+            read_calls += 1
+            return original_read_bytes(*args, **kwargs)
+
+        monkeypatch.setattr(store, "read_bytes", counting_read_bytes)
+
+        first = service.read_text(ref, "chat", offset=0, limit=3)
+        assert first["text"] == "abc"
+        assert first["next_offset"] == 3
+        assert read_calls == 1
+
+        executed_sql.clear()
+        second = service.read_text(ref, "chat", offset=3, limit=3)
+        assert second["text"] == "def"
+        assert second["total_characters"] == 6
+        assert read_calls == 1
+        assert not any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "BEGIN IMMEDIATE")) for sql in executed_sql)
+
+        # 原文件被覆盖后缓存自动失效并重新校验。
+        store.path(ref).write_bytes(b"corrupted")
+        with pytest.raises(RuntimeError, match="校验失败"):
+            service.read_text(ref, "chat", offset=0, limit=3)
+        assert read_calls == 2
+
+        # 超过节流窗口后允许刷新 accessed_at。
+        with store.transaction() as session:
+            asset = store._get(session, ref, "chat", False)
+            stale_at = time.time() - 600
+            asset.accessed_at = stale_at
+            session.add(asset)
+        await service.ensure(ref, "chat")
+        assert store.get(ref, "chat").accessed_at > stale_at
+        assert json.loads(json.dumps(user_items))[0]["file_ref"] == ref
+    finally:
+        event.remove(store.engine, "before_cursor_execute", capture_sql)

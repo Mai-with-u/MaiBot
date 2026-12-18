@@ -47,7 +47,7 @@ from src.llm_models.payload_content.tool_option import (
     ToolDefinitionInput,
     normalize_tool_option,
 )
-from src.llm_models.request_privacy import suppress_request_snapshots
+from src.llm_models.request_privacy import request_snapshots_suppressed, suppress_request_snapshots
 from src.plugin_runtime.hook_payloads import (
     deserialize_prompt_items,
     serialize_prompt_items,
@@ -1313,6 +1313,7 @@ class MaisakaChatLoopService:
         request_kind: str = "planner",
         response_format: RespFormat | None = None,
         tool_definitions: Sequence[ToolDefinitionInput] | None = None,
+        tool_provider_types: Sequence[str] | None = None,
         max_context_size: Optional[int] = None,
         system_prompt: Optional[str] = None,
         tail_user_messages: Sequence[str] | None = None,
@@ -1382,11 +1383,24 @@ class MaisakaChatLoopService:
             platform=self._platform,
         )
         all_tools: List[ToolDefinitionInput]
-        tool_provider_types: List[str]
+        resolved_tool_provider_types: List[str]
         if tool_definitions is not None:
             all_tools = list(tool_definitions)
-            # 由调用方直接给出的定义无法追溯工具来源
-            tool_provider_types = [""] * len(all_tools)
+            if tool_provider_types is not None:
+                if len(tool_provider_types) != len(all_tools):
+                    raise ValueError("tool_provider_types 与 tool_definitions 长度不一致")
+                resolved_tool_provider_types = list(tool_provider_types)
+            elif all_tools and self._tool_registry is not None:
+                registry_provider_by_name = {
+                    spec.name: spec.provider_type
+                    for spec in await self._tool_registry.list_tools(availability_context)
+                }
+                resolved_tool_provider_types = [
+                    registry_provider_by_name.get(resolve_tool_definition_name(definition), "")
+                    for definition in all_tools
+                ]
+            else:
+                resolved_tool_provider_types = [""] * len(all_tools)
         elif self._tool_registry is not None:
             tool_specs = await self._tool_registry.list_tools(availability_context)
             tool_specs = [
@@ -1394,18 +1408,18 @@ class MaisakaChatLoopService:
                 or is_builtin_tool_in_action_stage(spec, passive_replyer=self._get_chat_prompt_name() in {"planner_passive_group", "planner_passive_private"})
             ]
             all_tools = [tool_spec.to_llm_definition() for tool_spec in tool_specs]
-            tool_provider_types = [tool_spec.provider_type for tool_spec in tool_specs]
+            resolved_tool_provider_types = [tool_spec.provider_type for tool_spec in tool_specs]
         else:
             builtin_definitions = get_builtin_tools(
                 availability_context,
                 passive_replyer=self._get_chat_prompt_name() in {"planner_passive_group", "planner_passive_private"},
             )
             all_tools = list(builtin_definitions)
-            tool_provider_types = ["builtin"] * len(builtin_definitions)
+            resolved_tool_provider_types = ["builtin"] * len(builtin_definitions)
 
         tool_provider_by_name = {
             resolve_tool_definition_name(definition): provider_type
-            for definition, provider_type in zip(all_tools, tool_provider_types, strict=True)
+            for definition, provider_type in zip(all_tools, resolved_tool_provider_types, strict=True)
         }
 
         runtime_manager = self._get_runtime_manager()
@@ -1439,7 +1453,7 @@ class MaisakaChatLoopService:
                 if isinstance(raw_tool_definitions, list):
                     all_tools = [item for item in raw_tool_definitions if isinstance(item, dict)]
                     # hook 只能拿到 OpenAI function 结构，按名称还原工具来源
-                    tool_provider_types = [
+                    resolved_tool_provider_types = [
                         tool_provider_by_name.get(resolve_tool_definition_name(definition), "")
                         for definition in all_tools
                     ]
@@ -1450,7 +1464,7 @@ class MaisakaChatLoopService:
                     definition for definition in all_tools
                     if resolve_tool_definition_name(definition) not in blocked_names
                 ]
-                tool_provider_types = [
+                resolved_tool_provider_types = [
                     tool_provider_by_name.get(resolve_tool_definition_name(definition), "") for definition in all_tools
                 ]
         external_planner = (
@@ -1493,7 +1507,7 @@ class MaisakaChatLoopService:
             history_item_count=history_item_count,
             history_sections=history_sections,
             tool_definitions=all_tools,
-            tool_provider_types=tool_provider_types,
+            tool_provider_types=resolved_tool_provider_types,
         )
 
         prompt_section: RenderableType | None = None
@@ -1553,6 +1567,8 @@ class MaisakaChatLoopService:
         if request_kind == "planner":
             if external_snapshot is not None:
                 self.planner_request_snapshot = PlannerRequestSnapshot(external_snapshot, tuple(selected_history))
+            elif private_reply_snapshot is not None:
+                self.planner_request_snapshot = private_reply_snapshot
             elif generation_result.request_snapshot is not None:
                 self.planner_request_snapshot = PlannerRequestSnapshot(
                     generation_result.request_snapshot, tuple(selected_history),
@@ -1651,7 +1667,11 @@ class MaisakaChatLoopService:
         }
         if action_judgment is not None:
             prompt_metadata["planner_action_judge"] = action_judgment.metadata
-        if global_config.debug.save_maisaka_reasoning and not private_screen_items:
+        if (
+            global_config.debug.save_maisaka_reasoning
+            and not private_screen_items
+            and not request_snapshots_suppressed()
+        ):
             prompt_section_result = await asyncio.to_thread(
                 PromptCLIVisualizer.build_prompt_section_result,
                 built_messages,
@@ -1790,7 +1810,7 @@ class MaisakaChatLoopService:
             for message in full_history
             if isinstance(message, (ModelOutputContextMessage, ToolResultMessage))
             if (logical_turn_id := get_logical_turn_id(message))
-            if isinstance(message, ToolResultMessage) or bool(message.tool_calls)
+            if isinstance(message, ToolResultMessage) or bool(message.tool_call_refs)
         }
         selected_turn_ids = {
             logical_turn_id
