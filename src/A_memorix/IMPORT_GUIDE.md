@@ -67,7 +67,6 @@ python src/A_memorix/scripts/convert_lpmm.py \
 ```bash
 python src/A_memorix/scripts/migrate_chat_history.py --help
 python src/A_memorix/scripts/migrate_maibot_memory.py --help
-python src/A_memorix/scripts/migrate_person_memory_points.py --help
 ```
 
 ## 2.5 导入后修复与重建

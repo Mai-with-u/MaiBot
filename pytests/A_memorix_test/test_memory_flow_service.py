@@ -154,6 +154,8 @@ def test_person_fact_collect_user_evidence_keeps_latest_target_messages_without_
 
 def test_person_fact_reply_evidence_keeps_context_for_short_answer(monkeypatch):
     class FakePerson:
+        platform = "qq"
+        user_id = "user-1"
         person_id = "qq:user-1"
         is_known = True
 
@@ -265,7 +267,15 @@ async def test_person_fact_writeback_skips_bot_only_fact_without_user_evidence(m
 
 
 @pytest.mark.asyncio
-async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch):
+@pytest.mark.parametrize(
+    "original,fact",
+    [
+        ("我长期用青轴键盘。", "重名用户长期使用青轴键盘"),
+        ("我喜欢猫。我也喜欢狗。", "重名用户喜爱猫"),
+        ("青霉素", "重名用户对青霉素过敏"),
+    ],
+)
+async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch, original, fact):
     stored_payloads: list[dict[str, object]] = []
 
     class FakePerson:
@@ -278,7 +288,7 @@ async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch):
         message_id="user-1",
         platform="qq",
         user_id="10001",
-        processed_plain_text="我长期用青轴键盘。",
+        processed_plain_text=original,
         message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="10001")),
     )
 
@@ -287,9 +297,9 @@ async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch):
 
     async def fake_extract_facts(person, reply_text, user_evidence_text):
         assert person.person_id == "person-target"
-        assert "我长期用青轴键盘" in user_evidence_text
+        assert original in user_evidence_text
         del reply_text
-        return ["重名用户长期使用青轴键盘"]
+        return [fact]
 
     async def fake_store_person_memory_from_answer(person_name: str, memory_content: str, chat_id: str, **kwargs):
         stored_payloads.append(
@@ -324,6 +334,8 @@ async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch):
     assert len(stored_payloads) == 1
     assert stored_payloads[0]["person_id"] == "person-target"
     assert stored_payloads[0]["evidence_message_ids"] == ["user-1"]
+    claim = stored_payloads[0]["fact_claim"]
+    assert isinstance(claim, dict) and claim["stability"] == "stable"
 
 
 @pytest.mark.asyncio
@@ -658,8 +670,8 @@ async def test_chat_summary_writeback_service_loads_trigger_count_from_summary_m
 async def test_memory_automation_service_starts_and_delegates(monkeypatch):
     from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'start', AsyncMock())
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'shutdown', AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "start", AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "shutdown", AsyncMock())
     observe_identity = AsyncMock()
     monkeypatch.setattr(memory_flow_module.MemoryAutomationService, "_observe_sender_identity", observe_identity)
     events: list[tuple[str, str]] = []
@@ -707,9 +719,9 @@ async def test_memory_automation_service_starts_and_delegates(monkeypatch):
 async def test_memory_automation_service_on_incoming_message_delegates_without_auto_start(monkeypatch):
     from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'start', AsyncMock())
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'enqueue', AsyncMock())
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'shutdown', AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "start", AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "enqueue", AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "shutdown", AsyncMock())
     observe_identity = AsyncMock()
     monkeypatch.setattr(memory_flow_module.MemoryAutomationService, "_observe_sender_identity", observe_identity)
     events: list[tuple[str, str]] = []

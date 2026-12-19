@@ -165,7 +165,7 @@ def missing_references(data: Dict[str, Any]) -> Set[str]:
         if isinstance(node, dict):
             for key, value in node.items():
                 if key == "model_list" and isinstance(value, list):
-                    missing = {name for name in value if name} - models
+                    missing = set(value) - models
                     for name in missing:
                         errors.add(f"任务 {path} 引用的模型 {name} 不存在")
                 else:

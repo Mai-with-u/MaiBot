@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ...utils.async_work import cancellation_safe_to_thread
 from .base import KernelServiceBase
 
 
@@ -66,6 +67,10 @@ class MemoryRuntimeDependencyService(KernelServiceBase):
                 self._runtime_facade,
                 import_write_blocked_provider=self.import_task_manager.is_write_blocked,
             )
+
+    async def persist_in_background(self) -> None:
+        async with self._vector_space_write_lock, self._storage_cleanup_lock:
+            await cancellation_safe_to_thread(self._persist)
 
     def _persist(self, *, force_vectors: bool = False) -> None:
         from .. import sdk_memory_kernel as kernel_module

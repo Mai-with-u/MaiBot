@@ -56,6 +56,18 @@ def model_config_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return SimpleNamespace(config_dir=config_dir, active_path=active_path, reload_calls=reload_calls)
 
 
+@pytest.mark.parametrize("task", ["embedding", "image_embedding"])
+def test_blank_embedding_model_is_rejected_before_save(model_config_workspace, task: str) -> None:
+    config = config_routes.get_model_config()["config"]
+    previous = model_config_workspace.active_path.read_bytes()
+    with pytest.raises(ValueError, match="不存在"):
+        config_routes._save_effective_model_config({
+            "_task_revision": config["_task_revision"],
+            "model_task_config": {task: {"model_list": [""]}},
+        })
+    assert model_config_workspace.active_path.read_bytes() == previous
+
+
 def test_local_models_are_only_used_without_a_shared_catalog(model_config_workspace, monkeypatch):
     local = config_routes.get_model_config()["config"]
     monkeypatch.setenv(SHARED_MODELS_ENV, str(model_config_workspace.config_dir / "missing.toml"))

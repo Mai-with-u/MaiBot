@@ -12,6 +12,7 @@ from src.services import message_service as message_api
 from src.services.llm_service import LLMServiceClient
 
 from ...utils import profile_policy
+from ...utils.async_work import cancellation_safe_to_thread
 from ...utils.feedback_policy import (
     feedback_cfg_auto_apply_threshold,
     feedback_cfg_batch_size,
@@ -616,7 +617,8 @@ class MemoryFeedbackCorrectionService(KernelServiceBase):
         if self.metadata_store is None or self.person_profile_service is None:
             return {"processed": 0, "refreshed": 0, "failed": 0, "items": [], "failures": []}
 
-        rows = self.metadata_store.fetch_person_profile_refresh_batch(
+        rows = await cancellation_safe_to_thread(
+            self.metadata_store.fetch_person_profile_refresh_batch,
             limit=max(1, int(limit or 1)),
             max_retry=profile_policy.person_profile_refresh_max_retry(self._cfg)
             if max_retry is None
@@ -631,7 +633,9 @@ class MemoryFeedbackCorrectionService(KernelServiceBase):
             requested_at = row.get("requested_at")
             if not person_id:
                 continue
-            if not self.metadata_store.mark_person_profile_refresh_running(person_id, requested_at=requested_at):
+            if not await cancellation_safe_to_thread(
+                self.metadata_store.mark_person_profile_refresh_running, person_id, requested_at=requested_at
+            ):
                 continue
             try:
                 profile = await self.refresh_person_profile(
@@ -640,7 +644,9 @@ class MemoryFeedbackCorrectionService(KernelServiceBase):
                     mark_active=False,
                 )
                 if isinstance(profile, dict) and bool(profile.get("success")):
-                    self.metadata_store.mark_person_profile_refresh_done(person_id, requested_at=requested_at)
+                    await cancellation_safe_to_thread(
+                        self.metadata_store.mark_person_profile_refresh_done, person_id, requested_at=requested_at
+                    )
                     items.append(
                         {
                             "person_id": person_id,
@@ -650,11 +656,18 @@ class MemoryFeedbackCorrectionService(KernelServiceBase):
                     )
                 else:
                     error = str((profile or {}).get("error", "") or "person profile refresh failed")
-                    self.metadata_store.mark_person_profile_refresh_failed(person_id, error, requested_at=requested_at)
+                    await cancellation_safe_to_thread(
+                        self.metadata_store.mark_person_profile_refresh_failed,
+                        person_id,
+                        error,
+                        requested_at=requested_at,
+                    )
                     failures.append({"person_id": person_id, "error": error})
             except Exception as exc:
                 error = str(exc)[:500]
-                self.metadata_store.mark_person_profile_refresh_failed(person_id, error, requested_at=requested_at)
+                await cancellation_safe_to_thread(
+                    self.metadata_store.mark_person_profile_refresh_failed, person_id, error, requested_at=requested_at
+                )
                 failures.append({"person_id": person_id, "error": error})
         return {
             "processed": len(items) + len(failures),

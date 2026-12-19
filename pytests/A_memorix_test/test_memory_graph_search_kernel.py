@@ -50,7 +50,7 @@ class _ScopedSearchMetadataStore:
         return True
 
     @staticmethod
-    def project_fact_paragraph(paragraph):
+    def project_fact_paragraph(paragraph: dict[str, Any], person_id: str = "") -> dict[str, Any]:
         return paragraph
 
     def __init__(self) -> None:
@@ -90,7 +90,7 @@ class _ScopedSearchMetadataStore:
         sql_token = " ".join(str(sql or "").lower().split())
         if "from paragraphs" in sql_token:
             return [dict(paragraph) for paragraph in self.paragraphs.values()]
-        if "from relations" in sql_token:
+        if "join relations r" in sql_token:
             return [
                 {
                     "hash": relation_hash,
@@ -100,7 +100,7 @@ class _ScopedSearchMetadataStore:
                 for relation_hash, paragraphs in self.relation_paragraphs.items()
                 for paragraph in paragraphs
             ]
-        if "from paragraph_entities" in sql_token or "from episode_paragraphs" in sql_token:
+        if "join paragraph_entities pe" in sql_token or "from episode_paragraphs" in sql_token:
             return []
         raise AssertionError(f"unexpected query: {sql_token}")
 
@@ -556,9 +556,9 @@ def test_retrieval_scope_filters_real_store_associations_in_sql(
         def recording_query(sql: str, params: tuple[Any, ...] | None = None) -> list[dict[str, Any]]:
             rows = original_query(sql, params)
             normalized_sql = " ".join(sql.split())
-            if "FROM relations r" in normalized_sql:
+            if "JOIN relations r" in normalized_sql:
                 association_rows["relations"] = rows
-            elif "FROM paragraph_entities pe" in normalized_sql:
+            elif "JOIN paragraph_entities pe" in normalized_sql:
                 association_rows["entities"] = rows
             return rows
 
@@ -579,7 +579,7 @@ def test_retrieval_scope_filters_real_store_associations_in_sql(
         association_queries = [
             statement
             for statement in statements
-            if any(table in statement for table in ("FROM relations", "FROM paragraph_entities", "FROM episode_paragraphs"))
+            if any(table in statement for table in ("JOIN relations r", "JOIN paragraph_entities pe", "FROM episode_paragraphs"))
         ]
         assert len(association_queries) == 3
         assert all("json_each" in statement for statement in association_queries)

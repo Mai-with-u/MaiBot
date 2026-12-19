@@ -122,6 +122,9 @@ _EPISODE_ACTIONS = {"query", "list", "get", "status", "rebuild", "process_source
 _PROFILE_ACTIONS = {
     "observe_identity",
     "resolve_identity",
+    "list_attributions",
+    "list_writeback_candidates",
+    "review_attribution",
     "query",
     "evidence",
     "correct_evidence",
@@ -137,6 +140,8 @@ _PROFILE_ACTIONS = {
 _FEEDBACK_ACTIONS = {"list", "get", "rollback"}
 _FACT_ACTIONS = {"get", "list", "create", "update", "retract", "restore"}
 _RUNTIME_ACTIONS = {
+    "list_vector_spaces",
+    "delete_vector_space",
     "save",
     "get_config",
     "self_check",
@@ -168,7 +173,7 @@ _IMPORT_ACTIONS = {
     "cancel",
     "retry_failed",
 }
-_BUNDLE_ACTIONS = {"export", "inspect", "import", "list", "resolve_file", "uninstall"}
+_BUNDLE_ACTIONS = {"catalog", "export", "inspect", "import", "list", "resolve_file", "uninstall"}
 _TUNING_ACTIONS = {
     "settings",
     "get_settings",

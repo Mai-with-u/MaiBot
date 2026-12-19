@@ -74,7 +74,7 @@ def routed_schema(spec: ToolSpec, session_id: str) -> Dict[str, Any]:
     native_schema = deepcopy(spec.parameters_schema or {"type": "object", "properties": {}})
     # MCP/插件可能本来就有名为 session_id 的业务参数；使用容器保留它的原义。
     if "session_id" in native_schema.get("properties", {}):
-        schema = {
+        schema: Dict[str, Any] = {
             "type": "object",
             "properties": {"tool_arguments": _prefix_local_refs(native_schema, "#/properties/tool_arguments")},
             "required": ["tool_arguments"],
@@ -173,6 +173,21 @@ class FocusToolRouter:
         if spec.provider_name == "maisaka_builtin":
             return is_builtin_tool_in_action_stage(spec) and get_builtin_tool_visibility(spec) == "visible"
         return spec.metadata.get("visibility") == "visible"
+
+    def knowledge_chat_ids(self) -> List[str]:
+        """只向 Planner 提供当前可使用内置知识检索的会话目录。"""
+        return sorted(
+            {
+                sid
+                for route in self.routes.values()
+                for sid, spec in route.variants.items()
+                if spec.enabled
+                and spec.provider_name == "maisaka_builtin"
+                and spec.name == "query_memory"
+                and sid in self.group.members
+                and self.group.is_member_valid(self.group.members[sid])
+            }
+        )
 
     def _visible_routes(self) -> List[FocusToolRoute]:
         load_all = global_config.capabilities.load_all_tools

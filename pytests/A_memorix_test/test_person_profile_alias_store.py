@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import get_ident
 from types import SimpleNamespace
 from typing import cast
 
@@ -72,7 +73,10 @@ async def test_profile_admin_alias_actions_write_override_and_enqueue_refresh(tm
     async def initialize() -> None:
         return None
 
+    loop_thread = get_ident()
+
     def alias_details(person_id: str):
+        assert get_ident() != loop_thread
         override = store.get_person_profile_alias_override(person_id)
         derived_aliases = ["自动别名"]
         return {
@@ -102,6 +106,9 @@ async def test_profile_admin_alias_actions_write_override_and_enqueue_refresh(tm
         assert saved["success"] is True
         assert saved["effective_aliases"] == ["新别名"]
         assert saved["refresh_queued"] is True
+
+        details = await service.memory_profile_admin(action="get_aliases", person_id="person-1")
+        assert details["effective_aliases"] == ["新别名"]
 
         restored = await service.memory_profile_admin(action="delete_aliases", person_id="person-1")
         assert restored["success"] is True

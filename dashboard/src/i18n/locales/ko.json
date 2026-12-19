@@ -634,7 +634,7 @@
       "scopeShared": "공유 세션",
       "concurrencyBadge": "동시 실행 {{active}}/{{max}}",
       "planTitle": "실행 계획",
-      "tokensBadge": "{{count}} tokens",
+      "tokensBadge": "{{formattedCount}} tokens",
       "permissionRequests": "승인 대기 중인 권한 요청",
       "permissionTitle": "도구 권한 승인",
       "allowOnce": "이번만 허용",

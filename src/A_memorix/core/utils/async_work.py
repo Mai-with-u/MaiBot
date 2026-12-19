@@ -1,6 +1,6 @@
 """让持锁的后台同步工作在协程取消前完成收尾。"""
 
-from typing import Any, Callable, Iterable, Optional, TypeVar
+from typing import Any, Callable, Coroutine, Iterable, Optional, TypeVar
 
 import asyncio
 
@@ -31,12 +31,17 @@ async def cancel_and_wait_for_tasks(tasks: Iterable[asyncio.Task], *, operation:
 
 
 async def cancellation_safe_to_thread(function: Callable[..., _Result], *args: Any, **kwargs: Any) -> _Result:
-    """等待已启动的线程结束后再传播取消，调用方在整个等待期间继续持锁。
+    """等待已启动的线程结束后再传播取消，调用方在整个等待期间继续持锁。"""
+    return await wait_for_completion(asyncio.to_thread(function, *args, **kwargs))
+
+
+async def wait_for_completion(operation: Coroutine[Any, Any, _Result]) -> _Result:
+    """在已开始的提交完成后传播取消。
 
     shield 只保护工作任务；循环还要处理外层被重复取消的情况。线程异常保持原样，
     如果同时发生取消，则作为取消异常的原因保留，避免未取出的后台任务异常。
     """
-    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    worker = asyncio.create_task(operation)
     cancellation: Optional[asyncio.CancelledError] = None
     while True:
         try:

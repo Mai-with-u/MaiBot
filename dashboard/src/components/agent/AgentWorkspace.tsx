@@ -1131,10 +1131,10 @@ function AgentHistory({
                     {displayedTokens !== null && (
                       <Badge variant="outline" className="shrink-0 tabular-nums text-[11px]">
                         {typeof totalTokens === 'number' && totalTokens > 0
-                          ? t('chat.agent.tokensBadge', { count: displayedTokens.toLocaleString() })
+                          ? t('chat.agent.tokensBadge', { formattedCount: displayedTokens.toLocaleString() })
                           : typeof contextSize === 'number' && contextSize > 0
                             ? `${displayedTokens.toLocaleString()} / ${contextSize.toLocaleString()}`
-                            : t('chat.agent.tokensBadge', { count: displayedTokens.toLocaleString() })}
+                            : t('chat.agent.tokensBadge', { formattedCount: displayedTokens.toLocaleString() })}
                       </Badge>
                     )}
                     {task.elapsed_sec !== null && (
