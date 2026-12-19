@@ -55,13 +55,20 @@ def reuse_first_candidate(monkeypatch):
         fact = payload["facts"][0]
         return SimpleNamespace(
             success=True,
-            completion=SimpleNamespace(response=json.dumps({
-                "decisions": [{
-                    "fact_id": fact["fact_id"], "action": "reuse",
-                    "target_id": payload["candidates"][fact["fact_id"]][0]["id"],
-                }],
-                "relation_support": {},
-            })),
+            completion=SimpleNamespace(
+                response=json.dumps(
+                    {
+                        "decisions": [
+                            {
+                                "fact_id": fact["fact_id"],
+                                "action": "reuse",
+                                "target_id": payload["candidates"][fact["fact_id"]][0]["id"],
+                            }
+                        ],
+                        "relation_support": {},
+                    }
+                )
+            ),
         )
 
     monkeypatch.setattr(llm_service, "generate", generate)
@@ -78,10 +85,14 @@ async def test_summary_dedup_searches_the_pool_used_for_paragraph_writes(kernel,
     calls = reuse_first_candidate(monkeypatch)
 
     plan = await FactDeduplicator(
-        importer.metadata_store, importer.embedding_manager, importer.vector_store,
+        importer.metadata_store,
+        importer.embedding_manager,
+        importer.vector_store,
     ).plan(
-        scope_type="chat", scope_id="chat-a",
-        facts=[{"fact_id": "f1", "text": "甲习惯喝绿茶。"}], source={},
+        scope_type="chat",
+        scope_id="chat-a",
+        facts=[{"fact_id": "f1", "text": "甲习惯喝绿茶。"}],
+        source={},
     )
 
     assert plan["decisions"][0]["action"] == "reuse"
@@ -93,19 +104,26 @@ async def test_summary_dedup_searches_the_pool_used_for_paragraph_writes(kernel,
 
 @pytest.mark.asyncio
 async def test_person_dedup_reuses_history_in_the_paragraph_pool(kernel, monkeypatch):
-    monkeypatch.setattr("src.A_memorix.core.storage.person_verification.inspect_source", lambda *args: ("verified", "proof"))
+    monkeypatch.setattr(
+        "src.A_memorix.core.storage.person_verification.inspect_source", lambda *args: ("verified", "proof")
+    )
     paragraph = seed_paragraph(kernel, "person_fact:qq:1")
     calls = reuse_first_candidate(monkeypatch)
     monkeypatch.setattr(kernel, "initialize", AsyncMock())
     monkeypatch.setattr(
-        MemoryIngestService, "_ingest_text_raw", AsyncMock(side_effect=AssertionError("重复事实不应新建段落")),
+        MemoryIngestService,
+        "_ingest_text_raw",
+        AsyncMock(side_effect=AssertionError("重复事实不应新建段落")),
     )
     monkeypatch.setattr(kernel, "_persist", lambda: None)
     monkeypatch.setattr(kernel, "_enqueue_person_profile_refresh", lambda *args, **kwargs: None)
 
     result = await kernel.ingest_text(
-        external_id="person-source", source_type="person_fact", chat_id="chat-a",
-        person_ids=["qq:1"], text="甲习惯喝绿茶。",
+        external_id="person-source",
+        source_type="person_fact",
+        chat_id="chat-a",
+        person_ids=["qq:1"],
+        text="甲习惯喝绿茶。",
         metadata={"platform": "qq", "evidence_message_ids": ["m1"], "writeback_source": "memory_flow_service"},
     )
 
@@ -136,7 +154,9 @@ async def test_model_references_are_checked_locally(kernel, monkeypatch, fact_in
 
     monkeypatch.setattr(llm_service, "generate", generate)
     operation = FactDeduplicator(kernel.metadata_store).plan(
-        scope_type="chat", scope_id="chat-a", source={},
+        scope_type="chat",
+        scope_id="chat-a",
+        source={},
         facts=[
             {"fact_id": "f1", "text": "甲喜欢绿茶。", "person_ids": ["qq:1"]},
             {"fact_id": "f2", "text": "甲偏爱茗饮。", "person_ids": ["qq:1"]},
@@ -154,17 +174,27 @@ async def test_model_references_are_checked_locally(kernel, monkeypatch, fact_in
 @pytest.mark.asyncio
 async def test_invalid_target_exposes_reference_context_without_writing(kernel, monkeypatch):
     async def generate(request):
-        return SimpleNamespace(success=True, completion=SimpleNamespace(response=json.dumps({
-            "decisions": [
-                {"fact_id": "f1", "action": "keep"},
-                {"fact_id": "f2", "action": "reuse", "target_id": "f1"},
-            ], "relation_support": {},
-        })))
+        return SimpleNamespace(
+            success=True,
+            completion=SimpleNamespace(
+                response=json.dumps(
+                    {
+                        "decisions": [
+                            {"fact_id": "f1", "action": "keep"},
+                            {"fact_id": "f2", "action": "reuse", "target_id": "f1"},
+                        ],
+                        "relation_support": {},
+                    }
+                )
+            ),
+        )
 
     monkeypatch.setattr(llm_service, "generate", generate)
     with pytest.raises(ValueError, match="去重目标不属于当前候选") as error:
         await FactDeduplicator(kernel.metadata_store).plan(
-            scope_type="chat", scope_id="chat-a", source={},
+            scope_type="chat",
+            scope_id="chat-a",
+            source={},
             facts=[{"fact_id": "f1", "text": "甲喜欢绿茶。"}, {"fact_id": "f2", "text": "甲偏爱茗饮。"}],
         )
     message = str(error.value)

@@ -68,7 +68,10 @@ async def reclassify_historical_person_facts(cursor: str = "", limit: int = 50) 
         if metadata.get("evidence_source") != "user_supported":
             continue
         state, _ = await asyncio.to_thread(
-            inspect_source, {"metadata": metadata}, row["person_id"], row["value_text"],
+            inspect_source,
+            {"metadata": metadata},
+            row["person_id"],
+            row["value_text"],
         )
         if state != "verified":
             continue

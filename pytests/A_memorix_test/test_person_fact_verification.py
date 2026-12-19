@@ -98,9 +98,15 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
             )
         profiles = PersonProfileService(metadata_store=store)
         monkeypatch.setattr(profiles, "_verified_profile_evidence", lambda pid, limit: [{"content": "她收藏藏品256。"}])
-        service = MemoryProfileAdminService(cast(SDKMemoryKernel, SimpleNamespace(
-            metadata_store=store, person_profile_service=profiles,
-        )))
+        service = MemoryProfileAdminService(
+            cast(
+                SDKMemoryKernel,
+                SimpleNamespace(
+                    metadata_store=store,
+                    person_profile_service=profiles,
+                ),
+            )
+        )
         candidates = service._uncertain_profile_candidates("test:alice", "你还收藏藏品256吗")
         assert candidates["uncertain_fact_count"] == 257
         assert any("藏品256" in item["text"] for item in candidates["uncertain_candidates"])
@@ -130,7 +136,11 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
         monkeypatch.setattr(person_fact_reverification, "a_memorix_host_service", host)
 
         def inspect(row, pid, fact):
-            if pid == "test:alice" and row["metadata"]["evidence_message_ids"] == ["m-256"] and fact == "她收藏藏品256。":
+            if (
+                pid == "test:alice"
+                and row["metadata"]["evidence_message_ids"] == ["m-256"]
+                and fact == "她收藏藏品256。"
+            ):
                 return "verified", "m-256"
             return "insufficient", ""
 

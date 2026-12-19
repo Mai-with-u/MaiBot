@@ -134,7 +134,9 @@ async def test_inflight_save_does_not_block_loop_or_release_locks_on_cancel(oper
         _sleep_background=wake,
         _persist=save,
         _save_vector_store=save,
-        vector_store=SimpleNamespace(needs_training=lambda threshold: True, warmup_index=lambda **kw: {"trained": True}),
+        vector_store=SimpleNamespace(
+            needs_training=lambda threshold: True, warmup_index=lambda **kw: {"trained": True}
+        ),
     )
     typed_kernel = cast(SDKMemoryKernel, kernel)
     kernel._runtime_dependency_service = MemoryRuntimeDependencyService(typed_kernel)
@@ -177,9 +179,13 @@ async def test_backfill_marks_done_only_after_durable_save(fail_save):
         return 0, 0, "", [], []
 
     kernel = SimpleNamespace(
-        _vector_space_write_lock=asyncio.Lock(), _storage_cleanup_lock=asyncio.Lock(),
-        _persist=persist, _vector_rebuild_status=lambda: {}, _paragraph_store=lambda: {"a"},
-        _is_embedding_degraded=lambda: False, embedding_manager=object(),
+        _vector_space_write_lock=asyncio.Lock(),
+        _storage_cleanup_lock=asyncio.Lock(),
+        _persist=persist,
+        _vector_rebuild_status=lambda: {},
+        _paragraph_store=lambda: {"a"},
+        _is_embedding_degraded=lambda: False,
+        embedding_manager=object(),
         _encode_and_add_rebuild_vectors=encode,
         metadata_store=SimpleNamespace(
             fetch_paragraph_vector_backfill_batch=lambda **kw: [{"paragraph_hash": "a"}],
@@ -187,7 +193,9 @@ async def test_backfill_marks_done_only_after_durable_save(fail_save):
             mark_paragraph_vector_backfill_done=lambda hashes: events.append("done"),
         ),
     )
-    task = asyncio.create_task(MemoryVectorRuntimeService(cast(SDKMemoryKernel, kernel))._run_paragraph_backfill_once(limit=1, max_retry=1))
+    task = asyncio.create_task(
+        MemoryVectorRuntimeService(cast(SDKMemoryKernel, kernel))._run_paragraph_backfill_once(limit=1, max_retry=1)
+    )
     try:
         assert await asyncio.to_thread(entered.wait, 3)
         if not fail_save:
@@ -204,10 +212,18 @@ async def test_backfill_marks_done_only_after_durable_save(fail_save):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("adaptive", "pressure", "expected_delay"),
-    [(False, "continuous", 0), (True, "none", 0), (True, "late", 0.5),
-     (True, "recent", 2), (True, "continuous", 5), (True, "shutdown", 0.5)],
+    [
+        (False, "continuous", 0),
+        (True, "none", 0),
+        (True, "late", 0.5),
+        (True, "recent", 2),
+        (True, "continuous", 5),
+        (True, "shutdown", 0.5),
+    ],
 )
-async def test_backfill_defers_only_before_claim_and_has_bounded_progress(monkeypatch, adaptive, pressure, expected_delay):
+async def test_backfill_defers_only_before_claim_and_has_bounded_progress(
+    monkeypatch, adaptive, pressure, expected_delay
+):
     now = 100.0
     sleeps, claims = [], []
     store = SimpleNamespace(last_slow_search_lock_at=-float("inf"))

@@ -13,6 +13,7 @@ def test_sqlite_page_cache_applies_to_all_worker_connections(tmp_path: Path, cac
     store = MetadataStore(data_dir=tmp_path, cache_kib=cache_kib)
     store.connect()
     try:
+
         def read_budget() -> int:
             return store.get_connection().execute("PRAGMA cache_size").fetchone()[0]
 

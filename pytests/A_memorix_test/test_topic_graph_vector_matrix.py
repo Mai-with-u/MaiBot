@@ -11,7 +11,10 @@ def test_missing_relation_vectors_share_zero_storage(tmp_path: Path) -> None:
     store = VectorStore(dimension=2048, data_dir=tmp_path)
     ids = [str(i) for i in range(2048)]
     matrix, valid = topic_graph.TopicImportanceSolver._fetch_vectors_matrix(
-        store, ids, 2048, typed_prefix="relation:",
+        store,
+        ids,
+        2048,
+        typed_prefix="relation:",
     )
 
     assert matrix.shape == (2048, 2048) and matrix.dtype == np.float32
@@ -89,7 +92,8 @@ def test_replay_still_reads_original_mapping_after_compaction(tmp_path: Path) ->
 
 
 def test_mixed_relation_vectors_keep_original_rows_and_scores(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = VectorStore(dimension=8, data_dir=tmp_path)
     ids = [str(i) for i in range(520)]
@@ -109,7 +113,10 @@ def test_mixed_relation_vectors_keep_original_rows_and_scores(
 
     monkeypatch.setattr(np.linalg, "norm", record_norm)
     actual, valid = topic_graph.TopicImportanceSolver._fetch_vectors_matrix(
-        store, ids, 8, typed_prefix="relation:",
+        store,
+        ids,
+        8,
+        typed_prefix="relation:",
     )
     assert actual.tobytes() == expected.tobytes()
     np.testing.assert_array_equal(valid, expected_valid)

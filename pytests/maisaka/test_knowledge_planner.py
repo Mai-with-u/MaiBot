@@ -20,18 +20,33 @@ from src.services.memory_service import MemoryHit, MemorySearchResult
 async def test_private_knowledge_query_does_not_resolve_current_person(monkeypatch, passage):
     resolve = AsyncMock(side_effect=AssertionError("人物解析不应执行"))
     monkeypatch.setattr(query_memory, "_resolve_person_id", resolve)
-    search = AsyncMock(return_value=MemorySearchResult(
-        purpose="knowledge", retrieval_status="candidates", evidence_assessment="unverified",
-        hits=[MemoryHit(content=passage, evidence_id="K1", provenance=[{"name": "蓝舟", "version": "2"}])],
-    ))
+    search = AsyncMock(
+        return_value=MemorySearchResult(
+            purpose="knowledge",
+            retrieval_status="candidates",
+            evidence_assessment="unverified",
+            hits=[MemoryHit(content=passage, evidence_id="K1", provenance=[{"name": "蓝舟", "version": "2"}])],
+        )
+    )
     monkeypatch.setattr(query_memory.memory_service, "search", search)
-    runtime = Mock(session_id="real", log_prefix="test", chat_stream=SimpleNamespace(
-        platform="qq", user_id="current-user", group_id="",
-    ))
+    runtime = Mock(
+        session_id="real",
+        log_prefix="test",
+        chat_stream=SimpleNamespace(
+            platform="qq",
+            user_id="current-user",
+            group_id="",
+        ),
+    )
     context = BuiltinToolRuntimeContext(Mock(), runtime)
-    invocation = ToolInvocation(tool_name="query_memory", arguments={
-        "purpose": "knowledge", "query": "林舟的身份", "installation_ids": ["p"],
-    })
+    invocation = ToolInvocation(
+        tool_name="query_memory",
+        arguments={
+            "purpose": "knowledge",
+            "query": "林舟的身份",
+            "installation_ids": ["p"],
+        },
+    )
     response = await query_memory.handle_tool(context, invocation)
     resolve.assert_not_awaited()
     assert search.call_count == 1
@@ -47,11 +62,20 @@ async def test_private_knowledge_query_does_not_resolve_current_person(monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extra", [
-    {"mode": "episode"}, {"person_name": "林舟"}, {"time_start": "2026/01/01"},
-    {"respect_filter": False}, {"installation_ids": "p"}, {"purpose": "bad"},
-    {"limit": 0}, {"limit": 21}, {"limit": -1},
-])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"mode": "episode"},
+        {"person_name": "林舟"},
+        {"time_start": "2026/01/01"},
+        {"respect_filter": False},
+        {"installation_ids": "p"},
+        {"purpose": "bad"},
+        {"limit": 0},
+        {"limit": 21},
+        {"limit": -1},
+    ],
+)
 async def test_invalid_knowledge_parameters_fail_before_search(monkeypatch, extra):
     search = AsyncMock()
     monkeypatch.setattr(query_memory.memory_service, "search", search)
@@ -96,11 +120,13 @@ async def test_focus_catalog_follows_live_query_memory_routes():
 @pytest.mark.asyncio
 async def test_catalog_is_refreshed_between_requests_and_has_no_cross_chat_cache(monkeypatch):
     service = MaisakaChatLoopService()
-    catalog = AsyncMock(side_effect=[
-        {"success": True, "items": [{"name": "v1"}]},
-        {"success": True, "items": [{"name": "v2"}]},
-        {"success": True, "items": []},
-    ])
+    catalog = AsyncMock(
+        side_effect=[
+            {"success": True, "items": [{"name": "v1"}]},
+            {"success": True, "items": [{"name": "v2"}]},
+            {"success": True, "items": []},
+        ]
+    )
     monkeypatch.setattr("src.maisaka.chat_loop_service.memory_service.knowledge_catalog", catalog)
     first = await service._build_knowledge_catalog_message(["a", "a"])
     second = await service._build_knowledge_catalog_message(["a", "b"])

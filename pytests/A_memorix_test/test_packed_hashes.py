@@ -79,8 +79,11 @@ def test_vector_metadata_preserves_nonstandard_layout_and_rejects_corruption(tmp
     path.write_text(raw[:-1] + ', "known_hashes": ["duplicate"]}', encoding="utf-8")
     assert read_vector_metadata(path) == {**base, "known_hashes": ["duplicate"]}
     for broken in (
-        raw[:-2], raw[:-2] + ",]}", raw.replace(keys[8300], 'broken"quote'),
-        raw.replace('"known_hashes":', '"known_hashes"\v:'), raw + "x",
+        raw[:-2],
+        raw[:-2] + ",]}",
+        raw.replace(keys[8300], 'broken"quote'),
+        raw.replace('"known_hashes":', '"known_hashes"\v:'),
+        raw + "x",
     ):
         path.write_text(broken, encoding="utf-8")
         for header_only in (False, True):
@@ -118,8 +121,11 @@ def test_hash_view_obeys_sql_row_order_and_incremental_visibility(kind: str) -> 
     packed = PackedHashSet.build(keys)
     assert isinstance(packed, PackedHashSet)
     rows = {
-        "exact": keys, "subrange": keys[:-9], "mixed": [*keys[3:], "missing", "0" * 64],
-        "empty": [], "duplicates": [*keys, " " + keys[0]],
+        "exact": keys,
+        "subrange": keys[:-9],
+        "mixed": [*keys[3:], "missing", "0" * 64],
+        "empty": [],
+        "duplicates": [*keys, " " + keys[0]],
     }[kind]
     store = MetadataStore()
     db = sqlite3.connect(":memory:")
@@ -131,7 +137,8 @@ def test_hash_view_obeys_sql_row_order_and_incremental_visibility(kind: str) -> 
             "updated_at REAL, created_at REAL, is_deleted INTEGER)"
         )
         db.executemany(
-            "INSERT INTO paragraphs VALUES(?, NULL, ?, NULL, NULL, 0)", ((key, i) for i, key in enumerate(rows)),
+            "INSERT INTO paragraphs VALUES(?, NULL, ?, NULL, NULL, 0)",
+            ((key, i) for i, key in enumerate(rows)),
         )
         expected, times, _ = TopicImportanceSolver._paragraph_timeline(store)
         view, actual_times, _ = TopicImportanceSolver._paragraph_timeline(store, hash_references=packed.base)

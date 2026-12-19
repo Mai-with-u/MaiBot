@@ -36,19 +36,28 @@ async def test_failed_graph_load_does_not_repeat_empty_projection_assertions(tmp
     graph = GraphStore(data_dir=tmp_path / "graph")
     graph.add_edges([("甲", "绿茶")], relation_hashes=["relation"])
     graph.save()
+
     def fail_load(self):
         raise PermissionError("test graph read permission failure")
 
     monkeypatch.setattr(GraphStore, "load", fail_load)
-    kernel = SDKMemoryKernel(plugin_root=tmp_path, config={
-        "storage": {"data_dir": str(tmp_path)}, "embedding": {"dimension": 4},
-        "image_memory": {"enabled": False},
-        "retrieval": {"sparse": {"enabled": False}, "vector_pools": {"mode": "single"}},
-    })
-    monkeypatch.setattr(kernel_module, "create_embedding_api_adapter", lambda **kwargs: SimpleNamespace(
-        default_dimension=4,
-        get_embedding_fingerprint=lambda **kwargs: {"hash": "test", "dimension": 4, "source": "observed"},
-    ))
+    kernel = SDKMemoryKernel(
+        plugin_root=tmp_path,
+        config={
+            "storage": {"data_dir": str(tmp_path)},
+            "embedding": {"dimension": 4},
+            "image_memory": {"enabled": False},
+            "retrieval": {"sparse": {"enabled": False}, "vector_pools": {"mode": "single"}},
+        },
+    )
+    monkeypatch.setattr(
+        kernel_module,
+        "create_embedding_api_adapter",
+        lambda **kwargs: SimpleNamespace(
+            default_dimension=4,
+            get_embedding_fingerprint=lambda **kwargs: {"hash": "test", "dimension": 4, "source": "observed"},
+        ),
+    )
     monkeypatch.setattr(kernel, "_start_background_tasks", AsyncMock())
     try:
         await kernel.initialize()
@@ -84,6 +93,7 @@ async def test_projection_runs_outside_event_loop_and_preserves_failures(tmp_pat
 
     monkeypatch.setattr(MemoryMaintenanceService, "_reconcile_relation_graph_projection_jobs", record_thread)
     if save_fails:
+
         def fail_save():
             raise OSError("test graph snapshot write failure")
 

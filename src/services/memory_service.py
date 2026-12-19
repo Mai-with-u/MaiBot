@@ -23,11 +23,17 @@ def allows_silent_recall(source: str, metadata: Dict[str, Any]) -> bool:
 
 
 def format_knowledge_evidence(hit: Dict[str, Any]) -> str:
-    lines = [f"[{hit.get('evidence_id', '')}] {hit.get('content', '')}",
-             "来源: " + json.dumps(hit.get("provenance", []), ensure_ascii=False)]
+    lines = [
+        f"[{hit.get('evidence_id', '')}] {hit.get('content', '')}",
+        "来源: " + json.dumps(hit.get("provenance", []), ensure_ascii=False),
+    ]
     for context in hit.get("context", []):
-        lines.extend([f"[{context.get('evidence_id', '')}] {context.get('content', '')}",
-                      "来源: " + json.dumps(context.get("provenance", []), ensure_ascii=False)])
+        lines.extend(
+            [
+                f"[{context.get('evidence_id', '')}] {context.get('content', '')}",
+                "来源: " + json.dumps(context.get("provenance", []), ensure_ascii=False),
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -55,8 +61,11 @@ class MemoryHit:
             "metadata": self.metadata,
             "episode_id": self.episode_id,
             "title": self.title,
-            **({"evidence_id": self.evidence_id, "provenance": self.provenance, "context": self.context}
-               if self.evidence_id else {}),
+            **(
+                {"evidence_id": self.evidence_id, "provenance": self.provenance, "context": self.context}
+                if self.evidence_id
+                else {}
+            ),
         }
 
 
@@ -93,9 +102,15 @@ class MemorySearchResult:
             "hits": [item.to_dict() for item in self.hits],
             "filtered": self.filtered,
             **self.runtime_status,
-            **({"purpose": self.purpose, "retrieval_status": self.retrieval_status,
-                "evidence_assessment": self.evidence_assessment}
-               if self.purpose == "knowledge" or self.retrieval_status else {}),
+            **(
+                {
+                    "purpose": self.purpose,
+                    "retrieval_status": self.retrieval_status,
+                    "evidence_assessment": self.evidence_assessment,
+                }
+                if self.purpose == "knowledge" or self.retrieval_status
+                else {}
+            ),
         }
 
 
@@ -232,11 +247,23 @@ class MemoryService:
             purpose=str(payload.get("purpose", "memory")),
             retrieval_status=str(payload.get("retrieval_status", "")),
             evidence_assessment=str(payload.get("evidence_assessment", "")),
-            runtime_status={key: payload[key] for key in (
-                "degraded", "retrieval_ready", "retrieval_mode", "available_channels",
-                "unavailable_channels", "elapsed_ms", "reason", "message", "disabled",
-                "initializing", "initialization_failed",
-            ) if key in payload},
+            runtime_status={
+                key: payload[key]
+                for key in (
+                    "degraded",
+                    "retrieval_ready",
+                    "retrieval_mode",
+                    "available_channels",
+                    "unavailable_channels",
+                    "elapsed_ms",
+                    "reason",
+                    "message",
+                    "disabled",
+                    "initializing",
+                    "initialization_failed",
+                )
+                if key in payload
+            },
         )
 
     @staticmethod
@@ -269,11 +296,17 @@ class MemoryService:
         if purpose not in {"memory", "knowledge"} or (purpose == "memory" and installation_ids):
             return MemorySearchResult(success=False, error="invalid_purpose_or_installation_selection")
         if purpose == "knowledge" and (
-            mode != "search" or person_id or time_start is not None or time_end is not None
-            or not respect_filter or not clean_query or not 1 <= limit <= 20
+            mode != "search"
+            or person_id
+            or time_start is not None
+            or time_end is not None
+            or not respect_filter
+            or not clean_query
+            or not 1 <= limit <= 20
         ):
-            return MemorySearchResult(success=False, purpose=purpose, retrieval_status="error",
-                                      error="invalid_knowledge_parameters")
+            return MemorySearchResult(
+                success=False, purpose=purpose, retrieval_status="error", error="invalid_knowledge_parameters"
+            )
         normalized_time_start = None if time_start in {None, ""} else time_start
         normalized_time_end = None if time_end in {None, ""} else time_end
         if not clean_query and normalized_time_start is None and normalized_time_end is None:
@@ -285,8 +318,11 @@ class MemoryService:
                     "query": clean_query,
                     "limit": max(1, int(limit)),
                     "mode": mode,
-                    **({"purpose": purpose, "installation_ids": installation_ids or []}
-                       if purpose == "knowledge" else {}),
+                    **(
+                        {"purpose": purpose, "installation_ids": installation_ids or []}
+                        if purpose == "knowledge"
+                        else {}
+                    ),
                     "chat_id": chat_id,
                     "person_id": person_id,
                     "time_start": normalized_time_start,
@@ -333,8 +369,11 @@ class MemoryService:
         if session is None:
             return {"success": False, "status": "unavailable", "items": []}
         return await self.bundle_admin(
-            action="catalog", chat_id=session.session_id, group_id=session.group_id or "",
-            user_id=session.user_id or "", timeout_ms=10000,
+            action="catalog",
+            chat_id=session.session_id,
+            group_id=session.group_id or "",
+            user_id=session.user_id or "",
+            timeout_ms=10000,
         )
 
     async def enqueue_feedback_task(

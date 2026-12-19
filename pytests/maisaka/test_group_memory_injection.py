@@ -24,8 +24,10 @@ async def test_recent_memory_refresh_dispatch_and_cache(monkeypatch, is_group):
     ]
     config = recall.global_config.a_memorix.integration
     for name, value in {
-        "heuristic_memory_recall_enabled": True, "heuristic_memory_recall_window_size": 20,
-        "heuristic_memory_recall_limit": 3, "heuristic_memory_recall_cache_ttl_seconds": 300,
+        "heuristic_memory_recall_enabled": True,
+        "heuristic_memory_recall_window_size": 20,
+        "heuristic_memory_recall_limit": 3,
+        "heuristic_memory_recall_cache_ttl_seconds": 300,
         "heuristic_memory_cross_chat_enabled": False,
     }.items():
         monkeypatch.setattr(config, name, value)
@@ -47,7 +49,12 @@ async def test_recent_memory_refresh_dispatch_and_cache(monkeypatch, is_group):
     assert second == first
     if is_group:
         topic.assert_awaited_once_with(
-            messages=texts, chat_id="stream", group_id="group", window_size=20, limit=12, cross_chat=False,
+            messages=texts,
+            chat_id="stream",
+            group_id="group",
+            window_size=20,
+            limit=12,
+            cross_chat=False,
         )
         impression.assert_not_awaited()
         search.assert_not_awaited()

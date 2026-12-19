@@ -125,7 +125,9 @@ def test_windowed_reuses_scope_and_scans_once_per_batch(tmp_path: Path, monkeypa
     store.save()
 
 
-def test_global_batch_reuses_prefix_until_delete_or_scope_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_global_batch_reuses_prefix_until_delete_or_scope_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(WindowedSQ8, "BLOCK_BYTES", 5 * 32)
     native = _store(tmp_path / "native", 0)
     store = _store(tmp_path / "bounded")
@@ -165,7 +167,9 @@ def test_global_batch_reuses_prefix_until_delete_or_scope_change(tmp_path: Path,
     assert index._prefix is None
     compare(0, 93)
     assert store.search(queries[2], k=2, allowed_ids=keys[2:6]) == native.search(
-        queries[2], k=2, allowed_ids=keys[2:6],
+        queries[2],
+        k=2,
+        allowed_ids=keys[2:6],
     )
     assert index._prefix is None and index._cache is not None
 
@@ -187,7 +191,8 @@ def test_large_batch_splits_scoring_without_changing_ties(tmp_path: Path) -> Non
 
 
 def test_overlapping_windows_reuse_only_unchanged_global_queries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vectors = np.random.default_rng(305).standard_normal((4099, 256), dtype=np.float32)
     vectors[::9] = vectors[2]
@@ -300,7 +305,9 @@ def test_windowed_reuses_only_unchanged_metadata_fingerprint(tmp_path: Path, mon
     assert read(path)["embedding_fingerprint"] == {"hash": "replacement"}
 
 
-def test_windowed_failed_snapshot_validation_keeps_previous_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_windowed_failed_snapshot_validation_keeps_previous_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = _store(tmp_path)
     store.save()
     path = tmp_path / "vectors.index"

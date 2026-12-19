@@ -86,9 +86,7 @@ def _normalize_document(raw: Any, index: int) -> Dict[str, Any]:
     for triple_index, triple in enumerate(triples):
         if not isinstance(triple, list) or len(triple) != 3:
             raise ValueError(f"{label}.triples[{triple_index}] 必须是三个字符串组成的数组")
-        clean_triples.append([
-            _nonempty_string(item, f"{label}.triples[{triple_index}] 的字段") for item in triple
-        ])
+        clean_triples.append([_nonempty_string(item, f"{label}.triples[{triple_index}] 的字段") for item in triple])
     time_meta = raw.get("time_meta", {})
     metadata = raw.get("metadata", {})
     if not isinstance(time_meta, dict) or not isinstance(metadata, dict):
@@ -190,7 +188,11 @@ def main() -> None:
     if args.output.suffix.lower() != ".amembundle":
         parser.error("输出文件必须使用 .amembundle 扩展名")
     manifest = build_bundle(args.source, args.output)
-    print(json.dumps({"path": str(args.output), "package": manifest["package"], "counts": manifest["counts"]}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {"path": str(args.output), "package": manifest["package"], "counts": manifest["counts"]}, ensure_ascii=False
+        )
+    )
 
 
 if __name__ == "__main__":

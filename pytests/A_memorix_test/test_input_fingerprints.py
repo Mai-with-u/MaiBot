@@ -20,12 +20,18 @@ def test_input_fingerprints_round_trip_and_overlay(tmp_path: Path, monkeypatch: 
     path = tmp_path / "embedding_inputs.json"
     original = {
         f"{kind}:{_hash(str(i))}": _hash(str(i if i % 2 else -i))
-        for kind in ("paragraph", "entity", "relation") for i in range(333)
+        for kind in ("paragraph", "entity", "relation")
+        for i in range(333)
     }
-    original.update({
-        "paragraph:" + "0" * 64: "0" * 64, "paragraph:" + "F" * 64: "0" * 64,
-        "paragraph:非标准, \"键\n": "值", "custom:key": "old", "relation:" + "f" * 64: "legacy",
-    })
+    original.update(
+        {
+            "paragraph:" + "0" * 64: "0" * 64,
+            "paragraph:" + "F" * 64: "0" * 64,
+            'paragraph:非标准, "键\n': "值",
+            "custom:key": "old",
+            "relation:" + "f" * 64: "legacy",
+        }
+    )
     path.write_text(json.dumps(original, ensure_ascii=False, sort_keys=True), encoding="utf-8")
     loaded = InputFingerprints.read(path)
     assert isinstance(loaded, InputFingerprints)
@@ -35,7 +41,8 @@ def test_input_fingerprints_round_trip_and_overlay(tmp_path: Path, monkeypatch: 
     changes = {
         "paragraph:" + _hash("1"): _hash("changed"),
         "relation:" + _hash("2"): _hash("2"),
-        "custom:key": "new", "paragraph:" + _hash("new"): _hash("new"),
+        "custom:key": "new",
+        "paragraph:" + _hash("new"): _hash("new"),
     }
     for key, value in changes.items():
         loaded[key] = value
@@ -48,7 +55,7 @@ def test_input_fingerprints_round_trip_and_overlay(tmp_path: Path, monkeypatch: 
 
 def test_input_fingerprints_legacy_and_corrupt_json(tmp_path: Path) -> None:
     path = tmp_path / "embedding_inputs.json"
-    for raw in ('{}', '  {"z": "1", "a": "2"}', '{"x": "1", "x": "2"}', '{"b": "1", "a": "2"}'):
+    for raw in ("{}", '  {"z": "1", "a": "2"}', '{"x": "1", "x": "2"}', '{"b": "1", "a": "2"}'):
         path.write_text(raw, encoding="utf-8")
         assert dict(InputFingerprints.read(path)) == json.loads(raw)
     path.write_text('{"a": "b", "c": ', encoding="utf-8")

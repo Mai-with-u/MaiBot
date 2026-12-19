@@ -73,8 +73,14 @@ def test_direct_fact_needs_exact_author_and_real_message(identity_store):
     _, sessions = identity_store
     with sessions() as session:
         session.add(message("1001", "甲", "我对花生过敏。").to_db_instance())
-    row = {"metadata": {"chat_id": "existing-real-session", "platform": "qq",
-                        "evidence_message_ids": ["m1"], "writeback_source": "memory_flow_service"}}
+    row = {
+        "metadata": {
+            "chat_id": "existing-real-session",
+            "platform": "qq",
+            "evidence_message_ids": ["m1"],
+            "writeback_source": "memory_flow_service",
+        }
+    }
     pid = person_info.get_person_id("qq", "1001")
     other = person_info.get_person_id("qq", "1002")
     assert inspect_source(row, pid, "她对花生过敏。")[0] == "verified"
@@ -98,7 +104,8 @@ def test_bad_source_does_not_block_next_verification(identity_store):
         session.add(message("1001", "甲", "我喜欢狗。", message_id="m2").to_db_instance())
     for mid, fact in [("m1", "我喜欢猫。"), ("m2", "我喜欢狗。")]:
         store.add_paragraph(
-            fact, source=f"person_fact:{pid}",
+            fact,
+            source=f"person_fact:{pid}",
             metadata={"chat_id": "existing-real-session", "platform": "qq", "evidence_message_ids": [mid]},
         )
     assert store.verify_person_fact_batch() == 2
@@ -118,9 +125,7 @@ def test_renamed_sender_must_match_both_message_and_stored_identity(identity_sto
     text = "[U1]喜欢猫。"
     fact = current.restore_text(text)
     pid = person_info.get_person_id("qq", "1001")
-    meta = {
-        **current.metadata([text]), "chat_id": msg.session_id, "platform": "qq", "evidence_message_ids": ["m1"]
-    }
+    meta = {**current.metadata([text]), "chat_id": msg.session_id, "platform": "qq", "evidence_message_ids": ["m1"]}
     key = store.add_paragraph(fact, source="chat_summary:existing-real-session", metadata=meta)
     store.verify_written_fact(key, pid, fact)
     assert store.verified_facts(store.get_paragraph(key), pid) == [fact]
@@ -313,9 +318,9 @@ def test_alias_resolver_does_not_pick_first_same_name_or_match_substrings(identi
     assert PersonProfileService.resolve_person_id("同名", metadata_store=store) == ""
     assert PersonProfileService.resolve_person_id("群名片", metadata_store=store) == ""
     SummaryIdentityContext(store, [message("1001", "曾用名", "杭州")]).render()
-    assert PersonProfileService.resolve_person_id("曾用名", metadata_store=store, platform="qq", group_id="g1") == person_info.get_person_id(
-        "qq", "1001"
-    )
+    assert PersonProfileService.resolve_person_id(
+        "曾用名", metadata_store=store, platform="qq", group_id="g1"
+    ) == person_info.get_person_id("qq", "1001")
     SummaryIdentityContext(store, [message("1002", "曾用名", "成都")]).render()
     assert PersonProfileService.resolve_person_id("曾用名", metadata_store=store, platform="qq", group_id="g1") == ""
 
@@ -443,10 +448,16 @@ async def test_host_resolves_historical_alias_and_rejects_ambiguous_name(identit
     host._runtime_state = "ready"
     host._config_cache = {"plugin": {"enabled": True}}
     for alias in ["旧昵称", "新昵称"]:
-        result = await host.invoke("memory_profile_admin", {"action": "resolve_identity", "identifier": alias, "platform": "qq", "group_id": "g1"})
+        result = await host.invoke(
+            "memory_profile_admin",
+            {"action": "resolve_identity", "identifier": alias, "platform": "qq", "group_id": "g1"},
+        )
         assert result == {"success": True, "person_id": person_info.get_person_id("qq", "1001")}
     SummaryIdentityContext(store, [message("1002", "新昵称", "另一个同名用户")]).render()
-    result = await host.invoke("memory_profile_admin", {"action": "resolve_identity", "identifier": "新昵称", "platform": "qq", "group_id": "g1"})
+    result = await host.invoke(
+        "memory_profile_admin",
+        {"action": "resolve_identity", "identifier": "新昵称", "platform": "qq", "group_id": "g1"},
+    )
     assert result == {"success": True, "person_id": ""}
 
 

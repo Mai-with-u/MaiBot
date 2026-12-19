@@ -49,7 +49,10 @@ class RecentChatMemorySearch:
         hit_service = kernel._get_search_hit_service()
         # 话题召回只读取可见段落，图锚点按全图匹配，无需查询三张关联表。
         scope = await cancellation_safe_to_thread(
-            hit_service._resolve_retrieval_scope, chat_id, shared_chat_ids, paragraphs_only=True,
+            hit_service._resolve_retrieval_scope,
+            chat_id,
+            shared_chat_ids,
+            paragraphs_only=True,
         )
         if scope is None or not scope.paragraph_ids:
             return {"hits": []}

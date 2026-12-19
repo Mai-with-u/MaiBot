@@ -311,7 +311,12 @@ async def test_runtime_lifecycle_shutdown_preserves_cleanup_semantics(
     await kernel.shutdown()
 
     assert events == [
-        "stop_background", "import_shutdown", "tuning_shutdown", "persist", "sparse_unload", "metadata_close"
+        "stop_background",
+        "import_shutdown",
+        "tuning_shutdown",
+        "persist",
+        "sparse_unload",
+        "metadata_close",
     ]
     assert kernel._initialized is False
     assert kernel._request_dedup_tasks == {}

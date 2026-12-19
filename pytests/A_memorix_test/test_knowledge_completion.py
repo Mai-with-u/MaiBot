@@ -33,8 +33,11 @@ def kernel(tmp_path, monkeypatch):
 
     def status():
         return {
-            "degraded": False, "retrieval_ready": True, "retrieval_mode": "hybrid",
-            "available_channels": ["semantic", "sparse"], "unavailable_channels": [],
+            "degraded": False,
+            "retrieval_ready": True,
+            "retrieval_mode": "hybrid",
+            "available_channels": ["semantic", "sparse"],
+            "unavailable_channels": [],
         }
 
     monkeypatch.setattr(value, "_runtime_capability_status", status, raising=False)
@@ -47,18 +50,41 @@ def kernel(tmp_path, monkeypatch):
     value.metadata_store.close()
 
 
-def install(kernel, installation_id="global", *, chat_id="", content="蓝舟号的船长是林舟。",
-            content_level="knowledge", status="installed", document_metadata=None, version="1.0"):
+def install(
+    kernel,
+    installation_id="global",
+    *,
+    chat_id="",
+    content="蓝舟号的船长是林舟。",
+    content_level="knowledge",
+    status="installed",
+    document_metadata=None,
+    version="1.0",
+):
     paragraph_hash = kernel.metadata_store.add_paragraph(
-        content, source="knowledge_pack:synthetic", metadata={"chat_id": "deliberately-wrong-chat"},
+        content,
+        source="knowledge_pack:synthetic",
+        metadata={"chat_id": "deliberately-wrong-chat"},
     )
     _bundle_admin(kernel)._register_installation(
-        {"package": {"id": "synthetic." + installation_id, "version": version,
-                     "name": installation_id, "description": "公开合成资料" * 30},
-         "content_level": content_level, "content_digest": installation_id},
-        installation_id=installation_id, scope_type="chat" if chat_id else "global",
-        scope_key=chat_id or "global", chat_id=chat_id, mappings=[("doc", paragraph_hash)],
-        resources=[], status=status, document_metadata={"doc": document_metadata} if document_metadata else None,
+        {
+            "package": {
+                "id": "synthetic." + installation_id,
+                "version": version,
+                "name": installation_id,
+                "description": "公开合成资料" * 30,
+            },
+            "content_level": content_level,
+            "content_digest": installation_id,
+        },
+        installation_id=installation_id,
+        scope_type="chat" if chat_id else "global",
+        scope_key=chat_id or "global",
+        chat_id=chat_id,
+        mappings=[("doc", paragraph_hash)],
+        resources=[],
+        status=status,
+        document_metadata={"doc": document_metadata} if document_metadata else None,
     )
     return paragraph_hash
 
@@ -72,9 +98,12 @@ async def test_catalog_and_scope_share_installation_visibility(kernel):
     hashes = {
         name: install(kernel, name, chat_id=chat, content=name, content_level=level, status=status)
         for name, chat, level, status in [
-            ("global", "", "knowledge", "installed"), ("current", "a", "knowledge", "installed"),
-            ("shared", "b", "knowledge", "installed"), ("other", "c", "knowledge", "installed"),
-            ("full", "", "full", "installed"), ("pending", "", "knowledge", "installing"),
+            ("global", "", "knowledge", "installed"),
+            ("current", "a", "knowledge", "installed"),
+            ("shared", "b", "knowledge", "installed"),
+            ("other", "c", "knowledge", "installed"),
+            ("full", "", "full", "installed"),
+            ("pending", "", "knowledge", "installing"),
             ("removed", "", "knowledge", "uninstalled"),
         ]
     }
@@ -154,10 +183,15 @@ def test_context_only_uses_document_order_and_obeys_budget(kernel):
     with kernel.metadata_store.transaction(immediate=True) as conn:
         conn.execute("DELETE FROM knowledge_package_paragraphs")
         for index, paragraph in enumerate(hashes):
-            conn.execute("INSERT INTO knowledge_package_paragraphs VALUES (?, ?, ?, ?)", (
-                "p-0", str(index), paragraph,
-                json.dumps({"document_id": "manual", "section_path": "rules", "chunk_index": index}),
-            ))
+            conn.execute(
+                "INSERT INTO knowledge_package_paragraphs VALUES (?, ?, ?, ?)",
+                (
+                    "p-0",
+                    str(index),
+                    paragraph,
+                    json.dumps({"document_id": "manual", "section_path": "rules", "chunk_index": index}),
+                ),
+            )
     service = KnowledgeSearchService(kernel)
     packages, mappings, _ = service.resolve("a")
     _, subset, _ = service.resolve("a", include_associations=False, evidence_hashes=[hashes[4]])
@@ -185,9 +219,15 @@ def test_multiple_sources_still_add_only_one_neighbor_in_each_direction(kernel):
     for installation, index, content in (("a", 0, "甲的前文"), ("b", 0, "乙的前文"), ("b", 2, "乙的后文")):
         neighbor = kernel.metadata_store.add_paragraph(content)
         with kernel.metadata_store.transaction() as conn:
-            conn.execute("INSERT INTO knowledge_package_paragraphs VALUES (?, ?, ?, ?)", (
-                installation, str(index), neighbor, json.dumps({**order, "chunk_index": index}),
-            ))
+            conn.execute(
+                "INSERT INTO knowledge_package_paragraphs VALUES (?, ?, ?, ?)",
+                (
+                    installation,
+                    str(index),
+                    neighbor,
+                    json.dumps({**order, "chunk_index": index}),
+                ),
+            )
     service = KnowledgeSearchService(kernel)
     packages, mappings, _ = service.resolve("real")
     hits = service.build_evidence([result(paragraph)], packages, mappings, 5)
@@ -199,9 +239,13 @@ def test_multiple_sources_still_add_only_one_neighbor_in_each_direction(kernel):
 async def test_knowledge_candidates_never_claim_sufficiency(kernel, count):
     hashes = [install(kernel, str(i), content=f"合成事实{i}") for i in range(count)]
     kernel.retriever.retrieve.return_value = [result(h) for h in hashes]
-    response = await MemorySearchService(kernel).search_memory(KernelSearchRequest(
-        purpose="knowledge", query="合成事实", chat_id="a",
-    ))
+    response = await MemorySearchService(kernel).search_memory(
+        KernelSearchRequest(
+            purpose="knowledge",
+            query="合成事实",
+            chat_id="a",
+        )
+    )
     assert response["retrieval_status"] == ("candidates" if count else "empty")
     assert response["evidence_assessment"] == "unverified"
     if count:
@@ -217,7 +261,9 @@ async def test_error_filtered_unavailable_distinguishable(kernel):
     service = KnowledgeSearchService(kernel)
     invalid = await service.search(KernelSearchRequest(purpose="knowledge", query="x", person_id="person"))
     assert invalid["retrieval_status"] == "error"
-    unavailable = await service.search(KernelSearchRequest(purpose="knowledge", query="x", installation_ids=["missing"]))
+    unavailable = await service.search(
+        KernelSearchRequest(purpose="knowledge", query="x", installation_ids=["missing"])
+    )
     assert unavailable["retrieval_status"] == "unavailable"
     kernel._is_chat_filtered = lambda **kwargs: True
     assert (await service.catalog("blocked"))["filtered"]
@@ -252,7 +298,9 @@ async def test_graph_only_runtime_and_oversized_evidence_are_not_empty_results(k
 
 def test_request_keys_include_purpose_selection_and_policy():
     variants: List[Dict[str, Any]] = [
-        {}, {"purpose": "knowledge"}, {"purpose": "knowledge", "installation_ids": ("a",)},
+        {},
+        {"purpose": "knowledge"},
+        {"purpose": "knowledge", "installation_ids": ("a",)},
         {"purpose": "knowledge", "installation_ids": ("b",)},
         {"purpose": "knowledge", "policy_key": "knowledge-v2"},
     ]
@@ -265,22 +313,31 @@ async def test_bundle_roundtrip_retains_real_source_and_optional_order(tmp_path)
     source = _BundleKernel(tmp_path / "source")
     target = _BundleKernel(tmp_path / "target")
     try:
-        metadata = {"original_source": "https://example.org/synthetic-manual", "document_id": "manual",
-                    "section_path": ["3", "3.1"], "chunk_index": 4}
+        metadata = {
+            "original_source": "https://example.org/synthetic-manual",
+            "document_id": "manual",
+            "section_path": ["3", "3.1"],
+            "chunk_index": 4,
+        }
         source.metadata_store.add_paragraph("公开合成资料。", source="manual", metadata=metadata)
         exported = await _bundle_admin(source).memory_bundle_admin(
-            action="export", content_level="knowledge", include_vectors=False,
+            action="export",
+            content_level="knowledge",
+            include_vectors=False,
             selector={"type": "source", "value": "manual"},
         )
         installed = await _bundle_admin(target).memory_bundle_admin(
-            action="import", path=str(_copy_bundle_for_install(exported["path"], target.data_dir)),
+            action="import",
+            path=str(_copy_bundle_for_install(exported["path"], target.data_dir)),
             scope_type="global",
         )
         assert installed["success"]
         stored = target.metadata_store.query("SELECT document_metadata_json FROM knowledge_package_paragraphs")
         assert json.loads(stored[0]["document_metadata_json"]) == metadata
         reexported = await _bundle_admin(target).memory_bundle_admin(
-            action="export", content_level="knowledge", include_vectors=False,
+            action="export",
+            content_level="knowledge",
+            include_vectors=False,
             selector={"type": "package", "installation_id": installed["installation_id"]},
         )
         loaded = _bundle_admin(target)._load_bundle(Path(reexported["path"]))
@@ -303,19 +360,33 @@ def test_legacy_database_mapping_upgrade_is_idempotent(tmp_path, version):
     for _ in range(2):
         store = MetadataStore(tmp_path)
         store.connect()
-        assert "document_metadata_json" in {r["name"] for r in store.query("PRAGMA table_info(knowledge_package_paragraphs)")}
+        assert "document_metadata_json" in {
+            r["name"] for r in store.query("PRAGMA table_info(knowledge_package_paragraphs)")
+        }
         store.close()
 
 
 @pytest.mark.asyncio
 async def test_host_model_preserves_knowledge_evidence_and_runtime_status(monkeypatch):
     service = MemoryService()
-    invoke = AsyncMock(return_value={
-        "success": True, "retrieval_status": "candidates", "evidence_assessment": "unverified",
-        "degraded": True, "available_channels": ["sparse"], "unavailable_channels": ["semantic"],
-        "hits": [{"evidence_id": "K1", "content": "证据正文", "provenance": [{"name": "资料", "version": "1"}],
-                  "context": [{"evidence_id": "K1.1", "content": "例外", "provenance": []}]}],
-    })
+    invoke = AsyncMock(
+        return_value={
+            "success": True,
+            "retrieval_status": "candidates",
+            "evidence_assessment": "unverified",
+            "degraded": True,
+            "available_channels": ["sparse"],
+            "unavailable_channels": ["semantic"],
+            "hits": [
+                {
+                    "evidence_id": "K1",
+                    "content": "证据正文",
+                    "provenance": [{"name": "资料", "version": "1"}],
+                    "context": [{"evidence_id": "K1.1", "content": "例外", "provenance": []}],
+                }
+            ],
+        }
+    )
     monkeypatch.setattr(service, "_invoke", invoke)
     response = await service.search("问题", purpose="knowledge", installation_ids=["a"], chat_id="real")
     assert invoke.call_args.args[1]["purpose"] == "knowledge"
@@ -334,7 +405,9 @@ async def test_host_keeps_real_chat_for_knowledge_with_global_memory_sharing(mon
     monkeypatch.setattr(host, "is_enabled", lambda: True)
     monkeypatch.setattr(host, "_read_config", lambda: {"global_memory_sharing_enabled": True})
     monkeypatch.setattr("src.A_memorix.host_service.resolve_scope", lambda *_: ({"shared"}, True))
-    await host._invoke("search_memory", {"query": "q", "chat_id": "real", "purpose": "knowledge", "installation_ids": ["p"]})
+    await host._invoke(
+        "search_memory", {"query": "q", "chat_id": "real", "purpose": "knowledge", "installation_ids": ["p"]}
+    )
     request = fake.requests[0]
     assert request.chat_id == "real" and request.shared_chat_ids == ("shared",)
     assert request.purpose == "knowledge" and request.installation_ids == ("p",)
@@ -346,7 +419,12 @@ async def test_host_keeps_real_chat_for_knowledge_with_global_memory_sharing(mon
 @pytest.mark.parametrize("pool_mode", ["single", "dual"])
 async def test_knowledge_forces_both_channels_without_mutating_configuration(kernel, pool_mode):
     from dataclasses import asdict
-    from src.A_memorix.core.retrieval import DualPathRetriever, DualPathRetrieverConfig, SparseBM25Config, VectorPoolsConfig
+    from src.A_memorix.core.retrieval import (
+        DualPathRetriever,
+        DualPathRetrieverConfig,
+        SparseBM25Config,
+        VectorPoolsConfig,
+    )
     from src.A_memorix.core.retrieval.policy import KNOWLEDGE_POLICY
     from pytests.A_memorix_test.test_dual_vector_pool_retrieval import _FakeEmbeddingManager
 
@@ -361,7 +439,7 @@ async def test_knowledge_forces_both_channels_without_mutating_configuration(ker
 
         def search(self, query, k=10, allowed_ids=None):
             events.append(("semantic", allowed_ids))
-            rows = [(secret, 1.0), (semantic, .99)]
+            rows = [(secret, 1.0), (semantic, 0.99)]
             rows = [(h, score) for h, score in rows if allowed_ids is None or h in allowed_ids]
             return [r[0] for r in rows[:k]], [r[1] for r in rows[:k]]
 
@@ -371,15 +449,24 @@ async def test_knowledge_forces_both_channels_without_mutating_configuration(ker
 
         def search(self, query, k, allowed_ids=None):
             events.append(("sparse", allowed_ids))
-            return [{"hash": h, "score": score, "matched_token_count": 1} for h, score in
-                    [(secret, 10), (keyword, 1)] if allowed_ids is None or h in allowed_ids][:k]
+            return [
+                {"hash": h, "score": score, "matched_token_count": 1}
+                for h, score in [(secret, 10), (keyword, 1)]
+                if allowed_ids is None or h in allowed_ids
+            ][:k]
 
     config = DualPathRetrieverConfig(
-        enable_ppr=False, sparse=SparseBM25Config(mode="auto"), vector_pools=VectorPoolsConfig(mode=pool_mode),
+        enable_ppr=False,
+        sparse=SparseBM25Config(mode="auto"),
+        vector_pools=VectorPoolsConfig(mode=pool_mode),
     )
     retriever = DualPathRetriever(
-        cast(VectorStore, SemanticStore()), None, kernel.metadata_store, cast(EmbeddingAPIAdapter, _FakeEmbeddingManager()),
-        sparse_index=cast(SparseBM25Index, SparseIndex()), config=config,
+        cast(VectorStore, SemanticStore()),
+        None,
+        kernel.metadata_store,
+        cast(EmbeddingAPIAdapter, _FakeEmbeddingManager()),
+        sparse_index=cast(SparseBM25Index, SparseIndex()),
+        config=config,
     )
     if pool_mode == "single":
         # 单池运行时仍会构造两个独立的空向量库。
@@ -420,12 +507,15 @@ async def test_graph_support_scope_is_applied_before_expansion_limit(kernel):
         dimension = 4
 
         def search(self, query, k=10, allowed_ids=None):
-            rows = [("relation:" + relation, .9)]
+            rows = [("relation:" + relation, 0.9)]
             rows = [(h, score) for h, score in rows if allowed_ids is None or h in allowed_ids]
             return [r[0] for r in rows[:k]], [r[1] for r in rows[:k]]
 
     retriever = DualPathRetriever(
-        cast(VectorStore, Store()), None, kernel.metadata_store, cast(EmbeddingAPIAdapter, _FakeEmbeddingManager()),
+        cast(VectorStore, Store()),
+        None,
+        kernel.metadata_store,
+        cast(EmbeddingAPIAdapter, _FakeEmbeddingManager()),
         config=DualPathRetrieverConfig(enable_ppr=False, vector_pools=VectorPoolsConfig(mode="dual")),
     )
     scope = KnowledgeSearchService(kernel).resolve("real")[2]
@@ -453,31 +543,46 @@ async def test_multi_chat_installation_roundtrip_deduplicates_coordinates(tmp_pa
     try:
         for i in range(3):
             source.metadata_store.add_paragraph(
-                f"测试章节{i}", source="manual",
-                metadata={"session_id": "old", "chat_ids": ["other"], "document_id": "d",
-                          "section_path": ["s"], "chunk_index": i},
+                f"测试章节{i}",
+                source="manual",
+                metadata={
+                    "session_id": "old",
+                    "chat_ids": ["other"],
+                    "document_id": "d",
+                    "section_path": ["s"],
+                    "chunk_index": i,
+                },
             )
         package = {"id": "test.guide", "version": "1.0", "name": "章节"}
         exported = await _bundle_admin(source).memory_bundle_admin(
-            action="export", content_level="knowledge", include_vectors=False, package=package,
+            action="export",
+            content_level="knowledge",
+            include_vectors=False,
+            package=package,
             selector={"type": "source", "value": "manual"},
         )
         admin = _bundle_admin(target)
         for sid in ("first", "second"):
             await admin.memory_bundle_admin(
-                action="import", path=str(_copy_bundle_for_install(exported["path"], target.data_dir)),
-                scope_type="chat", chat_id=sid,
+                action="import",
+                path=str(_copy_bundle_for_install(exported["path"], target.data_dir)),
+                scope_type="chat",
+                chat_id=sid,
             )
         for sid in ("first", "second"):
             assert len(admin._select_chat_paragraphs(sid)) == 3
         assert not admin._select_chat_paragraphs("old")
         assert not admin._select_chat_paragraphs("other")
         combined = await admin.memory_bundle_admin(
-            action="export", content_level="knowledge", include_vectors=False, package=package,
+            action="export",
+            content_level="knowledge",
+            include_vectors=False,
+            package=package,
             selector={"type": "package", "package_id": package["id"]},
         )
         await _bundle_admin(restored).memory_bundle_admin(
-            action="import", path=str(_copy_bundle_for_install(combined["path"], restored.data_dir)),
+            action="import",
+            path=str(_copy_bundle_for_install(combined["path"], restored.data_dir)),
             scope_type="global",
         )
         search = KnowledgeSearchService(cast(SDKMemoryKernel, restored))
