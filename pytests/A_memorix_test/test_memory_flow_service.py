@@ -267,11 +267,14 @@ async def test_person_fact_writeback_skips_bot_only_fact_without_user_evidence(m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("original,fact", [
-    ("我长期用青轴键盘。", "重名用户长期使用青轴键盘"),
-    ("我喜欢猫。我也喜欢狗。", "重名用户喜爱猫"),
-    ("青霉素", "重名用户对青霉素过敏"),
-])
+@pytest.mark.parametrize(
+    "original,fact",
+    [
+        ("我长期用青轴键盘。", "重名用户长期使用青轴键盘"),
+        ("我喜欢猫。我也喜欢狗。", "重名用户喜爱猫"),
+        ("青霉素", "重名用户对青霉素过敏"),
+    ],
+)
 async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch, original, fact):
     stored_payloads: list[dict[str, object]] = []
 
@@ -331,7 +334,8 @@ async def test_person_fact_writeback_uses_resolved_person_id(monkeypatch, origin
     assert len(stored_payloads) == 1
     assert stored_payloads[0]["person_id"] == "person-target"
     assert stored_payloads[0]["evidence_message_ids"] == ["user-1"]
-    assert stored_payloads[0]["fact_claim"]["stability"] == "stable"
+    claim = stored_payloads[0]["fact_claim"]
+    assert isinstance(claim, dict) and claim["stability"] == "stable"
 
 
 @pytest.mark.asyncio
@@ -666,8 +670,8 @@ async def test_chat_summary_writeback_service_loads_trigger_count_from_summary_m
 async def test_memory_automation_service_starts_and_delegates(monkeypatch):
     from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'start', AsyncMock())
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'shutdown', AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "start", AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "shutdown", AsyncMock())
     observe_identity = AsyncMock()
     monkeypatch.setattr(memory_flow_module.MemoryAutomationService, "_observe_sender_identity", observe_identity)
     events: list[tuple[str, str]] = []
@@ -715,9 +719,9 @@ async def test_memory_automation_service_starts_and_delegates(monkeypatch):
 async def test_memory_automation_service_on_incoming_message_delegates_without_auto_start(monkeypatch):
     from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'start', AsyncMock())
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'enqueue', AsyncMock())
-    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, 'shutdown', AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "start", AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "enqueue", AsyncMock())
+    monkeypatch.setattr(memory_flow_module.ImageMemoryWritebackService, "shutdown", AsyncMock())
     observe_identity = AsyncMock()
     monkeypatch.setattr(memory_flow_module.MemoryAutomationService, "_observe_sender_identity", observe_identity)
     events: list[tuple[str, str]] = []

@@ -1,14 +1,33 @@
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Iterator, List
+from typing import Iterator, List, Sequence, cast
+from unittest.mock import Mock
 
 import sqlite3
 
 import pytest
 
+from src.A_memorix.core.retrieval import RetrievalScope
 from src.A_memorix.core.retrieval.topic_graph_retriever import TopicGraphRetriever
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.search_hit_processing_service import MemorySearchHitProcessingService
 from src.A_memorix.core.storage.metadata_store import MetadataStore
+
+
+def _search_service(store: MetadataStore) -> MemorySearchHitProcessingService:
+    kernel = SimpleNamespace(metadata_store=store)
+    return MemorySearchHitProcessingService(cast(SDKMemoryKernel, kernel))
+
+
+def _scope_reader(store: MetadataStore):
+    service = _search_service(store)
+
+    def read(chat_id: str, shared_chat_ids: Sequence[str] = (), *, paragraphs_only: bool = False) -> RetrievalScope:
+        scope = service._resolve_retrieval_scope(chat_id, shared_chat_ids, paragraphs_only=paragraphs_only)
+        assert scope is not None
+        return scope
+
+    return read
 
 
 @pytest.fixture
@@ -27,8 +46,7 @@ def paragraphs(tmp_path: Path) -> Iterator[MetadataStore]:
 
 
 def test_scope_tracks_commits_without_reusing_uncommitted_ids(paragraphs: MetadataStore) -> None:
-    service = MemorySearchHitProcessingService(SimpleNamespace(metadata_store=paragraphs))
-    read = service._resolve_retrieval_scope
+    read = _scope_reader(paragraphs)
     statements: List[str] = []
     paragraphs.get_connection().set_trace_callback(statements.append)
     assert read("a").paragraph_ids == {"a"}
@@ -66,7 +84,7 @@ def test_scope_tracks_commits_without_reusing_uncommitted_ids(paragraphs: Metada
 
 
 def test_scope_prefilter_preserves_legacy_values_and_shared_chats(paragraphs: MetadataStore) -> None:
-    read = MemorySearchHitProcessingService(SimpleNamespace(metadata_store=paragraphs))._resolve_retrieval_scope
+    read = _scope_reader(paragraphs)
     with paragraphs.transaction() as conn:
         conn.executemany(
             "INSERT INTO paragraphs(hash, content, metadata) VALUES (?, 'scope', ?)",
@@ -85,11 +103,14 @@ def test_scope_prefilter_preserves_legacy_values_and_shared_chats(paragraphs: Me
 
 
 def test_statistics_and_scope_have_independent_revisions(paragraphs: MetadataStore) -> None:
-    vectors = SimpleNamespace(num_vectors=3)
+    vectors = Mock(spec_set=["num_vectors"], num_vectors=3)
     retriever = TopicGraphRetriever(
-        paragraph_vector_store=vectors, metadata_store=paragraphs, graph_store=None, embedding_manager=None,
+        paragraph_vector_store=vectors,
+        metadata_store=paragraphs,
+        graph_store=Mock(),
+        embedding_manager=Mock(),
     )
-    read = MemorySearchHitProcessingService(SimpleNamespace(metadata_store=paragraphs))._resolve_retrieval_scope
+    read = _scope_reader(paragraphs)
     stats = retriever._vector_and_metadata_key
     statements: List[str] = []
     conn = paragraphs.get_connection()
@@ -123,7 +144,7 @@ def test_statistics_and_scope_have_independent_revisions(paragraphs: MetadataSto
 
 
 def test_scope_index_matches_full_scan_for_mixed_metadata(paragraphs: MetadataStore) -> None:
-    service = MemorySearchHitProcessingService(SimpleNamespace(metadata_store=paragraphs))
+    service = _search_service(paragraphs)
     with paragraphs.transaction() as conn:
         conn.executemany(
             "INSERT INTO paragraphs(hash, content, source, metadata) VALUES (?, 'scope', ?, ?)",
@@ -159,7 +180,7 @@ def test_scope_index_matches_full_scan_for_mixed_metadata(paragraphs: MetadataSt
 
 
 def test_scope_caches_large_chats_within_shared_budget_but_not_associations(paragraphs: MetadataStore) -> None:
-    read = MemorySearchHitProcessingService(SimpleNamespace(metadata_store=paragraphs))._resolve_retrieval_scope
+    read = _scope_reader(paragraphs)
     assert not read("a").entity_ids
     entity = paragraphs.add_entity("新增实体", source_paragraph="a")
     assert read("a").entity_ids == {entity}

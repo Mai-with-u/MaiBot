@@ -4,6 +4,7 @@ from mmap import mmap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional
+from unittest.mock import Mock
 import asyncio
 import hashlib
 import json
@@ -23,8 +24,18 @@ from src.A_memorix.scripts.topic_snapshot import run_snapshot
 
 def test_sql_signature_encoding_matches_original_json() -> None:
     values = (
-        None, -2**63, 2**63 - 1, -0.0, 1e-8, 1e25, 5e-324, float("inf"), float("-inf"), float("nan"),
-        '中文🙂 "\\\n\t\x00', "长文本" * 32768,
+        None,
+        -(2**63),
+        2**63 - 1,
+        -0.0,
+        1e-8,
+        1e25,
+        5e-324,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        '中文🙂 "\\\n\t\x00',
+        "长文本" * 32768,
     )
     actual = "[" + ",".join(map(_json_sql_scalar, values)) + "]"
     assert actual.encode() == json.dumps(values, separators=(",", ":"), ensure_ascii=False).encode()
@@ -42,6 +53,7 @@ def _prepare(root: Path, dual: bool, *, space_id: Optional[str] = None) -> None:
     if dual:
         for store, name in ((paragraphs, "paragraph"), (graph_vectors, "graph")):
             store.save(embedding_fingerprint=fingerprint)
+            assert store.data_dir is not None
             shutil.copytree(store.data_dir, vectors / name)
         manifest = {"status": "ready", "dimension": 64, "embedding_fingerprint": fingerprint}
         (vectors / "dual_ready.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -56,13 +68,16 @@ def _prepare(root: Path, dual: bool, *, space_id: Optional[str] = None) -> None:
 def _file_hashes(root: Path) -> Dict[str, str]:
     return {
         str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in root.rglob("*") if path.is_file()
+        for path in root.rglob("*")
+        if path.is_file()
     }
 
 
 @pytest.mark.parametrize("dual", [True, False])
 def test_offline_snapshot_matches_online_solver_across_window_sizes_and_data_roots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dual: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dual: bool,
 ) -> None:
     builder = tmp_path / "builder"
     target = tmp_path / "target"
@@ -94,8 +109,11 @@ def test_offline_snapshot_matches_online_solver_across_window_sizes_and_data_roo
 
     def retriever(snapshot: bool) -> TopicGraphRetriever:
         return TopicGraphRetriever(
-            paragraph_vector_store=paragraphs, graph_vector_store=graph_vectors, graph_store=graph,
-            metadata_store=metadata, embedding_manager=None,
+            paragraph_vector_store=paragraphs,
+            graph_vector_store=graph_vectors,
+            graph_store=graph,
+            metadata_store=metadata,
+            embedding_manager=Mock(),
             config=TopicGraphConfig(max_recent_messages=37, topic_index_snapshot=snapshot),
         )
 
@@ -118,7 +136,9 @@ def test_offline_snapshot_matches_online_solver_across_window_sizes_and_data_roo
 
 @pytest.mark.parametrize("dual", [True, False])
 def test_scratch_snapshot_is_byte_identical_and_releases_the_mapping(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dual: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dual: bool,
 ) -> None:
     builder = tmp_path / "builder"
     _prepare(builder, dual)
@@ -149,7 +169,8 @@ def test_scratch_snapshot_is_byte_identical_and_releases_the_mapping(
 
 
 def test_scratch_rejects_invalid_budget_or_directory_without_replacing_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _prepare(tmp_path, True)
     path = Path(run_snapshot(tmp_path, build=True, dual=True)["path"])
@@ -191,7 +212,9 @@ def test_offline_snapshot_follows_active_model_and_rejects_mismatched_catalog(tm
         run_snapshot(tmp_path, build=False, dual=dual)
 
 
-def test_offline_verify_never_builds_or_repairs_invalid_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_offline_verify_never_builds_or_repairs_invalid_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _prepare(tmp_path, dual=True)
     with pytest.raises(FileNotFoundError):
         run_snapshot(tmp_path, build=False, dual=True)
@@ -230,10 +253,15 @@ def test_offline_readback_failure_preserves_previous_snapshot(tmp_path: Path, mo
 def test_legacy_signature_and_late_source_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _, ps, gs, graph, ms, _ = asyncio.run(_build_multi_topic_fixture(tmp_path))
     solver = TopicImportanceSolver(TopicGraphConfig(topic_index_snapshot=True))
+    assert graph._adjacency is not None
     view = GraphSnapshot(graph._nodes, graph._adjacency.tocsr(), 1, 1)
     try:
         index = solver.build_index(
-            paragraph_vector_store=ps, graph_vector_store=gs, graph_snapshot=view, metadata_store=ms, cache_key=(),
+            paragraph_vector_store=ps,
+            graph_vector_store=gs,
+            graph_snapshot=view,
+            metadata_store=ms,
+            cache_key=(),
         )
         snapshot = TopicGraphSnapshot(paragraphs=ps, graph_vectors=gs, graph=view, metadata=ms, solver=solver)
         with monkeypatch.context() as patch:

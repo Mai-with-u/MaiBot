@@ -32,11 +32,11 @@ async def test_chat_export_matches_source_and_legacy_metadata_independently(tmp_
                     ("source", " chat_summary: 甲 ", '{"chat_id":"other"}', 0),
                     ("metadata", "chat_summary:other", json.dumps({"session_ids": {"old": ["甲"]}}), 0),
                     ("both", "chat_summary:甲", json.dumps({"chat_id": "甲"}), 0),
-                    ("unrelated", "chat_summary:other", '{}', 0),
-                    ("deleted", "chat_summary:甲", '{}', 1),
+                    ("unrelated", "chat_summary:other", "{}", 0),
+                    ("deleted", "chat_summary:甲", "{}", 1),
                 ],
             )
-        service = MemoryBundleAdminService(kernel)
+        service = _bundle_admin(kernel)
         rows, _ = await service._select_paragraphs({"type": "chat", "chat_id": "甲"})
         assert [row["hash"] for row in rows] == ["both", "metadata", "source"]
     finally:

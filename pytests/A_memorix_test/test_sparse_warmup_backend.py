@@ -290,6 +290,7 @@ def test_common_fts_terms_use_shadow_rowids_without_changing_bm25(tmp_path: Path
         assert index._window_rowids is None
         expected = store.fts_search_tokenized_paragraphs_bm25('"common"', allowed_hashes=allowed)
         hits = index.search("common", allowed_ids=allowed)
+        assert index._window_rowids is not None
         assert {39995, 39997, 39999}.issubset(index._window_rowids)
         assert [(row["hash"], row["bm25_score"]) for row in hits] == [
             (row["hash"], row["bm25_score"]) for row in expected
@@ -302,6 +303,7 @@ def test_common_fts_terms_use_shadow_rowids_without_changing_bm25(tmp_path: Path
             conn.execute("UPDATE paragraphs_tokenized_fts SET rowid=50000 WHERE rowid=39999")
         assert index.search("common", allowed_ids=allowed) == hits
         assert index._row_index is not lookup
+        assert index._window_rowids is not None
         assert {39995, 39997, 50000}.issubset(index._window_rowids)
         assert 39999 not in index._window_rowids
         # 同一会话再次遇到写入，直接读取该会话在新事务中的行号。
@@ -309,6 +311,7 @@ def test_common_fts_terms_use_shadow_rowids_without_changing_bm25(tmp_path: Path
             conn.execute("UPDATE paragraphs_tokenized_fts SET rowid=50001 WHERE rowid=50000")
         assert index.search("common", allowed_ids=allowed) == hits
         assert index._row_index is None
+        assert index._window_rowids is not None
         assert set(index._window_rowids) == {39995, 39997, 50001}
         assert [hit["hash"] for hit in index.search("common", allowed_ids={"00007"})] == ["00007"]
         assert index._row_index is not None

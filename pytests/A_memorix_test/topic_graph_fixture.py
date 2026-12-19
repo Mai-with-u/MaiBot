@@ -1,7 +1,7 @@
 """离线快照与在线检索共用的合成话题样本。"""
 
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -49,11 +49,29 @@ class ControlledSemanticEmbeddingAdapter(EmbeddingAPIAdapter):
             ("刚下班", [(52, 1.0)]),
         ]
 
-    async def encode(self, text: str) -> np.ndarray:
-        batch = await self.encode_batch([text])
-        return batch[0]
+    async def encode(
+        self,
+        texts: Union[str, List[str]],
+        batch_size: Optional[int] = None,
+        show_progress: bool = False,
+        normalize: bool = True,
+        dimensions: Optional[int] = None,
+        *,
+        use_cache: bool = True,
+    ) -> np.ndarray:
+        batch = await self.encode_batch([texts] if isinstance(texts, str) else texts)
+        return batch[0] if isinstance(texts, str) else batch
 
-    async def encode_batch(self, texts: Sequence[str]) -> np.ndarray:
+    async def encode_batch(
+        self,
+        texts: Sequence[str],
+        batch_size: Optional[int] = None,
+        num_workers: Optional[int] = None,
+        show_progress: bool = False,
+        dimensions: Optional[int] = None,
+        *,
+        use_cache: bool = True,
+    ) -> np.ndarray:
         self.encode_batch_calls += 1
         out = np.zeros((len(texts), self.dimension), dtype=np.float32)
         for row_idx, raw_text in enumerate(texts):

@@ -1,9 +1,11 @@
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from typing import List, Tuple
+from unittest.mock import Mock
 from weakref import ref
 
 from scipy.sparse import csr_matrix
@@ -64,7 +66,10 @@ def test_grounded_paragraph_intersection_with_very_different_lengths() -> None:
 @pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize("mapped", [False, True])
 def test_entity_neighbors_match_flat_ip_including_ties(
-    monkeypatch: pytest.MonkeyPatch, partial: bool, mapped: bool, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    partial: bool,
+    mapped: bool,
+    tmp_path: Path,
 ) -> None:
     count = 85
     vectors = np.random.default_rng(92).standard_normal((count, 32), dtype=np.float32)
@@ -99,7 +104,9 @@ def test_entity_neighbors_match_flat_ip_including_ties(
     solver._build_augmented_graph(
         raw_adj=csr_matrix((count, count), dtype=np.float32),
         node_names=[str(i) for i in range(count)],
-        node_vectors=vectors, node_has_vector=valid, node_csls_bias=np.zeros(count, dtype=np.float32),
+        node_vectors=vectors,
+        node_has_vector=valid,
+        node_csls_bias=np.zeros(count, dtype=np.float32),
         node_grounded_paragraphs=[array("i") for _ in range(count)],
         vector_buffer=allocate if mapped else None,
     )
@@ -112,7 +119,11 @@ def test_entity_neighbors_match_flat_ip_including_ties(
 @pytest.mark.parametrize("edges", [False, True])
 @pytest.mark.parametrize("links", [False, True])
 def test_mapped_entity_smoothing_reuses_neighbor_buffer_and_preserves_order(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shift: bool, edges: bool, links: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    shift: bool,
+    edges: bool,
+    links: bool,
 ) -> None:
     rng = np.random.default_rng(306)
     count, dimension = 773, 32
@@ -129,11 +140,17 @@ def test_mapped_entity_smoothing_reuses_neighbor_buffer_and_preserves_order(
     matrix = csr_matrix((rng.random(len(rows), dtype=np.float32), (rows, cols)), shape=(count, count))
     empty = csr_matrix(matrix.shape, dtype=np.float32)
     solver = TopicImportanceSolver()
-    inputs = dict(
-        paragraph_vectors=p, paragraph_has_vector=pv, node_vectors=e, node_has_vector=ev,
-        raw_pn=matrix if links else empty, norm_propagation=matrix if edges else empty, dimension=dimension,
+    compute = partial(
+        solver._compute_graph_smoothed_representations,
+        paragraph_vectors=p,
+        paragraph_has_vector=pv,
+        node_vectors=e,
+        node_has_vector=ev,
+        raw_pn=matrix if links else empty,
+        norm_propagation=matrix if edges else empty,
+        dimension=dimension,
     )
-    expected, original = solver._compute_graph_smoothed_representations(**inputs)
+    expected, original = compute()
     monkeypatch.setattr(VectorStore, "REPLAY_BUFFER_BYTES", 1024)
     allocated = []
 
@@ -141,7 +158,7 @@ def test_mapped_entity_smoothing_reuses_neighbor_buffer_and_preserves_order(
         allocated.append(shape)
         return topic_graph_workspace.scratch_matrix(tmp_path, shape)
 
-    actual, mapped = solver._compute_graph_smoothed_representations(**inputs, vector_buffer=allocate)
+    actual, mapped = compute(vector_buffer=allocate)
     assert allocated == [(count, dimension)] * (1 + int(edges or (links and shift)))
     assert actual.tobytes() == expected.tobytes()
     assert mapped.node_context.tobytes() == original.node_context.tobytes()
@@ -238,8 +255,8 @@ def test_paragraph_positions_resolve_collisions_and_share_only_immutable_rows() 
     assert isinstance(duplicate, dict) and duplicate[keys[0]] == len(keys)
 
     index = object.__new__(TopicImportanceIndex)
-    index.paragraph_hashes = positions.keys_by_row
-    index.paragraph_hash_to_idx = positions
+    index._paragraph_hashes = positions.keys_by_row
+    index._paragraph_positions = positions
     np.testing.assert_array_equal(index._narrow_scope_rows({keys[-1], "absent", keys[2]}), [2, len(keys) - 1])
     assert index._narrow_scope_rows(set(keys)) is None
     public_keys = index.paragraph_hashes
@@ -273,6 +290,7 @@ def test_timeline_shares_only_matching_strings_and_preserves_visibility(tmp_path
         references = vectors.snapshot_hash_references()
         seen, times, deleted = TopicImportanceSolver._paragraph_timeline(store, hash_references=references)
         assert not deleted and seen == [keys[0], keys[1], keys[3]]
+        assert isinstance(references, dict)
         assert seen[0] is references[keys[0]]
         np.testing.assert_array_equal(times, [0, 1, 3])
         assert keys[1] not in vectors and keys[3] not in vectors
@@ -357,7 +375,11 @@ def test_streamed_topic_metadata_keeps_grounding_relation_order_and_timeline() -
         assert not deleted and keys == ["a", "b", "c"]
         np.testing.assert_array_equal(times, [10, 20, 30])
         links = solver._read_graph_links(
-            store, dict(zip(keys, range(3), strict=True)), ["Alpha"], {"Alpha": 0}, {"n": 0},
+            store,
+            dict(zip(keys, range(3), strict=True)),
+            ["Alpha"],
+            {"Alpha": 0},
+            {"n": 0},
             collect_grounding=True,
         )
         assert [list(rows) for rows in links.grounded] == [[0, 2]]
@@ -381,7 +403,7 @@ def test_valid_mean_keeps_reduction_order_with_missing_rows(dimension: int) -> N
     vectors = np.random.default_rng(709).standard_normal((rows, dimension), dtype=np.float32)
     vectors[::11] *= 1e6
     valid = np.arange(rows) % 5 != 1
-    valid[rows // 3:2 * rows // 3] = False
+    valid[rows // 3 : 2 * rows // 3] = False
     expected = np.mean(vectors[valid], axis=0)
     assert _valid_vector_mean(vectors, valid).tobytes() == expected.tobytes()
 
@@ -407,7 +429,11 @@ def test_aligned_sparse_projection_keeps_all_fp32_bits(width: int) -> None:
         out[:] = vectors
 
     replayed = _project_aligned_paragraphs(
-        projection, matrix, shift, block_bytes=width * (711 + 31) * 4, restore=restore,
+        projection,
+        matrix,
+        shift,
+        block_bytes=width * (711 + 31) * 4,
+        restore=restore,
     )
     assert replayed.tobytes() == expected.tobytes()
     assert matrix.tobytes() == vectors.tobytes()
@@ -440,13 +466,14 @@ def test_probe_masks_keep_structural_edges_and_legacy_counts(entities: List[int]
     pr = csr_matrix((np.ones(2), ([0, n - 1], [0, 1])), shape=(n, 2))
     ends = np.asarray([[1, 1], [-1, -1]])
     e, r = np.asarray(entities, dtype=np.int32), np.asarray(relations, dtype=np.int32)
-    p = np.asarray([n - 1, 4096, 0, 4096])
+    p = np.asarray([n - 1, 4096, 0, 4096], dtype=np.intp)
     all_e = np.stack((row >= 0, row < 32768))
     all_r = np.stack((row < 32768, row == n - 1))
     entity_rows = all_e[e].astype(np.int16)
     relation_rows = all_r[r].astype(np.int16)
     expected = (
-        all_r[r][:, p], (relation_rows @ entity_rows.T) > 0,
+        all_r[r][:, p],
+        (relation_rows @ entity_rows.T) > 0,
         np.eye(len(e), dtype=bool) | ((entity_rows @ entity_rows.T) > 0),
         np.eye(len(r), dtype=bool) | ((relation_rows @ relation_rows.T) > 0),
     )
@@ -463,8 +490,9 @@ def test_smoothing_preserves_full_and_compact_rows_across_block_boundaries() -> 
     source.setflags(write=False)
     nodes = rng.standard_normal((6, source.shape[1]), dtype=np.float32)
     rows = np.flatnonzero(np.arange(len(source)) % 7 != 0)
-    projection = csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, rows % len(nodes))),
-                            shape=(len(source), len(nodes)))
+    projection = csr_matrix(
+        (np.ones(len(rows), dtype=np.float32), (rows, rows % len(nodes))), shape=(len(source), len(nodes))
+    )
     expected, has_graph = _l2_normalize_rows(projection @ nodes)
     blend = valid & has_graph
     expected[blend] = 0.7 * source[blend] + 0.3 * expected[blend]
@@ -485,7 +513,7 @@ def test_compact_relations_keep_order_precision_and_public_list_mutations() -> N
     assert matrix.dtype == np.float32 and matrix.nnz == 3
     assert rows.weights.dtype == np.float64
     index = object.__new__(TopicImportanceIndex)
-    index.paragraph_relation_lists = rows
+    index._paragraph_relations = rows
     assert list(index.iter_paragraph_relations(2)) == list(rows.iter_row(2))
     assert index._paragraph_relations is rows
     public = index.paragraph_relation_lists
@@ -530,7 +558,8 @@ def test_mapped_spread_keeps_exact_reduction_and_restores_missing_rows(tmp_path:
 
 
 def test_mapped_probe_scores_keep_exact_bias_and_respect_size_threshold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vectors = np.random.default_rng(861).standard_normal((526, 32), dtype=np.float32)
     vectors[1::7] = 0
@@ -555,7 +584,11 @@ def test_mapped_probe_scores_keep_exact_bias_and_respect_size_threshold(
 @pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize("shift", [False, True])
 def test_single_matrix_clustering_keeps_exact_scores_and_row_order(
-    graph: bool, partial: bool, shift: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    graph: bool,
+    partial: bool,
+    shift: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rng = np.random.default_rng(75)
     rows, dimension = 787, 23
@@ -584,6 +617,7 @@ def test_single_matrix_clustering_keeps_exact_scores_and_row_order(
     assert len(reads) == int(graph or shift)
     assert np.shares_memory(actual[2], features.source)
     for left, right in zip(actual, expected, strict=True):
+        assert left is not None and right is not None
         assert left.shape == right.shape and left.tobytes() == right.tobytes()
 
     # 即使聚类只使用有效行，最终的责任矩阵也要按全部段落分配，迭代间复用同一份映射。
@@ -597,8 +631,9 @@ def test_single_matrix_clustering_keeps_exact_scores_and_row_order(
     features.source[:] = source
     mapped = solver._discover_soft_topics(features, restore=restore, vector_buffer=allocate)
     assert len(calls) == 1 and calls[0][0] == rows
-    for i, value in enumerate(expected):
-        assert mapped[i].shape == value.shape and mapped[i].tobytes() == value.tobytes()
+    for actual_row, value in zip(mapped, expected, strict=True):
+        assert actual_row is not None and value is not None
+        assert actual_row.shape == value.shape and actual_row.tobytes() == value.tobytes()
     del mapped
     assert not list(tmp_path.iterdir())
 
@@ -607,10 +642,13 @@ def test_cache_hits_skip_snapshot_and_concurrent_invalidations_build_once(monkey
     graph = GraphStore()
     graph.add_nodes(["a", "b"])
     graph._adjacency = csr_matrix(np.eye(2, dtype=np.float32))
-    vectors = SimpleNamespace(num_vectors=2)
-    metadata = SimpleNamespace(query=lambda sql: [{"cnt": 2, "max_upd": 1.0}])
+    vectors = Mock(spec_set=["num_vectors"], num_vectors=2)
+    metadata = Mock(spec_set=["query"], query=lambda sql: [{"cnt": 2, "max_upd": 1.0}])
     retriever = TopicGraphRetriever(
-        paragraph_vector_store=vectors, graph_store=graph, metadata_store=metadata, embedding_manager=None,
+        paragraph_vector_store=vectors,
+        graph_store=graph,
+        metadata_store=metadata,
+        embedding_manager=Mock(),
     )
     snapshots = []
 

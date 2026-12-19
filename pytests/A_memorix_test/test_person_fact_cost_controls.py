@@ -41,14 +41,13 @@ async def test_profile_refresh_queue_database_operations_run_in_worker(failure: 
         mark_person_profile_refresh_done=lambda *args, **kwargs: mark("done", *args, **kwargs),
         mark_person_profile_refresh_failed=lambda *args, **kwargs: mark("failed", *args, **kwargs),
     )
-    service = MemoryFeedbackCorrectionService(
-        SimpleNamespace(
-            metadata_store=store,
-            person_profile_service=object(),
-            refresh_person_profile=refresh,
-            _cfg=lambda key, default: default,
-        )
+    kernel = SimpleNamespace(
+        metadata_store=store,
+        person_profile_service=object(),
+        refresh_person_profile=refresh,
+        _cfg=lambda key, default: default,
     )
+    service = MemoryFeedbackCorrectionService(cast(SDKMemoryKernel, kernel))
     result = await service._process_feedback_profile_refresh_batch(limit=1, max_retry=3)
 
     assert calls == ["fetch", "running", "failed" if failure else "done"]
@@ -169,8 +168,11 @@ def _build_kernel(tmp_path, config: Dict[str, Any]) -> tuple[SDKMemoryKernel, _F
 async def test_automated_writeback_cannot_claim_manual_trust_without_evidence(tmp_path) -> None:
     kernel, store = _build_kernel(tmp_path, config={})
     result = await kernel.ingest_text(
-        external_id="fake-manual", source_type="person_fact", text="测试用户喜欢猫。",
-        person_ids=["person-1"], chat_id="stream",
+        external_id="fake-manual",
+        source_type="person_fact",
+        text="测试用户喜欢猫。",
+        person_ids=["person-1"],
+        chat_id="stream",
         metadata={"writeback_source": "memory_flow_service", "fact_claim": {"trust": "manual_confirmed"}},
     )
     assert result["detail"] == "attribution_insufficient"

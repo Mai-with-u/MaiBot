@@ -44,15 +44,23 @@ async def test_startup_recovers_graph_from_metadata(tmp_path, monkeypatch, damag
     original_files = {p.relative_to(graph_dir): p.read_bytes() for p in graph_dir.rglob("*") if p.is_file()}
     assert GraphStore(data_dir=graph_dir).has_data()
 
-    kernel = SDKMemoryKernel(plugin_root=tmp_path, config={
-        "storage": {"data_dir": str(tmp_path)}, "embedding": {"dimension": 4},
-        "image_memory": {"enabled": False},
-        "retrieval": {"sparse": {"enabled": False}, "vector_pools": {"mode": "single"}},
-    })
-    monkeypatch.setattr(kernel_module, "create_embedding_api_adapter", lambda **kwargs: SimpleNamespace(
-        default_dimension=4,
-        get_embedding_fingerprint=lambda **kwargs: {"hash": "test", "dimension": 4, "source": "observed"},
-    ))
+    kernel = SDKMemoryKernel(
+        plugin_root=tmp_path,
+        config={
+            "storage": {"data_dir": str(tmp_path)},
+            "embedding": {"dimension": 4},
+            "image_memory": {"enabled": False},
+            "retrieval": {"sparse": {"enabled": False}, "vector_pools": {"mode": "single"}},
+        },
+    )
+    monkeypatch.setattr(
+        kernel_module,
+        "create_embedding_api_adapter",
+        lambda **kwargs: SimpleNamespace(
+            default_dimension=4,
+            get_embedding_fingerprint=lambda **kwargs: {"hash": "test", "dimension": 4, "source": "observed"},
+        ),
+    )
     monkeypatch.setattr(kernel, "_start_background_tasks", AsyncMock())
     loop_thread = get_ident()
     worker_threads = []
@@ -66,6 +74,7 @@ async def test_startup_recovers_graph_from_metadata(tmp_path, monkeypatch, damag
     try:
         await kernel.initialize()
         assert kernel._runtime_capabilities["graph"] is True
+        assert kernel.graph_store is not None
         assert relation_hash in kernel.graph_store.get_relation_hashes_for_edge("甲", "绿茶")
         assert "过时节点" not in kernel.graph_store.get_nodes()
         saved = GraphStore(data_dir=graph_dir)
