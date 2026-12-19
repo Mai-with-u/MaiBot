@@ -29,8 +29,9 @@ class MetadataIdentityMixin:
                 "SELECT platform, user_id, canonical_name FROM person_identities WHERE person_id = ?",
                 (person_id,),
             ).fetchone()
-            owner = conn.execute("SELECT person_id FROM person_identities WHERE platform=? AND user_id=?",
-                                 (platform, user_id)).fetchone()
+            owner = conn.execute(
+                "SELECT person_id FROM person_identities WHERE platform=? AND user_id=?", (platform, user_id)
+            ).fetchone()
             conflicting_owner = owner is not None and owner[0] != person_id
             conflicting_header = existing is not None and (
                 existing[0] != platform or existing[1] not in (user_id, previous_user_id)
@@ -38,15 +39,24 @@ class MetadataIdentityMixin:
             if conflicting_owner or conflicting_header:
                 # 保留有冲突的旧主键，当前消息仍使用根据平台账号计算出的 ID。
                 previous = str(owner[0]) if conflicting_owner else str(existing[1])
-                conn.execute("INSERT OR IGNORE INTO identity_binding_conflicts VALUES(?,?,?,?)",
-                             (platform, user_id, person_id, previous))
-                return {"person_id": person_id, "platform": platform, "user_id": user_id,
-                        "canonical_name": f"{user_id} [{person_id}]", "aliases": names}
+                conn.execute(
+                    "INSERT OR IGNORE INTO identity_binding_conflicts VALUES(?,?,?,?)",
+                    (platform, user_id, person_id, previous),
+                )
+                return {
+                    "person_id": person_id,
+                    "platform": platform,
+                    "user_id": user_id,
+                    "canonical_name": f"{user_id} [{person_id}]",
+                    "aliases": names,
+                }
             if existing is not None:
                 if existing[1] != user_id:
                     conn.execute("UPDATE person_identities SET user_id=? WHERE person_id=?", (user_id, person_id))
-                    conn.execute("INSERT INTO identity_repair_log(kind,item,previous,updated) VALUES('account',?,?,?)",
-                                 (person_id, previous_user_id, user_id))
+                    conn.execute(
+                        "INSERT INTO identity_repair_log(kind,item,previous,updated) VALUES('account',?,?,?)",
+                        (person_id, previous_user_id, user_id),
+                    )
                 canonical_name = str(existing[2])
             else:
                 canonical_name = preferred_name.strip() or next(iter(names), user_id)
@@ -73,8 +83,13 @@ class MetadataIdentityMixin:
                 [(platform, group_id, name, person_id) for name in names if confirmed_sender],
             )
         if not include_history:
-            return {"person_id": person_id, "platform": platform, "user_id": user_id,
-                    "canonical_name": canonical_name, "aliases": names}
+            return {
+                "person_id": person_id,
+                "platform": platform,
+                "user_id": user_id,
+                "canonical_name": canonical_name,
+                "aliases": names,
+            }
         identity = self.get_person_identity(person_id)
         assert identity is not None
         return identity

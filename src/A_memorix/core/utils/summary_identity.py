@@ -50,15 +50,26 @@ def observe_identity(
     previous_user = store.bound_account(person_id)
     if not previous_user:
         with get_db_session(auto_commit=False) as session:
-            preferred_name = session.exec(
-                select(Individual.display_name).join(PersonInfo).where(PersonInfo.person_id == person_id)
-            ).first() or ""
+            preferred_name = (
+                session.exec(
+                    select(Individual.display_name).join(PersonInfo).where(PersonInfo.person_id == person_id)
+                ).first()
+                or ""
+            )
     return store.observe_person_identity(
-        person_id=person_id, platform=identity_platform, user_id=canonical_user,
-        aliases=aliases, group_id=group_id, preferred_name=preferred_name or ("" if confirmed_sender else canonical_user), include_history=False,
+        person_id=person_id,
+        platform=identity_platform,
+        user_id=canonical_user,
+        aliases=aliases,
+        group_id=group_id,
+        preferred_name=preferred_name or ("" if confirmed_sender else canonical_user),
+        include_history=False,
         confirmed_sender=confirmed_sender,
-        previous_user_id=previous_user if previous_user and previous_user != canonical_user
-        and resolve_user_id(platform, previous_user) == canonical_user else "",
+        previous_user_id=previous_user
+        if previous_user
+        and previous_user != canonical_user
+        and resolve_user_id(platform, previous_user) == canonical_user
+        else "",
     )
 
 
@@ -76,7 +87,8 @@ class SummaryIdentityContext:
         user_id: str,
         nickname: str = "",
         cardname: str = "",
-        *, confirmed_sender: bool = False,
+        *,
+        confirmed_sender: bool = False,
     ) -> str:
         group = message.message_info.group_info
         identity = observe_identity(
@@ -119,7 +131,9 @@ class SummaryIdentityContext:
             original = matches[0] if matches else None
         if original is not None:
             sender = original.message_info.user_info
-            author = self._identity(original, sender.user_id, sender.user_nickname, sender.user_cardname or "", confirmed_sender=True)
+            author = self._identity(
+                original, sender.user_id, sender.user_nickname, sender.user_cardname or "", confirmed_sender=True
+            )
             content = self._components(original, original.raw_message.components, depth + 1, include_reply=False)
             original_date = original.timestamp.strftime("%Y-%m-%d")
             date_note = (
@@ -189,7 +203,9 @@ class SummaryIdentityContext:
         current_date = ""
         for message in self.messages:
             sender = message.message_info.user_info
-            author = self._identity(message, sender.user_id, sender.user_nickname, sender.user_cardname or "", confirmed_sender=True)
+            author = self._identity(
+                message, sender.user_id, sender.user_nickname, sender.user_cardname or "", confirmed_sender=True
+            )
             date = message.timestamp.strftime("%Y-%m-%d")
             if date != current_date:
                 lines.append(f"日期：{date}")

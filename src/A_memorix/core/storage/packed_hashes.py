@@ -39,12 +39,12 @@ class PackedHashRows(Sequence[str]):
         offset = int(row) * 32
         if offset < 0 or offset >= len(self.data):
             raise IndexError(row)
-        return self.data[offset:offset + 32].hex()
+        return self.data[offset : offset + 32].hex()
 
     def __iter__(self) -> Iterator[str]:
         data = self.data
         for start in range(0, len(data), 32):
-            yield data[start:start + 32].hex()
+            yield data[start : start + 32].hex()
 
     def find(self, key: str) -> int:
         slots = self.slots
@@ -52,7 +52,7 @@ class PackedHashRows(Sequence[str]):
         slot = hash(key) & mask
         while (row := slots[slot]) != -1:
             start = row * 32
-            if self.data[start:start + 32].hex() == key:
+            if self.data[start : start + 32].hex() == key:
                 return row
             slot = (slot + 1) & mask
         return -1
@@ -121,7 +121,8 @@ class PackedHashSet(AbstractSet[str]):
             return keys if isinstance(keys, set) else set(keys)
         extra = (
             {key for key in keys if type(key) is not str or not _HEX_KEY.fullmatch(key)}
-            if len(packed) != len(keys) else set()
+            if len(packed) != len(keys)
+            else set()
         )
         packed.sort()
         return cls._from_sorted(packed, len(packed), extra)

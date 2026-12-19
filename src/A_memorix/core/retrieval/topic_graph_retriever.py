@@ -24,8 +24,20 @@ from math import log, sqrt
 from pathlib import Path
 from threading import RLock
 from typing import (
-    AbstractSet, Any, Callable, Collection, ContextManager, Dict, Iterator, List, Mapping, Optional, Sequence, Set,
-    Tuple, Union,
+    AbstractSet,
+    Any,
+    Callable,
+    Collection,
+    ContextManager,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
 )
 from weakref import ReferenceType, ref
 
@@ -246,7 +258,7 @@ class _ParagraphFeatures:
             else:
                 block = source
             selected = block[valid] if valid_only else block
-            out[position:position + len(selected)] = selected
+            out[position : position + len(selected)] = selected
             position += len(selected)
         return out
 
@@ -257,7 +269,7 @@ def _expand_valid_rows(matrix: np.ndarray, valid: np.ndarray, count: int) -> np.
         start = max(0, end - 256)
         mask = valid[start:end]
         size = int(np.count_nonzero(mask))
-        block = matrix[count - size:count].copy()
+        block = matrix[count - size : count].copy()
         matrix[start:end] = 0
         matrix[start:end][mask] = block
         count -= size
@@ -270,7 +282,7 @@ def _mapped_score_spread(scores: np.ndarray, valid: np.ndarray) -> float:
     for start in range(0, len(scores), 4096):
         rows = slice(start, start + 4096)
         block = scores[rows][valid[rows]]
-        scores[count:count + len(block)] = block
+        scores[count : count + len(block)] = block
         count += len(block)
     spread = float(np.std(scores[:count]))
     _expand_valid_rows(scores, valid, count)
@@ -287,7 +299,11 @@ class _ParagraphRelationRows:
 
     @classmethod
     def build(
-        cls, paragraphs: Sequence[int], relations: Sequence[int], weights: Sequence[float], shape: Tuple[int, int],
+        cls,
+        paragraphs: Sequence[int],
+        relations: Sequence[int],
+        weights: Sequence[float],
+        shape: Tuple[int, int],
     ) -> Tuple[csr_matrix, "_ParagraphRelationRows"]:
         index_dtype = np.int32 if max(shape[0], shape[1], len(weights)) <= np.iinfo(np.int32).max else np.int64
         row_ids = np.asarray(paragraphs, dtype=index_dtype)
@@ -356,7 +372,7 @@ def _share_grounding(left: array, right: array) -> bool:
         return False
     keys, rows = np.asarray(left), np.asarray(right)
     for start in range(0, len(keys), 4096):
-        block = keys[start:start + 4096]
+        block = keys[start : start + 4096]
         positions = np.searchsorted(rows, block)
         np.minimum(positions, len(rows) - 1, out=positions)
         if np.any(rows[positions] == block):
@@ -440,7 +456,9 @@ def _paragraph_positions(keys: Sequence[str], compact: bool) -> Union[_Paragraph
 
 
 def _extend_paragraph_positions(
-    previous: Union[_ParagraphPositions, Dict[str, int]], added: Sequence[str], start: int,
+    previous: Union[_ParagraphPositions, Dict[str, int]],
+    added: Sequence[str],
+    start: int,
 ) -> Union[_ParagraphPositions, Dict[str, int]]:
     if isinstance(previous, _ParagraphPositions):
         if not added:
@@ -502,10 +520,10 @@ class _TopicScoreUpdate:
 
 def _project_score_rows(source: np.ndarray, factors: np.ndarray, added: np.ndarray, result: np.ndarray) -> None:
     # 新段落也会影响旧段落的时间分位秩。逐次乘、截断，保持原有 float32 舍入顺序。
-    old = result[:len(factors)]
+    old = result[: len(factors)]
     np.multiply(source, factors[:, None], out=old)
     np.clip(old, 0.0, 1.0, out=old)
-    result[len(factors):] = added
+    result[len(factors) :] = added
 
 
 class _ParagraphIndexAccess:
@@ -581,7 +599,8 @@ class _ParagraphIndexAccess:
         ):
             return None
         rows = np.fromiter(
-            (row for key in allowed if (row := positions.get(key)) is not None), dtype=np.intp,
+            (row for key in allowed if (row := positions.get(key)) is not None),
+            dtype=np.intp,
         )
         rows.sort()
         return rows
@@ -677,8 +696,10 @@ def _probe_cooccurrence_masks(
         node_ids = np.union1d(entity_probes, endpoints[valid])
         entity_cols = np.searchsorted(node_ids, entity_probes)
         endpoint_links = coo_matrix(
-            (np.ones(np.count_nonzero(valid), dtype=bool),
-             (np.searchsorted(node_ids, endpoints[valid]), np.nonzero(valid)[0])),
+            (
+                np.ones(np.count_nonzero(valid), dtype=bool),
+                (np.searchsorted(node_ids, endpoints[valid]), np.nonzero(valid)[0]),
+            ),
             shape=(len(node_ids), n_relations),
         ).tocsr()
         for start in range(0, paragraph_nodes.shape[0], 4096):
@@ -705,7 +726,10 @@ def _probe_cooccurrence_masks(
     overlap = counts > 0
     np.fill_diagonal(overlap, True)
     return (
-        rp, overlap[n_entities:, :n_entities], overlap[:n_entities, :n_entities], overlap[n_entities:, n_entities:],
+        rp,
+        overlap[n_entities:, :n_entities],
+        overlap[:n_entities, :n_entities],
+        overlap[n_entities:, n_entities:],
     )
 
 
@@ -723,12 +747,12 @@ def _valid_vector_mean(matrix: np.ndarray, valid: np.ndarray) -> np.ndarray:
     work = np.empty((rows + 1, dimension), dtype=matrix.dtype)
     total = np.zeros(dimension, dtype=matrix.dtype)
     for start in range(0, len(matrix), rows):
-        mask = valid[start:start + rows]
+        mask = valid[start : start + rows]
         count = int(np.count_nonzero(mask))
         if count:
             work[0] = total
-            work[1:count + 1] = matrix[start:start + rows][mask]
-            np.sum(work[:count + 1], axis=0, out=total)
+            work[1 : count + 1] = matrix[start : start + rows][mask]
+            np.sum(work[: count + 1], axis=0, out=total)
     np.divide(total, np.count_nonzero(valid), out=total)
     return total
 
@@ -744,7 +768,11 @@ def _project_rows(projection: csr_matrix, source: np.ndarray, out: Optional[np.n
 
 
 def _project_aligned_paragraphs(
-    projection: csr_matrix, vectors: np.ndarray, shift: Optional[np.ndarray], *, block_bytes: int = 16 * 1024**2,
+    projection: csr_matrix,
+    vectors: np.ndarray,
+    shift: Optional[np.ndarray],
+    *,
+    block_bytes: int = 16 * 1024**2,
     restore: Optional[Callable[[np.ndarray], None]] = None,
     out: Optional[np.ndarray] = None,
 ) -> np.ndarray:
@@ -781,17 +809,19 @@ def _l2_normalize_rows(matrix: np.ndarray, *, copy: bool = True) -> Tuple[np.nda
     valid = np.empty(out.shape[0], dtype=bool)
     # 范数按行独立计算。限制平方和除法的工作区，构建期独占的矩阵可直接覆盖。
     for start in range(0, len(out), 256):
-        block = out[start:start + 256]
+        block = out[start : start + 256]
         norms = np.linalg.norm(block, axis=1)
         mask = norms > 1e-8
         np.divide(block, norms[:, None], out=block, where=mask[:, None])
         block[~mask] = 0.0
-        valid[start:start + len(block)] = mask
+        valid[start : start + len(block)] = mask
     return out, valid
 
 
 def _restore_paragraph_vectors(
-    restore: Callable[[np.ndarray], None], target: np.ndarray, valid: np.ndarray,
+    restore: Callable[[np.ndarray], None],
+    target: np.ndarray,
+    valid: np.ndarray,
 ) -> None:
     restore(target)
     _, recovered = _l2_normalize_rows(target, copy=False)
@@ -829,7 +859,7 @@ def _paragraph_query_seeds(vectors: np.ndarray, valid: np.ndarray, responsibilit
     for start in range(0, rows, block_size):
         part = slice(start, start + block_size)
         centered, _ = _l2_normalize_rows(vectors[part] - shift, copy=False)
-        current = work[:len(centered) + 1]
+        current = work[: len(centered) + 1]
         for topic, total in enumerate(totals):
             if total > 1e-8:
                 weights = responsibilities[part, topic] * mask[part]
@@ -851,7 +881,11 @@ def _soft_assign_inplace(similarities: np.ndarray, temperature: float) -> np.nda
 
 
 def _rank_paragraph_scores(
-    scores: np.ndarray, scope_rows: Optional[np.ndarray], total_rows: int, threshold: float, top_k: int,
+    scores: np.ndarray,
+    scope_rows: Optional[np.ndarray],
+    total_rows: int,
+    threshold: float,
+    top_k: int,
 ) -> List[int]:
     """返回评分数组中的行号。同分可能跨越 Top-K 边界，沿用完整数组的排序次序。"""
     peak = float(np.max(scores))
@@ -862,7 +896,7 @@ def _rank_paragraph_scores(
         eligible = scores >= threshold
         if np.count_nonzero(eligible) <= total_rows // 16:
             candidates = np.flatnonzero(eligible)
-            ordered = candidates[np.argsort(-scores[candidates])[:top_k + 1]]
+            ordered = candidates[np.argsort(-scores[candidates])[: top_k + 1]]
             best = scores[ordered]
             if not np.any(best[1:] == best[:-1]):
                 # Python 阈值可能位于相邻两个 FP32 值之间，最终比较仍使用原精度。
@@ -1033,7 +1067,9 @@ def _has_conflicting_slot_tokens(name_u: str, name_v: str) -> bool:
 
 
 def _large_matrix_buffer(
-    allocate: Optional[Callable[[Tuple[int, int]], np.ndarray]], rows: int, columns: int,
+    allocate: Optional[Callable[[Tuple[int, int]], np.ndarray]],
+    rows: int,
+    columns: int,
 ) -> Optional[np.ndarray]:
     """只有已指定临时目录且 FP32 中间矩阵超过回读缓冲区时才使用文件映射。"""
     if allocate is None or rows * columns * 4 <= VectorStore.REPLAY_BUFFER_BYTES:
@@ -1142,7 +1178,7 @@ class TopicImportanceSolver:
         # 全量构建已为三类向量建立行号表。增量构建只给新增的局部矩阵编号。
         if id_to_pos is None:
             id_to_pos = {item: idx for idx, item in enumerate(ids)}
-        for prefix in ((typed_prefix, "") if typed_prefix else ("",)):
+        for prefix in (typed_prefix, "") if typed_prefix else ("",):
             requested = ids
             if prefix:
                 requested = [f"{prefix}{key}" for key in ids]
@@ -1160,7 +1196,9 @@ class TopicImportanceSolver:
                         continue
                     if matrix is None:
                         shape = (count, dimension)
-                        matrix = vector_buffer(shape) if vector_buffer is not None else np.zeros(shape, dtype=np.float32)
+                        matrix = (
+                            vector_buffer(shape) if vector_buffer is not None else np.zeros(shape, dtype=np.float32)
+                        )
                     matrix[pos] = vector
                     valid[pos] = True
 
@@ -1173,8 +1211,10 @@ class TopicImportanceSolver:
 
     @staticmethod
     def _paragraph_timeline(
-        metadata_store: MetadataStore, existing: Optional[TopicImportanceIndex] = None,
-        *, hash_references: Optional[Union[Dict[str, str], PackedHashRows]] = None,
+        metadata_store: MetadataStore,
+        existing: Optional[TopicImportanceIndex] = None,
+        *,
+        hash_references: Optional[Union[Dict[str, str], PackedHashRows]] = None,
     ) -> Tuple[Union[List[str], HashRowView], np.ndarray, bool]:
         """按哈希读时间戳。增量时复用旧行号，只保留新增的哈希，并用位图检查删除。"""
         previous = existing._paragraph_positions if existing is not None else {}
@@ -1396,11 +1436,23 @@ class TopicImportanceSolver:
             paragraph_node_matrix = raw_pn
         del entities
         paragraph_relation_matrix, paragraph_relation_lists = _ParagraphRelationRows.build(
-            relations.paragraphs, relations.targets, relations.weights, (num_paragraphs, num_relations),
+            relations.paragraphs,
+            relations.targets,
+            relations.weights,
+            (num_paragraphs, num_relations),
         )
         return _TopicLinks(
-            node_df, node_idf, raw_pn, paragraph_node_matrix, grounded, relation_hashes, rel_hash_to_idx,
-            relation_endpoints, relation_weights, paragraph_relation_matrix, paragraph_relation_lists,
+            node_df,
+            node_idf,
+            raw_pn,
+            paragraph_node_matrix,
+            grounded,
+            relation_hashes,
+            rel_hash_to_idx,
+            relation_endpoints,
+            relation_weights,
+            paragraph_relation_matrix,
+            paragraph_relation_lists,
         )
 
     def build_index(
@@ -1417,15 +1469,26 @@ class TopicImportanceSolver:
         """从存储层构建紧凑话题重要性索引（构建期临时向量矩阵在函数返回时即释放）。"""
         with ExitStack() as readers:
             return self._build_index(
-                paragraph_vector_store=paragraph_vector_store, graph_vector_store=graph_vector_store,
-                graph_snapshot=graph_snapshot, metadata_store=metadata_store, cache_key=cache_key,
-                previous_full_builds=previous_full_builds, readers=readers, vector_buffer=vector_buffer,
+                paragraph_vector_store=paragraph_vector_store,
+                graph_vector_store=graph_vector_store,
+                graph_snapshot=graph_snapshot,
+                metadata_store=metadata_store,
+                cache_key=cache_key,
+                previous_full_builds=previous_full_builds,
+                readers=readers,
+                vector_buffer=vector_buffer,
             )
 
     def _build_index(
-        self, *, paragraph_vector_store: VectorStore, graph_vector_store: VectorStore,
-        graph_snapshot: GraphSnapshot, metadata_store: MetadataStore, cache_key: Tuple[Any, ...],
-        previous_full_builds: int, readers: ExitStack,
+        self,
+        *,
+        paragraph_vector_store: VectorStore,
+        graph_vector_store: VectorStore,
+        graph_snapshot: GraphSnapshot,
+        metadata_store: MetadataStore,
+        cache_key: Tuple[Any, ...],
+        previous_full_builds: int,
+        readers: ExitStack,
         vector_buffer: Optional[Callable[[Tuple[int, int]], np.ndarray]],
     ) -> TopicImportanceIndex:
         started = time.perf_counter()
@@ -1433,7 +1496,8 @@ class TopicImportanceSolver:
 
         # 1. 读取段落标识与时间戳（不把全文和元数据字典常驻内存）
         paragraph_hashes, paragraph_timestamps, _ = self._paragraph_timeline(
-            metadata_store, hash_references=paragraph_vector_store.snapshot_hash_references(compact=True),
+            metadata_store,
+            hash_references=paragraph_vector_store.snapshot_hash_references(compact=True),
         )
         num_paragraphs = len(paragraph_hashes)
         compact = isinstance(paragraph_vector_store, VectorStore) and paragraph_vector_store.index_cache_bytes > 0
@@ -1441,8 +1505,10 @@ class TopicImportanceSolver:
         use_replay = (
             compact
             and len(paragraph_hash_to_idx) == num_paragraphs
-            and num_paragraphs * dimension * 4 > max(
-                paragraph_vector_store.REPLAY_BUFFER_BYTES, paragraph_vector_store.index_cache_bytes,
+            and num_paragraphs * dimension * 4
+            > max(
+                paragraph_vector_store.REPLAY_BUFFER_BYTES,
+                paragraph_vector_store.index_cache_bytes,
             )
         )
         if vector_buffer is not None:
@@ -1451,7 +1517,8 @@ class TopicImportanceSolver:
             use_replay = True
         restore = (
             readers.enter_context(paragraph_vector_store.open_vector_replay(paragraph_hash_to_idx))
-            if use_replay else None
+            if use_replay
+            else None
         )
         paragraph_freshness = _compute_temporal_freshness(
             paragraph_timestamps,
@@ -1468,7 +1535,10 @@ class TopicImportanceSolver:
             paragraph_has_vector = np.zeros(num_paragraphs, dtype=bool)
         else:
             paragraph_vectors, paragraph_has_vector = self._fetch_vectors_matrix(
-                paragraph_vector_store, paragraph_hashes, dimension, id_to_pos=paragraph_hash_to_idx,
+                paragraph_vector_store,
+                paragraph_hashes,
+                dimension,
+                id_to_pos=paragraph_hash_to_idx,
             )
 
         # 2. 对齐一致性图快照与节点向量
@@ -1490,14 +1560,20 @@ class TopicImportanceSolver:
 
         # 3. 构建段落-节点关联矩阵与节点 IDF
         links = self._read_graph_links(
-            metadata_store, paragraph_hash_to_idx, node_names, node_name_to_idx, node_hash_to_idx,
+            metadata_store,
+            paragraph_hash_to_idx,
+            node_names,
+            node_name_to_idx,
+            node_hash_to_idx,
             collect_grounding=True,
         )
         node_df, node_idf = links.node_df, links.node_idf
         paragraph_node_matrix = links.paragraph_node_matrix
         raw_pn, node_grounded_paragraphs = links.raw_pn, links.grounded
         literal_matcher, pattern_to_node_indices = self._build_literal_matcher(
-            node_names=node_names, node_df=node_df, num_paragraphs=num_paragraphs,
+            node_names=node_names,
+            node_df=node_df,
+            num_paragraphs=num_paragraphs,
         )
 
         # 4. 读取活跃关系与支撑映射
@@ -1545,13 +1621,22 @@ class TopicImportanceSolver:
             else (para_probe_vectors if para_probe_vectors.shape[0] >= 4 else entity_probe_vectors)
         )
         paragraph_csls_bias = _compute_csls_item_bias(
-            paragraph_vectors, paragraph_has_vector, query_like_probes, vector_buffer=vector_buffer,
+            paragraph_vectors,
+            paragraph_has_vector,
+            query_like_probes,
+            vector_buffer=vector_buffer,
         )
         node_csls_bias = _compute_csls_item_bias(
-            node_vectors, node_has_vector, query_like_probes, vector_buffer=vector_buffer,
+            node_vectors,
+            node_has_vector,
+            query_like_probes,
+            vector_buffer=vector_buffer,
         )
         relation_csls_bias = _compute_csls_item_bias(
-            relation_vectors, relation_has_vector, query_like_probes, vector_buffer=vector_buffer,
+            relation_vectors,
+            relation_has_vector,
+            query_like_probes,
+            vector_buffer=vector_buffer,
         )
 
         para_probe_csls_bias = (
@@ -1564,7 +1649,12 @@ class TopicImportanceSolver:
 
         # 构建实体/关系探针与段落的结构共现掩码，确保右尾偏度仅在真正无关的跨案例负样本对上统计
         rp_cooccur, re_cooccur, ee_cooccur, rr_cooccur = _probe_cooccurrence_masks(
-            paragraph_node_matrix, paragraph_relation_matrix, relation_endpoints, e_take, r_take, p_sample_idx,
+            paragraph_node_matrix,
+            paragraph_relation_matrix,
+            relation_endpoints,
+            e_take,
+            r_take,
+            p_sample_idx,
         )
 
         (
@@ -1635,7 +1725,8 @@ class TopicImportanceSolver:
         else:
             raw_para_sem = (
                 np.zeros_like(soft_para_responsibilities)
-                if smoothed_para_vecs is None else smoothed_para_vecs @ topic_smoothed_centroids.T
+                if smoothed_para_vecs is None
+                else smoothed_para_vecs @ topic_smoothed_centroids.T
             )
         del smoothed_para_vecs, features, paragraph_vectors
 
@@ -1687,7 +1778,8 @@ class TopicImportanceSolver:
             base_paragraph_count=max(1, num_paragraphs),
             paragraph_hashes=(
                 paragraph_hash_to_idx.keys_by_row
-                if isinstance(paragraph_hash_to_idx, _ParagraphPositions) else paragraph_hashes
+                if isinstance(paragraph_hash_to_idx, _ParagraphPositions)
+                else paragraph_hashes
             ),
             paragraph_hash_to_idx=paragraph_hash_to_idx,
             paragraph_timestamps=paragraph_timestamps,
@@ -1793,13 +1885,19 @@ class TopicImportanceSolver:
         node_hash_to_idx = {h: i for i, h in enumerate(node_hashes)}
 
         links = self._read_graph_links(
-            metadata_store, paragraph_hash_to_idx, node_names, node_name_to_idx, node_hash_to_idx,
+            metadata_store,
+            paragraph_hash_to_idx,
+            node_names,
+            node_name_to_idx,
+            node_hash_to_idx,
             collect_grounding=False,
         )
         node_df, node_idf = links.node_df, links.node_idf
         paragraph_node_matrix = links.paragraph_node_matrix
         literal_matcher, pattern_to_node_indices = self._build_literal_matcher(
-            node_names=node_names, node_df=node_df, num_paragraphs=num_paragraphs,
+            node_names=node_names,
+            node_df=node_df,
+            num_paragraphs=num_paragraphs,
         )
 
         # 读取关系映射
@@ -1918,7 +2016,11 @@ class TopicImportanceSolver:
         previous = existing._topic_scores
         if isinstance(previous, _TopicScoreRows):
             update = _TopicScoreUpdate(
-                ref(previous), previous.buffer, old_fresh_ratio, added_scores, self.config.incremental_drift_ratio,
+                ref(previous),
+                previous.buffer,
+                old_fresh_ratio,
+                added_scores,
+                self.config.incremental_drift_ratio,
             )
             paragraph_topic_importance = update if _defer_scores else update.finish()
         else:
@@ -2134,7 +2236,9 @@ class TopicImportanceSolver:
                 if len(valid_indices) < num_nodes:
                     valid_vecs = _large_matrix_buffer(vector_buffer, len(valid_indices), node_vectors.shape[1])
                 if valid_vecs is None:
-                    valid_vecs = np.ascontiguousarray(_valid_vector_rows(node_vectors, node_has_vector), dtype=np.float32)
+                    valid_vecs = np.ascontiguousarray(
+                        _valid_vector_rows(node_vectors, node_has_vector), dtype=np.float32
+                    )
                 else:
                     for start in range(0, len(valid_indices), 256):
                         rows = slice(start, start + 256)
@@ -2155,7 +2259,8 @@ class TopicImportanceSolver:
                         for sj in range(si + 1, e_sample.shape[0]):
                             uj = int(valid_indices[int(sample_locs[sj])])
                             if edge_key(ui, uj) in edge_strengths or _share_grounding(
-                                node_grounded_paragraphs[ui], node_grounded_paragraphs[uj],
+                                node_grounded_paragraphs[ui],
+                                node_grounded_paragraphs[uj],
                             ):
                                 ee_mask[si, sj] = True
                                 ee_mask[sj, si] = True
@@ -2290,7 +2395,9 @@ class TopicImportanceSolver:
                 _restore_paragraph_vectors(restore, target, paragraph_has_vector)
 
             contextual = _project_aligned_paragraphs(
-                diags(inv_col) @ raw_pn.T, paragraph_vectors, p_to_n_shift,
+                diags(inv_col) @ raw_pn.T,
+                paragraph_vectors,
+                p_to_n_shift,
                 restore=restore_normalized if restore is not None else None,
                 out=workspace,
             )
@@ -2318,7 +2425,9 @@ class TopicImportanceSolver:
         if norm_propagation.nnz > 0:
             lam = float(self.config.node_smoothing_lambda)
             neighbor_ctx = _project_rows(
-                norm_propagation, contextual, _large_matrix_buffer(vector_buffer, num_nodes, dimension),
+                norm_propagation,
+                contextual,
+                _large_matrix_buffer(vector_buffer, num_nodes, dimension),
             )
             contextual *= 1.0 - lam
             neighbor_ctx *= lam
@@ -2415,7 +2524,7 @@ class TopicImportanceSolver:
                 return vectors @ centers.T
             # 退化簇被移除时列数会减少。使用连续前缀保留原来的 C 布局和归约顺序。
             shape = (len(vectors), len(centers))
-            output = workspace.reshape(-1)[:shape[0] * shape[1]].reshape(shape)
+            output = workspace.reshape(-1)[: shape[0] * shape[1]].reshape(shape)
             return np.matmul(vectors, centers.T, out=output)
 
         # 尺度自适应软分配球面 EM 迭代：按当前模型的簇间余弦离散度缩放温度，使平坦/紧凑模型簇熵一致
@@ -2769,7 +2878,8 @@ class TopicGraphRetriever:
                 nodes = list(self.graph_store._nodes)
                 adjacency = self.graph_store._adjacency
                 matrix = (
-                    adjacency.tocsr(copy=True) if adjacency is not None
+                    adjacency.tocsr(copy=True)
+                    if adjacency is not None
                     else csr_matrix((len(nodes), len(nodes)), dtype=np.float32)
                 )
                 snapshot = GraphSnapshot(nodes, matrix, graph_rev, node_rev)
@@ -2806,8 +2916,11 @@ class TopicGraphRetriever:
                 # 摘要和行号必须属于同一个 SQLite 读视图。WAL 下人物核验等后台任务仍可提交进度。
                 with self.metadata_store.transaction() if restore else nullcontext():
                     persistent = TopicGraphSnapshot(
-                        paragraphs=self.paragraph_vector_store, graph_vectors=self.graph_vector_store,
-                        graph=snapshot, metadata=self.metadata_store, solver=self.solver,
+                        paragraphs=self.paragraph_vector_store,
+                        graph_vectors=self.graph_vector_store,
+                        graph=snapshot,
+                        metadata=self.metadata_store,
+                        solver=self.solver,
                     )
                     restored = persistent.load(cache_key) if restore else None
                 if restored is not None:
@@ -2815,7 +2928,9 @@ class TopicGraphRetriever:
                     current_key = self._vector_and_metadata_key()
                     with self._graph_projection_lock, self.graph_store._state_lock:
                         unchanged = (
-                            self.graph_store.graph_revision, self.graph_store.node_revision, *current_key,
+                            self.graph_store.graph_revision,
+                            self.graph_store.node_revision,
+                            *current_key,
                         ) == cache_key
                     if unchanged:
                         self._cached_index = restored
@@ -2976,7 +3091,8 @@ class TopicGraphRetriever:
         # 阈值允许零分时，范围外的零分行也影响原有排序，保留全量通道。
         scope_rows = (
             index._narrow_scope_rows(allowed_paragraph_ids)
-            if allowed_paragraph_ids is not None and min_rel_gate > 0 else None
+            if allowed_paragraph_ids is not None and min_rel_gate > 0
+            else None
         )
         if scope_rows is not None and not scope_rows.size:
             return []
@@ -3070,7 +3186,9 @@ class TopicGraphRetriever:
             and self.paragraph_vector_store.num_vectors > 0
         ):
             hits = self.paragraph_vector_store.search_batch(
-                msg_vecs[rows], k=cand_p_k, allowed_ids=allowed_paragraph_ids,
+                msg_vecs[rows],
+                k=cand_p_k,
+                allowed_ids=allowed_paragraph_ids,
             )
             paragraph_batches = dict(zip(rows.tolist(), hits, strict=True))
         graph_batches: Dict[int, Tuple[List[str], List[float]]] = {}
@@ -3505,7 +3623,9 @@ class TopicGraphRetriever:
             para_topic_scores = para_topic_scores[scope_rows]
         elif allowed_paragraph_ids is not None:
             excluded = np.fromiter(
-                (h not in allowed_paragraph_ids for h in index._paragraph_hashes), dtype=bool, count=num_paragraphs,
+                (h not in allowed_paragraph_ids for h in index._paragraph_hashes),
+                dtype=bool,
+                count=num_paragraphs,
             )
             if excluded.all():
                 return []

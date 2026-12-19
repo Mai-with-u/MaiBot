@@ -37,7 +37,9 @@ class ParagraphReads:
     @staticmethod
     def ensure_scope_index(conn: sqlite3.Connection) -> None:
         """首次为旧库建索引时允许 SQLite 将排序段写到临时文件。仅在新连接初始化时调用。"""
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_paragraphs_scope_bucket'").fetchone():
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_paragraphs_scope_bucket'"
+        ).fetchone():
             return
         temp_store = int(conn.execute("PRAGMA temp_store").fetchone()[0])
         conn.execute("PRAGMA temp_store=FILE")
@@ -99,13 +101,17 @@ class ParagraphReads:
                 if revision == self._scope_revision:
                     self._scopes[chats] = ids
                     self._scopes.move_to_end(chats)
-                    while (len(self._scopes) > self._MAX_SCOPES
-                           or sum(map(len, self._scopes.values())) > self._MAX_PARAGRAPH_IDS):
+                    while (
+                        len(self._scopes) > self._MAX_SCOPES
+                        or sum(map(len, self._scopes.values())) > self._MAX_PARAGRAPH_IDS
+                    ):
                         self._scopes.popitem(last=False)
         return ids
 
     def stats(
-        self, conn: sqlite3.Connection, read: Callable[[], Tuple[int, float]],
+        self,
+        conn: sqlite3.Connection,
+        read: Callable[[], Tuple[int, float]],
     ) -> Tuple[int, float]:
         if conn.in_transaction:
             return read()

@@ -37,10 +37,10 @@ def _read_sha_metadata(stream: BinaryIO, *, header_only: bool) -> Optional[Dict[
         prefix_parts.append(block[:-64])
         block = block[-64:] + chunk
         match = _HASH_ARRAY.search(block)
-    prefix = b"".join(prefix_parts) + block[:match.start()]
+    prefix = b"".join(prefix_parts) + block[: match.start()]
     # 只有位于根对象的键才能在此处直接闭合对象。
     json.loads(prefix.decode("utf-8") + '"known_hashes":[]}')
-    block = block[match.end():]
+    block = block[match.end() :]
     if len(block) < _BLOCK:
         block += stream.read(_BLOCK - len(block))
     data = bytearray()
@@ -56,9 +56,9 @@ def _read_sha_metadata(stream: BinaryIO, *, header_only: bool) -> Optional[Dict[
             data.extend(bytes.fromhex("".join(keys)))
         if end >= 0:
             break
-        block = block[stop + 1:] + stream.read(_BLOCK)
+        block = block[stop + 1 :] + stream.read(_BLOCK)
 
-    tail = block[end + 1:] + stream.read(_BLOCK)
+    tail = block[end + 1 :] + stream.read(_BLOCK)
     if len(tail) >= _BLOCK:
         return None
     raw = prefix + b'"known_hashes":[]' + tail
@@ -69,7 +69,7 @@ def _read_sha_metadata(stream: BinaryIO, *, header_only: bool) -> Optional[Dict[
         # 原有 JSON 不保证有序。按完整的 32 字节原值排序，保留首尾的零字节。
         rows = np.frombuffer(data, dtype="V32")
         rows.sort()
-        ordered = (data[i:i + 32].hex() for i in range(0, len(data), 32))
+        ordered = (data[i : i + 32].hex() for i in range(0, len(data), 32))
         meta["known_hashes"] = PackedHashSet._from_sorted(ordered, len(rows), set())
     return meta
 

@@ -25,19 +25,33 @@ class KnowledgeSearchService(KernelServiceBase):
     """以安装映射确定可读资料，候选排名不代表答案充分性。"""
 
     def resolve(
-        self, chat_id: str, shared_chat_ids: Sequence[str] = (), installation_ids: Sequence[str] = (),
-        *, include_content: bool = True, include_associations: bool = True,
+        self,
+        chat_id: str,
+        shared_chat_ids: Sequence[str] = (),
+        installation_ids: Sequence[str] = (),
+        *,
+        include_content: bool = True,
+        include_associations: bool = True,
         evidence_hashes: Sequence[str] | None = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], RetrievalScope]:
         with self.metadata_store.transaction():
             return self._resolve_snapshot(
-                chat_id, shared_chat_ids, installation_ids,
-                include_content=include_content, include_associations=include_associations, evidence_hashes=evidence_hashes,
+                chat_id,
+                shared_chat_ids,
+                installation_ids,
+                include_content=include_content,
+                include_associations=include_associations,
+                evidence_hashes=evidence_hashes,
             )
 
     def _resolve_snapshot(
-        self, chat_id: str, shared_chat_ids: Sequence[str], installation_ids: Sequence[str],
-        *, include_content: bool = True, include_associations: bool = True,
+        self,
+        chat_id: str,
+        shared_chat_ids: Sequence[str],
+        installation_ids: Sequence[str],
+        *,
+        include_content: bool = True,
+        include_associations: bool = True,
         evidence_hashes: Sequence[str] | None = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], RetrievalScope]:
         packages = self._catalog_rows(chat_id, shared_chat_ids)
@@ -61,7 +75,8 @@ class KnowledgeSearchService(KernelServiceBase):
                FROM knowledge_package_paragraphs m JOIN paragraphs p ON p.hash = m.paragraph_hash
                WHERE m.installation_id IN (SELECT value FROM json_each(?))
                  AND COALESCE(p.is_deleted, 0) = 0 {criterion}
-               ORDER BY m.installation_id, m.doc_id""", tuple(params),
+               ORDER BY m.installation_id, m.doc_id""",
+            tuple(params),
         )
         if evidence_hashes is not None and include_content:
             mappings.extend(self._neighbor_rows(mappings))
@@ -78,16 +93,19 @@ class KnowledgeSearchService(KernelServiceBase):
                SELECT r.hash FROM allowed a
                CROSS JOIN paragraph_relations pr ON pr.paragraph_hash = a.value
                CROSS JOIN relations r ON r.hash = pr.relation_hash
-               WHERE COALESCE(r.is_inactive, 0) = 0""", (hashes,),
+               WHERE COALESCE(r.is_inactive, 0) = 0""",
+            (hashes,),
         )
         entities = self.metadata_store.query(
             """SELECT DISTINCT e.hash FROM entities e
                JOIN paragraph_entities pe ON e.hash = pe.entity_hash
                WHERE COALESCE(e.is_deleted, 0) = 0
-                 AND pe.paragraph_hash IN (SELECT value FROM json_each(?))""", (hashes,),
+                 AND pe.paragraph_hash IN (SELECT value FROM json_each(?))""",
+            (hashes,),
         )
         scope = RetrievalScope(
-            key="knowledge:" + ids, paragraph_ids=paragraphs,
+            key="knowledge:" + ids,
+            paragraph_ids=paragraphs,
             relation_ids=frozenset(r["hash"] for r in relations),
             entity_ids=frozenset(e["hash"] for e in entities),
         )
@@ -120,13 +138,19 @@ class KnowledgeSearchService(KernelServiceBase):
             JOIN paragraphs p ON p.hash=m.paragraph_hash
             WHERE COALESCE(p.is_deleted,0)=0
             ORDER BY m.installation_id,m.doc_id
-            """, (json.dumps(wanted, ensure_ascii=False),),
+            """,
+            (json.dumps(wanted, ensure_ascii=False),),
         )
         direct = {(row["installation_id"], row["doc_id"]) for row in hits}
         return [row for row in neighbors if (row["installation_id"], row["doc_id"]) not in direct]
 
     async def catalog(
-        self, chat_id: str, shared_chat_ids: Sequence[str] = (), *, group_id: str = "", user_id: str = "",
+        self,
+        chat_id: str,
+        shared_chat_ids: Sequence[str] = (),
+        *,
+        group_id: str = "",
+        user_id: str = "",
     ) -> Dict[str, Any]:
         if self._is_chat_filtered(respect_filter=True, stream_id=chat_id, group_id=group_id, user_id=user_id):
             return {"success": True, "filtered": True, "items": [], "total": 0, "truncated": False}
@@ -135,11 +159,15 @@ class KnowledgeSearchService(KernelServiceBase):
         items = []
         for row in packages[:20]:
             manifest = json.loads(row["manifest_json"])
-            items.append({
-                "installation_id": row["installation_id"], "package_id": row["package_id"],
-                "name": row["name"], "version": row["version"],
-                "description": str(manifest.get("package", {}).get("description", ""))[:80],
-            })
+            items.append(
+                {
+                    "installation_id": row["installation_id"],
+                    "package_id": row["package_id"],
+                    "name": row["name"],
+                    "version": row["version"],
+                    "description": str(manifest.get("package", {}).get("description", ""))[:80],
+                }
+            )
         return {"success": True, "items": items, "total": len(packages), "truncated": len(packages) > 20}
 
     def _catalog_rows(self, chat_id: str, shared_chat_ids: Sequence[str]) -> List[Dict[str, Any]]:
@@ -154,9 +182,7 @@ class KnowledgeSearchService(KernelServiceBase):
 
     @staticmethod
     def _provenance(mapping: Dict[str, Any], package: Dict[str, Any]) -> Dict[str, Any]:
-        source = {
-            key: package[key] for key in ("installation_id", "package_id", "name", "version")
-        }
+        source = {key: package[key] for key in ("installation_id", "package_id", "name", "version")}
         source["doc_id"] = mapping["doc_id"]
         metadata = json.loads(mapping["document_metadata_json"] or "{}")
         for key in ("original_source", "document_id", "section_path", "chunk_index"):
@@ -165,8 +191,11 @@ class KnowledgeSearchService(KernelServiceBase):
         return source
 
     def build_evidence(
-        self, results: Sequence[Any], packages: List[Dict[str, Any]],
-        mappings: List[Dict[str, Any]], limit: int,
+        self,
+        results: Sequence[Any],
+        packages: List[Dict[str, Any]],
+        mappings: List[Dict[str, Any]],
+        limit: int,
     ) -> List[Dict[str, Any]]:
         package_map = {p["installation_id"]: p for p in packages}
         by_hash: Dict[str, List[Dict[str, Any]]] = {}
@@ -186,11 +215,18 @@ class KnowledgeSearchService(KernelServiceBase):
                 continue
             seen.add(key)
             sources = [self._provenance(m, package_map[m["installation_id"]]) for m in by_text[key]]
-            hits.append({
-                "hash": result.hash_value, "type": "paragraph", "content": content,
-                "score": float(result.score), "source": "knowledge_package", "metadata": {},
-                "provenance": sources, "context": [],
-            })
+            hits.append(
+                {
+                    "hash": result.hash_value,
+                    "type": "paragraph",
+                    "content": content,
+                    "score": float(result.score),
+                    "source": "knowledge_package",
+                    "metadata": {},
+                    "provenance": sources,
+                    "context": [],
+                }
+            )
             if len(hits) >= limit:
                 break
 
@@ -224,10 +260,13 @@ class KnowledgeSearchService(KernelServiceBase):
                         continue
                     used.add(mapping["paragraph_hash"])
                     used_directions.add(direction)
-                    hit["context"].append({
-                        "hash": mapping["paragraph_hash"], "content": mapping["content"],
-                        "provenance": [self._provenance(mapping, package_map[mapping["installation_id"]])],
-                    })
+                    hit["context"].append(
+                        {
+                            "hash": mapping["paragraph_hash"],
+                            "content": mapping["content"],
+                            "provenance": [self._provenance(mapping, package_map[mapping["installation_id"]])],
+                        }
+                    )
                     supplements += 1
         total = sum(len(h["content"]) + sum(len(c["content"]) for c in h["context"]) for h in hits)
         for hit in reversed(hits):
@@ -243,42 +282,81 @@ class KnowledgeSearchService(KernelServiceBase):
         return hits
 
     async def search(self, request: KernelSearchRequest) -> Dict[str, Any]:
-        base = {"purpose": "knowledge", "summary": "", "hits": [], "success": True,
-                "filtered": False, "retrieval_status": "empty", "evidence_assessment": "unverified"}
-        if (request.mode != "search" or request.person_id or request.time_start is not None
-                or request.time_end is not None or not request.query.strip()
-                or not 1 <= request.limit <= 20 or not request.respect_filter):
+        base = {
+            "purpose": "knowledge",
+            "summary": "",
+            "hits": [],
+            "success": True,
+            "filtered": False,
+            "retrieval_status": "empty",
+            "evidence_assessment": "unverified",
+        }
+        if (
+            request.mode != "search"
+            or request.person_id
+            or request.time_start is not None
+            or request.time_end is not None
+            or not request.query.strip()
+            or not 1 <= request.limit <= 20
+            or not request.respect_filter
+        ):
             return {**base, "success": False, "retrieval_status": "error", "error": "invalid_knowledge_parameters"}
-        if self._is_chat_filtered(respect_filter=True, stream_id=request.chat_id,
-                                  group_id=request.group_id, user_id=request.user_id):
+        if self._is_chat_filtered(
+            respect_filter=True, stream_id=request.chat_id, group_id=request.group_id, user_id=request.user_id
+        ):
             return {**base, "filtered": True, "retrieval_status": "filtered"}
         try:
             await self.initialize()
             if self.metadata_store is None or self.retriever is None:
-                return {**base, "success": False, "retrieval_status": "unavailable", "error": "knowledge_runtime_unavailable"}
+                return {
+                    **base,
+                    "success": False,
+                    "retrieval_status": "unavailable",
+                    "error": "knowledge_runtime_unavailable",
+                }
             from .memory_search_service import MemorySearchService
 
             base.update(MemorySearchService._search_status_fields(self))
             channels = set(base["available_channels"])
             knowledge_ready = "sparse" in channels or {"vector_read", "embedding"}.issubset(channels)
             if not base["retrieval_ready"] or not knowledge_ready:
-                return {**base, "success": False, "retrieval_status": "unavailable", "error": "knowledge_runtime_unavailable"}
+                return {
+                    **base,
+                    "success": False,
+                    "retrieval_status": "unavailable",
+                    "error": "knowledge_runtime_unavailable",
+                }
             _, _, scope = await asyncio.to_thread(
-                self.resolve, request.chat_id, request.shared_chat_ids, request.installation_ids, include_content=False,
+                self.resolve,
+                request.chat_id,
+                request.shared_chat_ids,
+                request.installation_ids,
+                include_content=False,
             )
             if scope.empty:
                 return base
             config = self._build_runtime_config()
             budget = max(request.limit, self.retriever.config.top_k_paragraphs + self.retriever.config.top_k_relations)
             result = await SearchExecutionService.execute(
-                retriever=self.retriever, threshold_filter=None, plugin_config=config,
+                retriever=self.retriever,
+                threshold_filter=None,
+                plugin_config=config,
                 request=SearchExecutionRequest(
-                    caller="knowledge_search", stream_id=request.chat_id, group_id=request.group_id,
-                    user_id=request.user_id, query=request.query, top_k=request.limit, candidate_top_k=budget,
-                    scope=scope, purpose="knowledge", installation_ids=tuple(request.installation_ids),
-                    policy_key=KNOWLEDGE_POLICY.key, use_threshold=False,
+                    caller="knowledge_search",
+                    stream_id=request.chat_id,
+                    group_id=request.group_id,
+                    user_id=request.user_id,
+                    query=request.query,
+                    top_k=request.limit,
+                    candidate_top_k=budget,
+                    scope=scope,
+                    purpose="knowledge",
+                    installation_ids=tuple(request.installation_ids),
+                    policy_key=KNOWLEDGE_POLICY.key,
+                    use_threshold=False,
                     enable_ppr=self.retriever.config.enable_ppr,
-                ), enforce_chat_filter=True,
+                ),
+                enforce_chat_filter=True,
             )
             if not result.success:
                 return {**base, "success": False, "retrieval_status": "error", "error": result.error}
@@ -286,18 +364,26 @@ class KnowledgeSearchService(KernelServiceBase):
                 return {**base, "filtered": True, "retrieval_status": "filtered"}
             # 查询期间发生卸载时，重新确认来源仍然可见。
             packages, mappings, current_scope = await asyncio.to_thread(
-                self.resolve, request.chat_id, request.shared_chat_ids, request.installation_ids, include_associations=False,
+                self.resolve,
+                request.chat_id,
+                request.shared_chat_ids,
+                request.installation_ids,
+                include_associations=False,
                 evidence_hashes=[item.hash_value for item in result.results],
             )
             hits = await asyncio.to_thread(self.build_evidence, result.results, packages, mappings, request.limit)
             budget_filtered = not hits and not current_scope.paragraph_ids.isdisjoint(
                 r.hash_value for r in result.results
             )
-            return {**base, "hits": hits,
-                    "retrieval_status": "candidates" if hits else "filtered" if budget_filtered else "empty",
-                    "filtered": budget_filtered,
-                    **({"reason": "evidence_budget_exceeded"} if budget_filtered else {}),
-                    "elapsed_ms": result.elapsed_ms, "summary": "待核验资料" if hits else ""}
+            return {
+                **base,
+                "hits": hits,
+                "retrieval_status": "candidates" if hits else "filtered" if budget_filtered else "empty",
+                "filtered": budget_filtered,
+                **({"reason": "evidence_budget_exceeded"} if budget_filtered else {}),
+                "elapsed_ms": result.elapsed_ms,
+                "summary": "待核验资料" if hits else "",
+            }
         except KnowledgeInstallationUnavailable as exc:
             return {**base, "success": False, "retrieval_status": "unavailable", "error": str(exc)}
         except Exception as exc:

@@ -35,7 +35,11 @@ def _read_pool(directory: Path, fingerprint: Optional[Dict[str, Any]], *, compac
         raise RuntimeError(f"向量池有未完成的事务，请先由原实例恢复并正常停机，位置为 {directory}")
     vector_bytes, id_bytes = pool._vector_pair_sizes_unlocked()
     pool._validate_or_migrate_vector_metadata_unlocked(
-        path, meta, vector_bytes=vector_bytes, id_bytes=id_bytes, expected_embedding_fingerprint=fingerprint,
+        path,
+        meta,
+        vector_bytes=vector_bytes,
+        id_bytes=id_bytes,
+        expected_embedding_fingerprint=fingerprint,
     )
     pool._bin_count = id_bytes // 8
     pool._known_hashes = PackedHashSet.build(meta["known_hashes"]) if compact else set(meta["known_hashes"])
@@ -72,7 +76,12 @@ def _stamp(path: Path) -> Optional[Tuple[int, int, int]]:
 
 
 def run_snapshot(
-    data_dir: Path, *, build: bool, dual: bool, window_size: int = 20, max_matrix_mib: Optional[int] = None,
+    data_dir: Path,
+    *,
+    build: bool,
+    dual: bool,
+    window_size: int = 20,
+    max_matrix_mib: Optional[int] = None,
     scratch_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """校验模式只调用快照读取器。未命中时明确报错，绝不在校验机上启动全量求解。"""
@@ -111,9 +120,16 @@ def run_snapshot(
     if dual:
         sources.append(vectors / "dual_ready.json")
     for directory in directories:
-        sources.extend(directory / name for name in (
-            "vectors_metadata.json", "vectors.bin", "vectors_ids.bin", "vectors_append.json", "vectors_compaction.json",
-        ))
+        sources.extend(
+            directory / name
+            for name in (
+                "vectors_metadata.json",
+                "vectors.bin",
+                "vectors_ids.bin",
+                "vectors_append.json",
+                "vectors_compaction.json",
+            )
+        )
     before = [_stamp(path) for path in sources]
 
     def check_sources() -> None:
@@ -154,15 +170,22 @@ def run_snapshot(
         graph = _read_graph(graph_metadata, adjacency)
         solver = TopicImportanceSolver(TopicGraphConfig(max_recent_messages=window_size, topic_index_snapshot=True))
         snapshot = TopicGraphSnapshot(
-            paragraphs=paragraphs, graph_vectors=graph_vectors, graph=graph, metadata=metadata, solver=solver,
+            paragraphs=paragraphs,
+            graph_vectors=graph_vectors,
+            graph=graph,
+            metadata=metadata,
+            solver=solver,
         )
         if build:
             # 在元数据库同一文件系统上暂存，回读校验失败时保留原来可用的快照。
             staging = stack.enter_context(TemporaryDirectory(prefix=".topic-build-", dir=db.parent))
             snapshot.path = Path(staging) / destination.name
             index = solver.build_index(
-                paragraph_vector_store=paragraphs, graph_vector_store=graph_vectors,
-                graph_snapshot=graph, metadata_store=metadata, cache_key=(),
+                paragraph_vector_store=paragraphs,
+                graph_vector_store=graph_vectors,
+                graph_snapshot=graph,
+                metadata_store=metadata,
+                cache_key=(),
                 vector_buffer=partial(topic_graph_workspace.scratch_matrix, scratch_dir) if scratch_dir else None,
             )
             check_sources()
@@ -176,7 +199,12 @@ def run_snapshot(
         if build:
             snapshot.path.replace(destination)
         return {
-            "action": "build" if build else "verify", "verified": True, "path": str(destination),
-            "paragraphs": count, "topics": restored.topic_count, "dimension": paragraphs.dimension,
-            "matrix_mib": round(matrix_bytes / 1024**2, 2), "snapshot_bytes": destination.stat().st_size,
+            "action": "build" if build else "verify",
+            "verified": True,
+            "path": str(destination),
+            "paragraphs": count,
+            "topics": restored.topic_count,
+            "dimension": paragraphs.dimension,
+            "matrix_mib": round(matrix_bytes / 1024**2, 2),
+            "snapshot_bytes": destination.stat().st_size,
         }

@@ -251,8 +251,11 @@ class PersonProfileService:
 
     @staticmethod
     def resolve_person_id(
-        identifier: str, *, metadata_store: Optional[MetadataStore] = None,
-        platform: str = "", group_id: str = "",
+        identifier: str,
+        *,
+        metadata_store: Optional[MetadataStore] = None,
+        platform: str = "",
+        group_id: str = "",
     ) -> str:
         """保留显式 ID 的优先级，重名称呼需要当前会话的身份证据。"""
         from src.person_info.identity import person_id_for, resolve_user_id
@@ -267,7 +270,9 @@ class PersonProfileService:
             if primary:
                 return token
             if metadata_store is not None:
-                account = metadata_store.query("SELECT platform,user_id FROM person_identities WHERE person_id=?", (token,))
+                account = metadata_store.query(
+                    "SELECT platform,user_id FROM person_identities WHERE person_id=?", (token,)
+                )
                 if account:
                     account_platform, user = account[0]["platform"], account[0]["user_id"]
                     if person_id_for(account_platform, resolve_user_id(account_platform, user)) == token:
@@ -278,9 +283,12 @@ class PersonProfileService:
             if platform:
                 canonical_user = resolve_user_id(platform, key)
                 pid = person_id_for(platform, canonical_user)
-                host_match = session.exec(select(PersonInfo.person_id).where(
-                    PersonInfo.person_id == pid, PersonInfo.user_id == canonical_user,
-                )).first()
+                host_match = session.exec(
+                    select(PersonInfo.person_id).where(
+                        PersonInfo.person_id == pid,
+                        PersonInfo.user_id == canonical_user,
+                    )
+                ).first()
                 if host_match or metadata_store is not None and metadata_store.bound_account(pid) == canonical_user:
                     return pid
                 if key.isdecimal():
@@ -465,7 +473,9 @@ class PersonProfileService:
         return self._verified_profile_evidence_by_person([pid], limit)[pid]
 
     def _verified_profile_evidence_by_person(
-        self, person_ids: List[str], limit: int,
+        self,
+        person_ids: List[str],
+        limit: int,
     ) -> Dict[str, List[Dict[str, Any]]]:
         """每人分别限制候选数，共用一次段落回表，逐人核验归属。"""
         if not person_ids:
@@ -491,9 +501,9 @@ class PersonProfileService:
             (limit, limit, limit, json.dumps(person_ids)),
         )
         keys_by_person = {
-            row["pid"]: list(dict.fromkeys(
-                key for category in ("direct", "proven", "revoked") for key in json.loads(row[category])
-            ))
+            row["pid"]: list(
+                dict.fromkeys(key for category in ("direct", "proven", "revoked") for key in json.loads(row[category]))
+            )
             for row in candidates
         }
         rows = self.metadata_store.get_paragraphs_by_hashes(
@@ -507,8 +517,16 @@ class PersonProfileService:
                     continue
                 row = self.metadata_store.project_fact_paragraph(rows[key], pid)
                 if row:
-                    evidence.append({"hash": key, "type": "paragraph", "content": row["content"],
-                                     "metadata": row["metadata"], "source": row["source"], "score": 1.0})
+                    evidence.append(
+                        {
+                            "hash": key,
+                            "type": "paragraph",
+                            "content": row["content"],
+                            "metadata": row["metadata"],
+                            "source": row["source"],
+                            "score": 1.0,
+                        }
+                    )
             result[pid] = self._exclude_stale_relations(evidence)[:limit]
         return result
 
@@ -1233,10 +1251,19 @@ class PersonProfileService:
         vector_evidence = await cancellation_safe_to_thread(self._verified_profile_evidence, pid, max(4, top_k))
         fact_claims = await cancellation_safe_to_thread(self._profile_claims_for_evidence, pid, vector_evidence, top_k)
         if not vector_evidence and not fact_claims:
-            return await cancellation_safe_to_thread(self._apply_manual_override, pid, {
-                "success": True, "person_id": pid, "person_name": primary_name, "aliases": aliases,
-                "profile_text": "", "evidence_ids": [], "from_cache": False,
-            })
+            return await cancellation_safe_to_thread(
+                self._apply_manual_override,
+                pid,
+                {
+                    "success": True,
+                    "person_id": pid,
+                    "person_name": primary_name,
+                    "aliases": aliases,
+                    "profile_text": "",
+                    "evidence_ids": [],
+                    "from_cache": False,
+                },
+            )
         latest = await cancellation_safe_to_thread(self.metadata_store.get_latest_person_profile_snapshot, pid)
         relation_edges: List[Dict[str, Any]] = []
         evidence_fingerprint = self._profile_evidence_fingerprint(
@@ -1305,10 +1332,18 @@ class PersonProfileService:
         current = await cancellation_safe_to_thread(self._verified_profile_evidence, pid, max(4, top_k))
         current_claims = await cancellation_safe_to_thread(self._profile_claims_for_evidence, pid, current, top_k)
         if current != vector_evidence or current_claims != fact_claims:
-            return await cancellation_safe_to_thread(self._apply_manual_override, pid, {
-                "success": True, "person_id": pid, "person_name": primary_name, "profile_text": "",
-                "evidence_ids": [], "from_cache": False,
-            })
+            return await cancellation_safe_to_thread(
+                self._apply_manual_override,
+                pid,
+                {
+                    "success": True,
+                    "person_id": pid,
+                    "person_name": primary_name,
+                    "profile_text": "",
+                    "evidence_ids": [],
+                    "from_cache": False,
+                },
+            )
 
         snapshot = await cancellation_safe_to_thread(
             self.metadata_store.upsert_person_profile_snapshot,

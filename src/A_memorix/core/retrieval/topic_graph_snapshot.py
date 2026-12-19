@@ -43,16 +43,35 @@ logger = get_logger("A_Memorix.TopicSnapshot")
 # 调整求解算法、输入字段或存储布局时递增版本，防止复用旧的数值结果。
 _FORMAT_VERSION = 1
 _ARRAYS = (
-    "paragraph_freshness", "paragraph_csls_bias", "node_df", "node_idf", "node_csls_bias",
-    "relation_endpoints", "relation_weights", "relation_csls_bias", "query_cone_shift",
-    "para_probe_vectors", "para_probe_csls_bias", "entity_probe_vectors", "entity_probe_csls_bias",
-    "relation_probe_vectors", "relation_probe_csls_bias", "topic_smoothed_centroids", "topic_query_centroids",
-    "global_node_pagerank", "node_topic_importance",
+    "paragraph_freshness",
+    "paragraph_csls_bias",
+    "node_df",
+    "node_idf",
+    "node_csls_bias",
+    "relation_endpoints",
+    "relation_weights",
+    "relation_csls_bias",
+    "query_cone_shift",
+    "para_probe_vectors",
+    "para_probe_csls_bias",
+    "entity_probe_vectors",
+    "entity_probe_csls_bias",
+    "relation_probe_vectors",
+    "relation_probe_csls_bias",
+    "topic_smoothed_centroids",
+    "topic_query_centroids",
+    "global_node_pagerank",
+    "node_topic_importance",
 )
 _MATRICES = ("norm_propagation", "paragraph_node_matrix", "paragraph_relation_matrix")
 _SCALARS = (
-    "dimension", "base_paragraph_count", "topic_count", "cone_baseline", "para_tail_factor",
-    "entity_tail_factor", "relation_tail_factor",
+    "dimension",
+    "base_paragraph_count",
+    "topic_count",
+    "cone_baseline",
+    "para_tail_factor",
+    "entity_tail_factor",
+    "relation_tail_factor",
 )
 _NULLS = ("fallback_para_null", "fallback_entity_null", "fallback_relation_null")
 _ROWS = ("offsets", "relations", "weights")
@@ -84,8 +103,13 @@ class TopicGraphSnapshot:
     """在全量构建或首次恢复的工作线程中使用，热查询和增量投影不读取快照。"""
 
     def __init__(
-        self, *, paragraphs: VectorStore, graph_vectors: VectorStore, graph: GraphSnapshot,
-        metadata: MetadataStore, solver: TopicImportanceSolver,
+        self,
+        *,
+        paragraphs: VectorStore,
+        graph_vectors: VectorStore,
+        graph: GraphSnapshot,
+        metadata: MetadataStore,
+        solver: TopicImportanceSolver,
     ) -> None:
         self.paragraphs = paragraphs
         self.pools = (paragraphs,) if paragraphs is graph_vectors else (paragraphs, graph_vectors)
@@ -102,7 +126,9 @@ class TopicGraphSnapshot:
         conn = self.metadata._resolve_conn()
         # data_version 只反映其他连接的提交，本连接的变更还需核对 total_changes。
         return (
-            conn, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0],
+            conn,
+            conn.total_changes,
+            conn.execute("PRAGMA data_version").fetchone()[0],
             tuple(pool.vector_source_version() for pool in self.pools),
         )
 
@@ -125,7 +151,12 @@ class TopicGraphSnapshot:
             legacy.update(data)
 
         platform_key = (
-            _FORMAT_VERSION, sys.byteorder, platform.machine(), np.__version__, scipy.__version__, faiss.__version__,
+            _FORMAT_VERSION,
+            sys.byteorder,
+            platform.machine(),
+            np.__version__,
+            scipy.__version__,
+            faiss.__version__,
             faiss.omp_get_max_threads(),
         )
         sizes = (len(self.pools), len(self.graph.node_names))
@@ -216,7 +247,8 @@ class TopicGraphSnapshot:
         header["signature"] = self._signature
         header["summaries"] = [
             (
-                summary.topic_id, summary.effective_paragraph_mass,
+                summary.topic_id,
+                summary.effective_paragraph_mass,
                 [index.node_name_to_idx[key] for key in summary.top_entities],
                 [index._paragraph_positions[key] for key in summary.top_paragraph_hashes],
             )
@@ -277,7 +309,9 @@ class TopicGraphSnapshot:
             else:
                 raise ValueError("无法识别话题分数矩阵的 NPY 版本")
             if (
-                shape != (count, topics) or fortran or dtype != np.float32
+                shape != (count, topics)
+                or fortran
+                or dtype != np.float32
                 or member.file_size - stream.tell() != count * topics * 4
             ):
                 raise ValueError("快照中的段落话题分数格式不一致")
@@ -285,27 +319,33 @@ class TopicGraphSnapshot:
             target = memoryview(rows.values).cast("B")
             offset = 0
             while offset < len(target):
-                size = stream.readinto(target[offset:offset + 1024**2])
+                size = stream.readinto(target[offset : offset + 1024**2])
                 if not size:
                     raise EOFError("快照中的段落话题分数不完整")
                 offset += size
         return rows
 
     def _restore(
-        self, data: np.lib.npyio.NpzFile, header: Dict[str, Any], cache_key: Tuple[Any, ...],
+        self,
+        data: np.lib.npyio.NpzFile,
+        header: Dict[str, Any],
+        cache_key: Tuple[Any, ...],
     ) -> TopicImportanceIndex:
         if self._timeline is not None:
             keys, timestamps = self._timeline
         else:
             keys, timestamps, _ = self.solver._paragraph_timeline(
-                self.metadata, hash_references=self.paragraphs.snapshot_hash_references(compact=True),
+                self.metadata,
+                hash_references=self.paragraphs.snapshot_hash_references(compact=True),
             )
         names = list(self.graph.node_names)
         node_hashes = [compute_hash(name) for name in names]
         relations = [
-            key for row in self.metadata.iter_query(
+            key
+            for row in self.metadata.iter_query(
                 "SELECT hash FROM relations WHERE is_inactive IS NULL OR is_inactive = 0 ORDER BY hash ASC"
-            ) if (key := str(row["hash"]).strip())
+            )
+            if (key := str(row["hash"]).strip())
         ]
         fields = {key: header[key] for key in _SCALARS}
         fields.update((key, tuple(header[key])) for key in _NULLS)
@@ -338,28 +378,44 @@ class TopicGraphSnapshot:
                 raise ValueError(f"稀疏矩阵 {key} 形状与当前数据不一致")
             matrix = csr_matrix(
                 (data[key + "_data"], data[key + "_indices"], data[key + "_indptr"]),
-                shape=tuple(header[key]), copy=False,
+                shape=tuple(header[key]),
+                copy=False,
             )
             matrix.check_format(full_check=True)
             fields[key] = matrix
         rows = _ParagraphRelationRows(*(data["rows_" + key] for key in _ROWS))
-        if len(rows) != len(keys) or rows.offsets[-1] != len(rows.relations) or len(rows.weights) != len(rows.relations):
+        if (
+            len(rows) != len(keys)
+            or rows.offsets[-1] != len(rows.relations)
+            or len(rows.weights) != len(rows.relations)
+        ):
             raise ValueError("快照关系表长度不一致")
         matcher, patterns = self.solver._build_literal_matcher(
-            node_names=names, node_df=fields["node_df"], num_paragraphs=len(keys),
+            node_names=names,
+            node_df=fields["node_df"],
+            num_paragraphs=len(keys),
         )
         summaries = [
             TopicClusterSummary(tid, mass, tuple(names[i] for i in entities), tuple(keys[i] for i in paragraphs))
             for tid, mass, entities, paragraphs in header["summaries"]
         ]
         return TopicImportanceIndex(
-            cache_key=cache_key, built_at=time.time(), full_build_count=1, incremental_update_count=0,
+            cache_key=cache_key,
+            built_at=time.time(),
+            full_build_count=1,
+            incremental_update_count=0,
             paragraph_hashes=positions.keys_by_row if isinstance(positions, _ParagraphPositions) else keys,
             paragraph_hash_to_idx=positions,
-            paragraph_timestamps=timestamps, node_names=names, node_hashes=node_hashes,
+            paragraph_timestamps=timestamps,
+            node_names=names,
+            node_hashes=node_hashes,
             node_name_to_idx={name: i for i, name in enumerate(names)},
             node_hash_to_idx={key: i for i, key in enumerate(node_hashes)},
-            relation_hashes=relations, rel_hash_to_idx={key: i for i, key in enumerate(relations)},
-            paragraph_relation_lists=rows, literal_matcher=matcher, pattern_to_node_indices=patterns,
-            topic_summaries=summaries, **fields,
+            relation_hashes=relations,
+            rel_hash_to_idx={key: i for i, key in enumerate(relations)},
+            paragraph_relation_lists=rows,
+            literal_matcher=matcher,
+            pattern_to_node_indices=patterns,
+            topic_summaries=summaries,
+            **fields,
         )

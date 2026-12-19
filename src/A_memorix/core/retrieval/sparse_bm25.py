@@ -38,10 +38,12 @@ except Exception:
 
 def _with_index_lock(method: Callable[..., Any]) -> Callable[..., Any]:
     """FTS 使用独立 SQLite 连接；跨检索线程操作时须串行使用这条连接。"""
+
     @wraps(method)
     def locked(self: SparseBM25Index, *args: Any, **kwargs: Any) -> Any:
         with self._operation_lock:
             return method(self, *args, **kwargs)
+
     return locked
 
 
@@ -245,9 +247,9 @@ class _TokenizedRowIndex:
         cursor = conn.cursor()
         cursor.row_factory = None
         try:
-            for index, (rowid, key) in enumerate(cursor.execute(
-                "SELECT rowid, CAST(paragraph_hash AS TEXT) FROM paragraphs_tokenized_fts"
-            )):
+            for index, (rowid, key) in enumerate(
+                cursor.execute("SELECT rowid, CAST(paragraph_hash AS TEXT) FROM paragraphs_tokenized_fts")
+            ):
                 if index >= len(slots) // 2 or not 0 < rowid <= 0xFFFFFFFF:
                     return False
                 slot = hash(key) & mask
@@ -605,17 +607,28 @@ class SparseBM25Index:
         return scored[:limit]
 
     def _search_tokenized(
-        self, match_query: str, limit: int, allowed: Optional[Set[str]],
+        self,
+        match_query: str,
+        limit: int,
+        allowed: Optional[Set[str]],
     ) -> List[Dict[str, Any]]:
         """滑动窗口内复用相同词项的原始行，命中词占比仍按本次消息计算。"""
         conn = self._conn
         if (
-            conn is None or conn.in_transaction or allowed is None or len(allowed) > 4096
-            or limit > 64 or len(match_query) > 4096 or not 0 < self.config.max_doc_len <= 4096
+            conn is None
+            or conn.in_transaction
+            or allowed is None
+            or len(allowed) > 4096
+            or limit > 64
+            or len(match_query) > 4096
+            or not 0 < self.config.max_doc_len <= 4096
         ):
             return self.metadata_store.fts_search_tokenized_paragraphs_bm25(
-                match_query=match_query, limit=limit, max_doc_len=self.config.max_doc_len,
-                conn=conn, allowed_hashes=allowed,
+                match_query=match_query,
+                limit=limit,
+                max_doc_len=self.config.max_doc_len,
+                conn=conn,
+                allowed_hashes=allowed,
             )
         key = match_query, limit, self.config.max_doc_len
         # 独立连接由索引锁串行管理。让版本检查、行号解析和打分使用同一个 WAL 快照。
@@ -648,8 +661,12 @@ class SparseBM25Index:
                 if self._row_index is not None:
                     self._window_rowids = self._row_index.candidates(allowed)
             rows = self.metadata_store.fts_search_tokenized_paragraphs_bm25(
-                match_query=match_query, limit=limit, max_doc_len=self.config.max_doc_len,
-                conn=conn, allowed_hashes=allowed, scope_rowids=self._window_rowids,
+                match_query=match_query,
+                limit=limit,
+                max_doc_len=self.config.max_doc_len,
+                conn=conn,
+                allowed_hashes=allowed,
+                scope_rowids=self._window_rowids,
             )
         # 只保留当前范围内的短文本，避免长文和跨会话缓存挤占向量预算。
         if rows and sum(len(row["content"]) for row in rows) <= 8192:

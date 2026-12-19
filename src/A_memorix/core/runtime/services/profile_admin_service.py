@@ -249,7 +249,7 @@ class MemoryProfileAdminService(KernelServiceBase):
                 "SELECT rowid AS cursor,id,attempts,attempts>=3 AS review_required,json_extract(payload,'$.text') AS fact,json_extract(payload,'$.chat_id') AS chat_id,"
                 "json_extract(payload,'$.metadata.evidence_message_ids') AS message_ids FROM person_writeback_candidates "
                 "WHERE person_id=? AND rowid>? ORDER BY rowid LIMIT ?",
-                (kwargs["person_id"],int(kwargs.get("cursor",0)),min(100,max(1,int(kwargs.get("limit",20))))),
+                (kwargs["person_id"], int(kwargs.get("cursor", 0)), min(100, max(1, int(kwargs.get("limit", 20))))),
             )
             for row in rows:
                 row["message_ids"] = json.loads(row["message_ids"])
@@ -266,9 +266,13 @@ class MemoryProfileAdminService(KernelServiceBase):
             return {"success": True, "items": rows}
         if act == "review_attribution":
             await asyncio.to_thread(
-                self.metadata_store.review_attribution, paragraph_hash=kwargs["paragraph_hash"],
-                person_id=kwargs["person_id"], fact=kwargs["fact"], expected_revision=kwargs["revision"],
-                previous_message_ids=kwargs["previous_message_ids"], message_ids=kwargs["message_ids"],
+                self.metadata_store.review_attribution,
+                paragraph_hash=kwargs["paragraph_hash"],
+                person_id=kwargs["person_id"],
+                fact=kwargs["fact"],
+                expected_revision=kwargs["revision"],
+                previous_message_ids=kwargs["previous_message_ids"],
+                message_ids=kwargs["message_ids"],
             )
             return {"success": True}
         if act == "resolve_identity":
@@ -276,7 +280,8 @@ class MemoryProfileAdminService(KernelServiceBase):
                 self.person_profile_service.resolve_person_id,
                 str(kwargs["identifier"]).strip(),
                 metadata_store=self.metadata_store,
-                platform=str(kwargs.get("platform") or ""), group_id=str(kwargs.get("group_id") or ""),
+                platform=str(kwargs.get("platform") or ""),
+                group_id=str(kwargs.get("group_id") or ""),
             )
             return {"success": True, "person_id": person_id}
         if act == "observe_identity":
@@ -374,7 +379,8 @@ class MemoryProfileAdminService(KernelServiceBase):
                 (limit,),
             )
             previews = self.person_profile_service._verified_profile_evidence_by_person(
-                [row["person_id"] for row in rows if row["override_person_id"] is None], 2,
+                [row["person_id"] for row in rows if row["override_person_id"] is None],
+                2,
             )
             items = []
             for row in rows:
@@ -382,8 +388,10 @@ class MemoryProfileAdminService(KernelServiceBase):
                 override = None
                 if row["override_person_id"] is not None:
                     override = {
-                        "person_id": person_id, "override_text": str(row["override_text"] or ""),
-                        "updated_at": row["override_updated_at"], "updated_by": str(row["updated_by"] or ""),
+                        "person_id": person_id,
+                        "override_text": str(row["override_text"] or ""),
+                        "updated_at": row["override_updated_at"],
+                        "updated_by": str(row["updated_by"] or ""),
                         "source": str(row["override_source"] or ""),
                     }
                 preview = previews.get(person_id, [])
@@ -391,7 +399,9 @@ class MemoryProfileAdminService(KernelServiceBase):
                     {
                         "person_id": person_id,
                         "profile_version": int(row.get("profile_version", 0) or 0),
-                        "profile_text": override["override_text"] if override else "\n".join(item["content"] for item in preview),
+                        "profile_text": override["override_text"]
+                        if override
+                        else "\n".join(item["content"] for item in preview),
                         "updated_at": row.get("updated_at"),
                         "expires_at": row.get("expires_at"),
                         "source_note": str(row.get("source_note", "") or ""),

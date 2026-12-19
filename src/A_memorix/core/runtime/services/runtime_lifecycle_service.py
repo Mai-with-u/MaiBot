@@ -166,7 +166,8 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
         # SQL 页缓存按线程分配。段落索引采用分块读取时，限制每个连接在扫描后保留的页面。
         compact = int(self._cfg("embedding.paragraph_index_cache_mib", 0)) > 0
         self.metadata_store = kernel_module.MetadataStore(
-            data_dir=self.data_dir / "metadata", cache_kib=8192 if compact else 64000,
+            data_dir=self.data_dir / "metadata",
+            cache_kib=8192 if compact else 64000,
         )
         await run_sync_work(self.metadata_store.connect)
         self._set_runtime_capability("metadata", True)
@@ -200,6 +201,7 @@ class MemoryRuntimeLifecycleService(KernelServiceBase):
             await self.image_memory_runtime.recover_assets()
 
         try:
+
             def initialize_graph() -> None:
                 graph_dir = self.data_dir / "graph"
 

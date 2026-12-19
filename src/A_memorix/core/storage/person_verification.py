@@ -62,7 +62,10 @@ def expected_statement(fact: str, name: str, *, target_bound: bool = False) -> s
             break
     if text.endswith(("吗", "么", "吧", "呢")):
         return ""
-    if re.fullmatch(r"(?:喜欢|不喜欢|爱吃|不吃|住在|来自|擅长|是|每周|养了|最近在|最近买了|收藏|正在|在学|使用|毕业于|就读于|工作于)[\w\u3400-\u9fff]{1,64}|对\w{1,48}过敏", text):
+    if re.fullmatch(
+        r"(?:喜欢|不喜欢|爱吃|不吃|住在|来自|擅长|是|每周|养了|最近在|最近买了|收藏|正在|在学|使用|毕业于|就读于|工作于)[\w\u3400-\u9fff]{1,64}|对\w{1,48}过敏",
+        text,
+    ):
         return "我" + text
     if re.fullmatch(r"I (?:like|love|live in|am from|am allergic to|have) [\w -]{1,64}", text):
         return text
@@ -191,16 +194,15 @@ def candidate_has_sender(metadata: Dict[str, Any], pid: str) -> bool:
         len(rows) == len(ids)
         and {row[0] for row in rows} == ids
         and all(
-            bool((user or "").strip()) and person_id_for(metadata["platform"], resolve_user_id(metadata["platform"], user)) == pid
+            bool((user or "").strip())
+            and person_id_for(metadata["platform"], resolve_user_id(metadata["platform"], user)) == pid
             for user in {row[1] for row in rows}
         )
     )
 
 
 class PersonVerificationMixin:
-    def _inspect_bound_source(
-        self, row: Dict[str, Any], pid: str, fact: str, supplement: str
-    ) -> Tuple[str, str]:
+    def _inspect_bound_source(self, row: Dict[str, Any], pid: str, fact: str, supplement: str) -> Tuple[str, str]:
         # 摘要会把身份标记还原为稳定名称，群名片可能已变化。只信任本库同一人物的绑定。
         declared = (row.get("metadata") or {}).get("identity_bindings")
         canonical = ""

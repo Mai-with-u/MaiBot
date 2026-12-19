@@ -285,14 +285,18 @@ class GraphStore:
                         for child in path.iterdir()
                     ):
                         expired.append(path)
-                elif active_generation and path.name != active_generation and re.fullmatch(r"graph-[0-9a-f]{32}", path.name):
+                elif (
+                    active_generation
+                    and path.name != active_generation
+                    and re.fullmatch(r"graph-[0-9a-f]{32}", path.name)
+                ):
                     generations.append((path.stat().st_mtime, path))
             except OSError as exc:
                 logger.warning(f"无法检查图快照 {path}: {exc}")
 
         # 当前快照始终占一个保留名额，时间戳相同也不会挤掉当前指针。
         generations.sort(reverse=True)
-        obsolete = [path for _, path in generations[self.snapshot_retention - 1:]]
+        obsolete = [path for _, path in generations[self.snapshot_retention - 1 :]]
         for path in expired + obsolete:
             try:
                 if path.is_symlink() or path.is_junction() or path.resolve().parent != root.resolve():

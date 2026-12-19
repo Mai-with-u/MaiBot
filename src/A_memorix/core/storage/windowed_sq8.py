@@ -39,7 +39,9 @@ class WindowedSQ8:
         self._data_dir = data_dir
         self.cache_bytes = cache_bytes
         self._quantizer = faiss.IndexScalarQuantizer(
-            dimension, faiss.ScalarQuantizer.QT_8bit, faiss.METRIC_INNER_PRODUCT,
+            dimension,
+            faiss.ScalarQuantizer.QT_8bit,
+            faiss.METRIC_INNER_PRODUCT,
         )
         self._labels = array("q")
         self._positions = array("q")
@@ -92,8 +94,10 @@ class WindowedSQ8:
             ):
                 raise LegacyIndexFormat("旧版子索引不支持按范围缓存")
             if (
-                base.code_size != dimension or not base.is_trained
-                or base.ntotal != index.ntotal or index.id_map.size() != index.ntotal
+                base.code_size != dimension
+                or not base.is_trained
+                or base.ntotal != index.ntotal
+                or index.id_map.size() != index.ntotal
                 or base.codes.size() != index.ntotal * dimension
             ):
                 raise ValueError("向量索引不是有效的内积 SQ8 快照")
@@ -167,10 +171,10 @@ class WindowedSQ8:
         if not len(sorted_ids):
             return mask
         for start in range(0, len(labels), 65536):
-            block = labels[start:start + 65536]
+            block = labels[start : start + 65536]
             positions = np.searchsorted(sorted_ids, block)
             np.minimum(positions, len(sorted_ids) - 1, out=positions)
-            mask[start:start + len(block)] = sorted_ids[positions] == block
+            mask[start : start + len(block)] = sorted_ids[positions] == block
         return mask
 
     def _select_rows(self, key: np.ndarray) -> np.ndarray:
@@ -257,7 +261,7 @@ class WindowedSQ8:
             self._check_cached_source()
             rows = max(1, self.BLOCK_BYTES // self.dimension)
             for start in range(0, len(self._prefix), rows):
-                yield self._prefix[start:start + rows]
+                yield self._prefix[start : start + rows]
             if len(self._prefix) < self.ntotal:
                 yield from self._blocks(skip=len(self._prefix))
             return
@@ -268,7 +272,7 @@ class WindowedSQ8:
         for block in self._blocks():
             if filled < capacity:
                 count = min(len(block), capacity - filled)
-                prefix[filled:filled + count] = block[:count]
+                prefix[filled : filled + count] = block[:count]
                 filled += count
             yield block
         if filled != capacity:
@@ -276,7 +280,10 @@ class WindowedSQ8:
         self._prefix = prefix
 
     def search(
-        self, query: np.ndarray, k: int, selected: Optional[Sequence[int]] = None,
+        self,
+        query: np.ndarray,
+        k: int,
+        selected: Optional[Sequence[int]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         key = None if selected is None else np.sort(np.asarray(selected, dtype=np.int64))
         if self._cache is not None and np.array_equal(self._cache[0], key):
@@ -301,7 +308,7 @@ class WindowedSQ8:
             codes = np.empty((len(labels), self.dimension), dtype=np.uint8)
             start = 0
             for block in self._blocks(positions):
-                codes[start:start + len(block)] = block
+                codes[start : start + len(block)] = block
                 start += len(block)
             view = faiss.clone_index(self._quantizer)
             view.add_sa_codes(codes)
@@ -342,7 +349,11 @@ class WindowedSQ8:
         return scores, ids
 
     def _scan(
-        self, query: np.ndarray, k: int, positions: Optional[np.ndarray], labels: np.ndarray,
+        self,
+        query: np.ndarray,
+        k: int,
+        positions: Optional[np.ndarray],
+        labels: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray]:
         heap = faiss.ResultHeap(len(query), k, keep_max=True)
         part = faiss.clone_index(self._quantizer)
@@ -351,7 +362,7 @@ class WindowedSQ8:
         step = max(1, 65536 // len(query))
         for codes in self._search_blocks(positions):
             for offset in range(0, len(codes), step):
-                block = codes[offset:offset + step]
+                block = codes[offset : offset + step]
                 part.reset()
                 part.add_sa_codes(block)
                 values, order = part.search(query, len(block))

@@ -248,8 +248,12 @@ class SearchExecutionService:
         if request.purpose not in {"memory", "knowledge"}:
             return SearchExecutionResult(success=False, error="invalid_purpose")
         if request.purpose == "knowledge" and (
-            request.query_type != "search" or request.time_from is not None or request.time_to is not None
-            or request.person or request.source or request.scope is None
+            request.query_type != "search"
+            or request.time_from is not None
+            or request.time_to is not None
+            or request.person
+            or request.source
+            or request.scope is None
         ):
             return SearchExecutionResult(success=False, error="invalid_knowledge_parameters")
         if retriever is None:

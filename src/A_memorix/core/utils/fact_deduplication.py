@@ -353,7 +353,8 @@ class FactDeduplicator:
             if not isinstance(output, list) or len(output) != len(batch):
                 raise ValueError("去重响应必须逐条覆盖当前批次")
             if any(
-                not isinstance(row, dict) or not isinstance(row.get("fact_id"), str)
+                not isinstance(row, dict)
+                or not isinstance(row.get("fact_id"), str)
                 or row.keys() - {"fact_id", "action", "target_id", "candidate_ids"}
                 for row in output
             ):

@@ -282,11 +282,13 @@ class MetadataFTSMixin:
 
             cur.execute("DELETE FROM paragraphs_tokenized_fts")
             # 用单独的游标保持读取位置，写入批次不能覆盖仍在迭代的 SELECT。
-            with closing(c.execute("""
+            with closing(
+                c.execute("""
                 SELECT hash, content
                 FROM paragraphs
                 WHERE is_deleted IS NULL OR is_deleted = 0
-            """)) as reader:
+            """)
+            ) as reader:
                 while rows := reader.fetchmany(1000):
                     cur.executemany(
                         "INSERT INTO paragraphs_tokenized_fts(paragraph_hash, tokenized) VALUES (?, ?)",
@@ -370,12 +372,12 @@ class MetadataFTSMixin:
 
     @staticmethod
     def common_tokenized_doc_count(
-        conn: sqlite3.Connection, match_query: str, allowed_hashes: Collection[str],
+        conn: sqlite3.Connection,
+        match_query: str,
+        allowed_hashes: Collection[str],
     ) -> int:
         """只在高频词覆盖大半语料时为小范围检索准备行号。"""
-        row = conn.execute(
-            "SELECT value FROM paragraph_tokenized_fts_meta WHERE key='paragraph_count'"
-        ).fetchone()
+        row = conn.execute("SELECT value FROM paragraph_tokenized_fts_meta WHERE key='paragraph_count'").fetchone()
         count = int(row[0]) if row else 0
         if count < max(32768, 32 * len(allowed_hashes)):
             return 0
@@ -388,7 +390,8 @@ class MetadataFTSMixin:
 
     @staticmethod
     def tokenized_scope_rowids(
-        conn: sqlite3.Connection, allowed_hashes: Collection[str],
+        conn: sqlite3.Connection,
+        allowed_hashes: Collection[str],
     ) -> Optional[Tuple[int, ...]]:
         """只返回当前会话的候选行号。重复记录超出候选预算时仍按完整哈希过滤。"""
         rows = conn.execute(
@@ -420,7 +423,8 @@ class MetadataFTSMixin:
         # 在 FTS 记录上先过滤可见范围，避免为高频词的每个命中回表读取段落。
         # 与连接条件中 paragraphs.hash 的 TEXT 亲和性一致。
         scope_clause, scope_params = self._allowed_hash_filter(
-            "CAST(paragraphs_tokenized_fts.paragraph_hash AS TEXT)", allowed_hashes,
+            "CAST(paragraphs_tokenized_fts.paragraph_hash AS TEXT)",
+            allowed_hashes,
         )
         if scope_rowids is not None:
             # 一元 + 让 SQLite 顺序扫描 MATCH 的行号，避免每个可见行都重新计算全库词频。
@@ -668,11 +672,13 @@ class MetadataFTSMixin:
             batch: List[Tuple[str, str]] = []
             batch_size = 2000
             term_count = 0
-            with closing(c.execute("""
+            with closing(
+                c.execute("""
                 SELECT hash, content
                 FROM paragraphs
                 WHERE is_deleted IS NULL OR is_deleted = 0
-            """)) as reader:
+            """)
+            ) as reader:
                 for row in reader:
                     p_hash = str(row["hash"])
                     terms = list(dict.fromkeys(self._char_ngrams(str(row["content"] or ""), n)))

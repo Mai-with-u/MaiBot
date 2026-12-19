@@ -24,6 +24,6 @@ def scratch_matrix(directory: Path, shape: Tuple[int, int]) -> np.ndarray:
         else:
             zeros = bytes(min(size, 1024**2))
             for start in range(0, size, len(zeros)):
-                file.write(zeros[:size - start])
+                file.write(zeros[: size - start])
             file.flush()
         return np.ndarray(shape, dtype=np.float32, buffer=mmap(file.fileno(), size))

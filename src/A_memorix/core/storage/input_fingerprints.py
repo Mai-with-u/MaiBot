@@ -39,19 +39,19 @@ class _Records:
         start = index * self.width
         if start < 0 or start >= len(self.data):
             raise IndexError(index)
-        return self.data[start:start + 33]
+        return self.data[start : start + 33]
 
     def lookup(self, key: bytes) -> Optional[str]:
         row = bisect_left(self, key)
         if row == len(self) or self[row] != key:
             return None
         end = (row + 1) * self.width
-        return self.data[end - 32:end].hex()
+        return self.data[end - 32 : end].hex()
 
     def items(self) -> Iterator[Tuple[str, str]]:
         for offset in range(0, len(self.data), self.width):
-            name = self.data[offset + 1:offset + 33].hex()
-            value = name if self.width == 33 else self.data[offset + 33:offset + 65].hex()
+            name = self.data[offset + 1 : offset + 33].hex()
+            value = name if self.width == 33 else self.data[offset + 33 : offset + 65].hex()
             yield _PREFIXES[self.data[offset]] + name, value
 
 
@@ -67,8 +67,8 @@ def _read_pairs(stream: TextIO) -> Iterator[Tuple[str, str]]:
         cut = pending.rfind('", "')
         if cut < 0:
             raise ValueError("未找到输入指纹分隔符")
-        yield from json.loads("{" + pending[:cut + 1] + "}", object_pairs_hook=list)
-        pending = pending[cut + 3:]
+        yield from json.loads("{" + pending[: cut + 1] + "}", object_pairs_hook=list)
+        pending = pending[cut + 3 :]
     yield from json.loads("{" + pending, object_pairs_hook=list)
 
 
