@@ -34,7 +34,7 @@ from src.llm_models.exceptions import (
     RespNotOkException,
     RespParseException,
 )
-from src.llm_models.generation_diagnostics import sanitize_diagnostic_url
+from src.llm_models.generation_diagnostics import format_upstream_error_detail, sanitize_diagnostic_url
 from src.llm_models.image_normalizer import normalize_context_images
 from src.llm_models.model_client.base_client import (
     APIResponse,
@@ -1373,6 +1373,11 @@ class LLMOrchestrator:
         detail_lines: List[str] = []
         if e.__cause__:
             detail_lines.append(f"底层异常: {type(e.__cause__).__name__} | {e.__cause__}")
+        if isinstance(e, RespNotOkException):
+            upstream_detail = format_upstream_error_detail(e.message, max_chars=1000)
+            cause_text = str(e.__cause__) if e.__cause__ is not None else ""
+            if upstream_detail and upstream_detail != str(e) and (not cause_text or upstream_detail not in cause_text):
+                detail_lines.append(f"上游响应: {upstream_detail}")
 
         snapshot_info = format_request_snapshot_log_info(e, include_snapshot_path=False)
         if detail_lines or snapshot_info:

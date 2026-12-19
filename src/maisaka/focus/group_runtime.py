@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set, Tuple
 
@@ -75,6 +75,32 @@ def _runtime_agent_state(state: str) -> _AgentState:
     raise ValueError(f"未知的 Focus 运行状态: {state}")
 
 
+def _is_timestamp_le(left: datetime, right: datetime) -> bool:
+    """安全比较可能混用朴素与带时区信息的 datetime。"""
+    if (left.tzinfo is None) == (right.tzinfo is None):
+        return left <= right
+    return left.astimezone(timezone.utc) <= right.astimezone(timezone.utc)
+
+
+def _max_timestamp(timestamps: List[datetime]) -> Optional[datetime]:
+    latest: Optional[datetime] = None
+    for ts in timestamps:
+        if latest is None or _is_timestamp_le(latest, ts):
+            latest = ts
+    return latest
+
+
+def _message_owner_sid(entry: FocusContextEntry, message: LLMContextMessage) -> Optional[str]:
+    """解析条目内消息明确归属的单个会话 ID，跨会话共享条目不归属到静默会话。"""
+    if isinstance(message, SessionBackedMessage):
+        return message.original_message.session_id
+    if isinstance(message, ToolResultMediaMessage) and message.session_id:
+        return message.session_id
+    if isinstance(message, InternalContextMessage) and len(entry.session_ids) == 1:
+        return next(iter(entry.session_ids))
+    return None
+
+
 class FocusChatLoopService(MaisakaChatLoopService):
     """组级请求没有默认聊天，不把某个成员的身份或额外规则冒充成整个组。"""
 
@@ -127,15 +153,23 @@ class FocusGroupRuntime:
 
     async def publish_monitor_session(self) -> None:
         await emit_session_start(
-            self.monitor_id, self.monitor_name,
-            is_group_chat=False, group_id=None, user_id=None, platform="",
+            self.monitor_id,
+            self.monitor_name,
+            is_group_chat=False,
+            group_id=None,
+            user_id=None,
+            platform="",
             focus_session_ids=list(self.members),
         )
 
     def _publish_monitor_stage(self, stage: str, detail: str) -> None:
         update_stage_status(
-            session_id=self.monitor_id, session_name=self.monitor_name,
-            stage=stage, detail=detail, agent_state=self.state, wait_until=self._wait_until,
+            session_id=self.monitor_id,
+            session_name=self.monitor_name,
+            stage=stage,
+            detail=detail,
+            agent_state=self.state,
+            wait_until=self._wait_until,
             focus_session_ids=list(self.members),
         )
 
@@ -215,7 +249,7 @@ class FocusGroupRuntime:
             completed = {message.tool_call_id for message in entry.messages if isinstance(message, ToolResultMessage)}
             for message in list(entry.messages):
                 if isinstance(message, ModelOutputContextMessage):
-                    for call in message.tool_calls:
+                    for call in message.tool_call_refs:
                         if call.call_id not in completed:
                             logical_turn_id = message.output_item.meta.logical_turn_id
                             if logical_turn_id is None:
@@ -239,10 +273,7 @@ class FocusGroupRuntime:
         self.members[runtime.session_id] = runtime
         # 恢复只属于目标聊天的工具媒体，不把共享思考链送给回复器。
         for message in self.history:
-            if (
-                isinstance(message, ToolResultMediaMessage)
-                and message.session_id == runtime.session_id
-            ):
+            if isinstance(message, ToolResultMediaMessage) and message.session_id == runtime.session_id:
                 runtime._chat_history.append(message)
         if self._wait_until is not None or any(
             entry.progress.get(runtime.session_id, 0) > self._considered.get(runtime.session_id, 0)
@@ -362,7 +393,11 @@ class FocusGroupRuntime:
             last = runtime._chat_history[-1]
             if isinstance(last, ContentContextMessage) and last.message_id == trigger.message_id:
                 text = last.processed_plain_text
-                if isinstance(last, InternalContextMessage) and last.source_kind == "schedule" and self._wait_until is not None:
+                if (
+                    isinstance(last, InternalContextMessage)
+                    and last.source_kind == "schedule"
+                    and self._wait_until is not None
+                ):
                     self._finish_wait(f"{runtime.session_name} 的日程到期")
         notice = ReferenceMessage(
             content=f'<focus_event session_id="{escape(runtime.session_id, quote=True)}" '
@@ -429,9 +464,7 @@ class FocusGroupRuntime:
             self._state = agent_state
         self._publish_monitor_stage(stage, detail)
         for runtime in self.members.values():
-            runtime._agent_state = (
-                runtime._STATE_STOP if self.state == "failed" else _runtime_agent_state(self.state)
-            )
+            runtime._agent_state = runtime._STATE_STOP if self.state == "failed" else _runtime_agent_state(self.state)
             # Planner 阶段只属于组级流，成员展示归属，避免看起来各自运行一轮规划。
             runtime._update_stage_status(
                 "失败" if self.state == "failed" else "Focus 共享",
@@ -503,8 +536,50 @@ class FocusGroupRuntime:
                 build_visible_text=self._build_entry_visible_text,
             )
         if refreshed_count > 0:
-            for member in self.members.values():
-                await member._reasoning_engine._refresh_chat_history_visual_placeholders_once(member._chat_history)
+            refreshed_by_session: Dict[str, Dict[str, SessionBackedMessage]] = {}
+            for entry in self.entries:
+                for message in entry.messages:
+                    if isinstance(message, SessionBackedMessage) and message.message_id:
+                        refreshed_by_session.setdefault(message.original_message.session_id, {})[message.message_id] = (
+                            message
+                        )
+            for sid, member in list(self.members.items()):
+                member_refreshed = refreshed_by_session.get(sid)
+                unmatched_messages: List[LLMContextMessage] = []
+                for index, message in enumerate(member._chat_history):
+                    if (
+                        member_refreshed is not None
+                        and isinstance(message, SessionBackedMessage)
+                        and message.message_id
+                        and (replacement := member_refreshed.get(message.message_id)) is not None
+                    ):
+                        member._chat_history[index] = replacement
+                    else:
+                        unmatched_messages.append(message)
+                if unmatched_messages:
+                    original_unmatched = list(unmatched_messages)
+                    extra_refreshed = await member._reasoning_engine._refresh_chat_history_visual_placeholders_once(
+                        unmatched_messages
+                    )
+                    if extra_refreshed > 0:
+                        by_obj_id = {id(msg): idx for idx, msg in enumerate(member._chat_history)}
+                        by_msg_id = {
+                            msg.message_id: idx
+                            for idx, msg in enumerate(member._chat_history)
+                            if isinstance(msg, (SessionBackedMessage, InternalContextMessage)) and msg.message_id
+                        }
+                        for original_msg, updated_msg in zip(original_unmatched, unmatched_messages, strict=True):
+                            if updated_msg is original_msg:
+                                continue
+                            live_index = by_obj_id.get(id(original_msg))
+                            if (
+                                live_index is None
+                                and isinstance(original_msg, (SessionBackedMessage, InternalContextMessage))
+                                and original_msg.message_id
+                            ):
+                                live_index = by_msg_id.get(original_msg.message_id)
+                            if live_index is not None:
+                                member._chat_history[live_index] = updated_msg
             self._schedule_checkpoint()
         return refreshed_count
 
@@ -571,16 +646,20 @@ class FocusGroupRuntime:
         if sid is not None and self.members:
             # 等待结束是整组事件；发起者退出后仍交给剩余成员，不留下孤立队列。
             self._sequence += 1
-            self._pending.append(FocusContextEntry(
-                [ReferenceMessage(
-                    content=f"session_id={sid} 发起的整组等待已结束：{reason}。请结合所有聊天的新消息继续判断。",
-                    timestamp=datetime.now(),
-                    remaining_uses_value=None,
-                    display_prefix="[Focus 等待结束]",
-                )],
-                set(self.members),
-                self._sequence,
-            ))
+            self._pending.append(
+                FocusContextEntry(
+                    [
+                        ReferenceMessage(
+                            content=f"session_id={sid} 发起的整组等待已结束：{reason}。请结合所有聊天的新消息继续判断。",
+                            timestamp=datetime.now(),
+                            remaining_uses_value=None,
+                            display_prefix="[Focus 等待结束]",
+                        )
+                    ],
+                    set(self.members),
+                    self._sequence,
+                )
+            )
         self._event.set()
 
     async def run(self) -> None:
@@ -665,10 +744,15 @@ class FocusGroupRuntime:
                     history,
                     tool_definitions=self.tools.definitions(),
                     knowledge_chat_ids=self.tools.knowledge_chat_ids(),
+                    tool_provider_types=self.tools.provider_types()
+                    if isinstance(self.tools, FocusToolRouter)
+                    else None,
                     deferred_tools_reminder=self.tools.deferred_notice(),
                     injected_user_messages=[self._roster(), *references],
                     tail_user_messages=build_consecutive_wait_reminders(self._consecutive_waits),
-                    max_context_size=max(self.max_context_size, sum(message.count_in_context for message in history) + 1),
+                    max_context_size=max(
+                        self.max_context_size, sum(message.count_in_context for message in history) + 1
+                    ),
                     logical_turn_id=logical_turn_id,
                 )
             except (
@@ -720,8 +804,7 @@ class FocusGroupRuntime:
                 if len(content_preview) > 120:
                     content_preview = f"{content_preview[:119]}…"
                 logger.warning(
-                    f"Focus Planner 本轮未返回工具调用: scope={self.scope_id} "
-                    f"content_preview={content_preview!r}"
+                    f"Focus Planner 本轮未返回工具调用: scope={self.scope_id} content_preview={content_preview!r}"
                 )
             monitor_tools, paused = await self._execute_tools(response, tool_calls, batch, generation)
             if self._sent:
@@ -752,7 +835,7 @@ class FocusGroupRuntime:
                 profile_message=messages[-1],
                 source_messages=messages,
             )
-            jargon = await member._reasoning_engine._refresh_jargon_reference_message()
+            jargon = await member._reasoning_engine._refresh_jargon_reference_message(persist=False)
             if jargon is not None:
                 injected.append(jargon.processed_plain_text)
             if injected:
@@ -989,7 +1072,8 @@ class FocusGroupRuntime:
         generation = self._generation
         history = self.history
         plan = process_chat_history_after_cycle(
-            history, max_context_size=self.max_context_size,
+            history,
+            max_context_size=self.max_context_size,
             max_context_tokens=global_config.chat.max_context_tokens if global_config.chat.use_token_limit else None,
             prompt_tokens=self._service.last_planner_prompt_tokens,
             consume_references=False,
@@ -1000,7 +1084,9 @@ class FocusGroupRuntime:
         split = 0
         # 共享时间线以完整入站片段或模型—工具批次为单位；不能在条目内部截断。
         for item in snapshot:
-            if not all(id(message) in removed_ids or isinstance(message, ContextSummaryMessage) for message in item.messages):
+            if not all(
+                id(message) in removed_ids or isinstance(message, ContextSummaryMessage) for message in item.messages
+            ):
                 break
             split += 1
         if split <= 0:
@@ -1015,7 +1101,9 @@ class FocusGroupRuntime:
         summary: ContextSummaryMessage | None = None
         try:
             summary = await build_context_summary(
-                sources, planner_snapshot=planner_snapshot, previous_summary=previous,
+                sources,
+                planner_snapshot=planner_snapshot,
+                previous_summary=previous,
                 recent_messages=[message for item in snapshot[split:] for message in item.messages],
                 source_context="\n".join(
                     f"session_ids={sorted(item.session_ids)}; "
@@ -1027,8 +1115,11 @@ class FocusGroupRuntime:
         except Exception:
             logger.exception("Focus 上下文压缩失败，将丢弃本批旧原文并继续共享 Planner: scope=%s", self.scope_id)
         # 清空/成员变更会使旧来源失效；不能在模型返回后恢复被移除的聊天材料。
-        if generation != self._generation or self._closed or len(snapshot) != len(self.entries) or any(
-            old_entry is not current for old_entry, current in zip(snapshot, self.entries, strict=True)
+        if (
+            generation != self._generation
+            or self._closed
+            or len(snapshot) != len(self.entries)
+            or any(old_entry is not current for old_entry, current in zip(snapshot, self.entries, strict=True))
         ):
             return
         watermarks: Dict[str, int] = {}
@@ -1063,10 +1154,38 @@ class FocusGroupRuntime:
                 title="共享上下文压缩" if summary is not None else "共享上下文裁切",
                 detail=(
                     f"已压缩 {len(old)} 个完整片段，保留会话来源与近期完整轮次。"
-                    if summary is not None else
-                    f"压缩失败，已丢弃 {len(old)} 个旧片段，保留近期完整轮次并继续运行。"
+                    if summary is not None
+                    else f"压缩失败，已丢弃 {len(old)} 个旧片段，保留近期完整轮次并继续运行。"
                 ),
             )
+        trimmed_obj_ids: Set[int] = set()
+        trimmed_message_ids_by_sid: Dict[str, Set[str]] = {}
+        trimmed_timestamps_by_sid: Dict[str, List[datetime]] = {}
+        for item in old:
+            for message in item.messages:
+                if isinstance(message, ContextSummaryMessage):
+                    continue
+                trimmed_obj_ids.add(id(message))
+                owner_sid = _message_owner_sid(item, message)
+                if owner_sid is None:
+                    continue
+                if isinstance(message, (SessionBackedMessage, InternalContextMessage)) and message.message_id:
+                    trimmed_message_ids_by_sid.setdefault(owner_sid, set()).add(message.message_id)
+                trimmed_timestamps_by_sid.setdefault(owner_sid, []).append(message.timestamp)
+
+        kept_obj_ids: Set[int] = set()
+        kept_message_ids_by_sid: Dict[str, Set[str]] = {}
+        for kept_entry in (*self.entries, *self._pending, *self._sent):
+            for message in kept_entry.messages:
+                kept_obj_ids.add(id(message))
+                owner_sid = _message_owner_sid(kept_entry, message)
+                if (
+                    owner_sid is not None
+                    and isinstance(message, (SessionBackedMessage, InternalContextMessage))
+                    and message.message_id
+                ):
+                    kept_message_ids_by_sid.setdefault(owner_sid, set()).add(message.message_id)
+
         for sid, runtime in self.members.items():
             own = [
                 message
@@ -1076,10 +1195,35 @@ class FocusGroupRuntime:
             ]
             if own:
                 await runtime._trigger_trimmed_history_learning(own)
-            # Focus 成员历史只保存本聊天材料；不包含组级模型—工具协议段。
+            # Focus 成员历史按各自会话隔离清理，静默会话与 Focus 前摘要不受其他会话压缩影响。
             if runtime._max_context_tokens is not None:
-                own_ids = {id(message) for message in own}
-                runtime._chat_history = [message for message in runtime._chat_history if id(message) not in own_ids]
+                sid_trimmed_ids = trimmed_message_ids_by_sid.get(sid, set())
+                sid_kept_ids = kept_message_ids_by_sid.get(sid, set())
+                sid_cutoff_ts = _max_timestamp(trimmed_timestamps_by_sid.get(sid, []))
+                filtered_history: List[LLMContextMessage] = []
+                for message in runtime._chat_history:
+                    if isinstance(message, ContextSummaryMessage):
+                        filtered_history.append(message)
+                        continue
+                    if id(message) in kept_obj_ids:
+                        filtered_history.append(message)
+                        continue
+                    msg_id = (
+                        message.message_id
+                        if isinstance(message, (SessionBackedMessage, InternalContextMessage))
+                        else None
+                    )
+                    if msg_id and msg_id in sid_kept_ids:
+                        filtered_history.append(message)
+                        continue
+                    is_trimmed = (
+                        id(message) in trimmed_obj_ids
+                        or bool(msg_id and msg_id in sid_trimmed_ids)
+                        or (sid_cutoff_ts is not None and _is_timestamp_le(message.timestamp, sid_cutoff_ts))
+                    )
+                    if not is_trimmed:
+                        filtered_history.append(message)
+                runtime._chat_history = filtered_history
             else:
                 keep = max(20, runtime._max_context_size * 2)
                 if len(runtime._chat_history) > keep:

@@ -28,7 +28,8 @@ def list_files(session_id: Optional[str] = None, offset: int = 0, limit: int = 5
 def file_chats():
     from src.chat.message_receive.chat_manager import chat_manager
 
-    sessions = tuple(chat_manager.sessions.values())
+    with chat_manager._state_lock:
+        sessions = tuple(chat_manager.sessions.values())
     return [{"session_id": session.session_id, "name": chat_manager.get_session_name(session.session_id) or "未命名聊天"}
             for session in sessions]
 

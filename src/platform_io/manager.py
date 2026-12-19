@@ -269,7 +269,6 @@ class PlatformIOManager:
         Args:
             driver: 要注册的驱动实例。
         """
-        driver.set_inbound_handler(self.accept_inbound)
         self._driver_registry.register(driver)
 
     def unregister_driver(self, driver_id: str) -> Optional[PlatformIODriver]:
@@ -303,7 +302,6 @@ class PlatformIOManager:
         if removed_driver is None:
             return None
 
-        removed_driver.clear_inbound_handler()
         self._send_route_table.remove_bindings_by_driver(driver_id)
         self._receive_route_table.remove_bindings_by_driver(driver_id)
         self._legacy_send_drivers = {
@@ -456,6 +454,9 @@ class PlatformIOManager:
             List[PlatformIODriver]: 当前命中的全部发送驱动。
         """
 
+        if route_key.rejected:
+            return []
+
         drivers: List[PlatformIODriver] = []
         seen_driver_ids: set[str] = set()
         for binding in self._send_route_table.resolve_bindings(route_key):
@@ -509,6 +510,14 @@ class PlatformIOManager:
                     f"route={route_key}"
                 )
                 return []
+            # 主动出站消息缺少 account_id 时，若该平台（及可选 scope）仅存在唯一发送路由，优先于 legacy 使用。
+            if len(distinct_routes) == 1:
+                for binding in platform_bindings:
+                    driver = self._driver_registry.get(binding.driver_id)
+                    if driver is not None and driver.driver_id not in seen_driver_ids:
+                        drivers.append(driver)
+                        seen_driver_ids.add(driver.driver_id)
+                return drivers
 
         fallback_driver = self._legacy_send_drivers.get(route_key.platform)
         if fallback_driver is not None:
@@ -518,15 +527,6 @@ class PlatformIOManager:
             if account_matches and scope_matches and fallback_driver.driver_id not in seen_driver_ids:
                 drivers.append(fallback_driver)
                 return drivers
-
-        # 主动出站消息缺少 account_id 时，仅在该平台（及可选 scope）只有唯一发送路由时使用。
-        if route_key.account_id is None and len(distinct_routes) == 1:
-            for binding in platform_bindings:
-                driver = self._driver_registry.get(binding.driver_id)
-                if driver is not None and driver.driver_id not in seen_driver_ids:
-                    drivers.append(driver)
-                    seen_driver_ids.add(driver.driver_id)
-            return drivers
 
         return drivers
 
@@ -580,7 +580,7 @@ class PlatformIOManager:
                     f"目标 {route_key.platform}:{chat_type}:{target_id} 存在多个聊天流归属，"
                     "缺少 account_id 时拒绝猜测出站路由"
                 )
-                return RouteKey(platform=route_key.platform, account_id=None, scope=scope)
+                return RouteKey(platform=route_key.platform, account_id=None, scope=scope, rejected=True)
 
         # 若仍缺少归属，优先对齐唯一在线插件发送网关，避免被旧版备用 legacy 驱动遮蔽。
         if account_id is None or scope is None:
@@ -616,18 +616,6 @@ class PlatformIOManager:
             RouteKey: 由消息内容提取出的规范化路由键。
         """
         return RouteKeyFactory.from_session_message(message)
-
-    @staticmethod
-    def build_route_key_from_message_dict(message_dict: Dict[str, Any]) -> RouteKey:
-        """根据消息字典构造路由键。
-
-        Args:
-            message_dict: Host 与插件之间传输的消息字典。
-
-        Returns:
-            RouteKey: 由消息字典提取出的规范化路由键。
-        """
-        return RouteKeyFactory.from_message_dict(message_dict)
 
     async def accept_inbound(self, envelope: InboundMessageEnvelope) -> bool:
         """处理一条由驱动上报的入站封装。
@@ -728,9 +716,14 @@ class PlatformIOManager:
         """
         drivers = self.resolve_drivers(route_key)
         if not drivers:
-            logger.warning(
-                f"Platform IO 未找到可用发送驱动，消息未投递: route={route_key} message_id={message.message_id}"
-            )
+            if route_key.rejected:
+                logger.warning(
+                    f"Platform IO 出站路由存在歧义，已阻断投递: route={route_key} message_id={message.message_id}"
+                )
+            else:
+                logger.warning(
+                    f"Platform IO 未找到可用发送驱动，消息未投递: route={route_key} message_id={message.message_id}"
+                )
             return DeliveryBatch(internal_message_id=message.message_id, route_key=route_key)
 
         receipts: List[DeliveryReceipt] = []
@@ -780,13 +773,19 @@ class PlatformIOManager:
             try:
                 receipt = await driver.send_message(message=message, route_key=route_key, metadata=metadata)
             except Exception as exc:
+                logger.exception(
+                    f"Platform IO 驱动发送消息异常: driver={driver.driver_id} "
+                    f"route={route_key} message_id={message.message_id}"
+                )
+                detail = str(exc).strip()
+                error_text = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
                 receipt = DeliveryReceipt(
                     internal_message_id=message.message_id,
                     route_key=route_key,
                     status=DeliveryStatus.FAILED,
                     driver_id=driver.driver_id,
                     driver_kind=driver.descriptor.kind,
-                    error=str(exc),
+                    error=error_text,
                 )
             finally:
                 self._in_flight_sends.discard(send_key)

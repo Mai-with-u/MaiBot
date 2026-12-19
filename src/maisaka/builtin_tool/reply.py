@@ -613,6 +613,8 @@ async def _execute_reply(
         return supplement.target_message if supplement is not None else target_message
 
     def record_attachment_failures(items: List[str]) -> None:
+        if "reply_supplement" not in preparation_metadata:
+            return
         detail = preparation_metadata["reply_supplement"]
         detail["status"] = "partial"
         detail.setdefault("failed_items", []).extend(items)
@@ -845,7 +847,7 @@ async def _execute_reply(
     reply_metadata["sent_message_ids"] = sent_message_ids
     reply_metadata["send_results"] = send_results
     try:
-        sent = False
+        primary_sent = False
         if tool_ctx.runtime.chat_stream.platform == CLI_PLATFORM_NAME:
             for index, segment in enumerate(reply_segments):
                 render_cli_message(segment)
@@ -858,7 +860,7 @@ async def _execute_reply(
                         success=True,
                     )
                 )
-            sent = True
+            primary_sent = True
         else:
             previous_sent_message = None
             for index, reply_item in enumerate(reply_items):
@@ -910,9 +912,9 @@ async def _execute_reply(
                             if part.format_name in attachment_types
                         ] or ["附件"])
                         continue
-                    sent = False
                     break
-                sent = True
+                if not attachment_only:
+                    primary_sent = True
                 sent_message_id = sent_message.message_id.strip()
                 if sent_message_id:
                     sent_message_ids.append(sent_message_id)
@@ -942,7 +944,7 @@ async def _execute_reply(
             metadata=reply_metadata,
         )
 
-    if not sent:
+    if not primary_sent:
         return tool_ctx.build_failure_result(
             "reply",
             "可见回复生成成功，但发送失败。",

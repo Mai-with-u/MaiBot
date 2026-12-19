@@ -16,7 +16,7 @@ def build_memory_result_preview(
 ) -> str:
     """保留各命中的短正文，并提供同会话内完整原文的读取编号。"""
     full_content = f"{notice}\n{content}" if notice else content
-    if len(full_content) <= MEMORY_RESULT_MAX_CHARS or result.to_dict().get("purpose", "memory") != "memory":
+    if len(full_content) <= MEMORY_RESULT_MAX_CHARS:
         return full_content
 
     result_id = tool_result_store.save(session_id, "query_memory", full_content)

@@ -109,6 +109,7 @@ def refresh_usage_hourly(
     *,
     time_budget_seconds: float = DEFAULT_TIME_BUDGET_SECONDS,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    wait_for_lock: bool = True,
 ) -> UsageHourlyState:
     """把游标之后的新记录汇总进小时表；首次运行即为分批回填。
 
@@ -116,7 +117,10 @@ def refresh_usage_hourly(
     任何失败都不抛出：记录日志并按指数退避推迟重试，本轮统计改读明细。
     """
 
-    with _refresh_lock:
+    acquired = _refresh_lock.acquire() if wait_for_lock else _refresh_lock.acquire(blocking=True, timeout=0.05)
+    if not acquired:
+        return UsageHourlyState(ready=False, cursor=0)
+    try:
         if time.monotonic() < _retry_state.next_attempt_at:
             return UsageHourlyState(ready=False, cursor=_safe_read_cursor())
         deadline = time.monotonic() + time_budget_seconds
@@ -143,6 +147,8 @@ def refresh_usage_hourly(
         if processed_total and not ready:
             logger.info(f"模型调用小时汇总回填中：已到 id {cursor} / {max_id}，本轮统计改读明细")
         return UsageHourlyState(ready=ready, cursor=cursor)
+    finally:
+        _refresh_lock.release()
 
 
 def reset_retry_state() -> None:

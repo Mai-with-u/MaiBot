@@ -2616,4 +2616,21 @@ def test_import_upload_limits_and_bundle_upload_stream_without_arbitrary_cutoff(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_memory_routes_block_during_host_shutting_down_window(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_store = SimpleNamespace(_closed=False, get_connection=lambda: object())
+    fake_kernel = SimpleNamespace(metadata_store=fake_store, image_memory_runtime=SimpleNamespace())
+    monkeypatch.setattr(memory_router_module, "get_runtime_kernel", lambda: fake_kernel)
+    monkeypatch.setattr(memory_router_module.a_memorix_host_service, "_runtime_state", "ready")
+    monkeypatch.setattr(memory_router_module.a_memorix_host_service, "_shutting_down", True)
+
+    assert memory_router_module._get_memory_metadata_store() is None
+    resp = client.get("/api/webui/memory/images/asset-1/content")
+    assert resp.status_code == 503
+    assert "关闭或重载" in resp.json()["detail"]
+
+
+
 

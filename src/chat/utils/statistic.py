@@ -420,7 +420,7 @@ class StatisticOutputTask:
         self._all_time_start_resolved = False
         self.all_time_start_time = deploy_time
 
-        self.stat_period: List[Tuple[str, timedelta]] = [
+        self.stat_period: Tuple[Tuple[str, timedelta], ...] = (
             ("all_time", now - self.all_time_start_time),  # 必须保留"all_time"
             ("last_30_days", timedelta(days=30)),
             ("last_7_days", timedelta(days=7)),
@@ -429,7 +429,7 @@ class StatisticOutputTask:
             ("last_3_hours", timedelta(hours=3)),
             ("last_hour", timedelta(hours=1)),
             ("last_15_minutes", timedelta(minutes=15)),
-        ]
+        )
         """
         统计时间段 [(统计名称, 统计时间段), ...]
         """
@@ -437,14 +437,13 @@ class StatisticOutputTask:
 
     def _ensure_all_time_start_time(self, now: datetime) -> None:
         """首次输出统计前再查询真实最早统计时间。"""
+        del now
         if self._all_time_start_resolved:
             return
 
         from src.services.statistics_service import get_earliest_statistics_time
 
         self.all_time_start_time = get_earliest_statistics_time(self._deploy_time)
-        self.stat_period = [item for item in self.stat_period if item[0] != "all_time"]
-        self.stat_period.insert(0, ("all_time", now - self.all_time_start_time))
         self._all_time_start_resolved = True
 
 
@@ -940,6 +939,7 @@ class StatisticOutputTask:
         """
 
         last_all_time_stat: dict[str, object] | None = None
+        all_time_start: datetime | None = None
 
         try:
             cached_full_statistics = full_statistics_cache.load()
@@ -959,30 +959,37 @@ class StatisticOutputTask:
                 # 修复 name_mapping 数据类型不匹配问题
                 # JSON 中存储为列表，但代码期望为元组
                 raw_name_mapping = cast(dict[str, object], last_stat["name_mapping"])
-                self.name_mapping = {}
+                parsed_name_mapping: dict[str, tuple[str, float]] = {}
                 for chat_id, value in raw_name_mapping.items():
                     if isinstance(value, list) and len(value) == 2:
                         # 将列表转换为元组
-                        self.name_mapping[chat_id] = (value[0], value[1])
+                        parsed_name_mapping[chat_id] = (value[0], value[1])
                     elif isinstance(value, tuple) and len(value) == 2:
                         # 已经是元组，直接使用
-                        self.name_mapping[chat_id] = value
+                        parsed_name_mapping[chat_id] = value
                     else:
                         # 数据格式不正确，跳过或使用默认值
                         logger.warning(f"name_mapping 中 chat_id {chat_id} 的数据格式不正确: {value}")
                         continue
+                all_time_start = datetime.fromtimestamp(self._to_float_timestamp(last_stat["timestamp"]))
+                self.name_mapping = parsed_name_mapping
                 last_all_time_stat = cast(dict[str, object], last_stat["stat_data"])  # 上次完整统计的统计数据
-                last_stat_timestamp = datetime.fromtimestamp(self._to_float_timestamp(last_stat["timestamp"]))
-                self.stat_period = [
-                    item for item in self.stat_period if item[0] != "all_time"
-                ]  # 删除"所有时间"的统计时段
-                self.stat_period.append(("all_time", now - last_stat_timestamp))
         except Exception as e:
+            last_all_time_stat = None
+            all_time_start = None
             logger.warning(f"加载上次完整统计数据失败，进行全量统计，错误信息：{e}")
 
-        stat_start_timestamp = [(period[0], now - period[1]) for period in self.stat_period]
+        stat_start_timestamp = [
+            (
+                period_key,
+                all_time_start
+                if period_key == "all_time" and all_time_start is not None
+                else self._period_start_time(period_key, duration, now),
+            )
+            for period_key, duration in self.stat_period
+        ]
 
-        stat = {item[0]: {} for item in self.stat_period}
+        stat = {period_key: {} for period_key, _ in self.stat_period}
 
         model_req_stat = self._collect_model_request_for_period(stat_start_timestamp, self._usage_hourly, now)
         online_time_stat = self._collect_online_time_for_period(stat_start_timestamp, now)

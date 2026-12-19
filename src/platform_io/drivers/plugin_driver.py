@@ -64,6 +64,8 @@ class PluginPlatformDriver(PlatformIODriver):
             metadata: 可选的额外驱动元数据。
         """
 
+        driver_metadata = dict(metadata) if metadata else {}
+        driver_metadata.setdefault("gateway_name", component_name)
         descriptor = DriverDescriptor(
             driver_id=driver_id,
             kind=DriverKind.PLUGIN,
@@ -71,13 +73,13 @@ class PluginPlatformDriver(PlatformIODriver):
             account_id=account_id,
             scope=scope,
             plugin_id=plugin_id,
-            metadata=metadata or {},
+            metadata=driver_metadata,
         )
         super().__init__(descriptor)
         self._supervisor = supervisor
         self._component_name = component_name
         self._supports_send = supports_send
-        self._timeout_ms = resolve_component_rpc_timeout_ms((metadata or {}).get("timeout_ms", 0))
+        self._timeout_ms = resolve_component_rpc_timeout_ms(driver_metadata.get("timeout_ms", 0))
 
     async def send_message(
         self,
@@ -119,48 +121,38 @@ class PluginPlatformDriver(PlatformIODriver):
                 error="插件消息网关驱动缺少 plugin_id",
             )
 
-        try:
-            if _message_has_binary_media(message):
-                message_dict = await asyncio.to_thread(PluginMessageUtils._session_message_to_dict, message)
-            else:
-                message_dict = PluginMessageUtils._session_message_to_dict(message)
-            from src.files.service import disk_call, get_file_service
+        if _message_has_binary_media(message):
+            message_dict = await asyncio.to_thread(PluginMessageUtils._session_message_to_dict, message)
+        else:
+            message_dict = PluginMessageUtils._session_message_to_dict(message)
+        from src.files.service import disk_call, get_file_service
 
-            pending_segments = list(message_dict.get("raw_message", []))
-            while pending_segments:
-                segment = pending_segments.pop()
-                if segment.get("type") == "forward" and isinstance(segment.get("data"), list):
-                    for node in segment["data"]:
-                        pending_segments.extend(node.get("content", []))
-                if segment.get("type") == "file" and isinstance(segment.get("data"), dict):
-                    data = segment["data"]
-                    if data.get("file_ref"):
-                        service = get_file_service()
-                        await service.ensure(data["file_ref"], message.session_id)
-                        data["url"] = await disk_call(service.download_url, data["file_ref"], message.session_id)
-            response = await self._supervisor.invoke_message_gateway(
-                plugin_id=plugin_id,
-                component_name=self._component_name,
-                args={
-                    "message": message_dict,
-                    "route": {
-                        "platform": route_key.platform,
-                        "account_id": route_key.account_id,
-                        "scope": route_key.scope,
-                    },
-                    "metadata": metadata or {},
+        pending_segments = list(message_dict.get("raw_message", []))
+        while pending_segments:
+            segment = pending_segments.pop()
+            if segment.get("type") == "forward" and isinstance(segment.get("data"), list):
+                for node in segment["data"]:
+                    pending_segments.extend(node.get("content", []))
+            if segment.get("type") == "file" and isinstance(segment.get("data"), dict):
+                data = segment["data"]
+                if data.get("file_ref"):
+                    service = get_file_service()
+                    await service.ensure(data["file_ref"], message.session_id)
+                    data["url"] = await disk_call(service.download_url, data["file_ref"], message.session_id)
+        response = await self._supervisor.invoke_message_gateway(
+            plugin_id=plugin_id,
+            component_name=self._component_name,
+            args={
+                "message": message_dict,
+                "route": {
+                    "platform": route_key.platform,
+                    "account_id": route_key.account_id,
+                    "scope": route_key.scope,
                 },
-                timeout_ms=self._timeout_ms,
-            )
-        except Exception as exc:
-            return DeliveryReceipt(
-                internal_message_id=message.message_id,
-                route_key=route_key,
-                status=DeliveryStatus.FAILED,
-                driver_id=self.driver_id,
-                driver_kind=self.descriptor.kind,
-                error=str(exc),
-            )
+                "metadata": metadata or {},
+            },
+            timeout_ms=self._timeout_ms,
+        )
 
         return self._build_receipt(message.message_id, route_key, response)
 

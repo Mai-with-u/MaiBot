@@ -16,7 +16,7 @@ RETENTION_PATHS = {"images": ("visual", "image_cache_cleanup"), "emoji": ("emoji
 
 def shared_settings_path() -> Optional[Path]:
     catalog = os.environ.get("MAIBOT_SHARED_MODEL_CATALOG")
-    return Path(catalog).parent / "config.toml" if catalog else None
+    return (Path(catalog).parent / "config.toml").resolve() if catalog else None
 
 
 def validate_retention(data: Dict[str, Any]) -> Dict[str, Any]:

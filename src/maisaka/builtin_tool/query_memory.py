@@ -245,10 +245,6 @@ async def handle_tool(
             f"无法唯一确认人物 {person_name}，请使用明确的人物 ID 或不重名的称呼。",
         )
     respect_filter = bool(invocation.arguments.get("respect_filter", True))
-    fallback_applied = False
-    fallback_reason = ""
-    fallback_query = ""
-    effective_mode = mode
     primary_hit_count = 0
 
     logger.info(
@@ -282,7 +278,7 @@ async def handle_tool(
         {
             "query": clean_query,
             "mode": mode,
-            "effective_mode": effective_mode,
+            "effective_mode": mode,
             "limit": limit,
             "chat_id": session_id,
             "person_name": person_name,
@@ -292,9 +288,6 @@ async def handle_tool(
             "respect_filter": respect_filter,
             "user_id": user_id,
             "group_id": group_id,
-            "fallback_applied": fallback_applied,
-            "fallback_reason": fallback_reason,
-            "fallback_query": fallback_query,
             "primary_hit_count": primary_hit_count,
         }
     )
@@ -308,9 +301,10 @@ async def handle_tool(
         )
 
     content = _build_success_content(result, limit=limit)
-    notice = "提示：人物定向检索未命中，已自动降级为关键词检索。" if fallback_applied else ""
-    metadata: Dict[str, Any] = {} if purpose == "knowledge" else with_memory_feedback_task()
-    content = build_memory_result_preview(result, content, session_id=session_id, limit=limit, notice=notice)
+    metadata: Dict[str, Any] = {}
+    if purpose == "memory":
+        metadata = with_memory_feedback_task()
+        content = build_memory_result_preview(result, content, session_id=session_id, limit=limit)
 
     return tool_ctx.build_success_result(
         invocation.tool_name,

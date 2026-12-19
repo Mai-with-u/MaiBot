@@ -936,3 +936,31 @@ def test_expression_list_filters_by_group_id(store, monkeypatch):
             include_legacy=False,
         )
     assert missing.value.status_code == 404
+
+
+def test_resolve_scope_and_list_groups_do_not_block_while_write_lock_held(store):
+    import threading
+
+    service.save_group(group("读写分离组", ["A", "B"], {"expression": True}))
+    entered = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    def hold_write_lock() -> None:
+        try:
+            with service.stable_jargon_membership():
+                entered.set()
+                assert release.wait(timeout=3.0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(target=hold_write_lock)
+    writer.start()
+    try:
+        assert entered.wait(timeout=3.0)
+        assert service.resolve_scope("A", "expression") == ({"A", "B"}, False)
+        assert len(service.list_groups()) == 1
+    finally:
+        release.set()
+        writer.join(timeout=3.0)
+    assert not errors

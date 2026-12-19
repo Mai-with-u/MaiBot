@@ -104,6 +104,10 @@ class HTMLRenderService:
         self._intentional_browser_close: bool = False
         self._playwright: Any = None
         self._render_count: int = 0
+        self._active_renders: int = 0
+        self._restart_pending: bool = False
+        self._renders_idle_event: asyncio.Event = asyncio.Event()
+        self._renders_idle_event.set()
         self._render_semaphore: Optional[asyncio.Semaphore] = None
         self._render_semaphore_limit: int = 0
 
@@ -152,9 +156,13 @@ class HTMLRenderService:
         semaphore = self._get_render_semaphore()
         async with semaphore:
             start_time = time.perf_counter()
-            browser = await self._ensure_browser(config)
+            while self._restart_pending:
+                await self._renders_idle_event.wait()
+            self._active_renders += 1
+            self._renders_idle_event.clear()
             context: Any = None
             try:
+                browser = await self._ensure_browser(config)
                 context = await browser.new_context(
                     device_scale_factor=normalized_request.device_scale_factor,
                     locale="zh-CN",
@@ -168,7 +176,8 @@ class HTMLRenderService:
                 image_bytes = await self._capture_image(page, normalized_request)
                 width, height = self._measure_image_size(image_bytes)
                 self._render_count += 1
-                await self._maybe_restart_browser(config)
+                if self._should_restart_browser(config):
+                    self._restart_pending = True
                 return HtmlRenderResult(
                     image_base64=base64.b64encode(image_bytes).decode("utf-8"),
                     mime_type="image/png",
@@ -181,9 +190,19 @@ class HTMLRenderService:
                     await self.reset_browser(restart_playwright=False)
                 raise
             finally:
-                if context is not None:
-                    with contextlib.suppress(Exception):
-                        await context.close()
+                try:
+                    if context is not None:
+                        with contextlib.suppress(Exception):
+                            await context.close()
+                finally:
+                    self._active_renders -= 1
+                    if self._active_renders == 0:
+                        try:
+                            if self._restart_pending:
+                                await self._maybe_restart_browser(config)
+                        finally:
+                            self._restart_pending = False
+                            self._renders_idle_event.set()
 
     async def reset_browser(self, restart_playwright: bool = False) -> None:
         """关闭当前缓存的浏览器实例。
@@ -687,6 +706,15 @@ class HTMLRenderService:
         with Image.open(BytesIO(image_bytes)) as image:
             return int(image.width), int(image.height)
 
+    def _should_restart_browser(self, config: PluginRuntimeRenderConfig) -> bool:
+        restart_after = int(config.restart_after_render_count)
+        return (
+            restart_after > 0
+            and not self._connected_via_cdp
+            and self._render_count > 0
+            and self._render_count % restart_after == 0
+        )
+
     async def _maybe_restart_browser(self, config: PluginRuntimeRenderConfig) -> None:
         """按策略决定是否重建本地浏览器实例。
 
@@ -697,10 +725,21 @@ class HTMLRenderService:
         restart_after = int(config.restart_after_render_count)
         if restart_after <= 0 or self._connected_via_cdp:
             return
-        if self._render_count % restart_after != 0:
+        if not self._restart_pending and (self._render_count <= 0 or self._render_count % restart_after != 0):
             return
-        await self.reset_browser(restart_playwright=False)
-        logger.info("HTML 渲染服务已按累计次数策略重建本地浏览器")
+        if self._active_renders > 0:
+            self._restart_pending = True
+            return
+        self._restart_pending = True
+        self._renders_idle_event.clear()
+        try:
+            if self._browser is None:
+                return
+            await self.reset_browser(restart_playwright=False)
+            logger.info("HTML 渲染服务已按累计次数策略重建本地浏览器")
+        finally:
+            self._restart_pending = False
+            self._renders_idle_event.set()
 
     @staticmethod
     def _normalize_request(

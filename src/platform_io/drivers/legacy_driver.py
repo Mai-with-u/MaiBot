@@ -61,17 +61,7 @@ class LegacyPlatformDriver(PlatformIODriver):
         if isinstance(metadata, dict):
             show_log = bool(metadata.get("show_log", False))
 
-        try:
-            sent = await send_prepared_message_to_platform(message, show_log=show_log)
-        except Exception as exc:
-            return DeliveryReceipt(
-                internal_message_id=message.message_id,
-                route_key=route_key,
-                status=DeliveryStatus.FAILED,
-                driver_id=self.driver_id,
-                driver_kind=self.descriptor.kind,
-                error=str(exc),
-            )
+        sent = await send_prepared_message_to_platform(message, show_log=show_log)
 
         if not sent:
             return DeliveryReceipt(

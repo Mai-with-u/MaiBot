@@ -21,6 +21,10 @@ from .config import FilesConfig
 from .models import FileAsset, FileBinding, FileParse
 
 
+_ACCESS_REFRESH_INTERVAL_SECONDS = 300.0
+_PARSE_REFRESH_INTERVAL_SECONDS = 60.0
+
+
 class _TransferStream:
     """一次传输的追加句柄；分片只写这个句柄，不抢数据库写锁。"""
 
@@ -138,8 +142,9 @@ class FileStore:
             bindings: Dict[str, List[str]] = {}
             parses: Dict[str, FileParse] = {}
             if refs:
-                for binding in session.exec(select(FileBinding).where(col(FileBinding.file_ref).in_(refs))).all():
-                    bindings.setdefault(binding.file_ref, []).append(binding.session_id)
+                if admin:
+                    for binding in session.exec(select(FileBinding).where(col(FileBinding.file_ref).in_(refs))).all():
+                        bindings.setdefault(binding.file_ref, []).append(binding.session_id)
                 for parsed in session.exec(select(FileParse).where(col(FileParse.file_ref).in_(refs))).all():
                     parses[parsed.file_ref] = parsed
             results = []
@@ -339,10 +344,16 @@ class FileStore:
             session.add(asset)
 
     def touch(self, file_ref: str, session_id: Optional[str], *, admin: bool = False) -> None:
+        now = time.time()
+        with Session(self.engine) as session:
+            asset = self._get(session, file_ref, session_id, admin)
+            if now - asset.accessed_at < _ACCESS_REFRESH_INTERVAL_SECONDS:
+                return
         with self.transaction() as session:
             asset = self._get(session, file_ref, session_id, admin)
-            asset.accessed_at = time.time()
-            session.add(asset)
+            if now - asset.accessed_at >= _ACCESS_REFRESH_INTERVAL_SECONDS:
+                asset.accessed_at = now
+                session.add(asset)
 
     def read_bytes(self, file_ref: str, session_id: Optional[str], *, admin: bool = False) -> bytes:
         # 持读计数租约期间释放 SQLite 写锁做磁盘读取与 SHA-256 校验，既不占写锁又防止并发清理删掉原件。
@@ -366,13 +377,36 @@ class FileStore:
                 if asset is not None:
                     asset.open_readers = max(0, asset.open_readers - 1)
                     if succeeded and asset.state != "deleted":
-                        asset.accessed_at = time.time()
+                        now = time.time()
+                        if now - asset.accessed_at >= _ACCESS_REFRESH_INTERVAL_SECONDS:
+                            asset.accessed_at = now
                     session.add(asset)
 
     def record_parse(self, file_ref: str, encoding: str, error: str = "") -> None:
+        state = "failed" if error else "ready"
+        truncated_error = error[:2000]
+        now = time.time()
+        with Session(self.engine) as session:
+            existing = session.get(FileParse, file_ref)
+            if (
+                existing is not None
+                and existing.parser_version == "text-v1"
+                and existing.encoding == encoding
+                and existing.state == state
+                and existing.error == truncated_error
+                and (state == "ready" or now - existing.updated_at < _PARSE_REFRESH_INTERVAL_SECONDS)
+            ):
+                return
         with self.transaction() as session:
-            session.merge(FileParse(file_ref=file_ref, encoding=encoding, state="failed" if error else "ready",
-                                    error=error[:2000], updated_at=time.time()))
+            session.merge(
+                FileParse(
+                    file_ref=file_ref,
+                    encoding=encoding,
+                    state=state,
+                    error=truncated_error,
+                    updated_at=now,
+                )
+            )
 
     def grant(self, file_ref: str, target_session: str) -> None:
         """仅由管理员转发入口调用；普通模型和 SDK 不提供此方法。"""

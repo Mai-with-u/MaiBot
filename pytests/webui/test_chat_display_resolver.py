@@ -1,6 +1,7 @@
 """聊天流列表按已有索引定位最新消息，浅历史与长历史使用同一条查询。"""
 
 from datetime import datetime, timedelta
+from threading import RLock
 from types import SimpleNamespace
 from typing import Any, List, cast
 
@@ -87,6 +88,7 @@ def test_chat_manager_and_resolver_share_private_name_priority_and_global_rule()
     assert RESOLVER_GLOBAL_SHARING_RULE is SERVICE_GLOBAL_SHARING_RULE
 
     manager = object.__new__(ChatManager)
+    manager._state_lock = RLock()
     manager.sessions = cast(
         Any,
         {

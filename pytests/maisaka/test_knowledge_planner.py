@@ -16,12 +16,13 @@ from src.services.memory_service import MemoryHit, MemorySearchResult
 
 
 @pytest.mark.asyncio
-async def test_private_knowledge_query_does_not_resolve_current_person(monkeypatch):
+@pytest.mark.parametrize("passage", ["林舟是船长", "航海日志。" * 640 + "林舟是船长"], ids=["short", "long"])
+async def test_private_knowledge_query_does_not_resolve_current_person(monkeypatch, passage):
     resolve = AsyncMock(side_effect=AssertionError("人物解析不应执行"))
     monkeypatch.setattr(query_memory, "_resolve_person_id", resolve)
     search = AsyncMock(return_value=MemorySearchResult(
         purpose="knowledge", retrieval_status="candidates", evidence_assessment="unverified",
-        hits=[MemoryHit(content="林舟是船长", evidence_id="K1", provenance=[{"name": "蓝舟", "version": "2"}])],
+        hits=[MemoryHit(content=passage, evidence_id="K1", provenance=[{"name": "蓝舟", "version": "2"}])],
     ))
     monkeypatch.setattr(query_memory.memory_service, "search", search)
     runtime = Mock(session_id="real", log_prefix="test", chat_stream=SimpleNamespace(
@@ -41,6 +42,7 @@ async def test_private_knowledge_query_does_not_resolve_current_person(monkeypat
     assert "待核验" in response.content and "来源" in response.content
     assert response.metadata == {}
     reference = response.content
+    assert passage in reference
     assert "K1" in reference and "蓝舟" in reference and "2" in reference
 
 
