@@ -104,10 +104,10 @@ class MetadataIdentityMixin:
             "WHERE n.platform=? AND n.group_id=? AND n.name=? AND i.platform=n.platform LIMIT 2",
             (platform, group_id, name),
         )
-        from src.person_info.identity import person_id_for, resolve_user_id
+        from src.person_info.person_info import get_person_id
 
         candidates = list(rows)
-        if any(person_id_for(platform, resolve_user_id(platform, user)) != pid for pid, user in candidates):
+        if any(get_person_id(platform, user) != pid for pid, user in candidates):
             return [""]
         return [pid for pid, _ in candidates]
 

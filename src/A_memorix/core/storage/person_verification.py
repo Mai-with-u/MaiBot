@@ -84,7 +84,7 @@ def inspect_source(
     from src.common.database.database_model import Individual, Messages, PersonInfo
     from src.common.utils.utils_message import MessageUtils
     from src.common.data_models.message_component_data_model import TextComponent
-    from src.person_info.identity import person_id_for, resolve_user_id
+    from src.person_info.person_info import get_person_id
 
     meta = row["metadata"] or {}
     ids = json.loads(supplement) or meta.get("evidence_message_ids") or []
@@ -141,7 +141,7 @@ def inspect_source(
             if components[0].text.strip().rstrip("。.!！") == statement:
                 if not (msg.platform or "").strip() or not (msg.user_id or "").strip():
                     return "insufficient", "missing_sender"
-                author = person_id_for(msg.platform, resolve_user_id(msg.platform, msg.user_id))
+                author = get_person_id(msg.platform, msg.user_id)
                 if (
                     named
                     and author == pid
@@ -172,7 +172,7 @@ def candidate_has_sender(metadata: Dict[str, Any], pid: str) -> bool:
 
     from src.common.database.database import get_db_session
     from src.common.database.database_model import Messages
-    from src.person_info.identity import person_id_for, resolve_user_id
+    from src.person_info.person_info import get_person_id
 
     ids = metadata.get("evidence_message_ids")
     if not isinstance(ids, list) or not 0 < len(ids) <= 256 or not all(isinstance(i, str) and i for i in ids):
@@ -194,8 +194,7 @@ def candidate_has_sender(metadata: Dict[str, Any], pid: str) -> bool:
         len(rows) == len(ids)
         and {row[0] for row in rows} == ids
         and all(
-            bool((user or "").strip())
-            and person_id_for(metadata["platform"], resolve_user_id(metadata["platform"], user)) == pid
+            bool((user or "").strip()) and get_person_id(metadata["platform"], user) == pid
             for user in {row[1] for row in rows}
         )
     )

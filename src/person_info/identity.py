@@ -52,9 +52,9 @@ def alias_cache_loaded() -> bool:
 
 
 def person_id_for(platform: str, user_id: str) -> str:
-    """生成兼容历史数据的关联键。人物 ID 不提供身份认证或匿名化保证。"""
+    """与历史人物 ID 算法保持一致。"""
     normalized_platform = platform.split("-")[1] if "-" in platform else platform
-    return hashlib.md5(f"{normalized_platform}_{user_id}".encode("utf-8"), usedforsecurity=False).hexdigest()
+    return hashlib.md5(f"{normalized_platform}_{user_id}".encode()).hexdigest()
 
 
 def _file_mtime_ns(target: Path) -> Optional[int]:

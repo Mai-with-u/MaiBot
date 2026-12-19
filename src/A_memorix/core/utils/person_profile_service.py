@@ -259,6 +259,7 @@ class PersonProfileService:
     ) -> str:
         """保留显式 ID 的优先级，重名称呼需要当前会话的身份证据。"""
         from src.person_info.identity import person_id_for, resolve_user_id
+        from src.person_info.person_info import get_person_id
 
         key = identifier.strip()
         if not key:
@@ -275,7 +276,7 @@ class PersonProfileService:
                 )
                 if account:
                     account_platform, user = account[0]["platform"], account[0]["user_id"]
-                    if person_id_for(account_platform, resolve_user_id(account_platform, user)) == token:
+                    if get_person_id(account_platform, user) == token:
                         return token
                     return ""
             if is_id:
