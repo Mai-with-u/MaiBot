@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
+import json
 import time
 import uuid
 
 from src.common.logger import get_logger
 
+from ...utils.async_work import cancellation_safe_to_thread
 from ...utils.hash import compute_hash
 from ...utils.metadata import coerce_metadata_dict
 from ...utils.runtime_payloads import merge_tokens, optional_float, tokens
@@ -63,7 +65,9 @@ class MemoryDeleteAdminService(KernelServiceBase):
                 reason=reason,
             )
         if act == "get_operation":
-            operation = self.metadata_store.get_delete_operation(str(kwargs.get("operation_id", "") or "").strip())
+            operation = await cancellation_safe_to_thread(
+                self.metadata_store.get_delete_operation, str(kwargs.get("operation_id", "") or "").strip()
+            )
             return {
                 "success": operation is not None,
                 "operation": operation,
@@ -658,7 +662,9 @@ class MemoryDeleteAdminService(KernelServiceBase):
             },
         }
 
-    def _snapshot_paragraph_item(self, hash_value: str) -> Optional[Dict[str, Any]]:
+    def _snapshot_paragraph_item(
+        self, hash_value: str, *, include_facts: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         assert self.metadata_store
         paragraph = self.metadata_store.get_paragraph(hash_value)
         if paragraph is None:
@@ -692,7 +698,7 @@ class MemoryDeleteAdminService(KernelServiceBase):
             )
             if str(row.get("relation_hash", "") or "").strip()
         ]
-        return {
+        item: Dict[str, Any] = {
             "item_type": "paragraph",
             "item_hash": hash_value,
             "item_key": hash_value,
@@ -701,11 +707,13 @@ class MemoryDeleteAdminService(KernelServiceBase):
                 "entity_links": entity_links,
                 "relation_hashes": relation_hashes,
                 "external_refs": self.metadata_store.list_external_memory_refs_by_paragraphs([hash_value]),
-                "fact_evidence_snapshot": self.metadata_store.snapshot_fact_evidence_for_paragraphs(
-                    [hash_value]
-                ),
             },
         }
+        if include_facts:
+            item["payload"]["fact_evidence_snapshot"] = self.metadata_store.snapshot_fact_evidence_for_paragraphs(
+                [hash_value]
+            )
+        return item
 
     def _snapshot_entity_item(self, hash_value: str) -> Optional[Dict[str, Any]]:
         assert self.metadata_store
@@ -738,44 +746,55 @@ class MemoryDeleteAdminService(KernelServiceBase):
             },
         }
 
+    def _paragraphs_by_sources(self, sources: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
+        if not sources:
+            return {}
+        rows = self.metadata_store.query(
+            """
+            SELECT p.* FROM json_each(?) s
+            CROSS JOIN paragraphs p ON p.source = s.value
+            WHERE p.is_deleted IS NULL OR p.is_deleted = 0
+            ORDER BY p.created_at, p.rowid
+            """,
+            (json.dumps(list(dict.fromkeys(sources))),),
+        )
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            groups.setdefault(row["source"], []).append(row)
+        return groups
+
     def _relation_has_remaining_paragraphs(self, relation_hash: str, removing_hashes: Sequence[str]) -> bool:
-        assert self.metadata_store
-        excluded = [str(item or "").strip() for item in removing_hashes if str(item or "").strip()]
-        conn = self.metadata_store.get_connection()
-        cursor = conn.cursor()
-        if excluded:
-            placeholders = ",".join(["?"] * len(excluded))
-            cursor.execute(
-                f"""
-                SELECT p.hash, p.metadata
-                FROM paragraph_relations pr
-                JOIN paragraphs p ON p.hash = pr.paragraph_hash
-                WHERE pr.relation_hash = ?
-                  AND pr.paragraph_hash NOT IN ({placeholders})
-                  AND (p.is_deleted IS NULL OR p.is_deleted = 0)
-                """,
-                tuple([relation_hash] + excluded),
-            )
-        else:
-            cursor.execute(
-                """
-                SELECT p.hash, p.metadata
-                FROM paragraph_relations pr
-                JOIN paragraphs p ON p.hash = pr.paragraph_hash
-                WHERE pr.relation_hash = ?
-                  AND (p.is_deleted IS NULL OR p.is_deleted = 0)
-                """,
-                (relation_hash,),
-            )
+        return bool(self._relations_with_remaining_paragraphs([relation_hash], removing_hashes))
+
+    def _relations_with_remaining_paragraphs(
+        self, relation_hashes: Sequence[str], removing_hashes: Sequence[str],
+    ) -> set[str]:
+        if not relation_hashes:
+            return set()
+        excluded = [str(item).strip() for item in removing_hashes if str(item or "").strip()]
+        rows = self.metadata_store.get_connection().execute(
+            """
+            SELECT pr.relation_hash, p.metadata
+            FROM json_each(?) candidate
+            CROSS JOIN paragraph_relations pr ON pr.relation_hash = candidate.value
+            CROSS JOIN paragraphs p ON p.hash = pr.paragraph_hash
+            WHERE (p.is_deleted IS NULL OR p.is_deleted = 0)
+              AND pr.paragraph_hash NOT IN (SELECT value FROM json_each(?))
+            """,
+            (json.dumps(list(relation_hashes)), json.dumps(excluded)),
+        )
+        retained = set()
         now = time.time()
-        for row in cursor.fetchall():
+        for row in rows:
+            if row["relation_hash"] in retained:
+                continue
             paragraph = self.metadata_store._row_to_dict(row, "paragraph")
             metadata = coerce_metadata_dict(paragraph.get("metadata"))
-            memory_change = metadata.get("memory_change") if isinstance(metadata.get("memory_change"), dict) else {}
-            valid_to = optional_float(memory_change.get("valid_to"))
+            change = metadata.get("memory_change")
+            valid_to = optional_float(change.get("valid_to")) if isinstance(change, dict) else None
             if valid_to is None or valid_to > now:
-                return True
-        return False
+                retained.add(row["relation_hash"])
+        return retained
 
     def _build_delete_preview_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
         item_type = str(item.get("item_type", "") or "").strip()
@@ -814,12 +833,14 @@ class MemoryDeleteAdminService(KernelServiceBase):
         items: Sequence[Dict[str, Any]],
         *,
         conn: Any = None,
+        snapshots_current: bool = False,
     ) -> List[str]:
         """从删除快照及其证据段落中解析需要重建画像的人物。"""
 
         assert self.metadata_store
         person_ids: List[str] = []
         paragraph_hashes: List[str] = []
+        covered_hashes = set()
 
         def append_metadata(raw_metadata: Any) -> None:
             metadata = coerce_metadata_dict(raw_metadata)
@@ -856,6 +877,8 @@ class MemoryDeleteAdminService(KernelServiceBase):
                     person_ids.extend(tokens([source.split(":", 1)[1]]))
                 paragraph_hashes.extend(tokens([paragraph.get("hash"), item.get("item_hash")]))
                 append_fact_snapshot(payload.get("fact_evidence_snapshot"))
+                if snapshots_current and "fact_evidence_snapshot" in payload:
+                    covered_hashes.add(item["item_hash"])
                 for external_ref in payload.get("external_refs") or []:
                     if isinstance(external_ref, dict):
                         append_metadata(external_ref.get("metadata"))
@@ -884,12 +907,12 @@ class MemoryDeleteAdminService(KernelServiceBase):
                 source = str(paragraph.get("source", "") or "").strip()
                 if source.startswith("person_fact:"):
                     person_ids.extend(tokens([source.split(":", 1)[1]]))
-            append_fact_snapshot(
-                self.metadata_store.snapshot_fact_evidence_for_paragraphs(
-                    paragraph_hashes,
-                    conn=connection,
+            # 恢复时快照可能早于当前事实，需同时刷新新关联的人物。
+            remaining = [key for key in paragraph_hashes if key not in covered_hashes]
+            if remaining:
+                append_fact_snapshot(
+                    self.metadata_store.snapshot_fact_evidence_for_paragraphs(remaining, conn=connection)
                 )
-            )
         return tokens(person_ids)
 
     def _enqueue_delete_profile_refreshes(
@@ -959,6 +982,23 @@ class MemoryDeleteAdminService(KernelServiceBase):
         }
 
     async def _build_delete_plan(self, *, mode: str, selector: Any) -> Dict[str, Any]:
+        return await cancellation_safe_to_thread(self._build_delete_plan_sync, mode=mode, selector=selector)
+
+    def _snapshot_delete_facts(
+        self, items: Sequence[Dict[str, Any]], paragraph_hashes: Sequence[str],
+    ) -> Dict[str, Any]:
+        """逐段保存回滚数据，同时保留整批证据供当前事务执行一次撤回。"""
+        assert self.metadata_store
+        facts = self.metadata_store.snapshot_fact_evidence_for_paragraphs(paragraph_hashes)
+        snapshots = self.metadata_store.split_fact_evidence_by_paragraph(facts)
+        for item in items:
+            if item["item_type"] == "paragraph":
+                item["payload"]["fact_evidence_snapshot"] = snapshots[item["item_hash"]]
+        return facts
+
+    def _build_delete_plan_sync(
+        self, *, mode: str, selector: Any, include_facts: bool = True,
+    ) -> Dict[str, Any]:
         """解析删除选择器并生成不执行写操作的完整删除计划。
 
         计划同时收集快照、向量 ID、来源以及因段落或实体失去引用而需要级联处理的
@@ -1012,21 +1052,19 @@ class MemoryDeleteAdminService(KernelServiceBase):
             if not isinstance(row, dict):
                 return
             paragraph_hash = str(row.get("hash", "") or "").strip()
-            if not paragraph_hash or paragraph_hash in paragraph_hashes or bool(row.get("is_deleted", 0)):
+            if not paragraph_hash or ("paragraph", paragraph_hash) in seen_items or bool(row.get("is_deleted", 0)):
                 return
+            snapshot = self._snapshot_paragraph_item(paragraph_hash, include_facts=False)
+            if snapshot is None:
+                raise RuntimeError("生成删除快照时段落已不存在")
             paragraph_hashes.append(paragraph_hash)
-            snapshot = self._snapshot_paragraph_item(paragraph_hash)
             append_item(snapshot)
             vector_ids.append(paragraph_hash)
-            paragraph = (
-                (snapshot or {}).get("payload", {}).get("paragraph")
-                if isinstance((snapshot or {}).get("payload"), dict)
-                else {}
-            )
-            source = str((paragraph or {}).get("source", "") or "").strip()
+            payload = snapshot["payload"]
+            source = str(payload["paragraph"].get("source", "") or "").strip()
             if source:
                 sources.append(source)
-            paragraph_relation_candidates.extend(tokens(((snapshot or {}).get("payload") or {}).get("relation_hashes")))
+            paragraph_relation_candidates.extend(tokens(payload["relation_hashes"]))
 
         def append_entity_row(row: Optional[Dict[str, Any]]) -> None:
             if not isinstance(row, dict):
@@ -1057,17 +1095,9 @@ class MemoryDeleteAdminService(KernelServiceBase):
                 target_hashes["sources"] = source_tokens
                 counts["requested_sources"] = len(source_tokens)
                 matched_source_tokens: List[str] = []
+                rows_by_source = self._paragraphs_by_sources(source_tokens)
                 for source in source_tokens:
-                    source_rows = self.metadata_store.query(
-                        """
-                        SELECT *
-                        FROM paragraphs
-                        WHERE source = ?
-                          AND (is_deleted IS NULL OR is_deleted = 0)
-                        ORDER BY created_at ASC
-                        """,
-                        (source,),
-                    )
+                    source_rows = rows_by_source.get(source, [])
                     if source_rows:
                         matched_source_tokens.append(source)
                         sources.append(source)
@@ -1082,8 +1112,10 @@ class MemoryDeleteAdminService(KernelServiceBase):
             target_hashes["paragraphs"] = list(paragraph_hashes)
             counts["paragraphs"] = len(paragraph_hashes)
 
-            for relation_hash in tokens(paragraph_relation_candidates):
-                if not self._relation_has_remaining_paragraphs(relation_hash, paragraph_hashes):
+            candidates = tokens(paragraph_relation_candidates)
+            retained = self._relations_with_remaining_paragraphs(candidates, paragraph_hashes)
+            for relation_hash in candidates:
+                if relation_hash not in retained:
                     append_relation_hash(relation_hash)
             target_hashes["relations"] = list(relation_hashes)
             counts["relations"] = len(relation_hashes)
@@ -1122,17 +1154,9 @@ class MemoryDeleteAdminService(KernelServiceBase):
             ):
                 append_paragraph_row(row)
 
+            rows_by_source = self._paragraphs_by_sources(source_tokens)
             for source in source_tokens:
-                source_rows = self.metadata_store.query(
-                    """
-                    SELECT *
-                    FROM paragraphs
-                    WHERE source = ?
-                      AND (is_deleted IS NULL OR is_deleted = 0)
-                    ORDER BY created_at ASC
-                    """,
-                    (source,),
-                )
+                source_rows = rows_by_source.get(source, [])
                 if source_rows:
                     matched_source_tokens.append(source)
                     sources.append(source)
@@ -1159,14 +1183,19 @@ class MemoryDeleteAdminService(KernelServiceBase):
                 ) + self.metadata_store.get_relations(object=entity_name):
                     append_relation_hash(str(relation.get("hash", "") or "").strip())
 
-            for relation_hash in tokens(paragraph_relation_candidates):
-                if not self._relation_has_remaining_paragraphs(relation_hash, paragraph_hashes):
+            candidates = tokens(paragraph_relation_candidates)
+            retained = self._relations_with_remaining_paragraphs(candidates, paragraph_hashes)
+            for relation_hash in candidates:
+                if relation_hash not in retained:
                     append_relation_hash(relation_hash)
 
             target_hashes["relations"] = list(relation_hashes)
             counts["relations"] = len(relation_hashes)
         else:
             return {"success": False, "error": f"不支持的 delete mode: {act_mode}"}
+
+        if paragraph_hashes and include_facts:
+            self._snapshot_delete_facts(items, paragraph_hashes)
 
         sources = tokens(sources)
         vector_ids = tokens(vector_ids)
@@ -1196,7 +1225,9 @@ class MemoryDeleteAdminService(KernelServiceBase):
         }
 
     async def _preview_delete_action(self, *, mode: str, selector: Any) -> Dict[str, Any]:
-        plan = await self._build_delete_plan(mode=mode, selector=selector)
+        plan = await cancellation_safe_to_thread(
+            self._build_delete_plan_sync, mode=mode, selector=selector, include_facts=False
+        )
         if not plan.get("success", False):
             return {"success": False, "error": plan.get("error", "未命中可删除内容")}
         preview_items = [self._build_delete_preview_item(item) for item in plan.get("items", [])[:100]]
@@ -1238,6 +1269,24 @@ class MemoryDeleteAdminService(KernelServiceBase):
         requested_by: str = "",
         reason: str = "",
     ) -> Dict[str, Any]:
+        result = await cancellation_safe_to_thread(
+            self._commit_delete_action, mode=mode, selector=selector, requested_by=requested_by, reason=reason,
+        )
+        if not result.get("success") or not result.get("operation_id"):
+            return result
+        operation_id = result["operation_id"]
+        try:
+            cleanup = await self._process_pending_storage_cleanup_jobs_serialized(operation_id=operation_id)
+        except Exception as exc:
+            logger.warning(f"delete_admin execute 失败: {exc}")
+            return self._build_standard_delete_result(mode=result["mode"], operation_id=operation_id, error=str(exc))
+        result["deleted_vector_count"] = int(cleanup.get("deleted_vectors", 0) or 0)
+        result["cleanup"] = cleanup
+        return result
+
+    def _commit_delete_action(
+        self, *, mode: str, selector: Any, requested_by: str, reason: str,
+    ) -> Dict[str, Any]:
         """原子提交元数据删除和外部存储清理 Outbox。"""
         assert self.metadata_store
         plan: Dict[str, Any] = {}
@@ -1255,7 +1304,7 @@ class MemoryDeleteAdminService(KernelServiceBase):
             with self.metadata_store.transaction(immediate=True) as conn:
                 # 删除计划、快照和写入必须共享同一个写事务。否则计划生成后新增的
                 # 关系或证据可能逃过级联处理，恢复快照也无法代表实际提交状态。
-                plan = await self._build_delete_plan(mode=mode, selector=selector)
+                plan = self._build_delete_plan_sync(mode=mode, selector=selector, include_facts=False)
                 if not plan.get("success", False):
                     return {"success": False, "error": plan.get("error", "未命中可删除内容")}
 
@@ -1267,9 +1316,13 @@ class MemoryDeleteAdminService(KernelServiceBase):
                 matched_source_tokens = tokens((plan.get("target_hashes") or {}).get("matched_sources"))
                 affected_sources = tokens(plan.get("sources"))
                 cursor = conn.cursor()
+                fact_snapshot = (
+                    self._snapshot_delete_facts(plan["items"], paragraph_hashes) if paragraph_hashes else None
+                )
                 profile_person_ids = self._profile_person_ids_for_delete_items(
                     plan.get("items") or [],
                     conn=conn,
+                    snapshots_current=True,
                 )
                 expected_relation_states = (plan.get("selector") or {}).get("expected_relation_states")
                 if expected_relation_states is not None:
@@ -1327,26 +1380,6 @@ class MemoryDeleteAdminService(KernelServiceBase):
                     affected_sources = tokens(
                         [*affected_sources, *(str(row["source"] or "").strip() for row in cursor.fetchall())]
                     )
-                if paragraph_hashes:
-                    current_fact_snapshot = self.metadata_store.snapshot_fact_evidence_for_paragraphs(
-                        paragraph_hashes,
-                        conn=conn,
-                    )
-                    for item in plan.get("items", []):
-                        if str(item.get("item_type", "") or "") != "paragraph":
-                            continue
-                        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-                        paragraph_hash = str(item.get("item_hash", "") or "").strip()
-                        payload["fact_evidence_snapshot"] = {
-                            **current_fact_snapshot,
-                            "paragraph_hashes": [paragraph_hash],
-                            "evidence": [
-                                evidence
-                                for evidence in current_fact_snapshot.get("evidence", [])
-                                if str(evidence.get("evidence_id", "") or "") == paragraph_hash
-                            ],
-                        }
-                        item["payload"] = payload
                 operation = self.metadata_store.create_delete_operation(
                     mode=act_mode,
                     selector=plan.get("selector"),
@@ -1354,6 +1387,7 @@ class MemoryDeleteAdminService(KernelServiceBase):
                     reason=reason,
                     requested_by=requested_by,
                     status="prepared",
+                    return_id_only=True,
                     summary={
                         "counts": plan.get("counts", {}),
                         "sources": affected_sources,
@@ -1361,9 +1395,10 @@ class MemoryDeleteAdminService(KernelServiceBase):
                         "state": "prepared",
                     },
                 )
-                operation_id = str(operation.get("operation_id", "") or "")
+                operation_id = operation["operation_id"]
+                del plan["items"]
 
-                if paragraph_hashes:
+                if fact_snapshot is not None:
                     changed = self.metadata_store.mark_as_deleted(
                         paragraph_hashes,
                         "paragraph",
@@ -1380,11 +1415,12 @@ class MemoryDeleteAdminService(KernelServiceBase):
                         f"DELETE FROM paragraph_relations WHERE paragraph_hash IN ({placeholders})",
                         tuple(paragraph_hashes),
                     )
-                    self.metadata_store.detach_fact_evidence_for_paragraphs(
-                        paragraph_hashes,
+                    self.metadata_store.detach_fact_evidence_snapshot(
+                        fact_snapshot,
                         reason=str(reason or "user_delete").strip(),
                         conn=conn,
                     )
+                    del fact_snapshot
                     self.metadata_store.delete_external_memory_refs_by_paragraphs(paragraph_hashes)
 
                 if entity_hashes:
@@ -1433,9 +1469,6 @@ class MemoryDeleteAdminService(KernelServiceBase):
                     conn=conn,
                 )
 
-            cleanup_result = await self._process_pending_storage_cleanup_jobs_serialized(
-                operation_id=operation_id
-            )
             result = self._build_standard_delete_result(
                 mode=act_mode,
                 operation_id=operation_id,
@@ -1445,14 +1478,12 @@ class MemoryDeleteAdminService(KernelServiceBase):
                 deleted_relation_count=len(relation_hashes),
                 deleted_paragraph_count=len(paragraph_hashes),
                 deleted_source_count=len(matched_source_tokens),
-                deleted_vector_count=int(cleanup_result.get("deleted_vectors", 0) or 0),
                 requested_source_count=len(requested_source_tokens),
                 matched_source_count=len(matched_source_tokens),
                 error=""
                 if (entity_hashes or relation_hashes or paragraph_hashes or matched_source_tokens)
                 else "未命中可删除内容",
             )
-            result["cleanup"] = cleanup_result
             result["stale_relation_hashes"] = stale_relation_hashes
             result["skipped_due_to_concurrent_change"] = len(stale_relation_hashes)
             result["profile_refresh_person_ids"] = profile_person_ids
@@ -1491,10 +1522,7 @@ class MemoryDeleteAdminService(KernelServiceBase):
 
         op_id = str(operation_id or "").strip()
         if op_id:
-            operation = self.metadata_store.get_delete_operation(op_id)
-            if operation is None:
-                return {"success": False, "error": "operation 不存在"}
-            return await self._restore_delete_operation(operation)
+            return await self._restore_delete_operation({"operation_id": op_id})
 
         act_mode = str(mode or "").strip().lower()
         if act_mode != "relation":
@@ -1502,7 +1530,7 @@ class MemoryDeleteAdminService(KernelServiceBase):
 
         raw = self._selector_dict(selector)
         target = str(raw.get("query", "") or raw.get("target", "") or raw.get("hash", "") or "").strip()
-        hashes = self._resolve_deleted_relation_hashes(target)
+        hashes = await cancellation_safe_to_thread(self._resolve_deleted_relation_hashes, target)
         if not hashes:
             return {"success": False, "error": "未命中可恢复关系"}
         return await self.restore_deleted_relations(
@@ -1520,18 +1548,13 @@ class MemoryDeleteAdminService(KernelServiceBase):
     ) -> Dict[str, Any]:
         """通过可恢复 Outbox 恢复回收站关系及其外部投影。"""
         async with self._storage_cleanup_lock:
-            return await self._restore_deleted_relations_serialized(
-                hashes,
-                requested_by=requested_by,
-                reason=reason,
+            result = await cancellation_safe_to_thread(
+                self._commit_relation_restore, hashes, requested_by=requested_by, reason=reason
             )
+            return await self._finish_restore(result)
 
-    async def _restore_deleted_relations_serialized(
-        self,
-        hashes: Sequence[str],
-        *,
-        requested_by: str = "",
-        reason: str = "",
+    def _commit_relation_restore(
+        self, hashes: Sequence[str], *, requested_by: str, reason: str,
     ) -> Dict[str, Any]:
         assert self.metadata_store
         normalized = tokens(hashes)
@@ -1644,6 +1667,7 @@ class MemoryDeleteAdminService(KernelServiceBase):
                     "superseded_delete_cleanup": superseded,
                 },
                 operation_id=operation_id,
+                return_id_only=True,
             )
             for item in relation_items:
                 hash_value = str(item["item_hash"])
@@ -1680,19 +1704,12 @@ class MemoryDeleteAdminService(KernelServiceBase):
             )
             self.metadata_store.rebuild_relation_hash_aliases()
 
-        cleanup = await self._process_pending_storage_cleanup_jobs_serialized(
-            operation_id=operation_id
-        )
-        operation = self.metadata_store.get_delete_operation(operation_id)
-        status = str((operation or {}).get("status", "") or "")
         return {
-            "success": status == "restored",
             "operation_id": operation_id,
-            "status": status,
+            "status": "restore_pending",
             "restored_hashes": restored_hashes,
             "restored_count": len(restored_hashes),
             "failures": failures,
-            "cleanup": cleanup,
             "profile_refresh_person_ids": profile_person_ids,
         }
 
@@ -1702,63 +1719,76 @@ class MemoryDeleteAdminService(KernelServiceBase):
         if not operation_id:
             return {"success": False, "error": "operation_id 不能为空"}
         async with self._storage_cleanup_lock:
-            return await self._restore_delete_operation_serialized(operation_id)
+            result = await cancellation_safe_to_thread(self._commit_delete_restore, operation_id)
+            return await self._finish_restore(result)
 
-    async def _restore_delete_operation_serialized(self, operation_id: str) -> Dict[str, Any]:
+    async def _finish_restore(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """持锁执行恢复任务，只读回操作状态，重试时无需再次解码明细。"""
         assert self.metadata_store
-        # 调用方可能在等待锁期间持有旧快照，取得串行权后必须重新读取当前状态和恢复项。
-        operation = self.metadata_store.get_delete_operation(operation_id)
-        if operation is None:
-            return {"success": False, "error": "operation 不存在"}
-        operation_status = str(operation.get("status", "") or "").strip()
-        if operation_status in {"restore_pending", "restored"}:
-            cleanup = await self._process_pending_storage_cleanup_jobs_serialized(
-                operation_id=operation_id
-            )
-            refreshed = self.metadata_store.get_delete_operation(operation_id) or operation
-            return {
-                "success": str(refreshed.get("status", "") or "") == "restored",
-                "operation_id": operation_id,
-                "cleanup": cleanup,
-                "status": refreshed.get("status"),
-            }
-        if operation_status not in {"pending_cleanup", "completed"}:
-            return {
-                "success": False,
-                "operation_id": operation_id,
-                "status": operation_status,
-                "error": f"operation 当前状态不允许恢复: {operation_status}",
-            }
-
-        items = operation.get("items") if isinstance(operation.get("items"), list) else []
-        entity_payloads: Dict[str, Dict[str, Any]] = {}
-        paragraph_payloads: Dict[str, Dict[str, Any]] = {}
-        relation_payloads: Dict[str, Dict[str, Any]] = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            item_type = str(item.get("item_type", "") or "").strip()
-            item_hash = str(item.get("item_hash", "") or "").strip()
-            payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-            if item_type == "entity" and item_hash:
-                entity_payloads[item_hash] = payload
-            elif item_type == "paragraph" and item_hash:
-                paragraph_payloads[item_hash] = payload
-            elif item_type == "relation" and item_hash:
-                relation_payloads[item_hash] = payload
-
-        restored_entities: List[str] = []
-        restored_paragraphs: List[str] = []
-        sources = tokens(
-            [
-                str(((payload.get("paragraph") or {}).get("source", "") or "")).strip()
-                for payload in paragraph_payloads.values()
-            ]
+        if "error" in result:
+            return result
+        operation_id = result["operation_id"]
+        cleanup = await self._process_pending_storage_cleanup_jobs_serialized(operation_id=operation_id)
+        refreshed = await cancellation_safe_to_thread(
+            self.metadata_store.get_delete_operation, operation_id, include_items=False
         )
-        restored_relation_hashes: List[str] = []
-        restore_jobs: List[Dict[str, Any]] = []
-        profile_person_ids: List[str] = []
+        status = refreshed["status"] if refreshed else None
+        if "status" in result:
+            result["status"] = status
+        result["cleanup"] = cleanup
+        result["success"] = status == "restored"
+        return result
+
+    def _commit_delete_restore(self, operation_id: str) -> Dict[str, Any]:
+        """在同一连接上校验状态、读取快照并提交恢复任务。"""
+        assert self.metadata_store
         with self.metadata_store.transaction(immediate=True) as conn:
+            # 调用方可能在等待锁期间持有旧快照，取得串行权后必须重新读取当前状态和恢复项。
+            operation = self.metadata_store.get_delete_operation(operation_id, include_items=False)
+            if operation is None:
+                return {"success": False, "error": "operation 不存在"}
+            status = operation["status"]
+            if status in {"restore_pending", "restored"}:
+                return {"operation_id": operation_id, "status": status}
+            if status not in {"pending_cleanup", "completed"}:
+                return {
+                    "success": False,
+                    "operation_id": operation_id,
+                    "status": status,
+                    "error": f"operation 当前状态不允许恢复: {status}",
+                }
+
+            items: List[Dict[str, Any]] = []
+            entity_payloads: Dict[str, Dict[str, Any]] = {}
+            paragraph_payloads: Dict[str, Dict[str, Any]] = {}
+            relation_payloads: Dict[str, Dict[str, Any]] = {}
+            for item in self.metadata_store.iter_delete_operation_items(operation_id):
+                item_type = item["item_type"].strip()
+                item_hash = item["item_hash"].strip()
+                payload = item["payload"]
+                if item_type == "entity" and item_hash:
+                    entity_payloads[item_hash] = payload
+                elif item_type == "paragraph" and item_hash:
+                    # 旧快照的每段都带有整批事实，在解码下一行之前释放本段证据未引用的部分。
+                    snapshot = payload.get("fact_evidence_snapshot")
+                    if isinstance(snapshot, dict):
+                        claim_ids = {row["claim_id"] for row in snapshot.get("evidence", [])}
+                        snapshot["claims"] = [
+                            claim for claim in snapshot.get("claims", []) if claim["claim_id"] in claim_ids
+                        ]
+                    paragraph_payloads[item_hash] = payload
+                elif item_type == "relation" and item_hash:
+                    relation_payloads[item_hash] = payload
+                items.append(item)
+
+            restored_entities: List[str] = []
+            restored_paragraphs: List[str] = []
+            sources = tokens(
+                str((payload.get("paragraph") or {}).get("source", "") or "").strip()
+                for payload in paragraph_payloads.values()
+            )
+            restored_relation_hashes: List[str] = []
+            restore_jobs: List[Dict[str, Any]] = []
             self.metadata_store.cancel_delete_cleanup_jobs(operation_id, conn=conn)
             profile_person_ids = self._profile_person_ids_for_delete_items(items, conn=conn)
 
@@ -1919,22 +1949,13 @@ class MemoryDeleteAdminService(KernelServiceBase):
             )
             self.metadata_store.rebuild_relation_hash_aliases()
 
-        cleanup_result = await self._process_pending_storage_cleanup_jobs_serialized(
-            operation_id=operation_id
-        )
-        refreshed_operation = self.metadata_store.get_delete_operation(operation_id) or operation
-        summary = {
+        return {
+            "operation_id": operation_id,
             "restored_entities": restored_entities,
             "restored_paragraphs": restored_paragraphs,
             "restored_relations": restored_relation_hashes,
             "sources": sources,
-            "cleanup": cleanup_result,
             "profile_refresh_person_ids": profile_person_ids,
-        }
-        return {
-            "success": str(refreshed_operation.get("status", "") or "") == "restored",
-            "operation_id": operation_id,
-            **summary,
             "restored_relation_count": len(restored_relation_hashes),
             "relation_failures": [],
         }

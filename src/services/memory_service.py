@@ -2,12 +2,33 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
+import asyncio
+import json
 
 from src.A_memorix.host_service import a_memorix_host_service
 from src.common.logger import get_logger
 
 
 logger = get_logger("memory_service")
+
+
+def allows_silent_recall(source: str, metadata: Dict[str, Any]) -> bool:
+    if metadata.get("summary_subjects_recorded") is False:
+        return False
+    if metadata.get("source_type") == "chat_summary" or any(
+        str(value or "").startswith("chat_summary:") for value in (source, metadata.get("source"))
+    ):
+        return bool(metadata.get("attribution_verified") or metadata.get("summary_subjects_recorded"))
+    return True
+
+
+def format_knowledge_evidence(hit: Dict[str, Any]) -> str:
+    lines = [f"[{hit.get('evidence_id', '')}] {hit.get('content', '')}",
+             "来源: " + json.dumps(hit.get("provenance", []), ensure_ascii=False)]
+    for context in hit.get("context", []):
+        lines.extend([f"[{context.get('evidence_id', '')}] {context.get('content', '')}",
+                      "来源: " + json.dumps(context.get("provenance", []), ensure_ascii=False)])
+    return "\n".join(lines)
 
 
 @dataclass
@@ -20,6 +41,9 @@ class MemoryHit:
     metadata: Dict[str, Any] = field(default_factory=dict)
     episode_id: str = ""
     title: str = ""
+    evidence_id: str = ""
+    provenance: List[Dict[str, Any]] = field(default_factory=list)
+    context: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -31,6 +55,8 @@ class MemoryHit:
             "metadata": self.metadata,
             "episode_id": self.episode_id,
             "title": self.title,
+            **({"evidence_id": self.evidence_id, "provenance": self.provenance, "context": self.context}
+               if self.evidence_id else {}),
         }
 
 
@@ -41,11 +67,16 @@ class MemorySearchResult:
     filtered: bool = False
     success: bool = True
     error: str = ""
+    purpose: str = "memory"
     retrieval_status: str = ""
+    evidence_assessment: str = ""
+    runtime_status: Dict[str, Any] = field(default_factory=dict)
 
     def to_text(self, limit: int = 5, *, truncate_content: bool = True, max_content_chars: int = 160) -> str:
         if not self.hits:
             return ""
+        if self.purpose == "knowledge":
+            return "\n".join(format_knowledge_evidence(item.to_dict()) for item in self.hits[:limit])
         lines = []
         for index, item in enumerate(self.hits[: max(1, int(limit))], start=1):
             content = item.content.strip().replace("\n", " ")
@@ -61,6 +92,10 @@ class MemorySearchResult:
             "summary": self.summary,
             "hits": [item.to_dict() for item in self.hits],
             "filtered": self.filtered,
+            **self.runtime_status,
+            **({"purpose": self.purpose, "retrieval_status": self.retrieval_status,
+                "evidence_assessment": self.evidence_assessment}
+               if self.purpose == "knowledge" or self.retrieval_status else {}),
         }
 
 
@@ -180,6 +215,9 @@ class MemoryService:
                     metadata=metadata,
                     episode_id=str(item.get("episode_id", "") or ""),
                     title=str(item.get("title", "") or ""),
+                    evidence_id=str(item.get("evidence_id", "")),
+                    provenance=list(item.get("provenance", [])),
+                    context=list(item.get("context", [])),
                 )
             )
         success_raw = payload.get("success")
@@ -191,7 +229,14 @@ class MemoryService:
             filtered=bool(payload.get("filtered", False)),
             success=success,
             error=error,
+            purpose=str(payload.get("purpose", "memory")),
             retrieval_status=str(payload.get("retrieval_status", "")),
+            evidence_assessment=str(payload.get("evidence_assessment", "")),
+            runtime_status={key: payload[key] for key in (
+                "degraded", "retrieval_ready", "retrieval_mode", "available_channels",
+                "unavailable_channels", "elapsed_ms", "reason", "message", "disabled",
+                "initializing", "initialization_failed",
+            ) if key in payload},
         )
 
     @staticmethod
@@ -210,6 +255,8 @@ class MemoryService:
         *,
         limit: int = 5,
         mode: str = "search",
+        purpose: str = "memory",
+        installation_ids: Optional[List[str]] = None,
         chat_id: str = "",
         person_id: str = "",
         time_start: str | float | None = None,
@@ -219,6 +266,14 @@ class MemoryService:
         group_id: str = "",
     ) -> MemorySearchResult:
         clean_query = query.strip()
+        if purpose not in {"memory", "knowledge"} or (purpose == "memory" and installation_ids):
+            return MemorySearchResult(success=False, error="invalid_purpose_or_installation_selection")
+        if purpose == "knowledge" and (
+            mode != "search" or person_id or time_start is not None or time_end is not None
+            or not respect_filter or not clean_query or not 1 <= limit <= 20
+        ):
+            return MemorySearchResult(success=False, purpose=purpose, retrieval_status="error",
+                                      error="invalid_knowledge_parameters")
         normalized_time_start = None if time_start in {None, ""} else time_start
         normalized_time_end = None if time_end in {None, ""} else time_end
         if not clean_query and normalized_time_start is None and normalized_time_end is None:
@@ -230,6 +285,8 @@ class MemoryService:
                     "query": clean_query,
                     "limit": max(1, int(limit)),
                     "mode": mode,
+                    **({"purpose": purpose, "installation_ids": installation_ids or []}
+                       if purpose == "knowledge" else {}),
                     "chat_id": chat_id,
                     "person_id": person_id,
                     "time_start": normalized_time_start,
@@ -239,10 +296,12 @@ class MemoryService:
                     "group_id": group_id.strip(),
                 },
             )
+            if isinstance(payload, dict) and purpose == "knowledge":
+                payload = {**payload, "purpose": purpose}
             return self._coerce_search_result(payload)
         except Exception as exc:
             logger.warning(f"长期记忆搜索失败: {exc}")
-            return MemorySearchResult(success=False, error=str(exc))
+            return MemorySearchResult(success=False, error=str(exc), purpose=purpose, retrieval_status="error")
 
     async def retrieve_recent_chat_context(
         self,
@@ -266,6 +325,17 @@ class MemoryService:
             },
         )
         return self._coerce_search_result(payload)
+
+    async def knowledge_catalog(self, chat_id: str) -> Dict[str, Any]:
+        from src.chat.message_receive.chat_manager import chat_manager
+
+        session = await asyncio.to_thread(chat_manager.get_existing_session_by_session_id, chat_id)
+        if session is None:
+            return {"success": False, "status": "unavailable", "items": []}
+        return await self.bundle_admin(
+            action="catalog", chat_id=session.session_id, group_id=session.group_id or "",
+            user_id=session.user_id or "", timeout_ms=10000,
+        )
 
     async def enqueue_feedback_task(
         self,

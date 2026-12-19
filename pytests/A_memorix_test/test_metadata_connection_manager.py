@@ -8,6 +8,21 @@ import pytest
 from src.A_memorix.core.storage.metadata_store import MetadataStore
 
 
+@pytest.mark.parametrize("cache_kib", [64000, 8192])
+def test_sqlite_page_cache_applies_to_all_worker_connections(tmp_path: Path, cache_kib: int) -> None:
+    store = MetadataStore(data_dir=tmp_path, cache_kib=cache_kib)
+    store.connect()
+    try:
+        def read_budget() -> int:
+            return store.get_connection().execute("PRAGMA cache_size").fetchone()[0]
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert executor.submit(read_budget).result() == -cache_kib
+        assert read_budget() == -cache_kib
+    finally:
+        store.close()
+
+
 def test_metadata_store_uses_distinct_connections_per_thread(tmp_path: Path) -> None:
     store = MetadataStore(data_dir=tmp_path)
     store.connect()

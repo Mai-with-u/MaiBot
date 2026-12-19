@@ -210,8 +210,9 @@ class ImageMemoryRuntime:
                     status="ready",
                     conn=database,
                 )
-            self.vector_store = store
+            # 后台保存看到新向量库时，其模型指纹必须已经可读。
             self.fingerprint = fingerprint
+            self.vector_store = store
             self.generation = generation
             self._status = "ready"
             self._status_message = str(report.get("message") or "图片嵌入空间已就绪")

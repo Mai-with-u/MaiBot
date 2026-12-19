@@ -212,6 +212,20 @@ class ModelConfig(ConfigBase):
         return super().model_post_init(context)
 
 
+def validate_model_references(config: ModelConfig) -> None:
+    """在合并模型目录和任务分工后检查跨字段引用。"""
+    provider_names = {provider.name for provider in config.api_providers}
+    model_names = {model.name for model in config.models}
+    for model in config.models:
+        if model.api_provider and model.api_provider not in provider_names:
+            raise ValueError(f"模型 {model.name} 引用了未定义的 API 服务商 {model.api_provider}")
+    tasks = config.model_task_config
+    for task, task_config in (("embedding", tasks.embedding), ("image_embedding", tasks.image_embedding)):
+        for name in task_config.model_list:
+            if name not in model_names:
+                raise ValueError(f"{task} 引用了未定义的模型 {name}")
+
+
 def _normalize_a_memorix_config(config_data: dict[str, Any]) -> dict[str, Any]:
     """将当前 TOML 中的 web.import 映射为 Python 属性 web.import_config。"""
     normalized = copy.deepcopy(config_data)
@@ -871,6 +885,9 @@ def _parse_config(
             settings = tomllib.loads(shared.decode("utf-8")) if shared is not None else None
             effective_data = merge_shared_settings(config_data, settings)
         target_config = config_class.from_dict(attribute_data, effective_data)
+        # 宿主首次创建公共目录前保留任务分工，缺失引用由启动警告及 WebUI 展示。
+        if isinstance(target_config, ModelConfig) and (shared_models_path() is None or shared is not None):
+            validate_model_references(target_config)
         legacy_typo = config_data.get("chinese_typo") if config_class is Config else None
         if legacy_typo is not None:
             if not isinstance(legacy_typo, Mapping):

@@ -645,7 +645,7 @@
       "scopeShared": "共享会话",
       "concurrencyBadge": "并发 {{active}}/{{max}}",
       "planTitle": "执行计划",
-      "tokensBadge": "{{count}} tokens",
+      "tokensBadge": "{{formattedCount}} tokens",
       "permissionRequests": "待审批权限",
       "permissionTitle": "工具权限审批",
       "allowOnce": "仅本次允许",

@@ -95,6 +95,37 @@ def test_auto_embedding_fingerprint_uses_resolved_candidate_model(monkeypatch):
     assert cold_fingerprint["hash"] == observed_fingerprint["hash"]
 
 
+def test_fingerprint_tracks_actual_model_endpoint_and_embedding_parameters(monkeypatch):
+    adapter, _client = _build_adapter(monkeypatch, client_type="openai", effective_dimension=8)
+    model = adapter._find_model_info("embedding-model")
+    provider = adapter._find_provider("provider-1")
+    fingerprints = [adapter.get_embedding_fingerprint(dimension=8)["hash"]]
+    model.model_identifier = "new-model-id"
+    fingerprints.append(adapter.get_embedding_fingerprint(dimension=8)["hash"])
+    provider.base_url = "https://new.example.test"
+    fingerprints.append(adapter.get_embedding_fingerprint(dimension=8)["hash"])
+    model.extra_params["task_type"] = "RETRIEVAL_DOCUMENT"
+    fingerprints.append(adapter.get_embedding_fingerprint(dimension=8)["hash"])
+    assert len(set(fingerprints)) == 4
+
+
+@pytest.mark.asyncio
+async def test_adapter_reload_restores_model_identity_with_cached_vectors(monkeypatch):
+    monkeypatch.setattr(EmbeddingAPIAdapter, "_GLOBAL_DIMENSION_CACHE", {})
+    monkeypatch.setattr(EmbeddingAPIAdapter, "_GLOBAL_TEXT_EMBEDDING_CACHE", {})
+    first, _client = _build_adapter(monkeypatch, client_type="openai")
+    first.enable_cache = True
+    vector = await first.encode("runtime self check")
+    fingerprint = first.get_embedding_fingerprint()
+    second, new_client = _build_adapter(monkeypatch, client_type="openai")
+    second.enable_cache = True
+    cached_vector = await second.encode("runtime self check")
+    assert new_client.requests == []
+    np.testing.assert_array_equal(cached_vector, vector)
+    assert second.get_embedding_fingerprint()["source"] == "observed"
+    assert second.get_embedding_fingerprint()["hash"] == fingerprint["hash"]
+
+
 @pytest.mark.asyncio
 async def test_encode_does_not_send_dimension_by_default_for_openai_provider(monkeypatch):
     adapter, fake_client = _build_adapter(

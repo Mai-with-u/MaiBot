@@ -6,7 +6,7 @@
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, ContextManager, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, ContextManager, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import json
 import sqlite3
@@ -30,7 +30,9 @@ from .metadata_episode import MetadataEpisodeMixin
 from .metadata_fact import MetadataFactMixin
 from .metadata_feedback import MetadataFeedbackMixin
 from .metadata_fts import MetadataFTSMixin
+from .paragraph_reads import ParagraphReads
 from .metadata_image import MetadataImageMixin
+from .person_verification import PersonVerificationMixin
 from .metadata_identity import MetadataIdentityMixin
 from .metadata_profile import MetadataProfileMixin
 from .metadata_schema import MetadataSchemaMixin, SCHEMA_VERSION
@@ -49,6 +51,7 @@ class MetadataStore(
     MetadataFeedbackMixin,
     MetadataImageMixin,
     MetadataIdentityMixin,
+    PersonVerificationMixin,
     MetadataProfileMixin,
 ):
     """
@@ -70,19 +73,24 @@ class MetadataStore(
         self,
         data_dir: Optional[Union[str, Path]] = None,
         db_name: str = "metadata.db",
-    ):
+        *,
+        cache_kib: int = 64000,
+    ) -> None:
         """
         初始化元数据存储
 
         Args:
             data_dir: 数据目录
             db_name: 数据库文件名
+            cache_kib: 每个工作线程的 SQLite 页缓存预算，单位为 KiB
         """
         self.data_dir = Path(data_dir) if data_dir else None
         self.db_name = db_name
+        self.cache_kib = cache_kib
         self._connection_manager: Optional[SQLiteConnectionManager] = None
         self._connection_override: Optional[sqlite3.Connection] = None
         self._db_path: Optional[Path] = None
+        self.paragraph_reads: Optional[ParagraphReads] = None
 
         logger.debug(f"元数据存储初始化: db={db_name}")
 
@@ -113,7 +121,8 @@ class MetadataStore(
         if self._connection_manager is not None:
             self._connection_manager.close_all()
         self._connection_override = None
-        self._connection_manager = SQLiteConnectionManager(db_path)
+        self.paragraph_reads = None
+        self._connection_manager = SQLiteConnectionManager(db_path, cache_kib=self.cache_kib)
         self._connection_manager.connection()
 
         logger.debug(f"数据库已连接: {db_path}")
@@ -126,6 +135,10 @@ class MetadataStore(
             self._initialize_tables()
         if enforce_schema:
             self._assert_schema_compatible(db_existed=schema_existed)
+            ParagraphReads.ensure_scope_index(self._resolve_conn())
+            with self.transaction() as conn:
+                self._ensure_query_indexes(conn.cursor())
+                self.paragraph_reads = ParagraphReads(conn)
 
         # 初始化 FTS schema（幂等）
         try:
@@ -135,6 +148,7 @@ class MetadataStore(
 
     def close(self) -> None:
         """关闭数据库连接"""
+        self.paragraph_reads = None
         if self._connection_override is not None:
             self._connection_override.close()
             self._connection_override = None
@@ -155,6 +169,7 @@ class MetadataStore(
     @_conn.setter
     def _conn(self, connection: Optional[sqlite3.Connection]) -> None:
         """保留测试和迁移工具直接注入连接的能力。"""
+        self.paragraph_reads = None
         self._connection_override = connection
 
     def transaction(self, *, immediate: bool = False) -> ContextManager[sqlite3.Connection]:
@@ -188,6 +203,8 @@ class MetadataStore(
         metadata: Optional[Dict[str, Any]] = None,
         knowledge_type: str = "mixed",
         time_meta: Optional[Dict[str, Any]] = None,
+        *,
+        paragraph_hash: Optional[str] = None,
     ) -> str:
         """
         添加段落
@@ -204,7 +221,7 @@ class MetadataStore(
             段落哈希值
         """
         content_normalized = normalize_text(content)
-        hash_value = compute_hash(content_normalized)
+        hash_value = paragraph_hash or compute_hash(content_normalized)
         resolved_knowledge_type = validate_stored_knowledge_type(knowledge_type)
 
         now = datetime.now().timestamp()
@@ -212,8 +229,10 @@ class MetadataStore(
         normalized_time = normalize_time_meta(time_meta)
 
         try:
-            with self.transaction(immediate=True):
-                cursor = self._conn.cursor()
+            with self.transaction(immediate=True) as conn:
+                # 其他连接可能刚完成 FTS 建表。在编译带触发器的 INSERT 前同步主库 schema。
+                conn.execute("SELECT 1 FROM main.sqlite_schema LIMIT 1").fetchone()
+                cursor = conn.cursor()
                 cursor.execute(
                     """
                     INSERT INTO paragraphs
@@ -1621,6 +1640,17 @@ class MetadataStore(
         self._conn.commit()
         return cursor.rowcount > 0
 
+    def iter_query(self, sql: str, params: Tuple[Any, ...] = ()) -> Iterator[sqlite3.Row]:
+        """在调用线程按原顺序迭代大结果集，避免同时保留所有行和字典副本。"""
+        connection = self._conn
+        if connection is None:
+            raise RuntimeError("MetadataStore 未连接数据库")
+        cursor = connection.execute(sql, params)
+        try:
+            yield from cursor
+        finally:
+            cursor.close()
+
     def query(
         self,
         sql: str,
@@ -2250,74 +2280,62 @@ class MetadataStore(
         status: str = "executed",
         summary: Optional[Dict[str, Any]] = None,
         operation_id: Optional[str] = None,
+        return_id_only: bool = False,
     ) -> Dict[str, Any]:
+        """在同一事务内写入操作和明细，内部调用可只取操作 ID。"""
         op_id = str(operation_id or f"del_{uuid.uuid4().hex}").strip()
         created_at = datetime.now().timestamp()
-        normalized_items: List[Dict[str, Any]] = []
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            item_type = str(item.get("item_type", "") or "").strip()
-            if not item_type:
-                continue
-            normalized_items.append(
-                {
-                    "item_type": item_type,
-                    "item_hash": str(item.get("item_hash", "") or "").strip() or None,
-                    "item_key": str(item.get("item_key", "") or item.get("item_hash", "") or "").strip() or None,
-                    "payload": item.get("payload") if isinstance(item.get("payload"), dict) else {},
-                }
-            )
 
-        cursor = self._conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO delete_operations (
-                operation_id, mode, selector, reason, requested_by, status, created_at, restored_at, summary_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
-            """,
-            (
-                op_id,
-                str(mode or "").strip(),
-                self._json_dumps(selector if selector is not None else {}),
-                str(reason or "").strip() or None,
-                str(requested_by or "").strip() or None,
-                str(status or "executed").strip(),
-                created_at,
-                self._json_dumps(summary or {}),
-            ),
-        )
-        if normalized_items:
-            cursor.executemany(
+        def item_rows() -> Iterator[Tuple[str, str, Optional[str], Optional[str], str, float]]:
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                item_type = str(item.get("item_type", "") or "").strip()
+                if not item_type:
+                    continue
+                payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+                yield (
+                    op_id,
+                    item_type,
+                    str(item.get("item_hash", "") or "").strip() or None,
+                    str(item.get("item_key", "") or item.get("item_hash", "") or "").strip() or None,
+                    self._json_dumps(payload),
+                    created_at,
+                )
+
+        # 逐条编码时可能在中途失败。独立调用和外层删除事务都需要完整回滚。
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO delete_operations (
+                    operation_id, mode, selector, reason, requested_by, status, created_at, restored_at, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    op_id,
+                    str(mode or "").strip(),
+                    self._json_dumps(selector if selector is not None else {}),
+                    str(reason or "").strip() or None,
+                    str(requested_by or "").strip() or None,
+                    str(status or "executed").strip(),
+                    created_at,
+                    self._json_dumps(summary or {}),
+                ),
+            )
+            conn.executemany(
                 """
                 INSERT INTO delete_operation_items (
                     operation_id, item_type, item_hash, item_key, payload_json, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                [
-                    (
-                        op_id,
-                        item["item_type"],
-                        item["item_hash"],
-                        item["item_key"],
-                        self._json_dumps(item["payload"]),
-                        created_at,
-                    )
-                    for item in normalized_items
-                ],
+                item_rows(),
             )
-        self._conn.commit()
-        return self.get_delete_operation(op_id) or {
-            "operation_id": op_id,
-            "mode": str(mode or "").strip(),
-            "selector": selector,
-            "reason": str(reason or "").strip(),
-            "requested_by": str(requested_by or "").strip(),
-            "status": str(status or "executed").strip(),
-            "created_at": created_at,
-            "summary": summary or {},
-            "items": normalized_items,
-        }
+            if return_id_only:
+                return {"operation_id": op_id}
+            operation = self.get_delete_operation(op_id)
+            if operation is None:
+                raise RuntimeError(f"未能读取刚写入的删除操作: {op_id}")
+            return operation
 
     def mark_delete_operation_restored(
         self,
@@ -2418,7 +2436,9 @@ class MetadataStore(
             items.append(payload)
         return items
 
-    def get_delete_operation(self, operation_id: str) -> Optional[Dict[str, Any]]:
+    def get_delete_operation(
+        self, operation_id: str, *, include_items: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         token = str(operation_id or "").strip()
         if not token:
             return None
@@ -2440,26 +2460,28 @@ class MetadataStore(
         payload["selector"] = self._json_loads(payload.get("selector"), {})
         payload["summary"] = self._json_loads(payload.get("summary_json"), {})
 
-        cursor.execute(
+        if include_items:
+            payload["items"] = list(self.iter_delete_operation_items(token))
+        return payload
+
+    def iter_delete_operation_items(self, operation_id: str) -> Iterator[Dict[str, Any]]:
+        """按写入顺序解码明细，避免同时保留整批 JSON 和反序列化结果。"""
+        for item in self.iter_query(
             """
             SELECT item_type, item_hash, item_key, payload_json, created_at
             FROM delete_operation_items
             WHERE operation_id = ?
             ORDER BY id ASC
             """,
-            (token,),
-        )
-        payload["items"] = [
-            {
+            (operation_id,),
+        ):
+            yield {
                 "item_type": str(item["item_type"] or ""),
                 "item_hash": str(item["item_hash"] or ""),
                 "item_key": str(item["item_key"] or ""),
                 "payload": self._json_loads(item["payload_json"], {}),
                 "created_at": item["created_at"],
             }
-            for item in cursor.fetchall()
-        ]
-        return payload
 
     def purge_deleted_relations(self, *, cutoff_time: float, limit: int = 1000) -> List[str]:
         cursor = self._conn.cursor()
@@ -2974,6 +2996,15 @@ class MetadataStore(
             "paragraph_stale_relation_marks",
             "person_profile_refresh_queue",
             "person_profile_alias_overrides",
+            "person_writeback_candidates",
+            "observed_group_cursor",
+            "person_fact_verification",
+            "person_verification_cursor",
+            "observed_person_names",
+            "observed_names_cursor",
+            "observed_names_baseline",
+            "identity_repair_log",
+            "identity_binding_conflicts",
             "person_identity_aliases",
             "person_identities",
             "fact_transitions",

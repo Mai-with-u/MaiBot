@@ -21,6 +21,28 @@ class _GraphAdmin:
         return {"node_count": 0, "edge_count": 0}
 
 
+@pytest.mark.asyncio
+async def test_chat_export_matches_source_and_legacy_metadata_independently(tmp_path: Path) -> None:
+    kernel = _BundleKernel(tmp_path)
+    try:
+        with kernel.metadata_store.transaction() as conn:
+            conn.executemany(
+                "INSERT INTO paragraphs(hash, source, metadata, content, is_deleted) VALUES (?, ?, ?, 'text', ?)",
+                [
+                    ("source", " chat_summary: 甲 ", '{"chat_id":"other"}', 0),
+                    ("metadata", "chat_summary:other", json.dumps({"session_ids": {"old": ["甲"]}}), 0),
+                    ("both", "chat_summary:甲", json.dumps({"chat_id": "甲"}), 0),
+                    ("unrelated", "chat_summary:other", '{}', 0),
+                    ("deleted", "chat_summary:甲", '{}', 1),
+                ],
+            )
+        service = MemoryBundleAdminService(kernel)
+        rows, _ = await service._select_paragraphs({"type": "chat", "chat_id": "甲"})
+        assert [row["hash"] for row in rows] == ["both", "metadata", "source"]
+    finally:
+        kernel.metadata_store.close()
+
+
 class _FakeVectorStore:
     def __init__(self) -> None:
         self.ids: set[str] = set()

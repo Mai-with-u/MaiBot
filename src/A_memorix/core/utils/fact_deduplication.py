@@ -14,6 +14,7 @@ import time
 import unicodedata
 
 from src.common.prompt_i18n import load_prompt
+from src.llm_models.payload_content.resp_format import RespFormat, RespFormatType
 from src.services import llm_service
 
 from .hash import compute_hash
@@ -312,6 +313,8 @@ class FactDeduplicator:
                 llm_service.LLMServiceRequest(
                     task_name=self.task_name,
                     request_type="A_Memorix.FactDeduplication",
+                    # 不同模型共用 JSON 对象输出，候选、动作和证据引用在下方逐项校验。
+                    response_format=RespFormat(RespFormatType.JSON_OBJ),
                     prompt=load_prompt(
                         "a_memorix_fact_deduplication",
                         payload=json.dumps(
@@ -336,7 +339,6 @@ class FactDeduplicator:
                             ensure_ascii=False,
                         ),
                     ),
-                    temperature=0.0,
                 )
             )
             if not response.success:
@@ -345,9 +347,17 @@ class FactDeduplicator:
             if raw.startswith("```"):
                 raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
             data = json.loads(raw)
+            if not isinstance(data, dict) or data.keys() - {"decisions", "relation_support"}:
+                raise ValueError("去重响应必须是决定和关系支持信息组成的对象")
             output = data.get("decisions")
             if not isinstance(output, list) or len(output) != len(batch):
                 raise ValueError("去重响应必须逐条覆盖当前批次")
+            if any(
+                not isinstance(row, dict) or not isinstance(row.get("fact_id"), str)
+                or row.keys() - {"fact_id", "action", "target_id", "candidate_ids"}
+                for row in output
+            ):
+                raise ValueError("去重响应包含无效决定字段")
             by_id = {row["fact_id"]: row for row in output}
             if set(by_id) != {item["fact_id"] for item in batch}:
                 raise ValueError("去重响应包含无效或重复的事实 ID")
@@ -355,29 +365,31 @@ class FactDeduplicator:
                 fact_id = fact["fact_id"]
                 row = by_id[fact_id]
                 action = row.get("action")
-                if action not in {"keep", "reuse", "possible_duplicate"}:
+                if not isinstance(action, str) or action not in {"keep", "reuse", "possible_duplicate"}:
                     raise ValueError("无效去重决定")
                 allowed = {aliases[item["id"]]: item for item in candidates[fact_id]}
+                target = row.get("target_id")
+                if (action == "reuse" or target is not None) and (not isinstance(target, str) or target not in allowed):
+                    raise ValueError(
+                        f"去重目标不属于当前候选: scope={scope_type}:{scope_id} fact_id={fact_id} "
+                        f"target_id={target!r} allowed_ids={list(allowed)!r}"
+                    )
+                possible = row.get("candidate_ids", [])
+                if (
+                    not isinstance(possible, list)
+                    or len(possible) > len(allowed)
+                    or any(not isinstance(token, str) or token not in allowed for token in possible)
+                    or (action == "possible_duplicate" and not possible)
+                ):
+                    raise ValueError(
+                        f"疑似重复候选无效: scope={scope_type}:{scope_id} fact_id={fact_id} "
+                        f"candidate_ids={possible!r} allowed_ids={list(allowed)!r}"
+                    )
                 if fact_id in fixed:
                     decisions.append(fixed[fact_id])
                 elif action == "reuse":
-                    if row.get("target_id") not in allowed:
-                        raise ValueError(
-                            f"去重目标不属于当前候选: scope={scope_type}:{scope_id} fact_id={fact_id} "
-                            f"target_id={row.get('target_id')!r} allowed_ids={list(allowed)!r}"
-                        )
-                    decisions.append({"fact_id": fact_id, "action": action, "target": allowed[row["target_id"]]})
+                    decisions.append({"fact_id": fact_id, "action": action, "target": allowed[target]})
                 else:
-                    possible = row.get("candidate_ids", [])
-                    if (
-                        not isinstance(possible, list)
-                        or any(token not in allowed for token in possible)
-                        or (action == "possible_duplicate" and not possible)
-                    ):
-                        raise ValueError(
-                            f"疑似重复候选无效: scope={scope_type}:{scope_id} fact_id={fact_id} "
-                            f"candidate_ids={possible!r} allowed_ids={list(allowed)!r}"
-                        )
                     decisions.append(
                         {
                             "fact_id": fact_id,
@@ -392,7 +404,7 @@ class FactDeduplicator:
                 if (
                     key not in {str(index) for index in range(len(relations))}
                     or not isinstance(values, list)
-                    or any(value not in by_id for value in values)
+                    or any(not isinstance(value, str) or value not in by_id for value in values)
                 ):
                     raise ValueError("关系支持信息引用了输入以外的内容")
                 support.setdefault(key, []).extend(values)

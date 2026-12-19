@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from src.A_memorix.core.retrieval.sparse_bm25 import (
     SparseBM25Config,
     SparseBM25Index,
@@ -179,6 +181,139 @@ def test_relation_support_batch_excludes_soft_deleted_paragraphs(tmp_path: Path)
 
         assert [item["hash"] for item in grouped[relation_hash]] == [live_hash]
     finally:
+        store.close()
+
+
+def test_sparse_backfill_keeps_reading_after_each_write_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = MetadataStore(data_dir=tmp_path)
+    store.connect()
+    try:
+        conn = store._resolve_conn()
+        monkeypatch.setattr(store, "_tokenize_paragraph_for_fts", lambda text: text)
+        conn.executemany(
+            "INSERT INTO paragraphs(hash, content, is_deleted) VALUES (?, ?, ?)",
+            [(str(i), f"token{i}", int(i == 2001)) for i in range(2002)],
+        )
+        conn.commit()
+        assert store.ensure_paragraph_tokenized_fts_backfilled()
+        assert conn.execute("SELECT COUNT(*) FROM paragraphs_tokenized_fts").fetchone()[0] == 2001
+        # 模拟旧库已标注回填完成、实际仅有第一批的情况。
+        conn.execute("DELETE FROM paragraphs_tokenized_fts WHERE CAST(paragraph_hash AS INTEGER) >= 1000")
+        conn.commit()
+        assert store.ensure_paragraph_tokenized_fts_backfilled()
+        rows = conn.execute("SELECT paragraph_hash FROM paragraphs_tokenized_fts")
+        assert {row[0] for row in rows} == {str(i) for i in range(2001)}
+        assert store.ensure_paragraph_ngram_schema()
+        assert store.ensure_paragraph_ngram_backfilled(n=2)
+        rows = conn.execute("SELECT DISTINCT paragraph_hash FROM paragraph_ngrams")
+        assert {row[0] for row in rows} == {str(i) for i in range(2001)}
+    finally:
+        store.close()
+
+
+def test_tokenized_scope_preserves_text_ids_and_excludes_deleted_rows(tmp_path: Path) -> None:
+    store = MetadataStore(data_dir=tmp_path)
+    store.connect()
+    try:
+        conn = store._resolve_conn()
+        assert store.ensure_paragraph_tokenized_fts_schema()
+        conn.executemany(
+            "INSERT INTO paragraphs(hash, content, is_deleted) VALUES (?, ?, ?)",
+            [("7", "shared", 0), ("08", "shared", 0), ("8", "shared", 0), ("9", "shared", 1)],
+        )
+        conn.executemany(
+            "INSERT INTO paragraphs_tokenized_fts(paragraph_hash, tokenized) VALUES (?, ?)",
+            [("7", "shared"), ("08", "shared"), ("8", "shared"), ("9", "shared")],
+        )
+        all_rows = store.fts_search_tokenized_paragraphs_bm25("shared")
+        assert {row["hash"] for row in all_rows} == {"7", "08", "8"}
+        scoped = store.fts_search_tokenized_paragraphs_bm25("shared", allowed_hashes=["7", "08", "9"])
+        assert scoped == [row for row in all_rows if row["hash"] != "8"]
+        assert store.fts_search_tokenized_paragraphs_bm25("shared", allowed_hashes=[]) == []
+    finally:
+        store.close()
+
+
+def test_window_reuses_only_unchanged_scope_and_committed_fts_rows(tmp_path: Path) -> None:
+    store = MetadataStore(data_dir=tmp_path)
+    store.connect()
+    index = SparseBM25Index(metadata_store=store)
+    try:
+        first = store.add_paragraph("scopeprobe first", source="test")
+        second = store.add_paragraph("scopeprobe second", source="test")
+        assert index.ensure_loaded()
+        conn = index._conn
+        assert conn is not None
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        hits = index.search("scopeprobe", allowed_ids={first})
+        assert [row["hash"] for row in hits] == [first]
+        hits[0]["content"] = "modified"
+        assert index.search("scopeprobe", allowed_ids={first})[0]["content"] == "scopeprobe first"
+        assert sum(" MATCH " in sql for sql in statements) == 1
+        assert index.search("scopeprobe", allowed_ids={second})[0]["hash"] == second
+        conn.execute("UPDATE paragraphs SET content='scopeprobe temp' WHERE hash=?", (second,))
+        assert index.search("scopeprobe", allowed_ids={second})[0]["content"] == "scopeprobe temp"
+        conn.rollback()
+        assert index.search("scopeprobe", allowed_ids={second})[0]["content"] == "scopeprobe second"
+        with store.transaction() as writer:
+            writer.execute("UPDATE paragraphs SET is_deleted=1 WHERE hash=?", (second,))
+        assert index.search("scopeprobe", allowed_ids={second}) == []
+        index.unload()
+        assert not index._window_rows and index._window_ids is None
+    finally:
+        index.unload()
+        store.close()
+
+
+def test_common_fts_terms_use_shadow_rowids_without_changing_bm25(tmp_path: Path) -> None:
+    store = MetadataStore(data_dir=tmp_path, cache_kib=8192)
+    store.connect()
+    index = SparseBM25Index(metadata_store=store)
+    try:
+        assert store.ensure_paragraph_tokenized_fts_schema()
+        with store.transaction() as conn:
+            conn.execute("""
+                WITH RECURSIVE seq(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM seq WHERE i < 32768)
+                INSERT INTO paragraphs(hash, content) SELECT printf('%05d', i), 'common' FROM seq
+            """)
+            # 预分词表经历增量替换后行号与段落表不同，同分项仍按原来的命中顺序返回。
+            conn.execute("""
+                INSERT INTO paragraphs_tokenized_fts(rowid, paragraph_hash, tokenized)
+                SELECT 40000 - rowid, hash, CASE WHEN hash='00001' THEN 'common rare' ELSE 'common' END
+                FROM paragraphs
+            """)
+            store._refresh_paragraph_tokenized_fts_meta(conn)
+        assert index.ensure_loaded()
+        allowed = {"00001", "00003", "00005"}
+        assert index.search("rare", allowed_ids=allowed)[0]["hash"] == "00001"
+        assert index._window_rowids is None
+        expected = store.fts_search_tokenized_paragraphs_bm25('"common"', allowed_hashes=allowed)
+        hits = index.search("common", allowed_ids=allowed)
+        assert {39995, 39997, 39999}.issubset(index._window_rowids)
+        assert [(row["hash"], row["bm25_score"]) for row in hits] == [
+            (row["hash"], row["bm25_score"]) for row in expected
+        ]
+        lookup = index._row_index
+        assert lookup is not None
+        assert [hit["hash"] for hit in index.search("common", allowed_ids={"00007"})] == ["00007"]
+        assert index._row_index is lookup
+        with store.transaction() as conn:
+            conn.execute("UPDATE paragraphs_tokenized_fts SET rowid=50000 WHERE rowid=39999")
+        assert index.search("common", allowed_ids=allowed) == hits
+        assert index._row_index is not lookup
+        assert {39995, 39997, 50000}.issubset(index._window_rowids)
+        assert 39999 not in index._window_rowids
+        # 同一会话再次遇到写入，直接读取该会话在新事务中的行号。
+        with store.transaction() as conn:
+            conn.execute("UPDATE paragraphs_tokenized_fts SET rowid=50001 WHERE rowid=50000")
+        assert index.search("common", allowed_ids=allowed) == hits
+        assert index._row_index is None
+        assert set(index._window_rowids) == {39995, 39997, 50001}
+        assert [hit["hash"] for hit in index.search("common", allowed_ids={"00007"})] == ["00007"]
+        assert index._row_index is not None
+    finally:
+        index.unload()
         store.close()
 
 

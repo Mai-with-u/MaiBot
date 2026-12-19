@@ -60,6 +60,9 @@ class SearchExecutionRequest:
     use_threshold: bool = True
     enable_ppr: bool = True
     scope: Optional[RetrievalScope] = None
+    purpose: str = "memory"
+    installation_ids: Tuple[str, ...] = ()
+    policy_key: str = "memory"
 
 
 @dataclass
@@ -206,6 +209,9 @@ class SearchExecutionService:
     ) -> str:
         resolved_candidate_top_k = top_k if candidate_top_k is None else max(top_k, int(candidate_top_k))
         payload = {
+            "purpose": request.purpose,
+            "installation_ids": sorted(set(request.installation_ids)),
+            "policy_key": request.policy_key,
             "stream_id": _sanitize_text(request.stream_id),
             "query_type": query_type,
             "query": _sanitize_text(request.query),
@@ -239,6 +245,13 @@ class SearchExecutionService:
         不负责把 ``RetrievalResult`` 转换为宿主或 SDK 的展示结构，也不产生记忆
         生命周期副作用。访问加强只能在调用方确认最终采用结果后提交。
         """
+        if request.purpose not in {"memory", "knowledge"}:
+            return SearchExecutionResult(success=False, error="invalid_purpose")
+        if request.purpose == "knowledge" and (
+            request.query_type != "search" or request.time_from is not None or request.time_to is not None
+            or request.person or request.source or request.scope is None
+        ):
+            return SearchExecutionResult(success=False, error="invalid_knowledge_parameters")
         if retriever is None:
             return SearchExecutionResult(success=False, error="知识检索器未初始化")
 
@@ -320,9 +333,15 @@ class SearchExecutionService:
             }
             if request.scope is not None:
                 retrieve_kwargs["scope"] = request.scope
+            if request.purpose == "knowledge":
+                from src.A_memorix.core.retrieval.policy import KNOWLEDGE_POLICY
+
+                retrieve_kwargs["policy"] = KNOWLEDGE_POLICY
             retrieved = await retriever.retrieve(**retrieve_kwargs)
 
-            should_apply_threshold = bool(request.use_threshold) and threshold_filter is not None
+            should_apply_threshold = (
+                request.purpose != "knowledge" and bool(request.use_threshold) and threshold_filter is not None
+            )
             if (
                 query_type == "time"
                 and not query
@@ -339,7 +358,7 @@ class SearchExecutionService:
             if should_apply_threshold:
                 retrieved = threshold_filter.filter(retrieved)
 
-            if query_type == "search":
+            if query_type == "search" and request.purpose != "knowledge":
                 graph_store = SearchExecutionService._resolve_runtime_component(
                     plugin_config, plugin_instance, "graph_store"
                 )
@@ -381,7 +400,7 @@ class SearchExecutionService:
                     True,
                 )
             )
-            if dedup_enabled:
+            if dedup_enabled and request.purpose != "knowledge":
                 retrieved, removed_count = apply_safe_content_dedup(list(retrieved))
                 if removed_count > 0:
                     logger.info(f"metric.safe_dedup_removed_count={removed_count} caller={request.caller}")

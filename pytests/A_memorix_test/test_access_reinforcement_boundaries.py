@@ -22,12 +22,12 @@ def _relation_result(
     relation_hash: str,
     *,
     score: float,
-    person_id: str = "person-target",
+    person_id: str = "",
     chat_id: str = "session-current",
     metadata: dict[str, Any] | None = None,
 ) -> RetrievalResult:
     item_metadata: dict[str, Any] = {
-        "person_ids": [person_id],
+        "person_ids": [person_id] if person_id else [],
         "chat_id": chat_id,
         "source_type": "chat_summary",
         "source": f"chat_summary:{chat_id}",
@@ -206,7 +206,7 @@ class _FilteringMetadataStore:
         self.content_by_hash = content_by_hash
 
     @staticmethod
-    def project_fact_paragraph(paragraph: dict[str, Any]) -> dict[str, Any]:
+    def project_fact_paragraph(paragraph: dict[str, Any], person_id: str = "") -> dict[str, Any]:
         return paragraph
 
     def get_relation_status_batch(self, hashes: list[str]) -> dict[str, dict[str, Any]]:
@@ -252,8 +252,10 @@ class _FilteringMetadataStore:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("person_id", ["", "person-target"])
 async def test_person_visibility_and_type_filtered_hits_are_not_reinforced(
     monkeypatch: pytest.MonkeyPatch,
+    person_id: str,
 ) -> None:
     kernel = SDKMemoryKernel(
         plugin_root=Path.cwd(),
@@ -333,12 +335,17 @@ async def test_person_visibility_and_type_filtered_hits_are_not_reinforced(
             limit=10,
             chat_id="session-current",
             shared_chat_ids=("session-other",),
-            person_id="person-target",
+            person_id=person_id,
             respect_filter=True,
         )
     )
 
     final_hashes = [str(item["hash"]) for item in result["hits"]]
+    if person_id:
+        # 指定人物的查询只返回投影后的段落，不能为关系提交访问强化。
+        assert final_hashes == ["paragraph-keep"]
+        assert reinforced == []
+        return
     assert final_hashes == ["relation-keep-1", "paragraph-keep", "relation-keep-2"]
     assert reinforced == [["relation-keep-1", "relation-keep-2"]]
     assert {

@@ -125,7 +125,11 @@ def test_persisted_plugin_schema_excludes_restricted_fields_and_keeps_advanced_f
     }
     excluded_paths = {path.replace(".import_config.", ".import.") for path in AMEMORIX_EXCLUDED_FIELD_PATHS}
 
-    assert "storage" not in persisted_schema["sections"]
+    # 只公开图快照策略，数据目录仍不允许从插件面板修改。
+    assert set(persisted_schema["sections"]["storage"]["fields"]) == {
+        "graph_snapshot_retention", "graph_snapshot_tmp_max_age_hours",
+    }
+    assert "a_memorix.storage.data_dir" not in registered_paths
     assert "retrieval.fusion" not in persisted_schema["sections"]
     assert not (registered_paths & excluded_paths)
     assert "a_memorix.retrieval.top_k_final" in registered_paths

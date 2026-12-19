@@ -13,7 +13,8 @@ import pytest
 
 from src.A_memorix.core.embedding.api_adapter import EmbeddingAPIAdapter
 from src.A_memorix.core.storage.graph_store import GraphStore
-from src.A_memorix.core.storage.metadata_store import MetadataStore
+from src.A_memorix.core.storage.person_verification import inspect_source
+from src.A_memorix.core.storage.metadata_store import SCHEMA_VERSION, MetadataStore
 from src.A_memorix.core.storage.vector_store import VectorStore
 from src.A_memorix.core.utils.summary_identity import SummaryIdentityContext
 from src.A_memorix.core.utils.person_profile_service import PersonProfileService
@@ -66,6 +67,65 @@ def message(user_id, name, text, *, message_id="m1", timestamp=None, components=
     item.raw_message = MessageSequence(components if components is not None else [TextComponent(text)])
     item.processed_plain_text = text
     return item
+
+
+def test_direct_fact_needs_exact_author_and_real_message(identity_store):
+    _, sessions = identity_store
+    with sessions() as session:
+        session.add(message("1001", "甲", "我对花生过敏。").to_db_instance())
+    row = {"metadata": {"chat_id": "existing-real-session", "platform": "qq",
+                        "evidence_message_ids": ["m1"], "writeback_source": "memory_flow_service"}}
+    pid = person_info.get_person_id("qq", "1001")
+    other = person_info.get_person_id("qq", "1002")
+    assert inspect_source(row, pid, "她对花生过敏。")[0] == "verified"
+    assert inspect_source(row, other, "她对花生过敏。")[0] == "conflict"
+    assert inspect_source(row, pid, "她对牛奶过敏。")[0] == "insufficient"
+    row["metadata"]["chat_id"] = "another-session"
+    assert inspect_source(row, pid, "她对花生过敏。")[0] == "insufficient"
+
+
+def test_bad_source_does_not_block_next_verification(identity_store):
+    import msgpack
+
+    store, sessions = identity_store
+    pid = person_info.get_person_id("qq", "1001")
+    with sessions() as session:
+        broken = message("1001", "甲", "我喜欢猫。").to_db_instance()
+        payload = msgpack.packb([{"type": "text", "data": None}])
+        assert isinstance(payload, bytes)
+        broken.raw_content = payload
+        session.add(broken)
+        session.add(message("1001", "甲", "我喜欢狗。", message_id="m2").to_db_instance())
+    for mid, fact in [("m1", "我喜欢猫。"), ("m2", "我喜欢狗。")]:
+        store.add_paragraph(
+            fact, source=f"person_fact:{pid}",
+            metadata={"chat_id": "existing-real-session", "platform": "qq", "evidence_message_ids": [mid]},
+        )
+    assert store.verify_person_fact_batch() == 2
+    rows = store.query("SELECT fact,state FROM person_fact_verification")
+    assert {r["fact"]: r["state"] for r in rows} == {"我喜欢猫。": "insufficient", "我喜欢狗。": "verified"}
+
+
+def test_renamed_sender_must_match_both_message_and_stored_identity(identity_store):
+    store, sessions = identity_store
+    old = SummaryIdentityContext(store, [message("1001", "旧名", "我喜欢猫。")])
+    old.render()
+    msg = message("1001", "新名", "我喜欢猫。")
+    with sessions() as session:
+        session.add(msg.to_db_instance())
+    current = SummaryIdentityContext(store, [msg])
+    current.render()
+    text = "[U1]喜欢猫。"
+    fact = current.restore_text(text)
+    pid = person_info.get_person_id("qq", "1001")
+    meta = {
+        **current.metadata([text]), "chat_id": msg.session_id, "platform": "qq", "evidence_message_ids": ["m1"]
+    }
+    key = store.add_paragraph(fact, source="chat_summary:existing-real-session", metadata=meta)
+    store.verify_written_fact(key, pid, fact)
+    assert store.verified_facts(store.get_paragraph(key), pid) == [fact]
+    meta["identity_bindings"] = {"其他人": {"person_id": pid}}
+    assert store._inspect_bound_source({"metadata": meta}, pid, "其他人喜欢猫。", "[]")[0] == "insufficient"
 
 
 def test_changed_names_keep_id_and_canonical_name_across_reopen(identity_store):
@@ -189,6 +249,7 @@ def test_old_message_names_are_recovered_by_id_only(identity_store):
     with sessions() as session:
         session.add(message("1001", "历史称呼", "一").to_db_instance())
         session.add(message("1002", "另一个人", "二", message_id="m2").to_db_instance())
+    assert store.recover_observed_names(32, "g1")
     context = SummaryIdentityContext(store, [message("1001", "当前称呼", "三")])
     _, catalog = context.render()
     aliases = store.get_person_identity(person_info.get_person_id("qq", "1001"))["aliases"]
@@ -226,7 +287,7 @@ def test_identity_schema_migrates_from_27(identity_store):
     store.connect()
     observed = store.observe_person_identity(person_id="p1", platform="qq", user_id="1001", aliases=["甲"])
     assert observed["canonical_name"] == "甲"
-    assert store.get_schema_version() == 31
+    assert store.get_schema_version() == SCHEMA_VERSION
 
 
 def test_missing_sender_id_is_an_error(identity_store):
@@ -252,11 +313,11 @@ def test_alias_resolver_does_not_pick_first_same_name_or_match_substrings(identi
     assert PersonProfileService.resolve_person_id("同名", metadata_store=store) == ""
     assert PersonProfileService.resolve_person_id("群名片", metadata_store=store) == ""
     SummaryIdentityContext(store, [message("1001", "曾用名", "杭州")]).render()
-    assert PersonProfileService.resolve_person_id("曾用名", metadata_store=store) == person_info.get_person_id(
+    assert PersonProfileService.resolve_person_id("曾用名", metadata_store=store, platform="qq", group_id="g1") == person_info.get_person_id(
         "qq", "1001"
     )
     SummaryIdentityContext(store, [message("1002", "曾用名", "成都")]).render()
-    assert PersonProfileService.resolve_person_id("曾用名", metadata_store=store) == ""
+    assert PersonProfileService.resolve_person_id("曾用名", metadata_store=store, platform="qq", group_id="g1") == ""
 
 
 def test_alias_history_stays_outside_prompt_unless_mentioned(identity_store):
@@ -267,7 +328,9 @@ def test_alias_history_stays_outside_prompt_unless_mentioned(identity_store):
     context = SummaryIdentityContext(store, [message("1001", "新昵称", "有人叫我阿甲或人工称呼")])
     _, catalog = context.render()
     assert json.loads(catalog)[0]["aliases"] == ["人工称呼", "阿甲"]
-    assert {"不用的旧名", "新昵称", "人工称呼"} <= set(store.get_person_identity(pid)["aliases"])
+    assert {"不用的旧名", "新昵称"} <= set(store.get_person_identity(pid)["aliases"])
+    assert store.get_person_profile_alias_override(pid)["aliases"] == ["人工称呼"]
+    assert store.observed_name_candidates("qq", "g1", "人工称呼") == []
 
 
 def test_quote_on_previous_day_keeps_original_date(identity_store):
@@ -303,7 +366,8 @@ def test_cached_quote_survives_database_round_trip(identity_store):
     body, catalog = SummaryIdentityContext(store, [restored]).render()
     assert "你确认下个月去深圳参加机器人展吗？" in body
     assert "引用 [U2] [原消息日期未知]" in body
-    assert store.get_person_identity(person_info.get_person_id("qq", "1002"))["aliases"] == ["张三", "张老师"]
+    assert store.get_person_identity(person_info.get_person_id("qq", "1002"))["aliases"] == ["1002", "张三", "张老师"]
+    assert store.observed_name_candidates("qq", "g1", "张三") == []
     assert len(json.loads(catalog)) == 2
 
 
@@ -379,10 +443,10 @@ async def test_host_resolves_historical_alias_and_rejects_ambiguous_name(identit
     host._runtime_state = "ready"
     host._config_cache = {"plugin": {"enabled": True}}
     for alias in ["旧昵称", "新昵称"]:
-        result = await host.invoke("memory_profile_admin", {"action": "resolve_identity", "identifier": alias})
+        result = await host.invoke("memory_profile_admin", {"action": "resolve_identity", "identifier": alias, "platform": "qq", "group_id": "g1"})
         assert result == {"success": True, "person_id": person_info.get_person_id("qq", "1001")}
     SummaryIdentityContext(store, [message("1002", "新昵称", "另一个同名用户")]).render()
-    result = await host.invoke("memory_profile_admin", {"action": "resolve_identity", "identifier": "新昵称"})
+    result = await host.invoke("memory_profile_admin", {"action": "resolve_identity", "identifier": "新昵称", "platform": "qq", "group_id": "g1"})
     assert result == {"success": True, "person_id": ""}
 
 

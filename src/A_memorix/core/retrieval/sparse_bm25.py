@@ -10,8 +10,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from array import array
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Collection, Dict, List, Optional, Sequence
+from functools import wraps
+from threading import RLock
+from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 import json
 import re
@@ -30,6 +34,15 @@ try:
 except Exception:
     HAS_JIEBA = False
     jieba = None
+
+
+def _with_index_lock(method: Callable[..., Any]) -> Callable[..., Any]:
+    """FTS 使用独立 SQLite 连接；跨检索线程操作时须串行使用这条连接。"""
+    @wraps(method)
+    def locked(self: SparseBM25Index, *args: Any, **kwargs: Any) -> Any:
+        with self._operation_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 @dataclass
@@ -219,6 +232,46 @@ class ExperimentalExternalInvertedIndexBackend(SparseSearchBackend):
         raise NotImplementedError(f"sparse.backend={self.name} 尚未接入关系倒排索引实现")
 
 
+class _TokenizedRowIndex:
+    """用开放寻址缩小行号候选，最终仍由 SQL 核对完整段落哈希。"""
+
+    def __init__(self, count: int) -> None:
+        # 100 万条使用 2^21 个 32 位槽。表只存行号，不复制正文或字符串标识。
+        self.slots = array("I", [0]) * (1 << (2 * count - 1).bit_length())
+
+    def populate(self, conn: sqlite3.Connection) -> bool:
+        slots = self.slots
+        mask = len(slots) - 1
+        cursor = conn.cursor()
+        cursor.row_factory = None
+        try:
+            for index, (rowid, key) in enumerate(cursor.execute(
+                "SELECT rowid, CAST(paragraph_hash AS TEXT) FROM paragraphs_tokenized_fts"
+            )):
+                if index >= len(slots) // 2 or not 0 < rowid <= 0xFFFFFFFF:
+                    return False
+                slot = hash(key) & mask
+                while slots[slot]:
+                    slot = (slot + 1) & mask
+                slots[slot] = rowid
+            return True
+        finally:
+            cursor.close()
+
+    def candidates(self, allowed: Collection[str]) -> Optional[Tuple[int, ...]]:
+        mask = len(self.slots) - 1
+        candidates: Set[int] = set()
+        for key in allowed:
+            slot = hash(key) & mask
+            # 冲突只会多取候选。遇到空槽才说明这一串可能命中的行已全部检查。
+            while rowid := self.slots[slot]:
+                candidates.add(rowid)
+                if len(candidates) > 32768:
+                    return None
+                slot = (slot + 1) & mask
+        return tuple(sorted(candidates))
+
+
 class SparseBM25Index:
     """
     基于 SQLite FTS5 的 BM25 检索适配层。
@@ -231,11 +284,17 @@ class SparseBM25Index:
     ):
         self.metadata_store = metadata_store
         self.config = config or SparseBM25Config()
+        self._operation_lock = RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._loaded: bool = False
         self._jieba_dict_loaded: bool = False
         self._last_load_error = ""
         self._backend = self._create_backend()
+        self._window_version: Optional[Tuple[int, int]] = None
+        self._window_ids: Optional[Set[str]] = None
+        self._window_rowids: Optional[Tuple[int, ...]] = None
+        self._row_index: Optional[_TokenizedRowIndex] = None
+        self._window_rows: OrderedDict[Tuple[str, int, int], List[Dict[str, Any]]] = OrderedDict()
 
     @property
     def loaded(self) -> bool:
@@ -246,6 +305,7 @@ class SparseBM25Index:
             return SQLiteFTS5SparseBackend(self.metadata_store, self.config)
         return ExperimentalExternalInvertedIndexBackend(self.config.backend)
 
+    @_with_index_lock
     def ensure_loaded(self) -> bool:
         """按需加载 FTS 连接与索引。"""
         if not self.config.enabled:
@@ -290,6 +350,7 @@ class SparseBM25Index:
         )
         return True
 
+    @_with_index_lock
     def warmup(
         self,
         sample_queries: Optional[Sequence[str]] = None,
@@ -543,6 +604,61 @@ class SparseBM25Index:
         scored.sort(key=lambda x: x["fallback_score"], reverse=True)
         return scored[:limit]
 
+    def _search_tokenized(
+        self, match_query: str, limit: int, allowed: Optional[Set[str]],
+    ) -> List[Dict[str, Any]]:
+        """滑动窗口内复用相同词项的原始行，命中词占比仍按本次消息计算。"""
+        conn = self._conn
+        if (
+            conn is None or conn.in_transaction or allowed is None or len(allowed) > 4096
+            or limit > 64 or len(match_query) > 4096 or not 0 < self.config.max_doc_len <= 4096
+        ):
+            return self.metadata_store.fts_search_tokenized_paragraphs_bm25(
+                match_query=match_query, limit=limit, max_doc_len=self.config.max_doc_len,
+                conn=conn, allowed_hashes=allowed,
+            )
+        key = match_query, limit, self.config.max_doc_len
+        # 独立连接由索引锁串行管理。让版本检查、行号解析和打分使用同一个 WAL 快照。
+        with conn:
+            conn.execute("BEGIN")
+            # data_version 只在同一条连接上比较。total_changes 覆盖这条连接自己的写入。
+            version = conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes
+            changed = version != self._window_version
+            same_scope = allowed == self._window_ids
+            if changed:
+                self._row_index = None
+            if changed or not same_scope:
+                self._window_rows.clear()
+                self._window_version = version
+                self._window_ids = allowed
+                self._window_rowids = None
+            elif key in self._window_rows:
+                self._window_rows.move_to_end(key)
+                return self._window_rows[key]
+            if self._window_rowids is None:
+                if self._row_index is None:
+                    count = self.metadata_store.common_tokenized_doc_count(conn, match_query, allowed)
+                    # 后台写入使旧行号失效。连续查询同一会话时，只重新查这个范围的行号。
+                    if 0 < count <= 1048576 and not (changed and same_scope):
+                        index = _TokenizedRowIndex(count)
+                        if index.populate(conn):
+                            self._row_index = index
+                    if count and self._row_index is None:
+                        self._window_rowids = self.metadata_store.tokenized_scope_rowids(conn, allowed)
+                if self._row_index is not None:
+                    self._window_rowids = self._row_index.candidates(allowed)
+            rows = self.metadata_store.fts_search_tokenized_paragraphs_bm25(
+                match_query=match_query, limit=limit, max_doc_len=self.config.max_doc_len,
+                conn=conn, allowed_hashes=allowed, scope_rowids=self._window_rowids,
+            )
+        # 只保留当前范围内的短文本，避免长文和跨会话缓存挤占向量预算。
+        if rows and sum(len(row["content"]) for row in rows) <= 8192:
+            self._window_rows[key] = rows
+            if len(self._window_rows) > 32:
+                self._window_rows.popitem(last=False)
+        return rows
+
+    @_with_index_lock
     def search(
         self,
         query: str,
@@ -570,13 +686,7 @@ class SparseBM25Index:
             return []
         rows: List[Dict[str, Any]] = []
         if self.config.enable_tokenized_shadow_index:
-            rows = self.metadata_store.fts_search_tokenized_paragraphs_bm25(
-                match_query=match_query,
-                limit=limit,
-                max_doc_len=self.config.max_doc_len,
-                conn=self._conn,
-                allowed_hashes=allowed,
-            )
+            rows = self._search_tokenized(match_query, limit, allowed)
         if not rows:
             rows = self._backend.search_paragraphs(
                 match_query=match_query,
@@ -613,6 +723,7 @@ class SparseBM25Index:
             )
         return results
 
+    @_with_index_lock
     def search_relations(
         self,
         query: str,
@@ -662,6 +773,7 @@ class SparseBM25Index:
             )
         return out
 
+    @_with_index_lock
     def upsert_paragraph(self, paragraph_hash: str) -> bool:
         if not self.loaded:
             return False
@@ -671,6 +783,7 @@ class SparseBM25Index:
             ok = bool(ok and shadow_ok)
         return ok
 
+    @_with_index_lock
     def delete_paragraph(self, paragraph_hash: str) -> bool:
         if not self.loaded:
             return False
@@ -680,6 +793,7 @@ class SparseBM25Index:
             ok = bool(ok and shadow_ok)
         return ok
 
+    @_with_index_lock
     def unload(self) -> None:
         """卸载 BM25 连接并尽量释放内存。"""
         conn = self._conn
@@ -696,9 +810,15 @@ class SparseBM25Index:
                 except sqlite3.Error as exc:
                     logger.warning(f"SparseBM25Index 关闭连接失败: {exc}")
             self._conn = None
+            self._window_version = None
+            self._window_ids = None
+            self._window_rowids = None
+            self._row_index = None
+            self._window_rows.clear()
             self._loaded = False
             logger.info("SparseBM25Index unloaded")
 
+    @_with_index_lock
     def stats(self) -> Dict[str, Any]:
         backend_stats = self._backend.stats(self._conn if self.loaded else None)
         doc_count = int(backend_stats.get("doc_count", 0) or 0)

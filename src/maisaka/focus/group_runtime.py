@@ -743,6 +743,7 @@ class FocusGroupRuntime:
                 response = await self._service.chat_loop_step(
                     history,
                     tool_definitions=self.tools.definitions(),
+                    knowledge_chat_ids=self.tools.knowledge_chat_ids(),
                     tool_provider_types=self.tools.provider_types()
                     if isinstance(self.tools, FocusToolRouter)
                     else None,

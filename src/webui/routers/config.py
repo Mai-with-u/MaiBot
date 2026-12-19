@@ -31,7 +31,15 @@ from src.common.prompt_i18n import (
 )
 from src.common.paths import resource_path
 from src.common.runtime_loop import run_on_main_loop
-from src.config.config import CONFIG_DIR, MODEL_CONFIG_VERSION, Config, ModelConfig, PROJECT_ROOT, config_manager
+from src.config.config import (
+    CONFIG_DIR,
+    MODEL_CONFIG_VERSION,
+    PROJECT_ROOT,
+    Config,
+    ModelConfig,
+    config_manager,
+    validate_model_references,
+)
 from src.config.config_base import AttributeData, ConfigBase
 from src.config.config_utils import BOT_CONFIG_WRITE_LOCK
 from src.config.shared_settings import shared_settings_path, strip_shared_settings
@@ -547,7 +555,8 @@ def _validate_model_config_version(data: Dict[str, Any], catalog: Dict[str, Any]
     """旧副本先按同一升级钩子校验，切换后的实际写回由配置加载链路完成。"""
     data = _coerce_config_numeric_values(data, ModelConfig)
     upgraded = apply_config_upgrade_hooks(data, "model_config.toml", data["inner"]["version"], MODEL_CONFIG_VERSION)
-    ModelConfig.from_dict(AttributeData(), merge_catalog(upgraded.data, catalog))
+    config = ModelConfig.from_dict(AttributeData(), merge_catalog(upgraded.data, catalog))
+    validate_model_references(config)
 
 
 def _read_validated_model_config(config_path: Path, *, activating: bool = False) -> str:

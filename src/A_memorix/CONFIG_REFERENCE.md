@@ -1,6 +1,6 @@
 # A_Memorix 配置参考 (v2.0.0)
 
-本文档对应当前仓库代码（`__version__ = 2.0.0`、`SCHEMA_VERSION = 26`）。
+本文档对应当前仓库代码（`__version__ = 2.0.0`、`SCHEMA_VERSION = 34`）。
 
 说明：
 
@@ -22,6 +22,8 @@ data_dir = "data/a-memorix"
 [embedding]
 model_name = "auto"
 dimension = 1024
+paragraph_index_cache_mib = 0
+graph_index_cache_mib = 0
 dimension_request_mode = "explicit"
 batch_size = 32
 max_concurrent = 5
@@ -49,6 +51,8 @@ ppr_alpha = 0.85
 ppr_timeout_seconds = 1.5
 ppr_concurrency_limit = 4
 enable_parallel = true
+topic_index_snapshot = false
+topic_build_scratch_dir = ""
 
 [retrieval.sparse]
 enabled = true
@@ -89,7 +93,6 @@ active_window_hours = 72
 max_refresh_per_cycle = 50
 top_k_evidence = 12
 evidence_classification_max_tokens = 1200
-evidence_classification_temperature = 0.1
 
 [memory]
 enabled = true
@@ -149,6 +152,8 @@ default_sample_size = 24
 ### `storage`
 
 - `storage.data_dir` (当前配置模板默认 `data/a-memorix`)
+- `storage.graph_snapshot_retention` 默认 2，最小 1。保存成功后保留指定数量的正式图快照，包含当前快照。
+- `storage.graph_snapshot_tmp_max_age_hours` 默认 24，最小 1。启动和保存时回收超过期限的旧版 `.graph-<32位小写十六进制>.tmp` 目录。目录及内部文件都必须已过期，链接和其他目录不会被回收。两项设置重启后生效。
 : 数据目录。相对路径按 MaiBot 仓库根目录解析。
 
 补充说明：
@@ -162,6 +167,16 @@ default_sample_size = 24
 : embedding 模型选择。
 - `embedding.dimension` (默认 `1024`)
 : 期望的向量维度，用于初始化新向量库、运行时自检和显式维度请求。
+- `embedding.graph_index_cache_mib` 和 `embedding.paragraph_index_cache_mib` 分别控制双池模式的图向量索引和段落向量索引，单位为 MiB。两项均默认 0，各自全量常驻。设置正整数并重启后，对应池按原始行序分块读取已训练的 SQ8 编码。改回 0 并重启即可恢复常驻，索引文件格式不变。单池、旧版非 SQ8 索引和未训练的临时索引不受预算限制。ID 映射、读盘块、计算缓冲区和话题图都需要额外内存。
+  每个池优先缓存最近一次能放入预算的检索范围，计算容量时计入构建缓存的临时编码副本。没有这类缓存时，全库检索从首行开始，保留预算内的连续编码。编码总量超过预算时，从中预留最多八分之一且不超过 256 KiB，分别保存最近一次全局单条和批量查询。只有归一化向量逐字节相同、检索数量相同且索引未变时才复用分数和 ID。新增、删除或恢复向量会使这些结果失效。
+  慢盘建议先保持图池常驻。话题检索会用全图匹配消息，即使段落限于单个会话。启用图池分块后，同批有效消息共享一次扫描，按消息显著性合成的向量还需单独查询。以 64 MiB 图编码、8 MiB 缓存为例，缓存已热且无需扩展候选时，新增一条消息且合成向量变化会触发两次扫描，合计请求读取 112.5 MiB。实际磁盘读取量取决于系统页缓存。冷查询、范围切换、同分重排和删除后查询仍可能读取完整索引。
+- 仅在 `embedding.paragraph_index_cache_mib` 为正时启用以下段落话题内存优化。
+  元数据连接的 SQLite 页缓存从每线程 64000 KiB 调整为 8192 KiB，减少多个工作线程分别扫描大表后常驻的重复页面。该值是每个连接的缓存目标，不限制排序、临时表和其他内存。缩小缓存后，反复读取超出缓存的页面可能增加磁盘访问。
+  开启此项后，如果全量话题构建的段落 FP32 矩阵同时超过缓存预算和 16 MiB，聚类会复用这块内存。图平滑或去均值覆盖了原向量时，聚类结束后再从同一批 FP16 数据回读一次。100 万条、2048 维且全部有效时，少分配约 7.63 GiB，额外读取约 3.81 GiB。未指定临时目录时，在线全量重建仍需容纳一份 7.63 GiB 的矩阵及其他构建数据。在线构建可设置 `retrieval.topic_build_scratch_dir`，[离线构建工具](README.md#离线构建群聊话题索引)可使用 `--scratch-dir`。命中话题快照、增量投影和日常检索均不会触发这次回读。
+  开启此项且段落数达到 4096 时，话题索引以紧凑行号表共享段落哈希。增量投影沿用旧表，查询按完整哈希核对命中，处理小范围检索时只校准范围内的分数。代价是逐行核对哈希可能变慢。外部代码显式读取 `TopicImportanceIndex.paragraph_hashes` 或 `paragraph_hash_to_idx` 时会生成可修改的列表或字典，占用相应内存。
+  窗口索引加载或重建标识反查表时，若池内至少有 4096 条标识，且至少一半是 64 位小写十六进制字符串，会将这类标识按原值存为每条 32 字节。100 万条标准 SHA-256 的正文约占 30.52 MiB，哈希槽另占 8 MiB。段落顺序一致时，话题索引直接共享这两块数据。有缺失向量或额外向量时，按元数据库的顺序建立行号映射。其他格式的标识原样保留，新增项先独立存放。磁盘上的元数据仍是原有 JSON 格式。首次加载需要排序，批量遍历时需要还原字符串，单独压缩标识不增加磁盘读取。
+  启动时分块读取 V2 中仅含标准 SHA-256 的大型标识数组。当前模型空间的 `embedding_inputs.json` 仍按原格式保存。加载有序的输入指纹表时，标准标识和输入指纹完全相同的记录占 33 字节，二者不同的记录占 65 字节。归一化前后文本可能不同，复用向量仍需核对真实输入的完整指纹。非标准键和运行期间新增或修改的记录单独存放。代价是加载、保存需要转换字节，模型切换时查询指纹需要二分查找。旧版无序文件按普通字典加载。
+  紧凑索引还会为段落话题分数预留最多 32 MiB 的追加空间，单独计入内存预算。100 万段、32 个话题时，默认预留约 26.86 MiB。旧索引无人持有、分数未通过 `paragraph_topic_importance` 暴露且空间足够时，增量投影原地更新，可省去约 122.07 MiB 的矩阵副本。并发读者持有旧索引、外部取过分数或容量不足时会分配独立矩阵。快照只写有效行。
 - `embedding.dimension_request_mode` (默认 `explicit`)
 : 是否在 embedding 请求中携带维度参数。`explicit` 仅在调用方显式指定 `dimensions` 时携带；`always` 保持旧行为，默认 encode 也会向 OpenAI 传 `dimensions`、向 Gemini 传 `output_dimensionality`；`never` 始终不传，让模型返回自然维度。
 - `embedding.batch_size` (默认 `32`)
@@ -175,6 +190,7 @@ default_sample_size = 24
 - `embedding.fallback.probe_interval_seconds` (默认 `180`)
 - `embedding.fallback.allow_metadata_only_write` (默认 `true`)
 - `embedding.paragraph_vector_backfill.enabled` (默认 `true`)
+- `embedding.paragraph_vector_backfill.adaptive_scheduling` 默认关闭。启用后，本地事件循环延迟或向量检索等待锁时，定时回填每轮最多额外等待 5 秒再领取任务。手动回填和模型恢复后的回填立即按原流程执行。
 - `embedding.paragraph_vector_backfill.interval_seconds` (默认 `60`)
 - `embedding.paragraph_vector_backfill.batch_size` (默认 `64`)
 - `embedding.paragraph_vector_backfill.max_retry` (默认 `5`)
@@ -192,6 +208,19 @@ default_sample_size = 24
 - `retrieval.ppr_timeout_seconds` (默认 `1.5`)
 - `retrieval.ppr_concurrency_limit` (默认 `4`)
 - `retrieval.enable_parallel` (默认 `true`)
+
+群聊召回会复用最近 8 组会话的可见段落，每组最多 128 个会话、4096 条段落。超出范围时仍按完整权限规则查询。元数据库用同一事务中的计数器分别跟踪可见性和段落统计，归属变更、软删除、恢复和新增在提交后生效。关系、实体和事件的关联不缓存。写入事务内的读取不复用这些缓存。
+
+首次打开旧库时，SQLite 会为常规单会话段落创建归属索引。建索引需扫描段落表，排序可能使用临时磁盘空间。后续改动由 SQLite 维护。共享、全局和无法唯一归属的记录仍按完整规则检查。此索引只缩小候选范围，不代替权限判断。
+
+预分词检索最多保留当前可见范围内 32 个短查询的原始命中行。切换范围、卸载索引或检测到数据库写入会清除这组结果。高频词首次匹配可能需要顺序扫描预分词表。若总量在 32768 到 1048576 条之间，且符合小范围检索条件，会按需构建最多 8 MiB 的行号表，不同会话可在同一数据库版本内复用。行号只是候选，仍会检查完整段落哈希、删除状态，并按全库词频计算 BM25。数据库写入和卸载会使行号表失效。 数据库变更后，若下一次高频词查询仍在同一会话范围内，只重新读取该范围的行号。切换范围后可按需重建跨会话行号表。
+
+恢复话题快照时，完整的紧凑段落基表可以在校验输入内容的过程中同时还原时间轴，省去一次按哈希排序的回表读取。标识不齐时仍从元数据库读取完整时间轴。原有快照格式和签名不变。
+
+- `retrieval.topic_index_snapshot` 默认关闭。开启后，群聊话题索引全量构建完成时会在元数据库旁保存 `<数据库文件名>.topic-index.npz`。文件包含数值结果和行号，不保存段落原文，仍应按记忆数据保护。重启后首次使用会顺序读取向量、行号、元数据和图结构进行内容校验。只有输入和配置一致才复用，热查询和增量更新不扫描快照。强制重建跳过读取，增量投影不覆盖完整快照。初次构建和快照失效时仍需为全量构建留足内存，慢盘应先评估顺序读取耗时。关闭后不再读写，停机时可删除快照。
+  小内存实例可使用[离线构建工具](README.md#离线构建群聊话题索引)。部署端需要开启此项。两端应使用一致的求解配置、处理器架构、字节序、NumPy、SciPy、FAISS 版本和 FAISS 线程数。新快照允许调整群聊消息窗口，旧快照仍按原窗口校验。只使用可信来源的快照。校验失败、删除旧段落或累计新增超出增量投影范围时，可能触发本地全量构建，不能把快照当成内存上限。
+- `retrieval.topic_build_scratch_dir` 默认留空，使用内存全量构建。填入已有的可写目录后，在线全量构建与强制重建会把段落、实体和关系向量矩阵映射到临时文件。相对路径基于 A_Memorix 的数据目录，如 `scratch` 对应 `data/a-memorix/scratch`。更改此项不会使快照失效。命中缓存、恢复快照和增量投影不访问临时目录。目录不可用或空间不足时，全量构建会报错，旧索引和原快照保留。
+  选择有足够空间的高速本地盘，避免使用占用内存的文件系统。超过 16 MiB 的探针打分表、聚类相似度表、实体平滑矩阵和同义检索的有效实体向量副本也会使用临时文件。可按[临时盘空间估算公式](README.md#离线构建群聊话题索引)预留容量。文件映射仍可能驻留在内存中，需要硬限制时应在部署环境中配置。慢盘上建议优先使用离线快照，避免在线聚类的反复读盘。
 - `retrieval.relation_vectorization.enabled` (默认 `false`)
 - `retrieval.relation_vectorization.backfill_enabled` (默认 `false`)
 - `retrieval.relation_vectorization.write_on_import` (默认 `true`)
@@ -416,7 +445,6 @@ rule_type = "group"
 - `person_profile.max_refresh_per_cycle` (默认 `50`)
 - `person_profile.top_k_evidence` (默认 `12`)
 - `person_profile.evidence_classification_max_tokens` (默认 `1200`)
-- `person_profile.evidence_classification_temperature` (默认 `0.1`)
 
 ## 7. 记忆演化与回收
 

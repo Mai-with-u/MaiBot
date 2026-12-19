@@ -242,6 +242,7 @@ class JargonMiner:
         self,
         content: str,
         raw_evidence_groups: Sequence[Any],
+        sources: Set[str],
     ) -> List[str]:
         """从证据消息还原本次文字正文，剔除无文字消息和包含缺失消息的证据组。"""
 
@@ -254,7 +255,7 @@ class JargonMiner:
             for ref in group:
                 ids_by_platform.setdefault(ref["platform"], []).append(ref["message_id"])
 
-        messages_by_key: Dict[Tuple[str, str], Messages] = {}
+        messages_by_key: Dict[Tuple[str, str], Optional[Messages]] = {}
         with get_db_session(auto_commit=False) as session:
             for platform, message_ids in ids_by_platform.items():
                 unique_ids = list(dict.fromkeys(message_ids))
@@ -266,7 +267,11 @@ class JargonMiner:
                         .where(col(Messages.message_id).in_(chunk))
                     ).all()
                     for row in rows:
-                        messages_by_key.setdefault((row.platform, row.message_id), row)
+                        if sources and row.session_id not in sources:
+                            continue
+                        # 消息编号可能只在单个聊天流内唯一，跨来源重号时不猜测证据归属。
+                        key = (row.platform, row.message_id)
+                        messages_by_key[key] = None if key in messages_by_key else row
 
         context_texts: List[str] = []
         removed_count = 0
@@ -299,7 +304,7 @@ class JargonMiner:
                 removed_count += 1
 
         if removed_count:
-            logger.info(f"jargon {content} 移除了 {removed_count} 组缺失或无有效文本的证据消息引用")
+            logger.info(f"jargon {content} 移除了 {removed_count} 组缺失、归属不明或无有效文本的证据消息引用")
         return context_texts
 
     def _log_inference_prompt_preview(
@@ -356,7 +361,10 @@ class JargonMiner:
         if jargon_id is None:
             raise ValueError("黑话条目缺少 item_id，无法推断含义")
         excerpts, refs = await asyncio.to_thread(learning_material, jargon_id)
-        resolved = await asyncio.to_thread(self._load_evidence_contexts, content, refs)
+        sources = set(jargon_obj.session_id_list)
+        if not sources and jargon_obj.scope_kind == "chat" and jargon_obj.scope_id:
+            sources.add(jargon_obj.scope_id)
+        resolved = await asyncio.to_thread(self._load_evidence_contexts, content, refs, sources)
         raw_content_list = list(dict.fromkeys([*excerpts, *resolved]))
 
         if not raw_content_list:

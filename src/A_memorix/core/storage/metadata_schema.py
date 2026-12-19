@@ -16,7 +16,7 @@ from .knowledge_types import (
 
 logger = get_logger("A_Memorix.MetadataSchema")
 
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 34
 RUNTIME_AUTO_MIGRATION_MIN_SCHEMA_VERSION = 9
 
 
@@ -48,6 +48,65 @@ class MetadataSchemaMixin:
             )
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_person_identity_alias ON person_identity_aliases(alias)")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS observed_person_names (
+                platform TEXT NOT NULL, group_id TEXT NOT NULL, name TEXT NOT NULL,
+                person_id TEXT NOT NULL REFERENCES person_identities(person_id) ON DELETE CASCADE,
+                PRIMARY KEY(platform, group_id, name, person_id)
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS person_fact_verification (
+                paragraph_hash TEXT NOT NULL REFERENCES paragraphs(hash) ON DELETE CASCADE,
+                person_id TEXT NOT NULL, fact TEXT NOT NULL, revision TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('pending','verified','conflict','insufficient')),
+                priority INTEGER NOT NULL DEFAULT 0, proof TEXT NOT NULL DEFAULT '',
+                supplement TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY(paragraph_hash, person_id, fact)
+            )
+        """)
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(person_fact_verification)")}
+        for name in ("retry_at", "was_verified"):
+            if name not in columns:
+                cursor.execute(f"ALTER TABLE person_fact_verification ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+        cursor.execute("""CREATE INDEX IF NOT EXISTS idx_revoked_by_person ON person_fact_verification(person_id, paragraph_hash)
+                          WHERE was_verified=1 AND state<>'verified'""")
+        cursor.execute("""CREATE INDEX IF NOT EXISTS idx_attribution_retry ON person_fact_verification(retry_at)
+                          WHERE state IN ('insufficient','conflict')""")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS person_writeback_candidates(
+                          id TEXT PRIMARY KEY, person_id TEXT NOT NULL, payload TEXT NOT NULL, retry_at INTEGER NOT NULL)""")
+        candidate_columns = {row[1] for row in cursor.execute("PRAGMA table_info(person_writeback_candidates)")}
+        if "attempts" not in candidate_columns:
+            cursor.execute("ALTER TABLE person_writeback_candidates ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_writeback_retry ON person_writeback_candidates(retry_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_writeback_person ON person_writeback_candidates(person_id)")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS observed_group_cursor(
+                          group_id TEXT PRIMARY KEY, last_message INTEGER NOT NULL, pending INTEGER NOT NULL)""")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_observed_group_pending ON observed_group_cursor(pending,last_message)")
+        cursor.execute("""CREATE INDEX IF NOT EXISTS idx_person_verification_work
+                          ON person_fact_verification(state, priority DESC)""")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS person_verification_cursor (
+                          id INTEGER PRIMARY KEY CHECK(id=1), last_row INTEGER NOT NULL)""")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_verification_person ON person_fact_verification(person_id,state)")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS identity_binding_conflicts (
+                          platform TEXT, user_id TEXT, expected_id TEXT, previous TEXT,
+                          PRIMARY KEY(platform,user_id,expected_id,previous))""")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS identity_repair_log (
+                          id INTEGER PRIMARY KEY, kind TEXT NOT NULL, item TEXT NOT NULL,
+                          previous TEXT, updated TEXT, recorded_at REAL DEFAULT (unixepoch()))""")
+        cursor.execute("""CREATE TRIGGER IF NOT EXISTS audit_person_verification AFTER UPDATE ON person_fact_verification
+                    WHEN OLD.state<>NEW.state OR OLD.revision<>NEW.revision OR OLD.proof<>NEW.proof OR OLD.supplement<>NEW.supplement BEGIN
+                    INSERT INTO identity_repair_log(kind,item,previous,updated) VALUES(
+                        'fact',json_array(NEW.paragraph_hash,NEW.person_id,NEW.fact),
+                        json_array(OLD.state,OLD.revision,OLD.proof,OLD.supplement),
+                        json_array(NEW.state,NEW.revision,NEW.proof,NEW.supplement));
+                    END""")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS observed_names_baseline (
+                          id INTEGER PRIMARY KEY CHECK(id=1), last_message INTEGER NOT NULL)""")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS observed_names_cursor (
+                          id INTEGER PRIMARY KEY CHECK(id=1), last_message INTEGER NOT NULL)""")
+
 
     @staticmethod
     def _ensure_episode_empty_group_table(cursor: sqlite3.Cursor) -> None:
@@ -117,6 +176,14 @@ class MetadataSchemaMixin:
         logger.info(
             f"检测到 metadata schema 需要运行时自动迁移: current={current_version}, target={SCHEMA_VERSION}",
         )
+        if current_version in (31, 32, 33):
+            # 同时修复旧版快速升级漏掉的知识包出处列。
+            with self.transaction(immediate=True) as conn:
+                self._ensure_person_identity_tables(conn.cursor())
+                self._ensure_knowledge_package_tables(conn.cursor())
+                conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES (?, ?)",
+                             (SCHEMA_VERSION, datetime.now().timestamp()))
+            return
         self._repair_historical_foreign_key_violations(current_version=current_version)
         self._migrate_schema()
         alias_result = self.rebuild_relation_hash_aliases()
@@ -1136,11 +1203,15 @@ class MetadataSchemaMixin:
                 installation_id TEXT NOT NULL,
                 doc_id TEXT NOT NULL,
                 paragraph_hash TEXT NOT NULL,
+                document_metadata_json TEXT,
                 PRIMARY KEY (installation_id, doc_id),
                 FOREIGN KEY (installation_id) REFERENCES knowledge_packages(installation_id) ON DELETE CASCADE,
                 FOREIGN KEY (paragraph_hash) REFERENCES paragraphs(hash) ON DELETE CASCADE
             )
         """)
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(knowledge_package_paragraphs)")}
+        if "document_metadata_json" not in columns:
+            cursor.execute("ALTER TABLE knowledge_package_paragraphs ADD COLUMN document_metadata_json TEXT")
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_knowledge_package_paragraphs_hash
             ON knowledge_package_paragraphs(paragraph_hash, installation_id)
@@ -2401,6 +2472,24 @@ class MetadataSchemaMixin:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_paragraphs_event_start ON paragraphs(event_time_start)")
         if "event_time_end" in columns:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_paragraphs_event_end ON paragraphs(event_time_end)")
+
+    @staticmethod
+    def _ensure_query_indexes(cursor: sqlite3.Cursor) -> None:
+        """为来源过滤和按最近记录浏览补齐索引，包括已是当前版本的数据库。"""
+        indexes = {
+            "idx_relations_source_paragraph": "relations(source_paragraph)",
+            "idx_paragraphs_normalized_source_created": "paragraphs(TRIM(COALESCE(source, '')), created_at, hash)",
+            "idx_episodes_normalized_source": "episodes(TRIM(COALESCE(source, '')))",
+            "idx_entities_normalized_name": "entities(LOWER(TRIM(name)))",
+            "idx_entities_browse": "entities(appearance_count DESC, created_at DESC)",
+            "idx_paragraphs_browse": "paragraphs(COALESCE(updated_at, created_at, 0) DESC)",
+            "idx_relations_browse": "relations(COALESCE(last_reinforced, created_at, 0) DESC)",
+            "idx_episodes_browse": "episodes(COALESCE(updated_at, event_time_end, created_at, 0) DESC)",
+            "idx_fact_claims_browse": "fact_claims(COALESCE(updated_at, last_confirmed_at, created_at, 0) DESC)",
+            "idx_profile_snapshots_updated": "person_profile_snapshots(updated_at DESC)",
+        }
+        for name, columns in indexes.items():
+            cursor.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {columns}")
 
     def _create_performance_indexes(self) -> None:
         """创建热点查询使用的补充索引。"""

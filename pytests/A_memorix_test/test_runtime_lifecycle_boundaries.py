@@ -72,6 +72,9 @@ async def test_runtime_lifecycle_initialize_preserves_startup_sequence(
             events.append("graph_has_data")
             return True
 
+        def cleanup_stale_snapshot_temps(self) -> None:
+            events.append("graph_cleanup")
+
         def load(self) -> None:
             events.append("graph_load")
 
@@ -116,6 +119,9 @@ async def test_runtime_lifecycle_initialize_preserves_startup_sequence(
             self.enabled = bool(kwargs.get("enabled", False))
 
     class FakeSparseBM25Index:
+        def unload(self) -> None:
+            events.append("sparse_unload")
+
         def __init__(self, *, metadata_store: Any, config: FakeSparseBM25Config) -> None:
             events.append("sparse_index")
             self.config = config
@@ -160,7 +166,7 @@ async def test_runtime_lifecycle_initialize_preserves_startup_sequence(
                 error="",
                 retriever="runtime-retriever",
                 threshold_filter="runtime-threshold",
-                sparse_index="runtime-sparse-index",
+                sparse_index=kernel.sparse_index,
             )
         ),
     )
@@ -223,7 +229,7 @@ async def test_runtime_lifecycle_initialize_preserves_startup_sequence(
     assert kernel.embedding_dimension == 512
     assert kernel.retriever == "runtime-retriever"
     assert kernel.threshold_filter == "runtime-threshold"
-    assert kernel.sparse_index == "runtime-sparse-index"
+    assert isinstance(kernel.sparse_index, FakeSparseBM25Index)
     _assert_in_order(
         events,
         [
@@ -288,6 +294,7 @@ async def test_runtime_lifecycle_shutdown_preserves_cleanup_semantics(
     kernel.import_task_manager = FakeManager("import")  # type: ignore[assignment]
     kernel.retrieval_tuning_manager = FakeManager("tuning")  # type: ignore[assignment]
     kernel.metadata_store = FakeMetadataStore()  # type: ignore[assignment]
+    monkeypatch.setattr(kernel, "sparse_index", SimpleNamespace(unload=lambda: events.append("sparse_unload")))
     kernel._initialized = True
     kernel._request_dedup_tasks = {"request": object()}  # type: ignore[assignment]
     kernel._runtime_facade._runtime_self_check_report = {"status": "stale"}
@@ -303,7 +310,9 @@ async def test_runtime_lifecycle_shutdown_preserves_cleanup_semantics(
 
     await kernel.shutdown()
 
-    assert events == ["stop_background", "import_shutdown", "tuning_shutdown", "persist", "metadata_close"]
+    assert events == [
+        "stop_background", "import_shutdown", "tuning_shutdown", "persist", "sparse_unload", "metadata_close"
+    ]
     assert kernel._initialized is False
     assert kernel._request_dedup_tasks == {}
     assert kernel._runtime_facade._runtime_self_check_report == {}
