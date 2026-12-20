@@ -90,7 +90,9 @@
 }
 
 /* ---------- 千禧风格：标签是面板同材质的塑料片，选中项顶上一条指示光 ---------- */
-:root[data-dashboard-style='millennium'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'] {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true'] {
   border-color: var(--mil-line);
   border-radius: 0;
   background: var(--mil-lo);
@@ -101,7 +103,9 @@
   letter-spacing: 0.1em;
 }
 
-:root[data-dashboard-style='millennium'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'][data-state='active'] {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true'][data-state='active'] {
   background-color: var(--mil-panel);
   background-image: var(--mil-speck);
   background-size: 5px 5px;
@@ -112,31 +116,41 @@
 }
 
 /* ---------- 未来复古：直角纸片，选中项与纸面同色，顶边用锈红强调 ---------- */
-:root[data-dashboard-style='future-retro'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'] {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true'] {
   border-color: var(--retro-line);
   background: var(--retro-recessed);
   color: var(--retro-ink);
   font-size: 1rem !important;
 }
 
-:root[data-dashboard-style='future-retro'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'][data-state='active'] {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true'][data-state='active'] {
   background: hsl(var(--card));
   border-top-color: var(--retro-rust);
   border-bottom-color: var(--retro-paper);
 }
 
-:root[data-dashboard-style='future-retro'] [data-dashboard-folder-tabs] > [data-config-bot-subtab-list='true'] {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-folder-tabs]
+  > [data-config-bot-subtab-list='true'] {
   height: auto !important;
 }
 
-:root[data-dashboard-style='future-retro'] [data-dashboard-folder-tabs] > [data-dashboard-tabs-list='true'] {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-folder-tabs]
+  > [data-dashboard-tabs-list='true'] {
   border: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
   padding: 0 !important;
 }
 
-:root[data-dashboard-style='future-retro'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'][data-state='active'] {
+:root[data-dashboard-style='future-retro']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true'][data-state='active'] {
   background: var(--retro-paper) !important;
   color: var(--retro-ink) !important;
   border-top-width: 3px;
@@ -156,7 +170,9 @@
   text-align: left;
 }
 
-:root [data-dashboard-folder-tabs][data-size='large'] [data-dashboard-tabs-trigger='true'][data-state='active'] {
+:root
+  [data-dashboard-folder-tabs][data-size='large']
+  [data-dashboard-tabs-trigger='true'][data-state='active'] {
   height: 3rem !important;
 }
 
@@ -211,7 +227,10 @@
   opacity: 0.75;
 }
 
-:root[data-dashboard-style='millennium'] [data-dashboard-folder-tabs] [data-state='active'] [data-dashboard-folder-tab-icon] {
+:root[data-dashboard-style='millennium']
+  [data-dashboard-folder-tabs]
+  [data-state='active']
+  [data-dashboard-folder-tab-icon] {
   color: #2a7d50;
 }
 
@@ -222,7 +241,9 @@
   margin-bottom: 0.625rem;
 }
 
-:root[data-dashboard-style='modern'] [data-dashboard-folder-tabs] > [data-dashboard-tabs-list='true'] {
+:root[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs]
+  > [data-dashboard-tabs-list='true'] {
   position: relative;
   align-items: center;
   gap: 0.125rem;
@@ -232,12 +253,16 @@
   background: hsl(var(--muted) / 0.55);
 }
 
-:root.dark[data-dashboard-style='modern'] [data-dashboard-folder-tabs] > [data-dashboard-tabs-list='true'] {
+:root.dark[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs]
+  > [data-dashboard-tabs-list='true'] {
   border-color: rgba(255, 255, 255, 0.08);
   background: rgba(255, 255, 255, 0.045);
 }
 
-:root[data-dashboard-style='modern'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'] {
+:root[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true'] {
   position: relative;
   z-index: 1;
   height: 2rem !important;
@@ -254,19 +279,27 @@
     background-color var(--motion-duration-fast) var(--motion-ease);
 }
 
-:root[data-dashboard-style='modern'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true']:hover {
+:root[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true']:hover {
   color: hsl(var(--foreground));
 }
 
-:root[data-dashboard-style='modern'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'][data-state='active'] {
+:root[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true'][data-state='active'] {
   height: 2rem !important;
   background: hsl(var(--background));
   color: hsl(var(--foreground));
   font-weight: 600;
-  box-shadow: 0 1px 2px hsl(0 0% 0% / 0.08), 0 0 0 var(--hairline-width, 1px) hsl(var(--border) / 0.6);
+  box-shadow:
+    0 1px 2px hsl(0 0% 0% / 0.08),
+    0 0 0 var(--hairline-width, 1px) hsl(var(--border) / 0.6);
 }
 
-:root.dark[data-dashboard-style='modern'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'][data-state='active'] {
+:root.dark[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs]
+  [data-dashboard-tabs-trigger='true'][data-state='active'] {
   background: rgba(255, 255, 255, 0.12);
   box-shadow:
     0 1px 4px rgba(0, 0, 0, 0.45),
@@ -274,21 +307,30 @@
     0 0 0 var(--hairline-width, 1px) rgba(255, 255, 255, 0.1);
 }
 
-:root[data-dashboard-style='modern'] [data-dashboard-folder-tabs] [data-modern-tab-glide='pill'] [data-dashboard-tabs-trigger='true'][data-state='active'] {
+:root[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs]
+  [data-modern-tab-glide='pill']
+  [data-dashboard-tabs-trigger='true'][data-state='active'] {
   background: transparent;
   box-shadow: none;
 }
 
-:root[data-dashboard-style='modern'] [data-dashboard-folder-tabs] [data-modern-tab-indicator='pill'] {
+:root[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs]
+  [data-modern-tab-indicator='pill'] {
   border-radius: 0.4375rem;
 }
 
-:root[data-dashboard-style='modern'] [data-dashboard-folder-tabs][data-size='large'] [data-dashboard-tabs-trigger='true'] {
+:root[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs][data-size='large']
+  [data-dashboard-tabs-trigger='true'] {
   height: 2.75rem !important;
   padding: 0 1rem 0 0.75rem !important;
 }
 
-:root[data-dashboard-style='modern'] [data-dashboard-folder-tabs][data-size='large'] [data-dashboard-tabs-trigger='true'][data-state='active'] {
+:root[data-dashboard-style='modern']
+  [data-dashboard-folder-tabs][data-size='large']
+  [data-dashboard-tabs-trigger='true'][data-state='active'] {
   height: 2.75rem !important;
 }
 

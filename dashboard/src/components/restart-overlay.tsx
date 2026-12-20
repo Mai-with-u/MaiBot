@@ -1,66 +1,14 @@
 /**
  * 重启遮罩层组件
  *
- * 用于显示重启进度和状态，阻止用户操作
- *
- * 使用方式 1: 配合 RestartProvider（推荐）
- *   <RestartProvider>
- *     <App />
- *     <RestartOverlay />
- *   </RestartProvider>
- *
- * 使用方式 2: 独立使用
- *   <RestartOverlay
- *     visible={true}
- *     onComplete={() => navigate('/auth')}
- *   />
+ * 挂载于应用顶层 RestartProvider 内，用于显示重启状态并阻止用户操作。
  */
 
-import { useEffect, useState, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import {
-  Loader2,
-  CheckCircle2,
-  AlertCircle,
-  RefreshCw,
-  RotateCcw,
-} from 'lucide-react'
-import { Progress } from '@/components/ui/progress'
+import { AlertCircle, CheckCircle2, Loader2, RefreshCw, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { useRestart, type RestartStatus, type RestartContextValue } from '@/lib/restart-context'
-import { cn } from '@/lib/utils'
-import { resolveApiPath } from '@/lib/api-base'
-
-// Hook 用于安全获取 restart context
-function useSafeRestart(): RestartContextValue | null {
-  try {
-    return useRestart()
-  } catch {
-    return null
-  }
-}
-
-// ============ 类型定义 ============
-
-interface RestartOverlayProps {
-  /** 是否可见（仅独立模式使用） */
-  visible?: boolean
-  /** 重启完成回调 */
-  onComplete?: () => void
-  /** 重启失败回调 */
-  onFailed?: () => void
-  /** 自定义标题 */
-  title?: string
-  /** 自定义描述 */
-  description?: string
-  /** 是否显示背景动画 */
-  showAnimation?: boolean
-  /** 自定义类名 */
-  className?: string
-}
-
-// ============ 状态配置 ============
+import { useRestart, type RestartStatus } from '@/lib/restart-context'
 
 interface StatusConfig {
   icon: React.ReactNode
@@ -73,9 +21,7 @@ const getStatusConfig = (
   status: RestartStatus,
   checkAttempts: number,
   maxAttempts: number,
-  t: (key: string, opts?: Record<string, unknown>) => string,
-  customTitle?: string,
-  customDescription?: string
+  t: (key: string, opts?: Record<string, unknown>) => string
 ): StatusConfig => {
   const configs: Record<RestartStatus, StatusConfig> = {
     idle: {
@@ -84,20 +30,14 @@ const getStatusConfig = (
       description: '',
       tip: '',
     },
-    requesting: {
-      icon: <Loader2 className="h-16 w-16 text-primary animate-spin" />,
-      title: customTitle ?? t('restart.preparing'),
-      description: customDescription ?? t('restart.preparingDesc'),
-      tip: t('restart.preparingTip'),
-    },
     restarting: {
-      icon: <Loader2 className="h-16 w-16 text-primary animate-spin" />,
-      title: customTitle ?? t('restart.restarting'),
-      description: customDescription ?? t('restart.restartingDesc'),
+      icon: <Loader2 className="text-primary h-16 w-16 animate-spin" />,
+      title: t('restart.restarting'),
+      description: t('restart.restartingDesc'),
       tip: t('restart.restartingTip'),
     },
     checking: {
-      icon: <Loader2 className="h-16 w-16 text-primary animate-spin" />,
+      icon: <Loader2 className="text-primary h-16 w-16 animate-spin" />,
       title: t('restart.checking'),
       description: t('restart.checkingDesc', { current: checkAttempts, max: maxAttempts }),
       tip: t('restart.checkingTip'),
@@ -109,7 +49,7 @@ const getStatusConfig = (
       tip: t('restart.successTip'),
     },
     failed: {
-      icon: <AlertCircle className="h-16 w-16 text-destructive" />,
+      icon: <AlertCircle className="text-destructive h-16 w-16" />,
       title: t('restart.failed'),
       description: t('restart.failedDesc'),
       tip: t('restart.failedTip'),
@@ -118,163 +58,58 @@ const getStatusConfig = (
   return configs[status]
 }
 
-// ============ 主组件（配合 Provider） ============
-
-export function RestartOverlay({
-  visible,
-  onComplete,
-  onFailed,
-  title,
-  description,
-  showAnimation = true,
-  className,
-}: RestartOverlayProps) {
-  // 尝试使用 context（可能不存在）
-  const contextValue = useSafeRestart()
-
-  // 如果有 context，使用 context 状态；否则使用 props
-  const isVisible = contextValue ? contextValue.isRestarting : visible
-
-  if (!isVisible) return null
-
-  if (contextValue) {
-    return (
-      <RestartOverlayContent
-        state={contextValue.state}
-        onRetry={contextValue.retryHealthCheck}
-        onComplete={onComplete}
-        onFailed={onFailed}
-        title={title}
-        description={description}
-        showAnimation={showAnimation}
-        className={className}
-      />
-    )
-  }
-
-  // 独立模式
-  return (
-    <StandaloneRestartOverlay
-      onComplete={onComplete}
-      onFailed={onFailed}
-      title={title}
-      description={description}
-      showAnimation={showAnimation}
-      className={className}
-    />
-  )
+function formatTime(seconds: number): string {
+  const mins = Math.floor(seconds / 60)
+  const secs = seconds % 60
+  return `${mins}:${secs.toString().padStart(2, '0')}`
 }
 
-// ============ 内容组件 ============
-
-interface RestartOverlayContentProps {
-  state: {
-    status: RestartStatus
-    progress: number
-    elapsedTime: number
-    checkAttempts: number
-    maxAttempts: number
-    error?: string
-  }
-  onRetry: () => void
-  onComplete?: () => void
-  onFailed?: () => void
-  title?: string
-  description?: string
-  showAnimation?: boolean
-  className?: string
-}
-
-function RestartOverlayContent({
-  state,
-  onRetry,
-  onComplete,
-  onFailed,
-  title,
-  description,
-  showAnimation,
-  className,
-}: RestartOverlayContentProps) {
-  const { status, progress, elapsedTime, checkAttempts, maxAttempts } = state
+export function RestartOverlay() {
+  const { state, isRestarting, retryHealthCheck } = useRestart()
   const { t } = useTranslation()
 
-  // 回调处理
-  useEffect(() => {
-    if (status === 'success' && onComplete) {
-      onComplete()
-    } else if (status === 'failed' && onFailed) {
-      onFailed()
-    }
-  }, [status, onComplete, onFailed])
+  if (!isRestarting) return null
 
-  const config = getStatusConfig(
-    status,
-    checkAttempts,
-    maxAttempts,
-    t,
-    title,
-    description
-  )
-
-  const formatTime = (seconds: number) => {
-    const mins = Math.floor(seconds / 60)
-    const secs = seconds % 60
-    return `${mins}:${secs.toString().padStart(2, '0')}`
-  }
+  const { status, elapsedTime, checkAttempts, maxAttempts } = state
+  const config = getStatusConfig(status, checkAttempts, maxAttempts, t)
 
   // 避开页面动画容器的 transform 和滚动裁剪，让遮罩始终相对视口定位。
   return createPortal(
-    <div
-      className={cn(
-        'fixed inset-0 bg-background/95 backdrop-blur-sm z-50 flex items-center justify-center',
-        className
-      )}
-    >
-      {/* 背景动画 */}
-      {showAnimation && <BackgroundAnimation />}
+    <div className="bg-background/95 fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm">
+      <BackgroundAnimation />
 
-      <div className="max-w-md w-full mx-4 space-y-8 relative z-10">
+      <div className="relative z-10 mx-4 w-full max-w-md space-y-8">
         {/* 图标和状态 */}
         <div className="flex flex-col items-center space-y-4">
           <div className="relative">
             {config.icon}
             {/* 脉冲动画 */}
             {(status === 'restarting' || status === 'checking') && (
-              <div className="absolute inset-0 rounded-full bg-primary/20 animate-ping" />
+              <div className="bg-primary/20 absolute inset-0 animate-ping rounded-full" />
             )}
           </div>
           <h2 className="text-2xl font-bold">{config.title}</h2>
           <p className="text-muted-foreground text-center">{config.description}</p>
+          {status !== 'failed' && status !== 'idle' && (
+            <p className="text-muted-foreground text-sm tabular-nums">
+              {t('restart.elapsed')} {formatTime(elapsedTime)}
+            </p>
+          )}
         </div>
-
-        {/* 进度条 */}
-        {status !== 'failed' && status !== 'idle' && (
-          <div className="space-y-2">
-            <Progress value={progress} className="h-2" />
-            <div className="flex justify-between text-sm text-muted-foreground">
-              <span>{progress}%</span>
-              <span>{t('restart.elapsed')} {formatTime(elapsedTime)}</span>
-            </div>
-          </div>
-        )}
 
         {/* 提示信息 */}
         <div className="bg-muted/50 rounded-lg p-4">
-          <p className="text-sm text-muted-foreground">{config.tip}</p>
+          <p className="text-muted-foreground text-sm">{config.tip}</p>
         </div>
 
         {/* 失败时的操作按钮 */}
         {status === 'failed' && (
           <div className="flex gap-2">
-            <Button
-              onClick={() => window.location.reload()}
-              variant="default"
-              className="flex-1"
-            >
+            <Button onClick={() => window.location.reload()} variant="default" className="flex-1">
               <RefreshCw className="mr-2 h-4 w-4" />
               {t('restart.refreshPage')}
             </Button>
-            <Button onClick={onRetry} variant="secondary" className="flex-1">
+            <Button onClick={retryHealthCheck} variant="secondary" className="flex-1">
               <RotateCcw className="mr-2 h-4 w-4" />
               {t('restart.retryCheck')}
             </Button>
@@ -286,131 +121,20 @@ function RestartOverlayContent({
   )
 }
 
-// ============ 独立模式组件 ============
-
-interface StandaloneRestartOverlayProps {
-  onComplete?: () => void
-  onFailed?: () => void
-  title?: string
-  description?: string
-  showAnimation?: boolean
-  className?: string
-}
-
-function StandaloneRestartOverlay({
-  onComplete,
-  onFailed,
-  title,
-  description,
-  showAnimation,
-  className,
-}: StandaloneRestartOverlayProps) {
-  const [state, setState] = useState({
-    status: 'restarting' as RestartStatus,
-    progress: 0,
-    elapsedTime: 0,
-    checkAttempts: 0,
-    maxAttempts: 60,
-  })
-
-  const startHealthCheck = useCallback(() => {
-    let attempts = 0
-    const maxAttempts = 60
-
-    const check = async () => {
-      attempts++
-      setState((prev) => ({
-        ...prev,
-        status: 'checking',
-        checkAttempts: attempts,
-      }))
-
-      try {
-        const response = await fetch(await resolveApiPath('/api/webui/system/status'), {
-          method: 'GET',
-          signal: AbortSignal.timeout(3000),
-        })
-
-        if (response.ok) {
-          setState((prev) => ({ ...prev, status: 'success', progress: 100 }))
-          setTimeout(() => {
-            onComplete?.()
-            window.location.href = '/auth'
-          }, 1500)
-          return
-        }
-      } catch {
-        // 继续重试
-      }
-
-      if (attempts >= maxAttempts) {
-        setState((prev) => ({ ...prev, status: 'failed' }))
-        onFailed?.()
-      } else {
-        setTimeout(check, 2000)
-      }
-    }
-
-    check()
-  }, [onComplete, onFailed])
-
-  useEffect(() => {
-    // 进度条动画
-    const progressInterval = setInterval(() => {
-      setState((prev) => ({
-        ...prev,
-        progress: prev.progress >= 90 ? prev.progress : prev.progress + 1,
-      }))
-    }, 200)
-
-    // 计时器
-    const timerInterval = setInterval(() => {
-      setState((prev) => ({ ...prev, elapsedTime: prev.elapsedTime + 1 }))
-    }, 1000)
-
-    // 3秒后开始健康检查
-    const initialDelay = setTimeout(() => {
-      startHealthCheck()
-    }, 3000)
-
-    return () => {
-      clearInterval(progressInterval)
-      clearInterval(timerInterval)
-      clearTimeout(initialDelay)
-    }
-  }, [startHealthCheck])
-
-  return (
-    <RestartOverlayContent
-      state={state}
-      onRetry={startHealthCheck}
-      onComplete={onComplete}
-      onFailed={onFailed}
-      title={title}
-      description={description}
-      showAnimation={showAnimation}
-      className={className}
-    />
-  )
-}
-
-// ============ 背景动画 ============
-
 function BackgroundAnimation() {
   return (
-    <div className="absolute inset-0 overflow-hidden pointer-events-none">
+    <div className="pointer-events-none absolute inset-0 overflow-hidden">
       {/* 渐变圆环 */}
-      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px]">
-        <div className="absolute inset-0 rounded-full border border-primary/10 animate-[ping_3s_ease-in-out_infinite]" />
-        <div className="absolute inset-8 rounded-full border border-primary/10 animate-[ping_3s_ease-in-out_infinite_0.5s]" />
-        <div className="absolute inset-16 rounded-full border border-primary/10 animate-[ping_3s_ease-in-out_infinite_1s]" />
+      <div className="absolute top-1/2 left-1/2 h-[600px] w-[600px] -translate-x-1/2 -translate-y-1/2">
+        <div className="border-primary/10 absolute inset-0 animate-[ping_3s_ease-in-out_infinite] rounded-full border" />
+        <div className="border-primary/10 absolute inset-8 animate-[ping_3s_ease-in-out_infinite_0.5s] rounded-full border" />
+        <div className="border-primary/10 absolute inset-16 animate-[ping_3s_ease-in-out_infinite_1s] rounded-full border" />
       </div>
 
       {/* 浮动粒子 */}
-      <div className="absolute top-1/4 left-1/4 w-2 h-2 bg-primary/20 rounded-full animate-bounce" />
-      <div className="absolute top-3/4 right-1/4 w-3 h-3 bg-primary/15 rounded-full animate-bounce delay-150" />
-      <div className="absolute top-1/2 right-1/3 w-2 h-2 bg-primary/20 rounded-full animate-bounce delay-300" />
+      <div className="bg-primary/20 absolute top-1/4 left-1/4 h-2 w-2 animate-bounce rounded-full" />
+      <div className="bg-primary/15 absolute top-3/4 right-1/4 h-3 w-3 animate-bounce rounded-full delay-150" />
+      <div className="bg-primary/20 absolute top-1/2 right-1/3 h-2 w-2 animate-bounce rounded-full delay-300" />
     </div>
   )
 }
-

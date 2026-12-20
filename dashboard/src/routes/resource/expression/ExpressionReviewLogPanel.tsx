@@ -1,6 +1,6 @@
 import { Card } from '@/components/ui/card'
 import { RefreshCw, RotateCcw, XCircle } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -70,9 +70,19 @@ export function ExpressionReviewLogPanel({ onRescued }: ExpressionReviewLogPanel
   const [chatFilter, setChatFilter] = useState(ALL_CHATS_VALUE)
   const [loading, setLoading] = useState(false)
   const [processingId, setProcessingId] = useState<string | null>(null)
+  const logsRequestIdRef = useRef(0)
+  const chatListRequestIdRef = useRef(0)
   const { toast } = useToast()
 
+  useEffect(() => {
+    return () => {
+      logsRequestIdRef.current += 1
+      chatListRequestIdRef.current += 1
+    }
+  }, [])
+
   const loadLogs = useCallback(async () => {
+    const requestId = ++logsRequestIdRef.current
     try {
       setLoading(true)
       const result = await getExpressionReviewLogs({
@@ -80,49 +90,67 @@ export function ExpressionReviewLogPanel({ onRescued }: ExpressionReviewLogPanel
         passed: false,
         chat_id: chatFilter === ALL_CHATS_VALUE ? undefined : chatFilter,
       })
+      if (requestId !== logsRequestIdRef.current) return
       setEntries(result.data)
     } catch (error) {
+      if (requestId !== logsRequestIdRef.current) return
       toast({
         title: '加载失败',
         description: error instanceof Error ? error.message : '无法加载 AI 审核记录',
         variant: 'destructive',
       })
     } finally {
-      setLoading(false)
+      if (requestId === logsRequestIdRef.current) {
+        setLoading(false)
+      }
     }
   }, [chatFilter, toast])
 
   const loadChatList = useCallback(async () => {
-    try {
-      // 用 allSettled：任一数据源失败仍以另一数据源构建聊天流映射（保留原 best-effort 行为）
-      const [targetResult, logResult] = await Promise.allSettled([
-        getExpressionChatTargets(),
-        getExpressionReviewLogs({ limit: 200 }),
-      ])
-      const chatMap = new Map<string, ChatInfo>()
-      if (targetResult.status === 'fulfilled') {
-        targetResult.value.forEach((chat) => {
-          chatMap.set(chat.chat_id, chat)
-        })
-      }
-      if (logResult.status === 'fulfilled') {
-        logResult.value.data.forEach((entry) => {
-          if (!entry.session_id || chatMap.has(entry.session_id)) return
-          chatMap.set(entry.session_id, {
-            chat_id: entry.session_id,
-            chat_name: entry.chat_name || entry.session_id,
-            platform: null,
-            is_group: false,
-            use_expression: false,
-            enable_learning: false,
-          })
-        })
-      }
-      setChatList([...chatMap.values()])
-    } catch (error) {
-      console.error('加载聊天流列表失败:', error)
+    const requestId = ++chatListRequestIdRef.current
+    // 用 allSettled：任一数据源失败仍以另一数据源构建聊天流映射，同时反馈失败原因
+    const [targetResult, logResult] = await Promise.allSettled([
+      getExpressionChatTargets(),
+      getExpressionReviewLogs({ limit: 200 }),
+    ])
+    if (requestId !== chatListRequestIdRef.current) return
+    const chatMap = new Map<string, ChatInfo>()
+    const failures: string[] = []
+    if (targetResult.status === 'fulfilled') {
+      targetResult.value.forEach((chat) => {
+        chatMap.set(chat.chat_id, chat)
+      })
+    } else {
+      failures.push(
+        targetResult.reason instanceof Error ? targetResult.reason.message : '获取聊天目标失败'
+      )
     }
-  }, [])
+    if (logResult.status === 'fulfilled') {
+      logResult.value.data.forEach((entry) => {
+        if (!entry.session_id || chatMap.has(entry.session_id)) return
+        chatMap.set(entry.session_id, {
+          chat_id: entry.session_id,
+          chat_name: entry.chat_name || entry.session_id,
+          platform: null,
+          is_group: false,
+          use_expression: false,
+          enable_learning: false,
+        })
+      })
+    } else {
+      failures.push(
+        logResult.reason instanceof Error ? logResult.reason.message : '获取审核聊天记录失败'
+      )
+    }
+    setChatList([...chatMap.values()])
+    if (failures.length > 0) {
+      toast({
+        title: '加载聊天流列表失败',
+        description: failures.join('；'),
+        variant: 'destructive',
+      })
+    }
+  }, [toast])
 
   const handleApprove = useCallback(
     async (entry: ExpressionReviewLogEntry) => {
@@ -261,7 +289,7 @@ export function ExpressionReviewLogPanel({ onRescued }: ExpressionReviewLogPanel
         </Table>
       </div>
 
-      <div className="min-h-0 flex-1 divide-y divide-border/60 overflow-y-auto md:hidden">
+      <div className="divide-border/60 min-h-0 flex-1 divide-y overflow-y-auto md:hidden">
         {loading ? (
           <div className="text-muted-foreground px-4 py-8 text-center">
             <ThinkingIllustration size="sm" className="mx-auto" />

@@ -53,7 +53,7 @@ class RequestIdGenerator:
         """
         self._counter = start
 
-    async def next(self) -> int:
+    def next(self) -> int:
         """返回下一个请求 ID。
 
         Returns:
@@ -76,7 +76,7 @@ class Envelope(BaseModel):
 
     protocol_version: str = Field(default=PROTOCOL_VERSION, description="协议版本")
     """协议版本"""
-    request_id: int = Field(description="单调递增请求 ID")
+    request_id: int = Field(strict=True, description="单调递增请求 ID")
     """单调递增请求 ID"""
     message_type: MessageType = Field(description="消息类型")
     """消息类型"""
@@ -84,9 +84,13 @@ class Envelope(BaseModel):
     """RPC 方法名"""
     plugin_id: str = Field(default="", description="目标插件 ID")
     """目标插件 ID"""
-    timestamp_ms: int = Field(default_factory=lambda: int(time.time() * 1000), description="发送时间戳 (ms)")
+    timestamp_ms: int = Field(
+        default_factory=lambda: int(time.time() * 1000),
+        strict=True,
+        description="发送时间戳 (ms)",
+    )
     """发送时间戳 (ms)"""
-    timeout_ms: int = Field(default=30000, description="相对超时 (ms)")
+    timeout_ms: int = Field(default=30000, strict=True, description="相对超时 (ms)")
     """相对超时 (ms)"""
     payload: Dict[str, Any] = Field(default_factory=dict, description="业务数据")
     """业务数据"""
@@ -250,11 +254,7 @@ class LLMProviderDeclaration(BaseModel):
 
 
 class RegisterPluginPayload(BaseModel):
-    """插件组件注册请求载荷。
-
-    该模型同时用于 ``plugin.register_components`` 与兼容旧命名的
-    ``plugin.register_plugin`` 请求。
-    """
+    """插件组件注册请求载荷（``plugin.register_components``）。"""
 
     plugin_id: str = Field(description="插件 ID")
     """插件 ID"""
@@ -506,20 +506,6 @@ class UnloadPluginsResultPayload(BaseModel):
     """卸载失败原因"""
 
 
-class ReloadPluginPayload(BaseModel):
-    """插件重载请求载荷。"""
-
-    plugin_id: str = Field(description="目标插件 ID")
-    """目标插件 ID"""
-    reason: str = Field(default="manual", description="重载原因")
-    """重载原因"""
-    external_available_plugins: Dict[str, str] = Field(
-        default_factory=dict,
-        description="可视为已满足的外部依赖插件版本映射",
-    )
-    """可视为已满足的外部依赖插件版本映射"""
-
-
 class ReloadPluginsPayload(BaseModel):
     """批量插件重载请求载荷。"""
 
@@ -532,27 +518,6 @@ class ReloadPluginsPayload(BaseModel):
         description="可视为已满足的外部依赖插件版本映射",
     )
     """可视为已满足的外部依赖插件版本映射"""
-
-
-class ReloadPluginResultPayload(BaseModel):
-    """插件重载结果载荷。"""
-
-    success: bool = Field(description="是否重载成功")
-    """是否重载成功"""
-    requested_plugin_id: str = Field(description="请求重载的插件 ID")
-    """请求重载的插件 ID"""
-    reloaded_plugins: List[str] = Field(default_factory=list, description="成功完成重载的插件列表")
-    """成功完成重载的插件列表"""
-    unloaded_plugins: List[str] = Field(default_factory=list, description="本次已卸载的插件列表")
-    """本次已卸载的插件列表"""
-    inactive_plugins: List[str] = Field(default_factory=list, description="本次处于未激活状态的插件列表")
-    """本次处于未激活状态的插件列表"""
-    explicitly_disabled_plugins: List[str] = Field(
-        default_factory=list, description="仅因插件自身配置禁用而未激活的插件列表"
-    )
-    """仅因插件自身配置禁用而未激活的插件列表，不包含依赖阻塞"""
-    failed_plugins: Dict[str, str] = Field(default_factory=dict, description="重载失败的插件及原因")
-    """重载失败的插件及原因"""
 
 
 class ReloadPluginsResultPayload(BaseModel):

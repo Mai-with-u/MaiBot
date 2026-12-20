@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { APP_FULL_NAME, APP_NAME, APP_VERSION, formatVersion, getVersionInfo } from '../version'

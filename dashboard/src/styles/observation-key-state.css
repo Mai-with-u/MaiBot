@@ -12,3 +12,9 @@
   padding-bottom: 0.25rem;
   border-style: dashed;
 }
+
+/* 提示正文和 Radix 定位容器都应让鼠标穿透，避免覆盖键位时触发鼠标离开。 */
+[data-observation-key-tooltip='true'],
+[data-radix-popper-content-wrapper]:has(> [data-observation-key-tooltip='true']) {
+  pointer-events: none;
+}

@@ -2,109 +2,64 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 
 import { type AuthStatus, getAuthStatus } from '@/lib/auth'
-import { authApi } from '@/lib/http'
 
 const AUTH_STATUS_CACHE_MS = 30_000
-let cachedAuthStatus: (AuthStatus & { checkedAt: number }) | null = null
+let accessValidUntil = 0
 let authStatusPromise: Promise<AuthStatus> | null = null
 
-function readCachedAuthStatus(): AuthStatus | undefined {
-  if (!cachedAuthStatus) {
-    return undefined
-  }
-  if (Date.now() - cachedAuthStatus.checkedAt > AUTH_STATUS_CACHE_MS) {
-    cachedAuthStatus = null
-    return undefined
-  }
-  return cachedAuthStatus
-}
-
-async function resolveEntryRedirect(): Promise<'auth' | 'setup' | null> {
-  authStatusPromise ??= getAuthStatus()
+/** 首页路由和页面守卫共享检查结果，只缓存允许进入页面的状态。 */
+function getEntryStatus(): Promise<AuthStatus> {
+  if (authStatusPromise) return authStatusPromise
+  accessValidUntil = 0
+  authStatusPromise = getAuthStatus()
     .then((status) => {
-      cachedAuthStatus = { ...status, checkedAt: Date.now() }
+      if (status.authenticated && !status.requires_custom_token) {
+        accessValidUntil = Date.now() + AUTH_STATUS_CACHE_MS
+      }
       return status
     })
     .finally(() => {
       authStatusPromise = null
     })
+  return authStatusPromise
+}
 
-  const status = await authStatusPromise
-  if (!status.authenticated) {
-    return 'auth'
-  }
-  if (status.requires_custom_token) {
-    return 'setup'
-  }
-  return null
+/** 首页路由检查是否已认证。 */
+export async function checkAuth(): Promise<boolean> {
+  return (await getEntryStatus()).authenticated
 }
 
 export function useAuthGuard() {
   const navigate = useNavigate()
-  const [checking, setChecking] = useState(() => {
-    const cached = readCachedAuthStatus()
-    return cached?.authenticated !== true || cached.requires_custom_token === true
-  })
+  const [checking, setChecking] = useState(() => Date.now() >= accessValidUntil)
 
   useEffect(() => {
+    if (!checking) return
     let cancelled = false
-    const cached = readCachedAuthStatus()
-    if (cached?.authenticated === true && cached.requires_custom_token !== true) {
-      setChecking(false)
-      return () => {
-        cancelled = true
-      }
-    }
 
-    const verifyAuth = async () => {
-      try {
-        const redirectTarget = await resolveEntryRedirect()
-        if (cancelled) {
-          return
-        }
-        if (redirectTarget === 'auth') {
+    void getEntryStatus().then(
+      (status) => {
+        if (cancelled) return
+        if (!status.authenticated) {
           navigate({ to: '/auth' })
-        } else if (redirectTarget === 'setup') {
+        } else if (status.requires_custom_token) {
           navigate({ to: '/setup' })
-        }
-      } catch {
-        // 连接失败交给认证页显示等待状态并自动重试，不缓存为未登录。
-        if (!cancelled) {
-          navigate({ to: '/auth' })
-        }
-      } finally {
-        if (!cancelled) {
+        } else {
           setChecking(false)
         }
+      },
+      (error: unknown) => {
+        // 连接失败交给认证页显示等待状态并自动重试。
+        if (cancelled) return
+        console.error('检查认证状态失败:', error)
+        navigate({ to: '/auth' })
       }
-    }
-
-    verifyAuth()
+    )
 
     return () => {
       cancelled = true
     }
-  }, [navigate])
+  }, [checking, navigate])
 
   return { checking }
-}
-
-/**
- * 检查是否已认证（异步）
- */
-export async function checkAuth(): Promise<boolean> {
-  return (await getAuthStatus()).authenticated
-}
-
-/**
- * 检查是否需要首次配置
- */
-export async function checkFirstSetup(): Promise<boolean> {
-  try {
-    const data = await authApi.get<{ is_first_setup: boolean }>('/api/webui/setup/status')
-    return data.is_first_setup
-  } catch (error) {
-    console.error('检查首次配置状态失败:', error)
-    return false
-  }
 }

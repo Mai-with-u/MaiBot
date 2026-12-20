@@ -1,14 +1,16 @@
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Mapping, Sequence
+from typing import Any, Dict, Iterator, Mapping, Protocol, Sequence, Tuple, cast
 
 import base64
 import binascii
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
 
@@ -27,7 +29,12 @@ from src.llm_models.model_client.base_client import (
     RequestTraceContext,
     ResponseRequest,
 )
-from src.llm_models.generation_diagnostics import sanitize_diagnostic_url, sanitize_generation_diagnostic
+from src.llm_models.exceptions import RespNotOkException
+from src.llm_models.generation_diagnostics import (
+    format_upstream_error_detail,
+    sanitize_diagnostic_url,
+    sanitize_generation_diagnostic,
+)
 from src.llm_models.payload_content.context_item import (
     CONTEXT_ITEM_SCHEMA_VERSION,
     ContextItem,
@@ -45,7 +52,7 @@ from src.llm_models.payload_content.context_snapshot import (
     serialize_context_item_snapshot,
     serialize_context_items_snapshot,
 )
-from src.llm_models.payload_content.resp_format import RespFormat, RespFormatType
+from src.llm_models.payload_content.resp_format import JsonSchema, RespFormat, RespFormatType
 from src.llm_models.payload_content.tool_option import ToolCall, ToolOption, normalize_tool_options
 
 PROJECT_ROOT = get_instance_root()
@@ -58,6 +65,50 @@ SNAPSHOT_VERSION = 6
 DEFAULT_LLM_REQUEST_SNAPSHOT_LIMIT = 128
 
 logger = get_logger("llm_request_snapshot")
+
+PROMPT_PREVIEW_STORAGE_LOCK = threading.RLock()
+_storage_operation = ""
+
+
+@contextmanager
+def timed_prompt_preview_storage_lock(operation: str, *, quiet: bool = False) -> Iterator[None]:
+    """记录共享存储锁等待与持有时间，避免 llm_models 反向依赖 maisaka.display。"""
+    global _storage_operation
+
+    started_at = time.perf_counter()
+    thread_name = threading.current_thread().name
+    previous_operation = _storage_operation
+    waiting_owner = previous_operation or "空闲"
+    if not quiet:
+        logger.debug(f"存储锁等待开始: operation={operation} thread={thread_name} owner={waiting_owner}")
+    with PROMPT_PREVIEW_STORAGE_LOCK:
+        acquired_at = time.perf_counter()
+        wait_seconds = acquired_at - started_at
+        # 获取锁后再读取，兼容同线程 RLock 的嵌套调用。
+        previous_operation = _storage_operation
+        _storage_operation = f"{operation} thread={thread_name}"
+        log = logger.warning if wait_seconds >= 0.5 else logger.debug
+        if not quiet or wait_seconds >= 0.5:
+            log(
+                f"存储锁已获取: operation={operation} thread={thread_name} "
+                f"等待={wait_seconds:.3f}s waiting_owner={waiting_owner}"
+            )
+        try:
+            yield
+        finally:
+            hold_seconds = time.perf_counter() - acquired_at
+            _storage_operation = previous_operation
+            # 总耗时由外层操作告警，锁持有时间仅供诊断，避免重复告警。
+            if not quiet:
+                logger.debug(f"存储锁操作结束: operation={operation} thread={thread_name} 持有={hold_seconds:.3f}s")
+
+
+class _SnapshotCarrier(Protocol):
+    generation_trace_context: RequestTraceContext
+    request_snapshot_attempt: int
+    request_snapshot_path: str
+    request_snapshot_uri: str
+    request_snapshot_replay_command: str
 
 
 def _json_friendly(value: Any) -> Any:
@@ -380,7 +431,7 @@ def deserialize_response_format_snapshot(raw_response_format: Any) -> RespFormat
 
     format_type = RespFormatType(raw_format_type)
     raw_schema = raw_response_format.get("schema")
-    schema = raw_schema if isinstance(raw_schema, dict) else None
+    schema = cast(JsonSchema, raw_schema) if isinstance(raw_schema, dict) else None
     return RespFormat(format_type=format_type, schema=schema)
 
 
@@ -463,8 +514,8 @@ def serialize_api_provider_snapshot(api_provider: APIProvider) -> dict[str, Any]
         "auth_type": api_provider.auth_type,
         "base_url": api_provider.base_url,
         "client_type": api_provider.client_type,
-        "default_headers": _sanitize_provider_request(dict(api_provider.default_headers)),
-        "default_query": _sanitize_provider_request(dict(api_provider.default_query)),
+        "default_headers": sanitize_generation_diagnostic(dict(api_provider.default_headers)),
+        "default_query": sanitize_generation_diagnostic(dict(api_provider.default_query)),
         "model_list_endpoint": api_provider.model_list_endpoint,
         "name": api_provider.name,
         "organization": api_provider.organization,
@@ -557,43 +608,6 @@ def _build_audio_reference(audio_base64: str, mime_type: str) -> dict[str, Any]:
     return payload
 
 
-def _sanitize_provider_request(value: Any, *, key: str = "") -> Any:
-    """移除 Provider 请求中的重复正文、内联媒体和敏感认证字段。"""
-
-    normalized_key = key.strip().lower()
-    credential_key = normalized_key.replace("-", "_")
-    if credential_key in {
-        "api_key",
-        "apikey",
-        "authorization",
-        "auth_token",
-        "client_secret",
-        "credential",
-        "credentials",
-        "proxy_authorization",
-        "x_api_key",
-    } or credential_key.endswith(("_api_key", "_access_token", "_auth_token", "_secret")):
-        return "[已脱敏]"
-    if normalized_key in {"messages", "contents"}:
-        return "[见 request_items]"
-    if normalized_key in {"audio_base64", "image_base64", "base64"}:
-        return "[见媒体引用]"
-    if normalized_key.replace("-", "_") in {"encrypted_content", "thought_signature"}:
-        return "[仅在内存 replay fragment 中保留]"
-
-    friendly_value = _json_friendly(value)
-    if isinstance(friendly_value, dict):
-        return {
-            str(item_key): _sanitize_provider_request(item, key=str(item_key))
-            for item_key, item in friendly_value.items()
-        }
-    if isinstance(friendly_value, list):
-        return [_sanitize_provider_request(item) for item in friendly_value]
-    if isinstance(friendly_value, str) and friendly_value.startswith(("data:image/", "data:audio/")):
-        return "[见媒体引用]"
-    return friendly_value
-
-
 def _build_request_parameters(internal_request: dict[str, Any]) -> dict[str, Any]:
     """保留重放所需参数，同时排除已经提升为公共字段的正文和媒体。"""
 
@@ -606,7 +620,7 @@ def _build_request_parameters(internal_request: dict[str, Any]) -> dict[str, Any
         "tool_options",
     }
     return {
-        key: _sanitize_provider_request(value, key=key)
+        key: sanitize_generation_diagnostic(value, key=key)
         for key, value in internal_request.items()
         if key not in excluded_keys
     }
@@ -649,6 +663,16 @@ def record_failed_generation_attempt(
 
     attempt_number = trace_context.attempt or len(trace_context.generation_attempts) + 1
     started_timestamp = trace_context.current_attempt_started_at or time.time()
+    error_payload: dict[str, Any] = {
+        "message": str(error),
+        "status_code": error.status_code if isinstance(error, RespNotOkException) else getattr(error, "status_code", None),
+        "type": type(error).__name__,
+    }
+    if isinstance(error, RespNotOkException):
+        upstream_detail = format_upstream_error_detail(error.message, max_chars=4000)
+        if upstream_detail and upstream_detail != str(error):
+            error_payload["upstream_message"] = upstream_detail
+
     attempt = GenerationAttempt(
         attempt_id=f"{trace_context.request_id}:{attempt_number}",
         workflow_purpose=trace_context.request_type or trace_context.task_name,
@@ -664,11 +688,7 @@ def record_failed_generation_attempt(
         client_type=client_type,
         operation=operation,
         wire_protocol=client_type,
-        error={
-            "message": str(error),
-            "status_code": getattr(error, "status_code", None),
-            "type": type(error).__name__,
-        },
+        error=error_payload,
     )
     for index, existing_attempt in enumerate(trace_context.generation_attempts):
         if existing_attempt.provider_attempt == attempt_number:
@@ -701,8 +721,12 @@ def _build_display_path(file_path: Path) -> str:
         return resolved_path.as_posix()
 
 
-def _read_snapshot(snapshot_path: Path) -> Dict[str, Any]:
-    return json.loads(snapshot_path.read_text(encoding="utf-8"))
+def _read_snapshot(snapshot_path: Path) -> Tuple[Dict[str, Any], str]:
+    content = snapshot_path.read_text(encoding="utf-8")
+    payload = json.loads(content)
+    if not isinstance(payload, dict):
+        raise ValueError("请求快照必须是 JSON 对象")
+    return payload, content
 
 
 def _append_snapshot_event(
@@ -711,10 +735,11 @@ def _append_snapshot_event(
     """事件流只追加，不改写快照或已经保存的事件。"""
     from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
 
-    with PromptPreviewLogger._timed_storage_lock("snapshot.append_event"):
+    with timed_prompt_preview_storage_lock("snapshot.append_event"):
         if not snapshot_path.is_file():
             return
-        event["request_id"] = _read_snapshot(snapshot_path)["metadata"]["request_id"]
+        payload, _ = _read_snapshot(snapshot_path)
+        event["request_id"] = payload["metadata"]["request_id"]
         event["recorded_at"] = datetime.now().isoformat(timespec="seconds")
         PromptPreviewLogger.append_record_event(
             snapshot_path.with_suffix(".events.jsonl"),
@@ -725,19 +750,26 @@ def _append_snapshot_event(
 
 def read_request_snapshot(snapshot_path: Path) -> Dict[str, Any]:
     """读取原始快照并在内存汇总事件；兼容没有事件流的旧快照。"""
-    from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
+    payload, _ = read_request_snapshot_with_source(snapshot_path)
+    return payload
 
+
+def read_request_snapshot_with_source(snapshot_path: Path) -> Tuple[Dict[str, Any], str | None]:
+    """返回快照及其原文。合并事件后原文已过期，仅返回合并结果。"""
     with log_operation(logger, "snapshot.read", quiet=True, path=str(snapshot_path)):
-        payload = _read_snapshot(snapshot_path)
+        payload, content = _read_snapshot(snapshot_path)
         # 普通预览与不可变快照无需存储锁；只有实际存在事件流时才与追加互斥。
-        if not snapshot_path.with_suffix(".events.jsonl").exists():
-            return payload
-        with PromptPreviewLogger._timed_storage_lock("snapshot.read_events", quiet=True):
-            return _read_request_snapshot_events(snapshot_path, payload)
+        event_path = snapshot_path.with_suffix(".events.jsonl")
+        if not event_path.exists():
+            return payload, content
+        with timed_prompt_preview_storage_lock("snapshot.read_events", quiet=True):
+            try:
+                return _read_request_snapshot_events(event_path, payload), None
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"无法合并 {event_path.name} 中的事件，{exc}") from exc
 
 
-def _read_request_snapshot_events(snapshot_path: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
-    event_path = snapshot_path.with_suffix(".events.jsonl")
+def _read_request_snapshot_events(event_path: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
     if not event_path.exists():
         return payload
     with event_path.open(encoding="utf-8") as stream:
@@ -839,7 +871,6 @@ def save_failed_request_snapshot(
     internal_request: dict[str, Any],
     model_info: ModelInfo,
     operation: str,
-    provider_request: dict[str, Any],
     trace_context: RequestTraceContext | None = None,
 ) -> Path | None:
     """首次失败保存固定快照，后续失败只追加事件。"""
@@ -858,9 +889,10 @@ def save_failed_request_snapshot(
                 operation=operation,
                 trace_context=active_trace_context,
             )
-            error.generation_trace_context = active_trace_context
-            error.request_snapshot_attempt = generation_attempt.provider_attempt
-            with PromptPreviewLogger._timed_storage_lock("snapshot.save_transaction"):
+            snapshot_error = cast(_SnapshotCarrier, error)
+            snapshot_error.generation_trace_context = active_trace_context
+            snapshot_error.request_snapshot_attempt = generation_attempt.provider_attempt
+            with timed_prompt_preview_storage_lock("snapshot.save_transaction"):
                 snapshot_path = (
                     Path(active_trace_context.snapshot_path).resolve()
                     if active_trace_context.snapshot_path
@@ -917,7 +949,7 @@ def save_failed_request_snapshot(
 
 
 def _resolve_snapshot_from_exception(exception: Exception) -> tuple[Path | None, int]:
-    for candidate in (exception, getattr(exception, "__cause__", None)):
+    for candidate in (exception, exception.__cause__):
         if candidate is None:
             continue
         snapshot_path = str(getattr(candidate, "request_snapshot_path", "") or "")
@@ -933,7 +965,7 @@ def update_failed_request_attempt(
     status: str,
     retry_interval: float | None = None,
 ) -> None:
-    """追加异常对应尝试的后续状态，保留原始失败快照。"""
+    """追加异常对应尝试的后续状态（重试、切模型或最终失败），保留原始失败快照。"""
 
     snapshot_path, attempt_number = _resolve_snapshot_from_exception(exception)
     trace_context = getattr(exception, "generation_trace_context", None)
@@ -941,10 +973,14 @@ def update_failed_request_attempt(
         trace_context.replace_attempt_status(attempt_number, status)
     if snapshot_path is None:
         return
-    _append_snapshot_event(snapshot_path, {
-        "type": "attempt_status", "provider_attempt": attempt_number,
-        "status": status, "retry_interval": retry_interval,
-    })
+    event: Dict[str, Any] = {
+        "type": "attempt_status",
+        "provider_attempt": attempt_number,
+        "status": status,
+    }
+    if retry_interval is not None:
+        event["retry_interval"] = retry_interval
+    _append_snapshot_event(snapshot_path, event)
 
 
 @timed_operation(logger, "snapshot.mark_request_succeeded")
@@ -966,23 +1002,16 @@ def mark_request_succeeded(request: ClientRequest, response: APIResponse) -> Non
                 if trace_context.generation_attempts else [],
         }
         if isinstance(request, ResponseRequest):
-            event["request_items"] = serialize_context_items_snapshot(request.context_items)
+            from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
+
+            event["request_items"] = [
+                PromptCLIVisualizer.sanitize_structured_context_item_snapshot(
+                    serialize_context_item_snapshot(item),
+                    keep_base64=False,
+                )
+                for item in request.context_items
+            ]
         _append_snapshot_event(snapshot_path, event, image_assets)
-
-
-@timed_operation(logger, "snapshot.mark_request_final_failure")
-def mark_request_final_failure(exception: Exception) -> None:
-    """把一次逻辑请求标记为最终失败。"""
-
-    snapshot_path, attempt_number = _resolve_snapshot_from_exception(exception)
-    trace_context = getattr(exception, "generation_trace_context", None)
-    if isinstance(trace_context, RequestTraceContext):
-        trace_context.replace_attempt_status(attempt_number, "final_failed")
-    if snapshot_path is None:
-        return
-    _append_snapshot_event(snapshot_path, {
-        "type": "attempt_status", "provider_attempt": attempt_number, "status": "final_failed",
-    })
 
 
 def attach_request_snapshot(exception: Exception, snapshot_path: Path | None) -> None:
@@ -990,14 +1019,15 @@ def attach_request_snapshot(exception: Exception, snapshot_path: Path | None) ->
     if snapshot_path is None:
         return
 
-    exception.request_snapshot_path = str(snapshot_path.resolve())
-    exception.request_snapshot_uri = snapshot_path.resolve().as_uri()
-    exception.request_snapshot_replay_command = build_replay_command(snapshot_path)
+    attached = cast(_SnapshotCarrier, exception)
+    attached.request_snapshot_path = str(snapshot_path.resolve())
+    attached.request_snapshot_uri = snapshot_path.resolve().as_uri()
+    attached.request_snapshot_replay_command = build_replay_command(snapshot_path)
 
 
 def has_request_snapshot(exception: Exception) -> bool:
-    """鍒ゆ柇寮傚父鏄惁宸插叧鑱斾簡璇锋眰蹇収銆?"""
-    for candidate in (exception, getattr(exception, "__cause__", None)):
+    """判断异常是否已关联了请求快照。"""
+    for candidate in (exception, exception.__cause__):
         if candidate is None:
             continue
         if getattr(candidate, "request_snapshot_path", ""):
@@ -1012,7 +1042,7 @@ def format_request_snapshot_log_info(exception: Exception, *, include_snapshot_p
         exception: 携带请求快照信息的异常。
         include_snapshot_path: 是否输出本地快照路径；模型运行日志默认只需要可重放命令。
     """
-    for candidate in (exception, getattr(exception, "__cause__", None)):
+    for candidate in (exception, exception.__cause__):
         if candidate is None:
             continue
 

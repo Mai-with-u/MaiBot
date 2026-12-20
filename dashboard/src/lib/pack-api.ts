@@ -2,11 +2,11 @@
  * 模型配置 Pack API
  *
  * 与 Cloudflare Workers Pack 服务（statsApi 实例，与统计服务同源）
- * 和主后端模型配置接口（backendApi 实例）交互。
- * 请求样板（认证、解析、错误格式化）由 @/lib/http 的请求客户端承担；
- * 本文件只声明 endpoint、业务错误文案与 Pack 服务包络的解包规则。
+ * 和本地模型配置接口（config-api）交互。
+ * 请求样板（认证、解析、错误格式化）由 @/lib/http 的请求客户端承担。
  */
-import { ApiError, backendApi, statsApi } from '@/lib/http'
+import { getModelConfig, updateModelConfig, type ModelConfigData } from '@/lib/config-api'
+import { ApiError, statsApi } from '@/lib/http'
 
 // ============ 类型定义 ============
 
@@ -132,11 +132,8 @@ export interface ApplyPackConflicts {
       base_url: string
     }>
   }>
-  new_providers: PackProvider[]
-  conflicting_models: Array<{
-    pack_model: string
-    local_model: string
-  }>
+  providers_to_write: Array<{ provider: PackProvider; previous_url?: string }>
+  conflicting_models: string[]
 }
 
 /**
@@ -152,16 +149,16 @@ interface PackEnvelope {
 type LocalProviderConfig = PackProvider & { api_key?: string }
 
 /** /api/webui/config/model 返回的本地模型配置（仅声明本文件用到的字段） */
-interface LocalModelConfig {
+interface LocalModelConfig extends ModelConfigData {
   api_providers: LocalProviderConfig[]
   models: PackModel[]
-  model_task_config: Record<string, PackTaskConfig>
+  model_task_config?: Record<string, PackTaskConfig>
 }
 
-/** 模型配置接口响应体：{ success, config } 包络 */
-interface ModelConfigResponse {
-  success?: boolean
-  config?: LocalModelConfig
+/** 以检测冲突时读取的配置和版本为准，避免覆盖向导打开期间的修改。 */
+export interface PackPreview {
+  config: LocalModelConfig
+  conflicts: ApplyPackConflicts
 }
 
 // ============ API 函数 ============
@@ -207,19 +204,11 @@ export async function getPack(packId: string): Promise<ModelPack> {
  * 记录 Pack 下载
  */
 export async function recordPackDownload(packId: string, userId?: string): Promise<void> {
-  // 下载计数为尽力而为的统计：原实现不检查 response.ok 也不读取响应体，
-  // HTTP 层失败不影响调用方；网络层失败（status 为 undefined）保持抛出。
-  try {
-    await statsApi.post('/pack/download', {
-      body: { pack_id: packId, user_id: userId },
-      parse: 'response',
-      errorMessage: '记录 Pack 下载失败',
-    })
-  } catch (error) {
-    if (!(error instanceof ApiError) || error.status === undefined) {
-      throw error
-    }
-  }
+  await statsApi.post('/pack/download', {
+    body: { pack_id: packId, user_id: userId },
+    parse: 'response',
+    errorMessage: '记录 Pack 下载失败',
+  })
 }
 
 /**
@@ -255,55 +244,60 @@ export async function checkPackLike(packId: string, userId: string): Promise<boo
 /**
  * 检测应用 Pack 时的冲突
  */
-export async function detectPackConflicts(pack: ModelPack): Promise<ApplyPackConflicts> {
-  // 获取当前配置
-  const responseData = await backendApi.get<ModelConfigResponse>('/api/webui/config/model', {
-    errorMessage: '获取当前模型配置失败',
-  })
-  const currentConfig = (responseData.config || responseData) as LocalModelConfig
-
+export async function detectPackConflicts(pack: ModelPack): Promise<PackPreview> {
+  const config = (await getModelConfig()) as LocalModelConfig
   const conflicts: ApplyPackConflicts = {
     existing_providers: [],
-    new_providers: [],
+    providers_to_write: [],
     conflicting_models: [],
   }
 
-  // 检测提供商冲突
-  const localProviders = currentConfig.api_providers || []
+  // 优先按 URL 复用提供商，未匹配的条目和保存时一样按名称判断是否覆盖。
+  const providerUrls = new Map(config.api_providers.map((p) => [p.name, p.base_url]))
   for (const packProvider of pack.providers) {
     // 按 URL 匹配 - 找出所有匹配的本地提供商
-    const matchedProviders = localProviders.filter((p: { base_url: string; name: string }) => {
-      const localNormalized = normalizeUrl(p.base_url)
-      const packNormalized = normalizeUrl(packProvider.base_url)
-      return localNormalized === packNormalized
-    })
+    const packUrl = normalizeUrl(packProvider.base_url)
+    const matchedProviders = config.api_providers.filter(
+      (p) => normalizeUrl(p.base_url) === packUrl
+    )
 
     if (matchedProviders.length > 0) {
       conflicts.existing_providers.push({
         pack_provider: packProvider,
-        local_providers: matchedProviders.map((p: { name: string; base_url: string }) => ({
+        local_providers: matchedProviders.map((p) => ({
           name: p.name,
           base_url: p.base_url,
         })),
       })
     } else {
-      conflicts.new_providers.push(packProvider)
-    }
-  }
-
-  // 检测模型名称冲突
-  const localModels = currentConfig.models || []
-  for (const packModel of pack.models) {
-    const conflictModel = localModels.find((m: { name: string }) => m.name === packModel.name)
-    if (conflictModel) {
-      conflicts.conflicting_models.push({
-        pack_model: packModel.name,
-        local_model: conflictModel.name,
+      conflicts.providers_to_write.push({
+        provider: packProvider,
+        previous_url: providerUrls.get(packProvider.name),
       })
     }
   }
 
-  return conflicts
+  // 检测模型名称冲突
+  const localNames = new Set(config.models.map((model) => model.name))
+  for (const packModel of pack.models) {
+    if (localNames.has(packModel.name)) {
+      conflicts.conflicting_models.push(packModel.name)
+    }
+  }
+
+  return { config, conflicts }
+}
+
+/** 同名条目在原位置替换，新条目追加到末尾。 */
+function mergeByName<T extends { name: string }>(local: T[], incoming: T[]): T[] {
+  const result = [...local]
+  const positions = new Map(local.map((item, index) => [item.name, index]))
+  for (const entry of incoming) {
+    const index = positions.get(entry.name) ?? result.length
+    result[index] = entry
+    positions.set(entry.name, index)
+  }
+  return result
 }
 
 /**
@@ -311,127 +305,64 @@ export async function detectPackConflicts(pack: ModelPack): Promise<ApplyPackCon
  */
 export async function applyPack(
   pack: ModelPack,
+  config: LocalModelConfig,
   options: ApplyPackOptions,
   providerMapping: Record<string, string>, // pack_provider_name -> local_provider_name
   newProviderApiKeys: Record<string, string> // provider_name -> api_key
 ): Promise<void> {
-  // 获取当前配置
-  const responseData = await backendApi.get<ModelConfigResponse>('/api/webui/config/model', {
-    errorMessage: '获取当前模型配置失败',
-  })
-  const currentConfig = (responseData.config || responseData) as LocalModelConfig
+  const changes: Record<string, unknown> = {}
+  const { selected_providers, selected_models, selected_tasks } = options
 
-  // 1. 处理提供商
+  // 1. 已映射到本地的提供商沿用原配置和密钥。
   if (options.apply_providers) {
-    const providersToApply = options.selected_providers
-      ? pack.providers.filter((p) => options.selected_providers!.includes(p.name))
-      : pack.providers
-
-    for (const packProvider of providersToApply) {
-      // 检查是否映射到已有提供商
-      if (providerMapping[packProvider.name]) {
-        // 使用已有提供商，不需要添加
-        continue
-      }
-
-      // 添加新提供商
-      const newProvider = {
-        ...packProvider,
-        api_key: newProviderApiKeys[packProvider.name] ?? '',
-      }
-
-      // 检查是否已存在同名提供商
-      const existingIndex = currentConfig.api_providers.findIndex(
-        (p: { name: string }) => p.name === packProvider.name
+    const providers = pack.providers
+      .filter(
+        (p) =>
+          !providerMapping[p.name] && (!selected_providers || selected_providers.includes(p.name))
       )
-
-      if (existingIndex >= 0) {
-        // 覆盖
-        currentConfig.api_providers[existingIndex] = newProvider
-      } else {
-        // 添加
-        currentConfig.api_providers.push(newProvider)
-      }
-    }
+      .map((p) => ({ ...p, api_key: newProviderApiKeys[p.name] ?? '' }))
+    if (providers.length) changes.api_providers = mergeByName(config.api_providers, providers)
   }
 
-  // 2. 处理模型
-  if (options.apply_models) {
-    const modelsToApply = options.selected_models
-      ? pack.models.filter((m) => options.selected_models!.includes(m.name))
-      : pack.models
-
-    for (const packModel of modelsToApply) {
-      // 映射提供商名称
-      const actualProvider = providerMapping[packModel.api_provider] || packModel.api_provider
-
-      const newModel = {
-        ...packModel,
-        api_provider: actualProvider,
-      }
-
-      // 检查是否已存在同名模型
-      const existingIndex = currentConfig.models.findIndex(
-        (m: { name: string }) => m.name === packModel.name
-      )
-
-      if (existingIndex >= 0) {
-        // 覆盖
-        currentConfig.models[existingIndex] = newModel
-      } else {
-        // 添加
-        currentConfig.models.push(newModel)
-      }
-    }
+  // 2. 映射模型使用的提供商。
+  const models = selected_models
+    ? pack.models.filter((m) => selected_models.includes(m.name))
+    : pack.models
+  if (options.apply_models && models.length) {
+    changes.models = mergeByName(
+      config.models,
+      models.map((m) => ({
+        ...m,
+        api_provider: providerMapping[m.api_provider] || m.api_provider,
+      }))
+    )
   }
 
-  // 3. 处理任务配置
+  // 3. 任务按名称合并，仅提交已选中的任务，并移除跳过的模型。
   if (options.apply_task_config) {
-    const taskKeys = options.selected_tasks || Object.keys(pack.task_config)
+    const tasks: Record<string, PackTaskConfig> = {}
+    const appliedModelNames = new Set(models.map((model) => model.name))
+    for (const taskKey of selected_tasks ?? Object.keys(pack.task_config)) {
+      const task = pack.task_config[taskKey as keyof PackTaskConfigs]
+      if (!task) continue
+      const modelList = task.model_list.filter((name) => appliedModelNames.has(name))
+      if (!modelList.length) continue
 
-    for (const taskKey of taskKeys) {
-      const packTaskConfig = pack.task_config[taskKey as keyof PackTaskConfigs]
-      if (!packTaskConfig) continue
-
-      // 映射模型名称（如果模型名称被跳过，则从任务列表中移除）
-      const appliedModelNames = new Set(options.selected_models || pack.models.map((m) => m.name))
-      const filteredModelList = packTaskConfig.model_list.filter((name) =>
-        appliedModelNames.has(name)
-      )
-
-      if (filteredModelList.length === 0) continue
-
-      const newTaskConfig = {
-        ...packTaskConfig,
-        model_list: filteredModelList,
-      }
-
-      if (options.task_mode === 'replace') {
-        // 替换模式
-        currentConfig.model_task_config[taskKey] = newTaskConfig
-      } else {
-        // 追加模式
-        const existingConfig = currentConfig.model_task_config[taskKey]
-        if (existingConfig) {
-          // 合并模型列表（去重）
-          const mergedList = [...new Set([...existingConfig.model_list, ...filteredModelList])]
-          currentConfig.model_task_config[taskKey] = {
-            ...existingConfig,
-            model_list: mergedList,
-          }
-        } else {
-          currentConfig.model_task_config[taskKey] = newTaskConfig
-        }
-      }
+      const existing = config.model_task_config?.[taskKey]
+      // 追加模式仅合并模型列表并去重，其他参数沿用本地值。
+      tasks[taskKey] =
+        options.task_mode === 'append' && existing
+          ? { model_list: [...new Set([...existing.model_list, ...modelList])] }
+          : { ...task, model_list: modelList }
+    }
+    if (Object.keys(tasks).length) {
+      changes.model_task_config = tasks
+      changes._task_revision = config._task_revision
     }
   }
 
-  // 保存配置（原实现不读取保存接口的响应体，保持 parse: 'response'）
-  await backendApi.post('/api/webui/config/model', {
-    body: currentConfig,
-    parse: 'response',
-    errorMessage: '保存配置失败',
-  })
+  if (!Object.keys(changes).length) throw new Error('所选内容没有可应用的配置')
+  await updateModelConfig(changes, config._shared_catalog.revision)
 }
 
 // ============ 辅助函数 ============

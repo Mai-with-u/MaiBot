@@ -35,7 +35,10 @@ const importOptions: {
 ]
 
 /** 生产页面和设计预览使用同一棵展示组件，数据来源由外部提供。 */
-export function DataTransferWorkspace({ viewModel: model, headerActions }: {
+export function DataTransferWorkspace({
+  viewModel: model,
+  headerActions,
+}: {
   viewModel: DataTransferViewModel
   headerActions?: ReactNode
 }) {
@@ -94,7 +97,7 @@ export function DataTransferWorkspace({ viewModel: model, headerActions }: {
           <TransferJobProgress
             job={model.exportJob}
             actions={
-              isTransferJobRunning(model.exportJob) ? (
+              isTransferJobRunning(model.exportJob) && model.exportJob.progress < 100 ? (
                 <Button
                   variant="outline"
                   size="sm"
@@ -170,6 +173,9 @@ export function DataTransferWorkspace({ viewModel: model, headerActions }: {
                             ? `保留至 ${new Date(job.expires_at * 1000).toLocaleString()}`
                             : '文件已过期或已删除'}
                         </span>
+                        {job.error && job.job_id !== model.exportJob?.job_id && (
+                          <span className="text-destructive block">{job.error}</span>
+                        )}
                       </span>
                     }
                     actions={

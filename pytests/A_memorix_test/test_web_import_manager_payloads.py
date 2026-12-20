@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import asyncio
 import json
@@ -377,7 +378,10 @@ async def test_staged_upload_must_stay_under_import_root(tmp_path: Path, monkeyp
     )
 
     task = manager._tasks[summary["task_id"]]
-    assert Path(task.files[0].temp_path).is_relative_to(data_dir / "imports" / "tasks")
+    temp_path = task.files[0].temp_path
+    if temp_path is None:
+        raise AssertionError("staged temp_path 未写入")
+    assert Path(temp_path).is_relative_to(data_dir / "imports" / "tasks")
     outside_file = tmp_path / "outside.txt"
     outside_file.write_text("outside", encoding="utf-8")
     with pytest.raises(ValueError, match="必须位于导入目录"):
@@ -742,7 +746,7 @@ async def test_persist_processed_chunk_rejects_non_object_before_paragraph_write
     file_record = SimpleNamespace(source_path="", source_kind="paste", name="demo.txt")
 
     with pytest.raises(ValueError, match="分块抽取结果 必须返回 JSON 对象"):
-        await manager._persist_processed_chunk(file_record, _build_chunk(["bad"]))
+        await manager._persist_processed_chunk(cast(ImportFileRecord, file_record), _build_chunk(["bad"]))
 
     assert metadata_store.paragraphs == []
 
@@ -798,7 +802,7 @@ async def test_persist_processed_chunk_skips_invalid_nested_items() -> None:
     file_record = SimpleNamespace(source_path="", source_kind="paste", name="demo.txt")
 
     await manager._persist_processed_chunk(
-        file_record,
+        cast(ImportFileRecord, file_record),
         _build_chunk(
             {
                 "triples": [{"subject": "Alice", "predicate": "持有", "object": "地图"}, ["bad"]],
@@ -821,7 +825,7 @@ async def test_persist_processed_chunk_accepts_hash_shaped_business_names() -> N
     obj = "b" * 32
 
     await manager._persist_processed_chunk(
-        file_record,
+        cast(ImportFileRecord, file_record),
         _build_chunk(
             {
                 "entities": [subject],
@@ -843,7 +847,7 @@ async def test_persist_processed_chunk_writes_chat_id_metadata() -> None:
     file_record = SimpleNamespace(source_path="", source_kind="paste", name="demo.txt")
 
     await manager._persist_processed_chunk(
-        file_record,
+        cast(ImportFileRecord, file_record),
         _build_chunk({"entities": ["Alice"]}),
         metadata={"chat_id": "session-1"},
     )
@@ -858,7 +862,7 @@ async def test_persist_processed_chunk_keeps_events_in_metadata_instead_of_entit
     file_record = SimpleNamespace(source_path="", source_kind="paste", name="chat.txt")
 
     await manager._persist_processed_chunk(
-        file_record,
+        cast(ImportFileRecord, file_record),
         _build_chunk(
             {
                 "events": ["用户甲发送了一张图片"],
@@ -885,7 +889,7 @@ async def test_persist_processed_chunk_does_not_hold_storage_lock_during_embeddi
 
     await asyncio.gather(
         manager._persist_processed_chunk(
-            file_record,
+            cast(ImportFileRecord, file_record),
             ProcessedChunk(
                 type=KnowledgeType.FACTUAL,
                 source=SourceInfo(file="demo.txt", offset_start=0, offset_end=4),
@@ -894,7 +898,7 @@ async def test_persist_processed_chunk_does_not_hold_storage_lock_during_embeddi
             ),
         ),
         manager._persist_processed_chunk(
-            file_record,
+            cast(ImportFileRecord, file_record),
             ProcessedChunk(
                 type=KnowledgeType.FACTUAL,
                 source=SourceInfo(file="demo.txt", offset_start=5, offset_end=9),
@@ -992,7 +996,7 @@ async def test_dual_pool_import_writes_graph_vectors_to_graph_store() -> None:
     file_record = SimpleNamespace(source_path="", source_kind="paste", name="demo.txt")
 
     await manager._persist_processed_chunk(
-        file_record,
+        cast(ImportFileRecord, file_record),
         ProcessedChunk(
             type=KnowledgeType.FACTUAL,
             source=SourceInfo(file="demo.txt", offset_start=0, offset_end=4),
@@ -1035,7 +1039,7 @@ async def test_dual_pool_import_batches_entity_and_relation_embeddings() -> None
     file_record = SimpleNamespace(source_path="", source_kind="paste", name="demo.txt")
 
     await manager._persist_processed_chunk(
-        file_record,
+        cast(ImportFileRecord, file_record),
         ProcessedChunk(
             type=KnowledgeType.FACTUAL,
             source=SourceInfo(file="demo.txt", offset_start=0, offset_end=8),
@@ -1122,7 +1126,7 @@ async def test_high_concurrency_persist_processed_chunks_keep_all_writes_consist
 
     async def persist(index: int) -> None:
         await manager._persist_processed_chunk(
-            file_record,
+            cast(ImportFileRecord, file_record),
             ProcessedChunk(
                 type=KnowledgeType.FACTUAL,
                 source=SourceInfo(file="stress.txt", offset_start=index * 10, offset_end=index * 10 + 9),
@@ -1276,7 +1280,10 @@ async def test_import_process_is_terminated_when_active_run_is_cancelled(monkeyp
     monkeypatch.setattr(manager, "_terminate_process", terminate_process)
 
     run_task = asyncio.create_task(
-        manager._wait_for_import_process(process, task_id="task-process-cancel")
+        manager._wait_for_import_process(
+            cast(asyncio.subprocess.Process, process),
+            task_id="task-process-cancel",
+        )
     )
     await process_started.wait()
     run_task.cancel()

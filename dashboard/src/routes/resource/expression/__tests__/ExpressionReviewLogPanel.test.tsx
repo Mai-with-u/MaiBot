@@ -77,16 +77,6 @@ beforeEach(() => {
   toastMock.mockClear()
   vi.mocked(getExpressionChatTargets).mockResolvedValue([])
   mockLogs([])
-  // Radix Select 在 jsdom 下需要 pointer-capture 相关桩
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
 })
 
 function getDesktopTable() {
@@ -201,6 +191,22 @@ describe('ExpressionReviewLogPanel', () => {
         expect.objectContaining({
           title: '加载失败',
           description: '网络错误',
+          variant: 'destructive',
+        })
+      )
+    })
+  })
+
+  it('聊天目标列表加载失败时显示错误 toast 并保留日志侧聊天流', async () => {
+    vi.mocked(getExpressionChatTargets).mockRejectedValueOnce(new Error('聊天目标服务异常'))
+    mockLogs([makeEntry({ id: 'log-partial', session_id: 'chat-fallback', chat_name: '回退群' })])
+
+    render(<ExpressionReviewLogPanel />)
+    await waitFor(() => {
+      expect(toastMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: '加载聊天流列表失败',
+          description: '聊天目标服务异常',
           variant: 'destructive',
         })
       )

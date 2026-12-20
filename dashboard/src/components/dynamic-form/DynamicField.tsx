@@ -1,30 +1,31 @@
-import * as React from "react"
-import { CircleAlert, Plus, Trash2 } from "lucide-react"
-import { useTranslation } from "react-i18next"
+import * as React from 'react'
+import { CircleAlert, Plus, Trash2 } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { DraftNumberInput } from "@/components/ui/draft-number-input"
-import { KeyValueEditor } from "@/components/ui/key-value-editor"
-import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Slider } from "@/components/ui/slider"
-import { DiscreteSlider } from "@/components/ui/discrete-slider"
-import { Switch } from "@/components/ui/switch"
-import { Textarea } from "@/components/ui/textarea"
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { DraftNumberInput } from '@/components/ui/draft-number-input'
+import { KeyValueEditor } from '@/components/ui/key-value-editor'
+import { Label } from '@/components/ui/label'
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip"
-import { useMediaQuery } from "@/hooks/use-media-query"
-import { cn } from "@/lib/utils"
-import { resolveFieldLabel } from "@/lib/config-label"
-import type { FieldSchema } from "@/types/config-schema"
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Slider } from '@/components/ui/slider'
+import { DiscreteSlider } from '@/components/ui/discrete-slider'
+import { Switch } from '@/components/ui/switch'
+import { Textarea } from '@/components/ui/textarea'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { useMediaQuery } from '@/hooks/use-media-query'
+import { cn } from '@/lib/utils'
+import { resolveFieldLabel } from '@/lib/config-label'
+import type { FieldSchema } from '@/types/config-schema'
 
-import { fieldTitleClassName } from "./fieldStyle"
-import { MobileTextSheetField } from "./MobileTextSheetField"
+import { fieldTitleClassName } from './fieldStyle'
+import { MobileTextSheetField } from './MobileTextSheetField'
 
 const ARRAY_DRAFT_LINE_PATTERN = /\r\n|\n|\r/
 const TAG_DRAFT_SPLIT_PATTERN = /[\r\n,，;；]+/
@@ -81,12 +82,9 @@ function PrimitiveArrayEditor({
   const itemType = schema.items?.type ?? 'string'
   const arrayValue = React.useMemo(
     () => resolvePrimitiveArrayValue(value, schema.default),
-    [schema.default, value],
+    [schema.default, value]
   )
-  const formattedValue = React.useMemo(
-    () => formatPrimitiveArrayDraft(arrayValue),
-    [arrayValue],
-  )
+  const formattedValue = React.useMemo(() => formatPrimitiveArrayDraft(arrayValue), [arrayValue])
   const [draftValue, setDraftValue] = React.useState(formattedValue)
   const isFocusedRef = React.useRef(false)
 
@@ -136,20 +134,17 @@ function TokenListEditor({
   schema,
   value,
 }: Pick<DynamicFieldProps, 'onChange' | 'schema' | 'value'> & { mode: TokenListEditorMode }) {
-  const items = React.useMemo(
-    () => {
-      if (mode === 'array') {
-        return resolvePrimitiveArrayValue(value, schema.default).map((item) => String(item ?? ''))
-      }
+  const items = React.useMemo(() => {
+    if (mode === 'array') {
+      return resolvePrimitiveArrayValue(value, schema.default).map((item) => String(item ?? ''))
+    }
 
-      const stringValue = typeof value === 'string' ? value : String(schema.default ?? '')
-      return stringValue
-        .split(/[,，]/)
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0)
-    },
-    [mode, schema.default, value],
-  )
+    const stringValue = typeof value === 'string' ? value : String(schema.default ?? '')
+    return stringValue
+      .split(/[,，]/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+  }, [mode, schema.default, value])
   const [draftValue, setDraftValue] = React.useState('')
   const fieldLabel = resolveFieldLabel(schema)
   const placeholder = schema['x-placeholder'] ?? '输入后按回车添加'
@@ -208,14 +203,14 @@ function TokenListEditor({
           {items.map((item, index) => (
             <div
               key={`${item}-${index}`}
-              className="grid min-w-0 grid-cols-[minmax(0,1fr)_2rem] items-center gap-2 rounded-md border bg-muted/20 px-2.5 py-2"
+              className="bg-muted/20 grid min-w-0 grid-cols-[minmax(0,1fr)_2rem] items-center gap-2 rounded-md border px-2.5 py-2"
             >
               <span className="min-w-0 truncate font-mono text-sm">{item}</span>
               <Button
                 type="button"
                 size="icon"
                 variant="ghost"
-                className="h-8 w-8 text-destructive hover:text-destructive"
+                className="text-destructive hover:text-destructive h-8 w-8"
                 aria-label={`删除${item}`}
                 title={`删除${item}`}
                 onClick={() => removeItem(index)}
@@ -232,7 +227,7 @@ function TokenListEditor({
 
 /**
  * DynamicField - 根据字段类型和 x-widget 渲染对应的 shadcn/ui 组件
- * 
+ *
  * 渲染逻辑：
  * 1. x-widget 优先：如果 schema 有 x-widget，使用对应组件
  * 2. type 回退：如果没有 x-widget，根据 type 选择默认组件
@@ -246,7 +241,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
   const { i18n } = useTranslation()
   const fieldLabel = resolveFieldLabel(schema, i18n.language)
   // 手机上长文本改为「列表行 + 底部弹层编辑」
-  const isMobileViewport = useMediaQuery("(max-width: 1023.98px)")
+  const isMobileViewport = useMediaQuery('(max-width: 1023.98px)')
   const isNumericField = schema.type === 'integer' || schema.type === 'number'
 
   const parseNumericValue = (rawValue: unknown, fallbackValue: unknown = 0) => {
@@ -282,7 +277,9 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
   }
 
   const numericValue = parseNumericValue(value, schema.default)
-  const [sliderDraftValue, setSliderDraftValue] = React.useState(() => formatNumericValue(numericValue))
+  const [sliderDraftValue, setSliderDraftValue] = React.useState(() =>
+    formatNumericValue(numericValue)
+  )
   const sliderInputFocusedRef = React.useRef(false)
 
   React.useEffect(() => {
@@ -301,12 +298,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
         ? (value as Record<string, unknown>)
         : {}
 
-    return (
-      <KeyValueEditor
-        value={objectValue}
-        onChange={onChange}
-      />
-    )
+    return <KeyValueEditor value={objectValue} onChange={onChange} />
   }
 
   const optionDescriptions = schema['x-option-descriptions'] ?? {}
@@ -314,7 +306,8 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
   const hasOptionDescriptions = Object.keys(optionDescriptions).length > 0
   const descriptionDisplay = schema['x-description-display'] ?? 'label-hover'
   const fieldDescription = schema.description
-  const inlineDescription = descriptionDisplay === 'inline' && !hasOptionDescriptions ? fieldDescription : ''
+  const inlineDescription =
+    descriptionDisplay === 'inline' && !hasOptionDescriptions ? fieldDescription : ''
 
   const renderDescriptionTooltip = (trigger: React.ReactElement, side: 'top' | 'right' = 'top') => {
     if (!fieldDescription) return trigger
@@ -322,13 +315,11 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
     return (
       <TooltipProvider delayDuration={150}>
         <Tooltip>
-          <TooltipTrigger asChild>
-            {trigger}
-          </TooltipTrigger>
+          <TooltipTrigger asChild>{trigger}</TooltipTrigger>
           <TooltipContent
             side={side}
             align="start"
-            className="max-w-80 whitespace-pre-line bg-popover text-popover-foreground"
+            className="bg-popover text-popover-foreground max-w-80 whitespace-pre-line"
           >
             {fieldDescription}
           </TooltipContent>
@@ -345,9 +336,9 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
             className={cn(
               fieldTitleClassName(
                 schema,
-                "inline-flex min-w-0 items-center gap-1.5 text-[15px] leading-6",
+                'inline-flex min-w-0 items-center gap-1.5 text-[15px] leading-6'
               ),
-              descriptionDisplay === 'label-hover' && fieldDescription && "cursor-help",
+              descriptionDisplay === 'label-hover' && fieldDescription && 'cursor-help'
             )}
           >
             <span className="break-words">{fieldLabel}</span>
@@ -355,24 +346,22 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
           </Label>
         )
 
-        return descriptionDisplay === 'label-hover'
-          ? renderDescriptionTooltip(label)
-          : label
+        return descriptionDisplay === 'label-hover' ? renderDescriptionTooltip(label) : label
       })()}
-      {descriptionDisplay === 'icon' && fieldDescription && (
+      {descriptionDisplay === 'icon' &&
+        fieldDescription &&
         renderDescriptionTooltip(
           <button
             type="button"
             aria-label={`${fieldLabel} 说明`}
-            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none"
           >
             <CircleAlert className="h-4 w-4" />
           </button>,
-          'right',
-        )
-      )}
+          'right'
+        )}
       {inlineDescription && (
-        <span className="text-[13px] leading-6 text-muted-foreground whitespace-pre-line">
+        <span className="text-muted-foreground text-[13px] leading-6 whitespace-pre-line">
           {inlineDescription}
         </span>
       )}
@@ -386,9 +375,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
     const widget = schema['x-widget']
     const type = schema.type
     const resolvedWidget =
-      isNumericField && (widget === 'input' || widget === 'number' || !widget)
-        ? 'number'
-        : widget
+      isNumericField && (widget === 'input' || widget === 'number' || !widget) ? 'number' : widget
 
     // x-widget 优先
     if (resolvedWidget) {
@@ -401,12 +388,14 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
               label={fieldLabel}
               disabled={schema.readOnly}
               value={String(value ?? schema.default ?? '')}
-              options={(schema.options ?? []).map(option => ({
+              options={(schema.options ?? []).map((option) => ({
                 value: option,
                 label: optionLabels[option] ?? option,
                 description: optionDescriptions[option],
               }))}
-              onValueChange={nextValue => onChange(type === 'boolean' ? nextValue === 'true' : nextValue)}
+              onValueChange={(nextValue) =>
+                onChange(type === 'boolean' ? nextValue === 'true' : nextValue)
+              }
             />
           )
         case 'input':
@@ -419,12 +408,21 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
           return renderSwitch()
         case 'tags':
           if (type === 'array' && schema.items?.type === 'string') {
-            return <TokenListEditor mode="array" schema={schema} value={value} onChange={onChange} />
+            return (
+              <TokenListEditor mode="array" schema={schema} value={value} onChange={onChange} />
+            )
           }
           return renderPrimitiveArrayEditor()
         case 'comma-list':
           if (type === 'string') {
-            return <TokenListEditor mode="comma-string" schema={schema} value={value} onChange={onChange} />
+            return (
+              <TokenListEditor
+                mode="comma-string"
+                schema={schema}
+                value={value}
+                onChange={onChange}
+              />
+            )
           }
           return renderTextInput()
         case 'talk-time':
@@ -441,7 +439,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
             return renderObjectEditor()
           }
           return (
-            <div className="rounded-md border border-dashed border-muted-foreground/25 bg-muted/10 p-4 text-center text-sm text-muted-foreground">
+            <div className="border-muted-foreground/25 bg-muted/10 text-muted-foreground rounded-md border border-dashed p-4 text-center text-sm">
               Custom field requires Hook
             </div>
           )
@@ -465,7 +463,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
       case 'array':
         if (!schema.items || schema.items.type === 'object') {
           return (
-            <div className="rounded-md border border-dashed border-muted-foreground/25 bg-muted/10 p-4 text-center text-sm text-muted-foreground">
+            <div className="border-muted-foreground/25 bg-muted/10 text-muted-foreground rounded-md border border-dashed p-4 text-center text-sm">
               Complex array requires Hook
             </div>
           )
@@ -477,7 +475,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
         return renderTextarea()
       default:
         return (
-          <div className="rounded-md border border-dashed border-muted-foreground/25 bg-muted/10 p-4 text-center text-sm text-muted-foreground">
+          <div className="border-muted-foreground/25 bg-muted/10 text-muted-foreground rounded-md border border-dashed p-4 text-center text-sm">
             Unknown field type: {type}
           </div>
         )
@@ -496,9 +494,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
         data-dynamic-field-widget="switch"
         className="grid min-h-10 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 py-1.5"
       >
-        <div className="min-w-0">
-          {renderFieldHeader()}
-        </div>
+        <div className="min-w-0">{renderFieldHeader()}</div>
         <Switch
           className="shrink-0 justify-self-end"
           checked={checked}
@@ -634,12 +630,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
           ? String(schema.default ?? '')
           : String(value)
     const trimmedValue = strValue.trim()
-    const mode =
-      trimmedValue === ''
-        ? 'fallback'
-        : trimmedValue === '*'
-          ? 'always'
-          : 'range'
+    const mode = trimmedValue === '' ? 'fallback' : trimmedValue === '*' ? 'always' : 'range'
     const rangeValue = mode === 'range' ? strValue : ''
 
     const selectFallback = () => onChange('')
@@ -688,13 +679,12 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
    * 渲染 Textarea 组件（用于 textarea 类型或 x-widget: textarea）
    */
   const renderTextarea = () => {
-    const strValue = typeof value === 'string' ? value : (schema.default as string ?? '')
-    const minHeight = typeof schema['x-textarea-min-height'] === 'number'
-      ? schema['x-textarea-min-height']
-      : undefined
-    const rows = typeof schema['x-textarea-rows'] === 'number'
-      ? schema['x-textarea-rows']
-      : 4
+    const strValue = typeof value === 'string' ? value : ((schema.default as string) ?? '')
+    const minHeight =
+      typeof schema['x-textarea-min-height'] === 'number'
+        ? schema['x-textarea-min-height']
+        : undefined
+    const rows = typeof schema['x-textarea-rows'] === 'number' ? schema['x-textarea-rows'] : 4
 
     return (
       <Textarea
@@ -710,13 +700,13 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
    * 渲染 Select 组件（用于 select 类型或 x-widget: select）
    */
   const renderSelect = () => {
-    const strValue = typeof value === 'string' ? value : (schema.default as string ?? '')
+    const strValue = typeof value === 'string' ? value : ((schema.default as string) ?? '')
     const options = schema.options ?? []
     const renderOptionLabel = (option: string) => optionLabels[option] ?? option
 
     if (options.length === 0) {
       return (
-        <div className="rounded-md border border-dashed border-muted-foreground/25 bg-muted/10 p-4 text-center text-sm text-muted-foreground">
+        <div className="border-muted-foreground/25 bg-muted/10 text-muted-foreground rounded-md border border-dashed p-4 text-center text-sm">
           No options available for select
         </div>
       )
@@ -724,10 +714,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
 
     return (
       <Select value={strValue} onValueChange={(val) => onChange(val)}>
-        <SelectTrigger
-          className={inlineRightInputClassName}
-          style={inlineRightInputStyle}
-        >
+        <SelectTrigger className={inlineRightInputClassName} style={inlineRightInputStyle}>
           <SelectValue placeholder={`Select ${fieldLabel}`} />
         </SelectTrigger>
         <SelectContent>
@@ -745,7 +732,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
                     <TooltipContent
                       side="right"
                       align="center"
-                      className="max-w-72 bg-popover text-popover-foreground"
+                      className="bg-popover text-popover-foreground max-w-72"
                     >
                       {description}
                     </TooltipContent>
@@ -771,8 +758,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
 
   // 判断当前字段是否为 Switch/Boolean 类型（独立处理布局）
   const isBoolean =
-    schema['x-widget'] === 'switch' ||
-    (!schema['x-widget'] && schema.type === 'boolean')
+    schema['x-widget'] === 'switch' || (!schema['x-widget'] && schema.type === 'boolean')
   const supportsInlineRight =
     schema['x-layout'] === 'inline-right' &&
     ['input', 'number', 'password', 'select', undefined].includes(schema['x-widget']) &&
@@ -782,13 +768,14 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
   const inlineRightInputWidth =
     isNumericField && (!schemaInputWidth || schemaInputWidth === '12rem')
       ? defaultInlineRightInputWidth
-      : schemaInputWidth ?? defaultInlineRightInputWidth
+      : (schemaInputWidth ?? defaultInlineRightInputWidth)
   const inlineRightInputStyle = supportsInlineRight ? { width: inlineRightInputWidth } : undefined
-  const inlineRightInputClassName = supportsInlineRight ? '!w-[var(--field-input-width)]' : undefined
+  const inlineRightInputClassName = supportsInlineRight
+    ? '!w-[var(--field-input-width)]'
+    : undefined
 
   const isTextarea =
-    schema['x-widget'] === 'textarea' ||
-    (!schema['x-widget'] && schema.type === 'textarea')
+    schema['x-widget'] === 'textarea' || (!schema['x-widget'] && schema.type === 'textarea')
   if (isTextarea && isMobileViewport) {
     return (
       <div
@@ -819,10 +806,11 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
         className="grid min-h-10 min-w-0 grid-cols-1 items-center gap-1.5 py-1.5 sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-3"
         style={{ '--field-input-width': inlineRightInputWidth } as React.CSSProperties}
       >
-        <div className="min-w-0">
-          {renderFieldHeader()}
-        </div>
-        <div className="min-w-20 justify-self-start sm:justify-self-end" style={{ width: inlineRightInputWidth }}>
+        <div className="min-w-0">{renderFieldHeader()}</div>
+        <div
+          className="min-w-20 justify-self-start sm:justify-self-end"
+          style={{ width: inlineRightInputWidth }}
+        >
           {renderInputComponent()}
         </div>
       </div>

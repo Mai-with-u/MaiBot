@@ -20,6 +20,7 @@ export interface DataListQueryParams<TFilters> {
   /** 已防抖的搜索值（searchDebounceMs 为 0 时即为输入框当前值） */
   search: string
   filters: TFilters
+  signal: AbortSignal
 }
 
 export interface UseDataListConfig<TItem, TFilters, TId> {
@@ -106,6 +107,7 @@ export function useDataList<TItem, TFilters, TId = string>(
     return () => clearTimeout(timer)
   }, [searchInput, searchDebounceMs])
   const search = searchDebounceMs > 0 ? debouncedSearch : searchInput
+  const debouncing = search !== searchInput
 
   // 参数变化时清空选中：仅在非空时新建 Set，避免空集反复重建触发渲染
   const clearSelection = useCallback(() => {
@@ -114,14 +116,17 @@ export function useDataList<TItem, TFilters, TId = string>(
 
   const query = useQuery({
     queryKey: [domain, 'list', { page, pageSize, search, filters }],
-    queryFn: () => config.queryFn({ page, pageSize, search, filters }),
-    // 翻页/改参时保留上一页数据（含 total）直到新页落定：稳住分页钳制、避免骨架屏闪烁
+    queryFn: ({ signal }) => config.queryFn({ page, pageSize, search, filters, signal }),
+    // 上一页的总数用于稳定分页，旧行不能参与当前范围的展示和操作。
     placeholderData: keepPreviousData,
     ...config.queryOptions,
+    enabled: !debouncing && config.queryOptions?.enabled !== false,
   })
 
+  const isPending = debouncing || query.isPending || query.isPlaceholderData
   // useMemo 稳定空数组引用，避免 query 无数据时 items 每次渲染换引用、波及 toggleAll 依赖
-  const items = useMemo(() => query.data?.items ?? [], [query.data?.items])
+  const rows = isPending ? undefined : query.data?.items
+  const items = useMemo(() => rows ?? [], [rows])
   const total = query.data?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
@@ -227,10 +232,10 @@ export function useDataList<TItem, TFilters, TId = string>(
     items,
     total,
     totalPages,
-    isPending: query.isPending,
+    isPending,
     isFetching: query.isFetching,
-    isError: query.isError,
-    error: query.error,
+    isError: !debouncing && query.isError,
+    error: debouncing ? null : query.error,
     refetch: query.refetch,
     invalidate,
     page,

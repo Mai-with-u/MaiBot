@@ -1,5 +1,5 @@
 import { ImagePlus, Paperclip, Send, X } from 'lucide-react'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useRef, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -9,6 +9,7 @@ import { MessageComposerFrame } from '@/components/ui/conversation'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 
 import type { ChatImageAttachment } from './types'
+import type { createChatDrafts } from './utils'
 import { ChatUserIdentity } from './ChatUserIdentity'
 import { UserEmojiManager } from './UserEmojiManager'
 
@@ -16,8 +17,8 @@ interface ChatComposerProps {
   files?: Array<{ file_ref: string; name: string }>
   onAddFiles?: (files: FileList) => void
   onRemoveFile?: (ref: string) => void
-  value: string
-  onChange: (value: string) => void
+  tabId: string
+  drafts: ReturnType<typeof createChatDrafts>
   onSend: () => void
   onAddImages: (files: FileList) => void
   onRemoveImage: (id: string) => void
@@ -40,8 +41,8 @@ export function ChatComposer({
   files = [],
   onAddFiles,
   onRemoveFile,
-  value,
-  onChange,
+  tabId,
+  drafts,
   onSend,
   onAddImages,
   onRemoveImage,
@@ -59,21 +60,23 @@ export function ChatComposer({
   const { t } = useTranslation()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const attachmentInputRef = useRef<HTMLInputElement>(null)
-  const [draft, setDraft] = useState(value)
+  const draft = useSyncExternalStore(drafts.subscribe, () => drafts.read(tabId))
   const composingRef = useRef(false)
-
-  // 首页带入的文字、发送后清空等外部变化同步到输入区。
-  useLayoutEffect(() => setDraft(value), [value])
 
   const canSend = !disabled && (draft.trim().length > 0 || images.length > 0 || files.length > 0)
   const handleSend = () => {
     if (!canSend || composingRef.current) return
     onSend()
-    setDraft('')
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !composingRef.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+    if (
+      e.key === 'Enter' &&
+      !e.shiftKey &&
+      !composingRef.current &&
+      !e.nativeEvent.isComposing &&
+      e.keyCode !== 229
+    ) {
       e.preventDefault()
       handleSend()
     }
@@ -108,16 +111,45 @@ export function ChatComposer({
       }
       tools={
         <>
-          {onAddFiles && <>
-            <input ref={attachmentInputRef} className="hidden" type="file" multiple disabled={disabled}
-              onChange={e => { if (e.target.files) onAddFiles(e.target.files); e.currentTarget.value = '' }} />
-            <Button type="button" size="icon-sm" variant="ghost" disabled={disabled} aria-label={t('files.upload')}
-              title={t('files.upload')} onClick={() => attachmentInputRef.current?.click()}><Paperclip /></Button>
-            {files.map(file => <Button key={file.file_ref} type="button" variant="outline" size="sm"
-              onClick={() => onRemoveFile?.(file.file_ref)} title={t('files.removeAttachment')}>
-              <span className="max-w-32 truncate">{file.name}</span><X />
-            </Button>)}
-          </>}
+          {onAddFiles && (
+            <>
+              <input
+                ref={attachmentInputRef}
+                className="hidden"
+                type="file"
+                multiple
+                disabled={disabled}
+                onChange={(e) => {
+                  if (e.target.files) onAddFiles(e.target.files)
+                  e.currentTarget.value = ''
+                }}
+              />
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                disabled={disabled}
+                aria-label={t('files.upload')}
+                title={t('files.upload')}
+                onClick={() => attachmentInputRef.current?.click()}
+              >
+                <Paperclip />
+              </Button>
+              {files.map((file) => (
+                <Button
+                  key={file.file_ref}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onRemoveFile?.(file.file_ref)}
+                  title={t('files.removeAttachment')}
+                >
+                  <span className="max-w-32 truncate">{file.name}</span>
+                  <X />
+                </Button>
+              ))}
+            </>
+          )}
           <input
             ref={fileInputRef}
             className="hidden"
@@ -184,15 +216,13 @@ export function ChatComposer({
         minHeight={56}
         placeholder={isConnected ? t('chat.input.placeholder') : t('chat.input.waiting')}
         value={draft}
-        onChange={(e) => {
-          setDraft(e.target.value)
-          onChange(e.target.value)
+        onChange={(e) => drafts.write(tabId, e.target.value)}
+        onCompositionStart={() => {
+          composingRef.current = true
         }}
-        onCompositionStart={() => { composingRef.current = true }}
         onCompositionEnd={(e) => {
           composingRef.current = false
-          setDraft(e.currentTarget.value)
-          onChange(e.currentTarget.value)
+          drafts.write(tabId, e.currentTarget.value)
         }}
         onKeyDown={handleKeyDown}
       />

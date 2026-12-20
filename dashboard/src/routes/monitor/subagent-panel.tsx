@@ -12,8 +12,12 @@ import { cn } from '@/lib/utils'
 
 import { InspectorRow, InspectorSection } from './inspector-rows'
 import { setSubagentPanelState, useSubagentPanelState } from './subagent-panel-state'
-import type { SubagentRoundInfo, SubagentTaskInfo, SubagentToolCallInfo } from './use-maisaka-monitor'
-import { useMaisakaMonitorSession } from './use-maisaka-monitor'
+import type {
+  SubagentRoundInfo,
+  SubagentTaskInfo,
+  SubagentToolCallInfo,
+} from './use-maisaka-monitor'
+import { useSubagentTasks } from './use-maisaka-monitor'
 
 // ─── 展示辅助 ─────────────────────────────────────────────────
 
@@ -147,9 +151,14 @@ function ToolCallRow({ toolCall }: { toolCall: SubagentToolCallInfo }) {
 function RoundBlock({ round, isConclusion }: { round: SubagentRoundInfo; isConclusion: boolean }) {
   return (
     <>
-      <InspectorSection title={`第 ${round.roundIndex} 轮`} meta={isConclusion ? '给出结论' : undefined} />
+      <InspectorSection
+        title={`第 ${round.roundIndex} 轮`}
+        meta={isConclusion ? '给出结论' : undefined}
+      />
       {round.content && !isConclusion && (
-        <InspectorRow className="leading-relaxed break-words whitespace-pre-wrap">{round.content}</InspectorRow>
+        <InspectorRow className="leading-relaxed break-words whitespace-pre-wrap">
+          {round.content}
+        </InspectorRow>
       )}
       {round.toolCalls.map((toolCall) => (
         <ToolCallRow key={toolCall.call.id} toolCall={toolCall} />
@@ -162,7 +171,9 @@ function TaskDetail({ task }: { task: SubagentTaskInfo }) {
   return (
     <>
       <InspectorSection title="任务" />
-      <InspectorRow className="leading-relaxed break-words whitespace-pre-wrap">{task.description}</InspectorRow>
+      <InspectorRow className="leading-relaxed break-words whitespace-pre-wrap">
+        {task.description}
+      </InspectorRow>
       <InspectorSection title="授权工具" />
       <InspectorRow className={task.grantedTools.length ? 'font-mono' : undefined}>
         {task.grantedTools.length ? task.grantedTools.join(' · ') : '无'}
@@ -173,7 +184,9 @@ function TaskDetail({ task }: { task: SubagentTaskInfo }) {
           key={round.roundIndex}
           round={round}
           isConclusion={
-            task.status === 'completed' && index === task.rounds.length - 1 && round.toolCalls.length === 0
+            task.status === 'completed' &&
+            index === task.rounds.length - 1 &&
+            round.toolCalls.length === 0
           }
         />
       ))}
@@ -187,7 +200,9 @@ function TaskDetail({ task }: { task: SubagentTaskInfo }) {
       {task.status === 'completed' && (
         <>
           <InspectorSection title="结论" />
-          <InspectorRow className="leading-relaxed break-words whitespace-pre-wrap">{task.conclusion}</InspectorRow>
+          <InspectorRow className="leading-relaxed break-words whitespace-pre-wrap">
+            {task.conclusion}
+          </InspectorRow>
         </>
       )}
       {task.status === 'failed' && (
@@ -207,7 +222,7 @@ function TaskDetail({ task }: { task: SubagentTaskInfo }) {
 /** 检查器右侧栏的「子代理」视图：任务列表 + 选中任务的过程。 */
 export function SubagentInspectorView() {
   const { selectedTaskKey, focusCallId } = useSubagentPanelState()
-  const { subagentTasks } = useMaisakaMonitorSession()
+  const subagentTasks = useSubagentTasks()
 
   // 运行中的排在前面，其余按开始时间从新到旧
   const sortedTasks = useMemo(

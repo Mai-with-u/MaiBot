@@ -31,15 +31,8 @@ export interface BackendManagerProps {
 }
 
 export function BackendManager({ open, onOpenChange }: BackendManagerProps) {
-  const {
-    activeId,
-    addBackend,
-    backends,
-    loading,
-    removeBackend,
-    switchBackend,
-    updateBackend,
-  } = useBackendConnections()
+  const { activeId, addBackend, backends, loading, removeBackend, switchBackend, updateBackend } =
+    useBackendConnections()
 
   const [editConn, setEditConn] = useState<Partial<BackendConnection> | null>(null)
   const [deleteConn, setDeleteConn] = useState<BackendConnection | null>(null)
@@ -85,7 +78,7 @@ export function BackendManager({ open, onOpenChange }: BackendManagerProps) {
 
           {loading ? (
             <div className="flex h-32 items-center justify-center">
-              <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+              <Loader2 className="text-muted-foreground h-6 w-6 animate-spin" />
             </div>
           ) : (
             <DialogBody className="pr-4">
@@ -104,20 +97,21 @@ export function BackendManager({ open, onOpenChange }: BackendManagerProps) {
                           {isActive ? (
                             <Check className="h-5 w-5 text-blue-500" />
                           ) : (
-                            <div className="h-3 w-3 rounded-full bg-muted-foreground/30 ml-1" title="未知状态" />
+                            <div
+                              className="bg-muted-foreground/30 ml-1 h-3 w-3 rounded-full"
+                              title="未知状态"
+                            />
                           )}
                         </div>
                         <div className="flex flex-col overflow-hidden">
-                          <span className="truncate font-medium leading-none">
-                            {backend.name}
-                          </span>
-                          <span className="truncate text-xs text-muted-foreground mt-1">
+                          <span className="truncate leading-none font-medium">{backend.name}</span>
+                          <span className="text-muted-foreground mt-1 truncate text-xs">
                             {backend.url}
                           </span>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1 ml-2">
+                      <div className="ml-2 flex items-center gap-1">
                         {!isActive && (
                           <Button
                             variant="ghost"
@@ -159,7 +153,7 @@ export function BackendManager({ open, onOpenChange }: BackendManagerProps) {
             </DialogBody>
           )}
 
-          <div className="flex justify-end pt-4 border-t">
+          <div className="flex justify-end border-t pt-4">
             <Button
               className="w-full"
               onClick={() => setEditConn({ name: '', url: 'http://', isDefault: false })}
@@ -207,11 +201,7 @@ export function BackendManager({ open, onOpenChange }: BackendManagerProps) {
             </Button>
             <Button
               onClick={handleSave}
-              disabled={
-                !editConn?.name ||
-                !editConn?.url ||
-                !/^https?:\/\//.test(editConn.url)
-              }
+              disabled={!editConn?.name || !editConn?.url || !/^https?:\/\//.test(editConn.url)}
               data-dialog-action="confirm"
             >
               保存

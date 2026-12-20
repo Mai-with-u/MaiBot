@@ -3,11 +3,13 @@
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from typing import Any, cast
 
 import json
 import random
 
 import pytest
+from sqlalchemy import Table
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -17,6 +19,14 @@ from src.common.database.database_model import ModelUsage, StatisticsAggregation
 from src.services import statistics_usage_hourly as hourly
 from src.services.statistics_usage_hourly import UsageHourlyState
 from src.services.statistics_usage_rules import bucket_start, normalize_usage_record
+
+
+def _table(model: type[Any]) -> Table:
+    table = cast(Any, model).__table__
+    if not isinstance(table, Table):
+        raise TypeError(f"{model.__name__} 没有 SQLAlchemy Table")
+    return table
+
 
 NOW = datetime(2026, 11, 5, 18, 37, 21, 123456)
 PERIODS = [
@@ -37,23 +47,25 @@ def make_records(count: int = 3000, seed: int = 7) -> list[dict]:
     for record_id in range(1, count + 1):
         # 大多数落在 46 天内，少量晚于基准时刻（逐条统计没有上限，汇总统计也必须算进去）
         offset = timedelta(seconds=rng.uniform(-46 * 86400, 600))
-        records.append({
-            "id": record_id,
-            "timestamp": NOW + offset,
-            "request_type": rng.choice(["maisaka.planner", "replyer", "", None, "a.b.c"]),
-            "model_api_provider_name": rng.choice(["ds", "openai", "", None]),
-            "model_assign_name": rng.choice(["flash", "", None]),
-            "model_name": rng.choice(["deepseek-v4", "gpt-4o", "", None]),
-            "session_id": rng.choice(["", "  chat-1 ", "chat-2", None]),
-            "prompt_tokens": rng.choice([0, 12, 1500, None]),
-            "completion_tokens": rng.choice([0, 7, 300, None]),
-            "prompt_cache_enabled": rng.choice([True, False]),
-            "prompt_cache_hit_tokens": rng.choice([0, 5, 900, -3, None]),
-            "prompt_cache_miss_tokens": rng.choice([0, 4, None]),
-            "cost": rng.choice([0.0, 0.0012, 0.31, None]),
-            "time_cost": rng.choice([0.0, -1.0, None, 0.4, 2.5, 13.75]),
-            "task_name": rng.choice(["replyer", "embedding", "image_embedding", "", None]),
-        })
+        records.append(
+            {
+                "id": record_id,
+                "timestamp": NOW + offset,
+                "request_type": rng.choice(["maisaka.planner", "replyer", "", None, "a.b.c"]),
+                "model_api_provider_name": rng.choice(["ds", "openai", "", None]),
+                "model_assign_name": rng.choice(["flash", "", None]),
+                "model_name": rng.choice(["deepseek-v4", "gpt-4o", "", None]),
+                "session_id": rng.choice(["", "  chat-1 ", "chat-2", None]),
+                "prompt_tokens": rng.choice([0, 12, 1500, None]),
+                "completion_tokens": rng.choice([0, 7, 300, None]),
+                "prompt_cache_enabled": rng.choice([True, False]),
+                "prompt_cache_hit_tokens": rng.choice([0, 5, 900, -3, None]),
+                "prompt_cache_miss_tokens": rng.choice([0, 4, None]),
+                "cost": rng.choice([0.0, 0.0012, 0.31, None]),
+                "time_cost": rng.choice([0.0, -1.0, None, 0.4, 2.5, 13.75]),
+                "task_name": rng.choice(["replyer", "embedding", "image_embedding", "", None]),
+            }
+        )
     return records
 
 
@@ -61,7 +73,8 @@ def install_in_memory_sources(monkeypatch, records: list[dict], cursor: int) -> 
     """明细与汇总都由同一批内存记录提供；汇总只含 id <= cursor 的记录，模拟刷新后才写入的记录。"""
 
     monkeypatch.setattr(
-        statistic, "fetch_model_usage_since",
+        statistic,
+        "fetch_model_usage_since",
         lambda start: [r for r in records if r["timestamp"] >= start],
     )
 
@@ -88,8 +101,15 @@ def install_in_memory_sources(monkeypatch, records: list[dict], cursor: int) -> 
                 totals[1] += metrics[7]
                 totals[2] += metrics[8]
         return [
-            {"request_type": k[0], "provider_name": k[1], "model_name": k[2], "task_name": k[3],
-             "count": v[0], "sum": v[1], "sum_sq": v[2]}
+            {
+                "request_type": k[0],
+                "provider_name": k[1],
+                "model_name": k[2],
+                "task_name": k[3],
+                "count": v[0],
+                "sum": v[1],
+                "sum_sq": v[2],
+            }
             for k, v in grouped.items()
         ]
 
@@ -100,14 +120,27 @@ def install_in_memory_sources(monkeypatch, records: list[dict], cursor: int) -> 
             time_cost = record["time_cost"] or 0.0
             if record["timestamp"] < start or time_cost <= 0:
                 continue
-            key = (record["request_type"], record["model_api_provider_name"], record["model_assign_name"],
-                   record["model_name"], record["task_name"])
+            key = (
+                record["request_type"],
+                record["model_api_provider_name"],
+                record["model_assign_name"],
+                record["model_name"],
+                record["task_name"],
+            )
             grouped[key][0] += 1
             grouped[key][1] += time_cost
             grouped[key][2] += time_cost * time_cost
         return [
-            {"request_type": k[0], "model_api_provider_name": k[1], "model_assign_name": k[2],
-             "model_name": k[3], "task_name": k[4], "count": v[0], "sum": v[1], "sum_sq": v[2]}
+            {
+                "request_type": k[0],
+                "model_api_provider_name": k[1],
+                "model_assign_name": k[2],
+                "model_name": k[3],
+                "task_name": k[4],
+                "count": v[0],
+                "sum": v[1],
+                "sum_sq": v[2],
+            }
             for k, v in grouped.items()
         ]
 
@@ -115,11 +148,14 @@ def install_in_memory_sources(monkeypatch, records: list[dict], cursor: int) -> 
     monkeypatch.setattr(statistic, "fetch_usage_duration_moments", fetch_usage_duration_moments)
     monkeypatch.setattr(statistic, "fetch_model_duration_aggregates_since", fetch_model_duration_aggregates_since)
     monkeypatch.setattr(
-        statistic, "fetch_usage_records_between",
+        statistic,
+        "fetch_usage_records_between",
         lambda start, end: [r for r in records if r["timestamp"] >= start and (end is None or r["timestamp"] < end)],
     )
     monkeypatch.setattr(
-        statistic, "fetch_usage_records_after_id", lambda last_id: [r for r in records if r["id"] > last_id],
+        statistic,
+        "fetch_usage_records_after_id",
+        lambda last_id: [r for r in records if r["id"] > last_id],
     )
 
 
@@ -191,7 +227,12 @@ def usage_db(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'usage.db'}")
     SQLModel.metadata.create_all(
         engine,
-        tables=[ModelUsage.__table__, StatisticsAggregationCursor.__table__, StatisticsUsageHourly.__table__, hourly.migration_copies],
+        tables=[
+            _table(ModelUsage),
+            _table(StatisticsAggregationCursor),
+            _table(StatisticsUsageHourly),
+            hourly.migration_copies,
+        ],
     )
 
     @contextmanager
@@ -219,17 +260,26 @@ def insert_usage(engine, records):
         for record in records:
             if record["timestamp"] is None:
                 continue
-            session.add(ModelUsage(
-                id=record["id"], timestamp=record["timestamp"],
-                request_type=record["request_type"] or "", model_api_provider_name=record["model_api_provider_name"] or "",
-                model_assign_name=record["model_assign_name"], model_name=record["model_name"] or "",
-                session_id=record["session_id"] or "", task_name=record["task_name"],
-                prompt_tokens=record["prompt_tokens"] or 0, completion_tokens=record["completion_tokens"] or 0,
-                total_tokens=0, prompt_cache_enabled=record["prompt_cache_enabled"],
-                prompt_cache_hit_tokens=record["prompt_cache_hit_tokens"] or 0,
-                prompt_cache_miss_tokens=record["prompt_cache_miss_tokens"] or 0,
-                cost=record["cost"] or 0.0, time_cost=record["time_cost"],
-            ))
+            session.add(
+                ModelUsage(
+                    id=record["id"],
+                    timestamp=record["timestamp"],
+                    request_type=record["request_type"] or "",
+                    model_api_provider_name=record["model_api_provider_name"] or "",
+                    model_assign_name=record["model_assign_name"],
+                    model_name=record["model_name"] or "",
+                    session_id=record["session_id"] or "",
+                    task_name=record["task_name"],
+                    prompt_tokens=record["prompt_tokens"] or 0,
+                    completion_tokens=record["completion_tokens"] or 0,
+                    total_tokens=0,
+                    prompt_cache_enabled=record["prompt_cache_enabled"],
+                    prompt_cache_hit_tokens=record["prompt_cache_hit_tokens"] or 0,
+                    prompt_cache_miss_tokens=record["prompt_cache_miss_tokens"] or 0,
+                    cost=record["cost"] or 0.0,
+                    time_cost=record["time_cost"],
+                )
+            )
         session.commit()
 
 
@@ -238,9 +288,17 @@ def stored_totals(engine) -> dict:
         rows = session.exec(select(StatisticsUsageHourly)).all()
     return {
         (row.bucket_time, row.request_type, row.provider_name, row.model_name, row.task_name, row.session_id): (
-            row.request_count, row.prompt_tokens, row.completion_tokens, row.cache_hit_tokens,
-            row.cache_miss_tokens, round(row.cost, 9), row.duration_count, round(row.duration_sum, 9),
-            round(row.duration_sum_sq, 9), row.response_time_count, round(row.response_time_sum, 9),
+            row.request_count,
+            row.prompt_tokens,
+            row.completion_tokens,
+            row.cache_hit_tokens,
+            row.cache_miss_tokens,
+            round(row.cost, 9),
+            row.duration_count,
+            round(row.duration_sum, 9),
+            round(row.duration_sum_sq, 9),
+            row.response_time_count,
+            round(row.response_time_sum, 9),
         )
         for row in rows
     }
@@ -257,8 +315,15 @@ def expected_totals(engine) -> dict:
         for index, value in enumerate(metrics):
             totals[index] += value
     return {
-        key: (*totals[:5], round(totals[5], 9), totals[6], round(totals[7], 9), round(totals[8], 9),
-              totals[9], round(totals[10], 9))
+        key: (
+            *totals[:5],
+            round(totals[5], 9),
+            totals[6],
+            round(totals[7], 9),
+            round(totals[8], 9),
+            totals[9],
+            round(totals[10], 9),
+        )
         for key, totals in grouped.items()
     }
 
@@ -268,6 +333,7 @@ def test_backfill_runs_in_chunks_until_ready(usage_db):
 
     first = hourly.refresh_usage_hourly(time_budget_seconds=0, chunk_size=40)
     assert first == UsageHourlyState(ready=False, cursor=40)
+    state = first
     for _ in range(10):
         state = hourly.refresh_usage_hourly(time_budget_seconds=0, chunk_size=40)
         if state.ready:
@@ -350,7 +416,7 @@ def test_hourly_and_raw_produce_identical_charts_and_trends(monkeypatch, cursor)
     chart_now = NOW + timedelta(minutes=3, seconds=7)
     task = object.__new__(StatisticOutputTask)
     task.all_time_start_time = PERIODS[0][1]
-    task.stat_period = [(key, NOW - start) for key, start in PERIODS]
+    task.stat_period = tuple((key, NOW - start) for key, start in PERIODS)
     start = min(chart_now - timedelta(hours=48), NOW - timedelta(days=30))
 
     def run(usage, aggregate_limit):
@@ -358,7 +424,14 @@ def test_hourly_and_raw_produce_identical_charts_and_trends(monkeypatch, cursor)
         if usage is None:
             usage = StatisticOutputTask._time_series_usage_entries(start, NOW, chart_now, trends, cursor)
         charts, metrics = collect_time_series(
-            NOW, chart_now, usage, [], [], lambda platform, user: False, trends, aggregate_limit,
+            NOW,
+            chart_now,
+            usage,
+            [],
+            [],
+            lambda platform, user: False,
+            trends,
+            aggregate_limit,
         )
         return normalized({"charts": charts, "metrics": metrics, "trends": trends.result()})
 
@@ -389,7 +462,7 @@ def test_dashboard_and_previous_period_match_sql(usage_db, monkeypatch):
     from src.common.database.database_model import OnlineTime
     from src.services import statistics_service as service
 
-    SQLModel.metadata.create_all(usage_db, tables=[OnlineTime.__table__])
+    SQLModel.metadata.create_all(usage_db, tables=[_table(OnlineTime)])
     monkeypatch.setattr(service, "get_db_session", hourly.get_db_session)
     records = make_records(1500)
     for record in records:
@@ -408,12 +481,18 @@ def test_dashboard_and_previous_period_match_sql(usage_db, monkeypatch):
         mixed_models = [(m.model_name, m.request_count) for m in service._get_model_statistics_sync(start, NOW, items)]
         sql_models = [(m.model_name, m.request_count) for m in service._get_model_statistics_sync(start, NOW)]
         assert mixed_models == sql_models, (hours, mixed_models, sql_models)
-        assert normalized([m.model_dump() for m in service._get_model_statistics_sync(start, NOW, items)]) ==             normalized([m.model_dump() for m in service._get_model_statistics_sync(start, NOW)])
+        assert normalized(
+            [m.model_dump() for m in service._get_model_statistics_sync(start, NOW, items)]
+        ) == normalized([m.model_dump() for m in service._get_model_statistics_sync(start, NOW)])
         for series in (service._get_hourly_statistics_sync, service._get_daily_statistics_sync):
-            assert normalized([m.model_dump() for m in series(start, NOW, items)]) ==                 normalized([m.model_dump() for m in series(start, NOW)])
+            assert normalized([m.model_dump() for m in series(start, NOW, items)]) == normalized(
+                [m.model_dump() for m in series(start, NOW)]
+            )
 
         previous = (start - timedelta(hours=hours), start)
-        assert normalized(service.fetch_window_usage_totals(*previous, usage_hourly=state)) ==             normalized(service.fetch_window_usage_totals(*previous))
+        assert normalized(service.fetch_window_usage_totals(*previous, usage_hourly=state)) == normalized(
+            service.fetch_window_usage_totals(*previous)
+        )
 
 
 def test_dashboard_core_cache_only_counts_planner(usage_db, monkeypatch):
@@ -424,10 +503,14 @@ def test_dashboard_core_cache_only_counts_planner(usage_db, monkeypatch):
     records = make_records(4)
     for record, task, hit in zip(records, ("planner", "replyer", "embedding", None), (80, 20, 10, 0), strict=True):
         record.update(
-            timestamp=NOW - timedelta(hours=2), task_name=task,
-            request_type="maisaka.planner", model_assign_name="shared-model",
-            prompt_tokens=100, prompt_cache_enabled=True,
-            prompt_cache_hit_tokens=hit, prompt_cache_miss_tokens=100 - hit,
+            timestamp=NOW - timedelta(hours=2),
+            task_name=task,
+            request_type="maisaka.planner",
+            model_assign_name="shared-model",
+            prompt_tokens=100,
+            prompt_cache_enabled=True,
+            prompt_cache_hit_tokens=hit,
+            prompt_cache_miss_tokens=100 - hit,
         )
     insert_usage(usage_db, records)
     state = hourly.refresh_usage_hourly(time_budget_seconds=60)
@@ -440,7 +523,7 @@ def test_dashboard_core_cache_only_counts_planner(usage_db, monkeypatch):
     assert sql_totals["cache_miss_tokens"] == 290
     assert sql_totals["core_cache_hit_tokens"] == 80
     assert sql_totals["core_cache_miss_tokens"] == 20
-    summary = StatisticsSummary()
+    summary = StatisticsSummary.model_validate({})
     service._apply_summary_usage(summary, service._summary_usage_row(start, NOW))
     assert summary.cache_hit_rate == pytest.approx(0.275)
     assert summary.core_cache_hit_rate == pytest.approx(0.8)
@@ -449,13 +532,32 @@ def test_dashboard_core_cache_only_counts_planner(usage_db, monkeypatch):
 def _summary(service, items, start=None):
     if items is not None:
         totals = service._usage_totals(items)
-        return {key: totals[key] for key in (
-            "total_requests", "total_cost", "input_tokens", "output_tokens", "cache_hit_tokens",
-            "cache_miss_tokens", "core_cache_hit_tokens", "core_cache_miss_tokens", "avg_response_time",
-        )}
+        return {
+            key: totals[key]
+            for key in (
+                "total_requests",
+                "total_cost",
+                "input_tokens",
+                "output_tokens",
+                "cache_hit_tokens",
+                "cache_miss_tokens",
+                "core_cache_hit_tokens",
+                "core_cache_miss_tokens",
+                "avg_response_time",
+            )
+        }
     row = service._summary_usage_row(start, NOW)
-    keys = ("total_requests", "total_cost", "input_tokens", "output_tokens", "cache_hit_tokens",
-            "cache_miss_tokens", "core_cache_hit_tokens", "core_cache_miss_tokens", "avg_response_time")
+    keys = (
+        "total_requests",
+        "total_cost",
+        "input_tokens",
+        "output_tokens",
+        "cache_hit_tokens",
+        "cache_miss_tokens",
+        "core_cache_hit_tokens",
+        "core_cache_miss_tokens",
+        "avg_response_time",
+    )
     return {key: (value or 0) for key, value in zip(keys, row, strict=True)}
 
 

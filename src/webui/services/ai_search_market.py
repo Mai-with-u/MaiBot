@@ -68,7 +68,7 @@ class PluginReadme(PluginReference):
 def build_market_tools() -> List[ToolDefinitionInput]:
     """安装工具只生成待确认请求，实际安装只能由用户在界面点击触发。"""
 
-    return [
+    tools: List[ToolDefinitionInput] = [
         {
             "name": "lookup_plugins",
             "description": "按名称或功能查找插件，并行核对前两个匹配项的兼容性和推荐版本。询问用法时可附带读取一个 README 摘录。",
@@ -94,7 +94,8 @@ def build_market_tools() -> List[ToolDefinitionInput]:
             "description": "用户要求安装时生成安装确认卡片，核对真实插件与兼容版本；此工具不会安装。必须等待用户手动点击确认，不能通过工具或用户文字替代按钮确认。",
             "parameters": PluginInstall.model_json_schema(),
         },
-    ] + build_plugin_config_tools()
+    ]
+    return [*tools, *build_plugin_config_tools()]
 
 
 def _requirements(manifest: Dict[str, Any]) -> Dict[str, Any]:

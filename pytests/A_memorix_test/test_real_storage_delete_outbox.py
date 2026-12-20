@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from hashlib import blake2b, sha256
 from pathlib import Path
-from typing import Any, Dict, Sequence
+from typing import Any, Dict, Optional, Protocol, Sequence, cast
 
 import math
 import unicodedata
@@ -91,6 +91,54 @@ class OfflineDeterministicEmbedding:
         }
 
 
+
+class _EmbeddingOwner(Protocol):
+    embedding_manager: OfflineDeterministicEmbedding
+
+
+def _bind_embedding(kernel: SDKMemoryKernel, embedding: OfflineDeterministicEmbedding) -> None:
+    cast(_EmbeddingOwner, kernel).embedding_manager = embedding
+
+
+def _embedding(kernel: SDKMemoryKernel | None) -> OfflineDeterministicEmbedding:
+    if kernel is None:
+        raise RuntimeError("kernel 未初始化")
+    return cast(OfflineDeterministicEmbedding, kernel.embedding_manager)
+
+
+def _metadata(kernel: SDKMemoryKernel | None) -> MetadataStore:
+    if kernel is None:
+        raise RuntimeError("kernel 未初始化")
+    store = kernel.metadata_store
+    if store is None:
+        raise RuntimeError("metadata_store 未初始化")
+    return store
+
+
+def _graph(kernel: SDKMemoryKernel | None) -> GraphStore:
+    if kernel is None:
+        raise RuntimeError("kernel 未初始化")
+    store = kernel.graph_store
+    if store is None:
+        raise RuntimeError("graph_store 未初始化")
+    return store
+
+
+def _vector(kernel: SDKMemoryKernel | None) -> VectorStore:
+    if kernel is None:
+        raise RuntimeError("kernel 未初始化")
+    store = kernel.vector_store
+    if store is None:
+        raise RuntimeError("vector_store 未初始化")
+    return store
+
+
+def _row(value: Optional[Dict[str, Any]], label: str) -> Dict[str, Any]:
+    if value is None:
+        raise AssertionError(f"{label} 不存在")
+    return value
+
+
 def _runtime_config(data_dir: Path) -> Dict[str, Any]:
     return {
         "storage": {"data_dir": str(data_dir.resolve())},
@@ -126,7 +174,7 @@ async def _open_runtime(data_dir: Path) -> SDKMemoryKernel:
 
     embedding = OfflineDeterministicEmbedding(EMBEDDING_DIMENSION)
     await embedding.initialize()
-    kernel.embedding_manager = embedding
+    _bind_embedding(kernel, embedding)
     kernel.embedding_dimension = EMBEDDING_DIMENSION
     if kernel._vector_health.get("error_code") == "embedding_fingerprint_unavailable":
         restored = await kernel._embedding_state_service._restore_vector_channel_after_embedding_recovery()
@@ -150,7 +198,7 @@ async def _simulate_hard_runtime_exit(kernel: SDKMemoryKernel) -> None:
     if kernel.retrieval_tuning_manager is not None:
         await kernel.retrieval_tuning_manager.shutdown()
     if kernel.metadata_store is not None:
-        kernel.metadata_store.close()
+        _metadata(kernel).close()
     # 真实进程退出会自动释放 OS 文件锁并销毁全部可写对象。测试在同一
     # Python 进程内重启，必须显式复制这两个语义，不能调用正常 shutdown。
     kernel.metadata_store = None
@@ -190,11 +238,11 @@ async def test_delete_and_restore_enqueue_person_profile_refresh(
         assert deleted["success"] is True
         assert deleted["profile_refresh_person_ids"] == ["person-1"]
         assert kernel.metadata_store is not None
-        refresh_request = kernel.metadata_store.get_person_profile_refresh_request("person-1")
+        refresh_request = _metadata(kernel).get_person_profile_refresh_request("person-1")
         assert refresh_request is not None
         assert refresh_request["reason"] == "delete_admin_execute"
 
-        operation = kernel.metadata_store.get_delete_operation(deleted["operation_id"])
+        operation = _metadata(kernel).get_delete_operation(deleted["operation_id"])
         assert operation is not None
         profile_resolution_connections: list[Any] = []
         delete_service = kernel._delete_admin_service
@@ -211,7 +259,7 @@ async def test_delete_and_restore_enqueue_person_profile_refresh(
         assert len(profile_resolution_connections) == 1
         assert profile_resolution_connections[0] is not None
         assert restored["profile_refresh_person_ids"] == ["person-1"]
-        refresh_request = kernel.metadata_store.get_person_profile_refresh_request("person-1")
+        refresh_request = _metadata(kernel).get_person_profile_refresh_request("person-1")
         assert refresh_request is not None
         assert refresh_request["reason"] == "delete_admin_restore"
     finally:
@@ -267,8 +315,8 @@ async def _seed_linked_memory(kernel: SDKMemoryKernel, *, source: str) -> Dict[s
 
     vector_ids = [paragraph_hash, first_entity_hash, second_entity_hash, relation_hash]
     assert all(vector_id in kernel.vector_store for vector_id in vector_ids)
-    assert kernel.vector_store.num_vectors == 4
-    assert kernel.graph_store.get_edge_weight("林澈", "顾遥") > 0.0
+    assert _vector(kernel).num_vectors == 4
+    assert _graph(kernel).get_edge_weight("林澈", "顾遥") > 0.0
     return {
         "source": source,
         "paragraph": paragraph_hash,
@@ -281,9 +329,8 @@ async def _seed_linked_memory(kernel: SDKMemoryKernel, *, source: str) -> Dict[s
 
 async def _semantic_vector_hits(kernel: SDKMemoryKernel, *, limit: int = 10) -> list[str]:
     vector_store = kernel.vector_store
-    embedding = kernel.embedding_manager
     assert isinstance(vector_store, VectorStore)
-    query_vector = await embedding.encode(PARAGRAPH_TEXT)
+    query_vector = await _embedding(kernel).encode(PARAGRAPH_TEXT)
     hits, scores = vector_store.search(query_vector, k=limit)
     assert len(hits) == len(scores)
     assert all(np.isfinite(score) for score in scores)
@@ -306,8 +353,10 @@ def _assert_fully_deleted(kernel: SDKMemoryKernel, memory: Dict[str, Any]) -> No
     assert isinstance(graph_store, GraphStore)
     assert isinstance(vector_store, VectorStore)
 
-    assert metadata_store.get_paragraph(memory["paragraph"])["is_deleted"] == 1
-    assert all(metadata_store.get_entity(item)["is_deleted"] == 1 for item in memory["entities"])
+    assert _row(metadata_store.get_paragraph(memory["paragraph"]), "paragraph")["is_deleted"] == 1
+    assert all(
+        _row(metadata_store.get_entity(item), "entity")["is_deleted"] == 1 for item in memory["entities"]
+    )
     assert metadata_store.get_relation(memory["relation"]) is None
     assert metadata_store.get_deleted_relation(memory["relation"]) is not None
     assert metadata_store.get_external_memory_ref(memory["external_id"]) is None
@@ -325,8 +374,10 @@ def _assert_fully_restored(kernel: SDKMemoryKernel, memory: Dict[str, Any]) -> N
     assert isinstance(graph_store, GraphStore)
     assert isinstance(vector_store, VectorStore)
 
-    assert metadata_store.get_paragraph(memory["paragraph"])["is_deleted"] == 0
-    assert all(metadata_store.get_entity(item)["is_deleted"] == 0 for item in memory["entities"])
+    assert _row(metadata_store.get_paragraph(memory["paragraph"]), "paragraph")["is_deleted"] == 0
+    assert all(
+        _row(metadata_store.get_entity(item), "entity")["is_deleted"] == 0 for item in memory["entities"]
+    )
     assert metadata_store.get_relation(memory["relation"]) is not None
     assert metadata_store.get_deleted_relation(memory["relation"]) is None
     assert metadata_store.get_external_memory_ref(memory["external_id"]) is not None
@@ -354,8 +405,8 @@ async def _delete_seeded_relation(kernel: SDKMemoryKernel, memory: Dict[str, Any
     )
     assert result["success"] is True
     assert result["deleted_relation_count"] == 1
-    assert kernel.metadata_store.get_relation(memory["relation"]) is None
-    assert kernel.metadata_store.get_deleted_relation(memory["relation"]) is not None
+    assert _metadata(kernel).get_relation(memory["relation"]) is None
+    assert _metadata(kernel).get_deleted_relation(memory["relation"]) is not None
     assert memory["relation"] not in kernel.vector_store
 
 
@@ -382,7 +433,7 @@ async def test_real_stores_delete_purge_restore_and_restart_round_trip(tmp_path:
         assert result["deleted_vector_count"] == 4
         assert result["cleanup"]["completed"] == 4
         assert result["cleanup"]["failed"] == 0
-        assert kernel.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(kernel).summarize_storage_cleanup_jobs(operation_id) == {
             "completed": 4,
             "total": 4,
             "unfinished": 0,
@@ -390,7 +441,7 @@ async def test_real_stores_delete_purge_restore_and_restart_round_trip(tmp_path:
         _assert_fully_deleted(kernel, memory)
         assert await _semantic_vector_hits(kernel) == []
 
-        connection = kernel.metadata_store.get_connection()
+        connection = _metadata(kernel).get_connection()
         connection.execute(
             "UPDATE paragraphs SET deleted_at = 0 WHERE hash = ?",
             (memory["paragraph"],),
@@ -406,15 +457,15 @@ async def test_real_stores_delete_purge_restore_and_restart_round_trip(tmp_path:
         connection.commit()
         purged = await kernel._delete_admin_service._purge_deleted_memory(grace_hours=0.0, limit=100)
         assert purged["purged_counts"] == {"relations": 1, "paragraphs": 1, "entities": 2}
-        assert kernel.metadata_store.get_paragraph(memory["paragraph"]) is None
-        assert all(kernel.metadata_store.get_entity(item) is None for item in memory["entities"])
-        assert kernel.metadata_store.get_deleted_relation(memory["relation"]) is None
+        assert _metadata(kernel).get_paragraph(memory["paragraph"]) is None
+        assert all(_metadata(kernel).get_entity(item) is None for item in memory["entities"])
+        assert _metadata(kernel).get_deleted_relation(memory["relation"]) is None
         relation_alias = str(memory["relation"])[:32]
         connection.execute("DELETE FROM relation_hash_aliases WHERE alias32 = ?", (relation_alias,))
         connection.commit()
-        assert kernel.metadata_store.resolve_relation_hash_alias(relation_alias) == []
+        assert _metadata(kernel).resolve_relation_hash_alias(relation_alias) == []
 
-        operation = kernel.metadata_store.get_delete_operation(operation_id)
+        operation = _metadata(kernel).get_delete_operation(operation_id)
         assert operation is not None
         restored = await kernel._delete_admin_service._restore_delete_operation(operation)
         assert restored["success"] is True
@@ -422,7 +473,7 @@ async def test_real_stores_delete_purge_restore_and_restart_round_trip(tmp_path:
         assert sorted(restored["restored_entities"]) == sorted(memory["entities"])
         assert restored["restored_relations"] == [memory["relation"]]
         assert restored["cleanup"]["completed"] == 5
-        assert kernel.metadata_store.resolve_relation_hash_alias(relation_alias) == [memory["relation"]]
+        assert _metadata(kernel).resolve_relation_hash_alias(relation_alias) == [memory["relation"]]
         _assert_fully_restored(kernel, memory)
         restored_hits = await _semantic_vector_hits(kernel)
         assert len(restored_hits) == 4
@@ -442,15 +493,15 @@ async def test_real_stores_delete_purge_restore_and_restart_round_trip(tmp_path:
         assert len(set(reloaded_hits)) == 4
         assert set(reloaded_hits) == set(memory["vector_ids"])
         assert reloaded_hits[0] == memory["paragraph"]
-        operation = reloaded.metadata_store.get_delete_operation(operation_id)
+        operation = _metadata(reloaded).get_delete_operation(operation_id)
         assert operation is not None
         assert operation["status"] == "restored"
-        assert reloaded.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(reloaded).summarize_storage_cleanup_jobs(operation_id) == {
             "completed": 9,
             "total": 9,
             "unfinished": 0,
         }
-        assert reloaded.embedding_manager.stats()["external_requests"] == 0
+        assert _embedding(reloaded).stats()["external_requests"] == 0
     finally:
         await _close_runtime(reloaded)
 
@@ -479,10 +530,10 @@ async def test_relation_restore_outbox_survives_hard_exit_before_projection(
         memory = await _seed_linked_memory(first, source="relation-restore-hard-exit")
         await _delete_seeded_relation(first, memory)
         alias = str(memory["relation"])[:32]
-        connection = first.metadata_store.get_connection()
+        connection = _metadata(first).get_connection()
         connection.execute("DELETE FROM relation_hash_aliases WHERE alias32 = ?", (alias,))
         connection.commit()
-        assert first.metadata_store.resolve_relation_hash_alias(alias, include_deleted=True) == []
+        assert _metadata(first).resolve_relation_hash_alias(alias, include_deleted=True) == []
 
         with monkeypatch.context() as projection_patch:
             projection_patch.setattr(
@@ -499,11 +550,11 @@ async def test_relation_restore_outbox_survives_hard_exit_before_projection(
 
         assert restored["success"] is False
         assert restored["status"] == "restore_pending"
-        assert first.metadata_store.get_relation(memory["relation"]) is not None
-        assert first.metadata_store.get_deleted_relation(memory["relation"]) is None
+        assert _metadata(first).get_relation(memory["relation"]) is not None
+        assert _metadata(first).get_deleted_relation(memory["relation"]) is None
         assert memory["relation"] not in first.vector_store
-        assert first.metadata_store.resolve_relation_hash_alias(alias) == [memory["relation"]]
-        assert first.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(first).resolve_relation_hash_alias(alias) == [memory["relation"]]
+        assert _metadata(first).summarize_storage_cleanup_jobs(operation_id) == {
             "pending": 2,
             "total": 2,
             "unfinished": 2,
@@ -519,10 +570,10 @@ async def test_relation_restore_outbox_survives_hard_exit_before_projection(
     restarted = await _open_runtime(data_dir)
     try:
         alias = str(memory["relation"])[:32]
-        assert restarted.metadata_store.get_relation(memory["relation"]) is not None
-        assert restarted.metadata_store.get_deleted_relation(memory["relation"]) is None
+        assert _metadata(restarted).get_relation(memory["relation"]) is not None
+        assert _metadata(restarted).get_deleted_relation(memory["relation"]) is None
         assert memory["relation"] not in restarted.vector_store
-        assert restarted.metadata_store.resolve_relation_hash_alias(alias) == [memory["relation"]]
+        assert _metadata(restarted).resolve_relation_hash_alias(alias) == [memory["relation"]]
 
         retried = await restarted._delete_admin_service.process_pending_storage_cleanup_jobs(
             operation_id=operation_id
@@ -532,8 +583,8 @@ async def test_relation_restore_outbox_survives_hard_exit_before_projection(
         assert retried["completed"] == 2
         assert retried["failed"] == 0
         assert memory["relation"] in restarted.vector_store
-        assert restarted.graph_store.get_edge_weight("林澈", "顾遥") > 0.0
-        assert restarted.metadata_store.get_delete_operation(operation_id)["status"] == "restored"
+        assert _graph(restarted).get_edge_weight("林澈", "顾遥") > 0.0
+        assert _row(_metadata(restarted).get_delete_operation(operation_id), "delete operation")["status"] == "restored"
     finally:
         await _close_runtime(restarted)
 
@@ -575,8 +626,8 @@ async def test_relation_restore_outbox_retries_first_vector_save_failure(
         assert restored["status"] == "restore_pending"
         assert restored["cleanup"]["completed"] == 1
         assert restored["cleanup"]["failed"] == 1
-        assert first.metadata_store.get_relation(memory["relation"]) is not None
-        assert first.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(first).get_relation(memory["relation"]) is not None
+        assert _metadata(first).summarize_storage_cleanup_jobs(operation_id) == {
             "completed": 1,
             "failed": 1,
             "total": 2,
@@ -592,10 +643,10 @@ async def test_relation_restore_outbox_retries_first_vector_save_failure(
 
     restarted = await _open_runtime(data_dir)
     try:
-        assert restarted.metadata_store.get_relation(memory["relation"]) is not None
-        assert restarted.metadata_store.get_deleted_relation(memory["relation"]) is None
+        assert _metadata(restarted).get_relation(memory["relation"]) is not None
+        assert _metadata(restarted).get_deleted_relation(memory["relation"]) is None
         assert memory["relation"] not in restarted.vector_store
-        connection = restarted.metadata_store.get_connection()
+        connection = _metadata(restarted).get_connection()
         connection.execute(
             "UPDATE storage_cleanup_jobs SET next_attempt_at = 0 WHERE operation_id = ? AND status = 'failed'",
             (operation_id,),
@@ -610,13 +661,13 @@ async def test_relation_restore_outbox_retries_first_vector_save_failure(
         assert retried["completed"] == 1
         assert retried["failed"] == 0
         assert memory["relation"] in restarted.vector_store
-        assert restarted.graph_store.get_edge_weight("林澈", "顾遥") > 0.0
-        operation = restarted.metadata_store.get_delete_operation(operation_id)
+        assert _graph(restarted).get_edge_weight("林澈", "顾遥") > 0.0
+        operation = _metadata(restarted).get_delete_operation(operation_id)
         assert operation is not None
         assert operation["status"] == "restored"
         relation_jobs = [
             job
-            for job in restarted.metadata_store.list_storage_cleanup_jobs(operation_id=operation_id)
+            for job in _metadata(restarted).list_storage_cleanup_jobs(operation_id=operation_id)
             if job["action"] == "vector_upsert"
         ]
         assert len(relation_jobs) == 1
@@ -739,7 +790,7 @@ async def test_failed_delete_revalidation_does_not_leak_tombstone_into_later_sav
         assert memory["paragraph"] in reloaded
         assert later_entity_hash in reloaded
         assert reloaded._generate_id(memory["paragraph"]) not in reloaded._deleted_ids
-        query_vector = await kernel.embedding_manager.encode(PARAGRAPH_TEXT)
+        query_vector = await _embedding(kernel).encode(PARAGRAPH_TEXT)
         assert memory["paragraph"] in reloaded.search(query_vector, k=10)[0]
     finally:
         await _close_runtime(kernel)
@@ -821,7 +872,7 @@ async def test_failed_vector_delete_save_restores_last_committed_store_state(
 
         assert memory["paragraph"] in reloaded
         assert reloaded._generate_id(memory["paragraph"]) not in reloaded._deleted_ids
-        query_vector = await kernel.embedding_manager.encode(PARAGRAPH_TEXT)
+        query_vector = await _embedding(kernel).encode(PARAGRAPH_TEXT)
         assert memory["paragraph"] in reloaded.search(query_vector, k=10)[0]
     finally:
         await _close_runtime(kernel)
@@ -858,7 +909,7 @@ async def test_real_outbox_retries_failed_faiss_delete_after_runtime_restart(
             reason="real_storage_crash_retry",
         )
         operation_id = str(result["operation_id"])
-        summary = first_kernel.metadata_store.summarize_storage_cleanup_jobs(operation_id)
+        summary = _metadata(first_kernel).summarize_storage_cleanup_jobs(operation_id)
 
         assert result["success"] is True
         assert result["cleanup"]["completed"] == 3
@@ -873,8 +924,8 @@ async def test_real_outbox_retries_failed_faiss_delete_after_runtime_restart(
         assert all(item not in vector_store for item in [*memory["entities"], memory["relation"]])
         assert vector_store.num_vectors == 1
         assert memory["paragraph"] in await _semantic_vector_hits(first_kernel)
-        assert first_kernel.graph_store.num_nodes == 0
-        assert first_kernel.graph_store.num_edges == 0
+        assert _graph(first_kernel).num_nodes == 0
+        assert _graph(first_kernel).num_edges == 0
     finally:
         await _close_runtime(first_kernel)
         first_kernel = None
@@ -882,7 +933,7 @@ async def test_real_outbox_retries_failed_faiss_delete_after_runtime_restart(
     restarted = await _open_runtime(data_dir)
     try:
         assert memory["paragraph"] in restarted.vector_store
-        connection = restarted.metadata_store.get_connection()
+        connection = _metadata(restarted).get_connection()
         connection.execute(
             "UPDATE storage_cleanup_jobs SET next_attempt_at = 0 WHERE operation_id = ? AND status = 'failed'",
             (operation_id,),
@@ -899,7 +950,7 @@ async def test_real_outbox_retries_failed_faiss_delete_after_runtime_restart(
         _assert_fully_deleted(restarted, memory)
         assert await _semantic_vector_hits(restarted) == []
 
-        jobs = restarted.metadata_store.list_storage_cleanup_jobs(operation_id=operation_id, limit=20)
+        jobs = _metadata(restarted).list_storage_cleanup_jobs(operation_id=operation_id, limit=20)
         paragraph_jobs = [
             job
             for job in jobs
@@ -908,8 +959,8 @@ async def test_real_outbox_retries_failed_faiss_delete_after_runtime_restart(
         assert len(paragraph_jobs) == 1
         assert paragraph_jobs[0]["status"] == "completed"
         assert paragraph_jobs[0]["attempt_count"] == 2
-        assert restarted.metadata_store.get_delete_operation(operation_id)["status"] == "completed"
-        assert restarted.embedding_manager.stats()["external_requests"] == 0
+        assert _row(_metadata(restarted).get_delete_operation(operation_id), "delete operation")["status"] == "completed"
+        assert _embedding(restarted).stats()["external_requests"] == 0
         restarted._persist(force_vectors=True)
     finally:
         await _close_runtime(restarted)
@@ -918,7 +969,7 @@ async def test_real_outbox_retries_failed_faiss_delete_after_runtime_restart(
     try:
         _assert_fully_deleted(verified, memory)
         assert await _semantic_vector_hits(verified) == []
-        assert verified.metadata_store.summarize_storage_cleanup_jobs(operation_id)["unfinished"] == 0
+        assert _metadata(verified).summarize_storage_cleanup_jobs(operation_id)["unfinished"] == 0
     finally:
         await _close_runtime(verified)
 
@@ -960,10 +1011,10 @@ async def test_real_outbox_rebuilds_stale_graph_snapshot_after_hard_exit(
         assert result["cleanup"]["completed"] == 3
         assert result["cleanup"]["failed"] == 1
         assert result["deleted_vector_count"] == 4
-        assert first_kernel.graph_store.num_nodes == 0
-        assert first_kernel.graph_store.num_edges == 0
+        assert _graph(first_kernel).num_nodes == 0
+        assert _graph(first_kernel).num_edges == 0
         assert all(vector_id not in first_kernel.vector_store for vector_id in memory["vector_ids"])
-        assert first_kernel.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(first_kernel).summarize_storage_cleanup_jobs(operation_id) == {
             "completed": 3,
             "failed": 1,
             "total": 4,
@@ -987,12 +1038,12 @@ async def test_real_outbox_rebuilds_stale_graph_snapshot_after_hard_exit(
     try:
         # 启动屏障以 SQLite metadata 为权威，开放检索前已消除磁盘旧图；
         # Outbox 任务仍保留失败状态和重试审计信息。
-        assert restarted.graph_store.num_nodes == 0
-        assert restarted.graph_store.num_edges == 0
-        assert restarted.metadata_store.get_paragraph(memory["paragraph"])["is_deleted"] == 1
+        assert _graph(restarted).num_nodes == 0
+        assert _graph(restarted).num_edges == 0
+        assert _row(_metadata(restarted).get_paragraph(memory["paragraph"]), "paragraph")["is_deleted"] == 1
         assert all(vector_id not in restarted.vector_store for vector_id in memory["vector_ids"])
 
-        connection = restarted.metadata_store.get_connection()
+        connection = _metadata(restarted).get_connection()
         connection.execute(
             "UPDATE storage_cleanup_jobs SET next_attempt_at = 0 WHERE operation_id = ? AND status = 'failed'",
             (operation_id,),
@@ -1009,7 +1060,7 @@ async def test_real_outbox_rebuilds_stale_graph_snapshot_after_hard_exit(
         _assert_fully_deleted(restarted, memory)
         graph_jobs = [
             job
-            for job in restarted.metadata_store.list_storage_cleanup_jobs(operation_id=operation_id, limit=20)
+            for job in _metadata(restarted).list_storage_cleanup_jobs(operation_id=operation_id, limit=20)
             if job["action"] == "graph_rebuild"
         ]
         assert len(graph_jobs) == 1
@@ -1022,7 +1073,7 @@ async def test_real_outbox_rebuilds_stale_graph_snapshot_after_hard_exit(
     verified = await _open_runtime(data_dir)
     try:
         _assert_fully_deleted(verified, memory)
-        assert verified.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(verified).summarize_storage_cleanup_jobs(operation_id) == {
             "completed": 4,
             "total": 4,
             "unfinished": 0,
@@ -1067,14 +1118,14 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
             )
         operation_id = str(delete_result["operation_id"])
 
-        assert first_kernel.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(first_kernel).summarize_storage_cleanup_jobs(operation_id) == {
             "pending": 4,
             "total": 4,
             "unfinished": 4,
         }
         assert all(vector_id in first_kernel.vector_store for vector_id in memory["vector_ids"])
-        assert first_kernel.graph_store.num_nodes == 2
-        assert first_kernel.graph_store.num_edges == 1
+        assert _graph(first_kernel).num_nodes == 2
+        assert _graph(first_kernel).num_edges == 1
 
         one_delete = await first_kernel._delete_admin_service.process_pending_storage_cleanup_jobs(
             operation_id=operation_id,
@@ -1100,8 +1151,8 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
             vector_id in first_kernel.vector_store
             for vector_id in [*memory["entities"], memory["relation"]]
         )
-        assert first_kernel.graph_store.num_nodes == 2
-        assert first_kernel.graph_store.num_edges == 1
+        assert _graph(first_kernel).num_nodes == 2
+        assert _graph(first_kernel).num_edges == 1
 
         await _simulate_hard_runtime_exit(first_kernel)
         first_hard_exited = True
@@ -1118,9 +1169,9 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
             vector_id in delete_restarted.vector_store
             for vector_id in [*memory["entities"], memory["relation"]]
         )
-        assert delete_restarted.vector_store.num_vectors == 3
-        assert delete_restarted.graph_store.num_nodes == 0
-        assert delete_restarted.graph_store.num_edges == 0
+        assert _vector(delete_restarted).num_vectors == 3
+        assert _graph(delete_restarted).num_nodes == 0
+        assert _graph(delete_restarted).num_edges == 0
 
         remaining_delete = await delete_restarted._delete_admin_service.process_pending_storage_cleanup_jobs(
             operation_id=operation_id,
@@ -1131,13 +1182,13 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
         assert remaining_delete["failed"] == 0
         assert remaining_delete["deleted_vectors"] == 3
         _assert_fully_deleted(delete_restarted, memory)
-        assert delete_restarted.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(delete_restarted).summarize_storage_cleanup_jobs(operation_id) == {
             "completed": 4,
             "total": 4,
             "unfinished": 0,
         }
 
-        operation = delete_restarted.metadata_store.get_delete_operation(operation_id)
+        operation = _metadata(delete_restarted).get_delete_operation(operation_id)
         assert operation is not None
         with monkeypatch.context() as cleanup_patch:
             cleanup_patch.setattr(
@@ -1147,16 +1198,16 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
             )
             restore_result = await delete_restarted._delete_admin_service._restore_delete_operation(operation)
         assert restore_result["success"] is False
-        assert delete_restarted.metadata_store.get_delete_operation(operation_id)["status"] == "restore_pending"
-        assert delete_restarted.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _row(_metadata(delete_restarted).get_delete_operation(operation_id), "delete operation")["status"] == "restore_pending"
+        assert _metadata(delete_restarted).summarize_storage_cleanup_jobs(operation_id) == {
             "completed": 4,
             "pending": 5,
             "total": 9,
             "unfinished": 5,
         }
         assert all(vector_id not in delete_restarted.vector_store for vector_id in memory["vector_ids"])
-        assert delete_restarted.graph_store.num_nodes == 0
-        assert delete_restarted.graph_store.num_edges == 0
+        assert _graph(delete_restarted).num_nodes == 0
+        assert _graph(delete_restarted).num_edges == 0
 
         one_restore = await delete_restarted._delete_admin_service.process_pending_storage_cleanup_jobs(
             operation_id=operation_id,
@@ -1172,9 +1223,9 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
             vector_id not in delete_restarted.vector_store
             for vector_id in [memory["entities"][1], memory["paragraph"], memory["relation"]]
         )
-        assert delete_restarted.vector_store.num_vectors == 1
-        assert delete_restarted.graph_store.num_nodes == 0
-        assert delete_restarted.graph_store.num_edges == 0
+        assert _vector(delete_restarted).num_vectors == 1
+        assert _graph(delete_restarted).num_nodes == 0
+        assert _graph(delete_restarted).num_edges == 0
 
         await _simulate_hard_runtime_exit(delete_restarted)
         second_hard_exited = True
@@ -1191,10 +1242,10 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
             vector_id not in restore_restarted.vector_store
             for vector_id in [memory["entities"][1], memory["paragraph"], memory["relation"]]
         )
-        assert restore_restarted.vector_store.num_vectors == 1
+        assert _vector(restore_restarted).num_vectors == 1
         # 恢复事务已提交全部 metadata，启动屏障会在剩余向量任务前重建权威图。
-        assert restore_restarted.graph_store.num_nodes == 2
-        assert restore_restarted.graph_store.num_edges == 1
+        assert _graph(restore_restarted).num_nodes == 2
+        assert _graph(restore_restarted).num_edges == 1
 
         remaining_restore = await restore_restarted._delete_admin_service.process_pending_storage_cleanup_jobs(
             operation_id=operation_id,
@@ -1208,7 +1259,7 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
         assert len(hits) == 4
         assert len(set(hits)) == 4
         assert set(hits) == set(memory["vector_ids"])
-        assert restore_restarted.metadata_store.summarize_storage_cleanup_jobs(operation_id) == {
+        assert _metadata(restore_restarted).summarize_storage_cleanup_jobs(operation_id) == {
             "completed": 9,
             "total": 9,
             "unfinished": 0,
@@ -1220,6 +1271,6 @@ async def test_completed_vector_jobs_are_durable_before_graph_job_across_hard_ex
     verified = await _open_runtime(data_dir)
     try:
         _assert_fully_restored(verified, memory)
-        assert verified.metadata_store.get_delete_operation(operation_id)["status"] == "restored"
+        assert _row(_metadata(verified).get_delete_operation(operation_id), "delete operation")["status"] == "restored"
     finally:
         await _close_runtime(verified)

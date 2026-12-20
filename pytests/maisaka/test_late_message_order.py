@@ -1,16 +1,17 @@
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import MessageSequence
 from src.maisaka.context.messages import ContentContextMessage, SessionBackedMessage
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine
+from src.maisaka.runtime import MaisakaHeartFlowChatting
 
 
 def test_late_messages_are_ordered_without_crossing_internal_context() -> None:
     now = datetime(2026, 1, 1)
     engine = object.__new__(MaisakaReasoningEngine)
-    engine._runtime = SimpleNamespace(_chat_history=[])
+    engine._runtime = object.__new__(MaisakaHeartFlowChatting)
+    engine._runtime._chat_history = []
 
     def message(name: str, offset: int) -> SessionBackedMessage:
         return SessionBackedMessage(

@@ -47,7 +47,9 @@ class WebUILimitedRoute(APIRoute):
                 params = request.path_params
                 is_upload = self.path.endswith("/uploads/{name}")
                 if is_upload:
-                    await run_on_main_loop(_authorize_upload(params["plugin_id"], params["page_id"], params["name"]))
+                    request.state.upload_auth = await run_on_main_loop(
+                        _authorize_upload(params["plugin_id"], params["page_id"], params["name"])
+                    )
                 limit = MAX_BYTES + MAX_ARGUMENT_BYTES if is_upload else MAX_ARGUMENT_BYTES + 1024
                 try:
                     if int(request.headers.get("content-length", "0")) > limit:
@@ -249,6 +251,7 @@ async def _invoke(
             raise HTTPException(status_code=504, detail="插件调用超时；操作可能仍在执行，请核实结果后再试") from exc
         raise HTTPException(status_code=502, detail="插件运行时调用失败，请查看插件日志") from exc
     except Exception as exc:
+        logger.exception(f"插件 WebUI 扩展调用失败: plugin_id={plugin_id}, page_id={page_id}, kind={kind}, name={name}")
         raise HTTPException(status_code=502, detail="插件运行时调用失败，请查看插件日志") from exc
     finally:
         remaining = _inflight[plugin_id] - 1
@@ -299,11 +302,12 @@ async def upload_webui_file(
     plugin_id: str,
     page_id: str,
     name: str,
+    http_request: Request,
     file: UploadFile = File(...),
     args: str = Form("{}"),
     confirmed: bool = Form(False),
 ) -> Dict[str, Any]:
-    action, binding = await run_on_main_loop(_authorize_upload(plugin_id, page_id, name))
+    action, binding = http_request.state.upload_auth
     try:
         arguments = json.loads(args)
         request = Invocation(args=arguments, confirmed=confirmed)

@@ -109,17 +109,23 @@ function useCollapseOnScroll(pathname: string) {
       lastScrollTops.current.set(target, scrollTop)
       const delta = scrollTop - previous
       if (scrollTop <= COLLAPSE_SCROLL_TOP) {
-        setDockState((current) => current.pathname === pathnameRef.current && current.collapsed === false
-          ? current
-          : { pathname: pathnameRef.current, collapsed: false })
+        setDockState((current) =>
+          current.pathname === pathnameRef.current && current.collapsed === false
+            ? current
+            : { pathname: pathnameRef.current, collapsed: false }
+        )
       } else if (delta > SCROLL_DELTA_THRESHOLD) {
-        setDockState((current) => current.pathname === pathnameRef.current && current.collapsed === true
-          ? current
-          : { pathname: pathnameRef.current, collapsed: true })
+        setDockState((current) =>
+          current.pathname === pathnameRef.current && current.collapsed === true
+            ? current
+            : { pathname: pathnameRef.current, collapsed: true }
+        )
       } else if (delta < -SCROLL_DELTA_THRESHOLD) {
-        setDockState((current) => current.pathname === pathnameRef.current && current.collapsed === false
-          ? current
-          : { pathname: pathnameRef.current, collapsed: false })
+        setDockState((current) =>
+          current.pathname === pathnameRef.current && current.collapsed === false
+            ? current
+            : { pathname: pathnameRef.current, collapsed: false }
+        )
       }
     }
     document.addEventListener('scroll', handleScroll, { capture: true, passive: true })
@@ -299,9 +305,7 @@ function TabBarDock({ onSearch }: Pick<MobileTabBarProps, 'onSearch'>) {
                               aria-hidden="true"
                             />
                           </span>
-                          {!collapsed && (
-                            <span className="relative truncate">{t(labelKey)}</span>
-                          )}
+                          {!collapsed && <span className="relative truncate">{t(labelKey)}</span>}
                         </Link>
                       </motion.div>
                     )

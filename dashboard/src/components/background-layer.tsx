@@ -62,7 +62,9 @@ function getBackgroundSize(position: BackgroundConfig['effects']['position']): s
   }
 }
 
-function getObjectFit(position: BackgroundConfig['effects']['position']): React.CSSProperties['objectFit'] {
+function getObjectFit(
+  position: BackgroundConfig['effects']['position']
+): React.CSSProperties['objectFit'] {
   switch (position) {
     case 'cover':
       return 'cover'
@@ -98,30 +100,36 @@ export function BackgroundLayer({ config, layerId }: BackgroundLayerProps) {
     }
   }, [config.assetId, getAssetUrl])
 
+  const blobUrl =
+    resolvedAssetUrl && resolvedAssetUrl.assetId === config.assetId
+      ? resolvedAssetUrl.url
+      : undefined
+
   useEffect(() => {
-    if (config.type !== 'video' || !videoRef.current) return
+    if (config.type !== 'video' || !blobUrl || !videoRef.current) return
 
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
     const apply = () => {
-      if (videoRef.current) {
-        if (mq.matches) {
-          videoRef.current.pause()
-        } else {
-          videoRef.current.play().catch(() => {})
-        }
+      const node = videoRef.current
+      if (!node) return
+      if (mq.matches || document.visibilityState === 'hidden') {
+        node.pause()
+        return
       }
+      void node.play().catch(() => {})
     }
     apply()
     mq.addEventListener('change', apply)
-    return () => mq.removeEventListener('change', apply)
-  }, [config.type])
+    document.addEventListener('visibilitychange', apply)
+    return () => {
+      mq.removeEventListener('change', apply)
+      document.removeEventListener('visibilitychange', apply)
+    }
+  }, [config.type, blobUrl])
 
   if (config.type === 'none') {
     return null
   }
-
-  const blobUrl =
-    resolvedAssetUrl && resolvedAssetUrl.assetId === config.assetId ? resolvedAssetUrl.url : undefined
   const filterString = buildFilterString(config.effects)
   const { overlayColor, overlayOpacity, gradientOverlay } = config.effects
   const hasMediaAsset = (config.type === 'image' || config.type === 'video') && Boolean(blobUrl)

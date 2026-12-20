@@ -118,9 +118,8 @@ export function createApiClient(clientOptions: ApiClientOptions): ApiClient {
     // 构建请求体与请求头：FormData 交给浏览器设置 multipart 边界，其余 JSON 序列化
     const isFormData = body instanceof FormData
     const isBlob = body instanceof Blob
-    const requestHeaders: HeadersInit = isFormData || isBlob
-      ? { ...headers }
-      : { 'Content-Type': 'application/json', ...headers }
+    const requestHeaders: HeadersInit =
+      isFormData || isBlob ? { ...headers } : { 'Content-Type': 'application/json', ...headers }
 
     let response: Response
     try {

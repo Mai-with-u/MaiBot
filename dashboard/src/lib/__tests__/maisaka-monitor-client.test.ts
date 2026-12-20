@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { WsEventEnvelope } from '../unified-ws'
@@ -16,24 +17,6 @@ const wsMocks = vi.hoisted(() => ({
 vi.mock('../unified-ws', () => ({
   unifiedWsClient: wsMocks,
 }))
-
-/** 创建一个可手动控制 resolve/reject 的 Promise */
-function createDeferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((nextResolve, nextReject) => {
-    resolve = nextResolve
-    reject = nextReject
-  })
-  return { promise, reject, resolve }
-}
-
-/** 连续排空若干轮微任务，让链式 then/finally 全部执行完 */
-async function flushMicrotasks(): Promise<void> {
-  for (let index = 0; index < 6; index += 1) {
-    await Promise.resolve()
-  }
-}
 
 describe('maisakaMonitorClient', () => {
   let client: MonitorModule['maisakaMonitorClient']
@@ -63,7 +46,12 @@ describe('maisakaMonitorClient', () => {
 
     expect(wsMocks.addEventListener).toHaveBeenCalledTimes(1)
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
-    expect(wsMocks.subscribe).toHaveBeenCalledWith('maisaka_monitor', 'main', { mode: 'paged' })
+    expect(wsMocks.subscribe).toHaveBeenCalledWith(
+      'maisaka_monitor',
+      'main',
+      { mode: 'paged' },
+      expect.any(Symbol)
+    )
   })
 
   it('只转发 maisaka_monitor 域的事件，并把 event/data 映射为监控事件', async () => {
@@ -99,14 +87,15 @@ describe('maisakaMonitorClient', () => {
     })
   })
 
-  it('某个监听器抛错时记录错误且不影响其余监听器', async () => {
+  it('监听器抛错时记录错误且不中断后续事件处理', async () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const throwingListener = vi.fn(() => {
-      throw new Error('监听器内部错误')
-    })
-    const healthyListener = vi.fn()
-    await client.subscribe(throwingListener)
-    await client.subscribe(healthyListener)
+    const listener = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        throw new Error('监听器内部错误')
+      })
+      .mockImplementation(() => {})
+    await client.subscribe(listener)
 
     const stageData = { session_id: 'session-2', stage: '规划中', timestamp: 1 }
     capturedWsListener?.({
@@ -115,10 +104,14 @@ describe('maisakaMonitorClient', () => {
       event: 'stage.status',
       data: stageData,
     })
+    capturedWsListener?.({
+      op: 'event',
+      domain: 'maisaka_monitor',
+      event: 'stage.status',
+      data: { ...stageData, timestamp: 2 },
+    })
 
-    expect(throwingListener).toHaveBeenCalledTimes(1)
-    expect(healthyListener).toHaveBeenCalledTimes(1)
-    expect(healthyListener).toHaveBeenCalledWith({ type: 'stage.status', data: stageData })
+    expect(listener).toHaveBeenCalledTimes(2)
     expect(consoleErrorSpy).toHaveBeenCalledWith(
       'MaiSaka 监控事件监听器执行失败:',
       expect.any(Error)
@@ -159,21 +152,19 @@ describe('maisakaMonitorClient', () => {
     })
   })
 
-  it('并发首次订阅共享同一个订阅 Promise，底层 subscribe 只调用一次', async () => {
-    const pendingSubscribe = createDeferred<Record<string, unknown>>()
-    wsMocks.subscribe.mockImplementation(() => pendingSubscribe.promise)
+  it('订阅失败时回收监听器并向上抛错，不再转发后续事件', async () => {
+    wsMocks.subscribe.mockRejectedValueOnce(new Error('订阅失败'))
+    const listener = vi.fn()
 
-    const firstSubscribe = client.subscribe(vi.fn())
-    const secondSubscribe = client.subscribe(vi.fn())
-    await flushMicrotasks()
-    expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
+    await expect(client.subscribe(listener)).rejects.toThrow('订阅失败')
 
-    pendingSubscribe.resolve({})
-    await Promise.all([firstSubscribe, secondSubscribe])
-
-    // 两个订阅者都通过 subscriptionPromise 拿到成功结果，不会重复订阅或触发补发
-    expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
-    expect(wsMocks.addEventListener).toHaveBeenCalledTimes(1)
+    capturedWsListener?.({
+      op: 'event',
+      domain: 'maisaka_monitor',
+      event: 'stage.status',
+      data: { session_id: 'session-2', stage: '规划中', timestamp: 1 },
+    })
+    expect(listener).not.toHaveBeenCalled()
   })
 
   it('Planner 增量缺少基准时报告错误并重连恢复，避免持续丢帧', async () => {
@@ -199,69 +190,64 @@ describe('maisakaMonitorClient', () => {
     expect(listener).not.toHaveBeenCalled()
   })
 
-  it('重新订阅仍以分页模式同步概要，历史由分页接口按需拉取', async () => {
-    await client.subscribe(vi.fn())
-    expect(wsMocks.subscribe).toHaveBeenLastCalledWith('maisaka_monitor', 'main', { mode: 'paged' })
-
-    await client.subscribe(vi.fn())
-
-    // 重复订阅只重新同步概要与阶段快照，不再整段回放。
-    expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
-    expect(wsMocks.subscribe).toHaveBeenLastCalledWith('maisaka_monitor', 'main', { mode: 'paged' })
-  })
-
-  it('最后一个监听器移除后延迟 200ms 才真正退订，随后订阅会重建', async () => {
-    vi.useFakeTimers()
-    const stopListening = await client.subscribe(vi.fn())
+  it('退订后停止转发事件并取消底层 maisaka_monitor 订阅', async () => {
+    const listener = vi.fn()
+    const stopListening = await client.subscribe(listener)
+    const token = wsMocks.subscribe.mock.calls[0][3]
 
     await stopListening()
-    await vi.advanceTimersByTimeAsync(199)
-    expect(wsMocks.unsubscribe).not.toHaveBeenCalled()
-
-    await vi.advanceTimersByTimeAsync(1)
     expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
-    expect(wsMocks.unsubscribe).toHaveBeenCalledWith('maisaka_monitor', 'main')
+    expect(wsMocks.unsubscribe).toHaveBeenCalledWith('maisaka_monitor', 'main', token)
 
-    // 真正退订后再次订阅会重新建立订阅（初始游标参数）
-    await client.subscribe(vi.fn())
-    expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
-    expect(wsMocks.subscribe).toHaveBeenLastCalledWith('maisaka_monitor', 'main', { mode: 'paged' })
-  })
-
-  it('延迟退订窗口内重新订阅会取消退订（StrictMode 快速卸载重挂载场景）', async () => {
-    vi.useFakeTimers()
-    const stopListening = await client.subscribe(vi.fn())
-
+    // 重复调用同一释放函数应保持幂等
     await stopListening()
-    // 200ms 窗口内新订阅者出现：取消延迟退订，仅触发一次补发
-    await client.subscribe(vi.fn())
-    await vi.advanceTimersByTimeAsync(300)
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
 
-    expect(wsMocks.unsubscribe).not.toHaveBeenCalled()
-    expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
-  })
-
-  it('仍有其他监听器时移除某个监听器不会退订，且被移除者不再收到事件', async () => {
-    vi.useFakeTimers()
-    const removedListener = vi.fn()
-    const remainingListener = vi.fn()
-    const stopRemovedListener = await client.subscribe(removedListener)
-    await client.subscribe(remainingListener)
-
-    await stopRemovedListener()
-    await vi.advanceTimersByTimeAsync(300)
-    expect(wsMocks.unsubscribe).not.toHaveBeenCalled()
-
-    const messageData = { session_id: 'session-3', speaker_name: '麦麦', timestamp: 2 }
     capturedWsListener?.({
       op: 'event',
       domain: 'maisaka_monitor',
       event: 'message.sent',
-      data: messageData,
+      data: { session_id: 'session-3', speaker_name: '麦麦', timestamp: 2 },
     })
+    expect(listener).not.toHaveBeenCalled()
+  })
 
-    expect(removedListener).not.toHaveBeenCalled()
-    expect(remainingListener).toHaveBeenCalledTimes(1)
-    expect(remainingListener).toHaveBeenCalledWith({ type: 'message.sent', data: messageData })
+  it('多个并发订阅者共存时不互相覆盖，仅最后一个释放者注销底层监听', async () => {
+    const listenerA = vi.fn()
+    const listenerB = vi.fn()
+    const stopA = await client.subscribe(listenerA)
+    const stopB = await client.subscribe(listenerB)
+
+    expect(wsMocks.addEventListener).toHaveBeenCalledTimes(1)
+    expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
+    const tokenA = wsMocks.subscribe.mock.calls[0][3]
+    const tokenB = wsMocks.subscribe.mock.calls[1][3]
+    expect(tokenA).not.toBe(tokenB)
+
+    capturedWsListener?.({
+      op: 'event',
+      domain: 'maisaka_monitor',
+      event: 'message.sent',
+      data: { session_id: 'session-3', speaker_name: '麦麦', timestamp: 3 },
+    })
+    expect(listenerA).toHaveBeenCalledTimes(1)
+    expect(listenerB).toHaveBeenCalledTimes(1)
+
+    await stopA()
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(wsMocks.unsubscribe).toHaveBeenCalledWith('maisaka_monitor', 'main', tokenA)
+
+    capturedWsListener?.({
+      op: 'event',
+      domain: 'maisaka_monitor',
+      event: 'message.sent',
+      data: { session_id: 'session-3', speaker_name: '麦麦', timestamp: 4 },
+    })
+    expect(listenerA).toHaveBeenCalledTimes(1)
+    expect(listenerB).toHaveBeenCalledTimes(2)
+
+    await stopB()
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(2)
+    expect(wsMocks.unsubscribe).toHaveBeenLastCalledWith('maisaka_monitor', 'main', tokenB)
   })
 })

@@ -1,7 +1,7 @@
 """按释义归属写入学习记录；成员变化不会改动来源和历史关联。"""
 
 from datetime import datetime
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import Select, and_, case, false, func, or_
 from sqlmodel import Session, col, select
@@ -36,15 +36,15 @@ def effective_scope_ids(chat: str, groups: List[str]) -> Select:
     """在聊天所属的学习作用域和单独的全局词库中选择生效版本。"""
     version = read_jargons(chats=[chat]) if not groups else Jargon
     owner = (
-        and_(version.scope_kind == "group", col(version.scope_id).in_(groups))
+        and_(col(version.scope_kind) == "group", col(version.scope_id).in_(groups))
         if groups
-        else and_(version.scope_kind == "chat", version.scope_id == chat)
+        else and_(col(version.scope_kind) == "chat", col(version.scope_id) == chat)
     )
-    eligible = or_(owner, version.scope_kind == "global")
+    eligible = or_(owner, col(version.scope_kind) == "global")
     decided = or_(
         col(version.is_jargon).is_(False), and_(col(version.is_jargon).is_(True), func.trim(version.meaning) != "")
     )
-    priority = case((version.scope_kind == "global", 0), else_=1)
+    priority = case((col(version.scope_kind) == "global", 0), else_=1)
     ranked = (
         select(
             version.id,
@@ -65,7 +65,10 @@ def _learning_owner(session: Session, content: str, chat: str, groups: List[str]
     kind, target = ("group", groups[0]) if groups else ("chat", chat)
     existing = scope_row(session, content, kind, target)
     if existing:
-        materialize(session.connection(), [existing.id])
+        existing_id = existing.id
+        if existing_id is None:
+            raise RuntimeError("黑话记录缺少主键")
+        materialize(session.connection(), [existing_id])
         return existing, False
     return Jargon(content=content, meaning="", scope_kind=kind, scope_id=target), True
 
@@ -83,7 +86,10 @@ def _attach_records(session: Session, row: Jargon, chat: Optional[str], ids: Lis
     row.updated_timestamp = max(row.updated_timestamp, observed) if row.updated_timestamp else observed
     session.add(row)
     session.flush()
-    session.add_all([JargonEvidenceLink(jargon_id=row.id, record_id=record_id) for record_id in ids])
+    jargon_id = row.id
+    if jargon_id is None:
+        raise RuntimeError("黑话记录写入后缺少主键")
+    session.add_all([JargonEvidenceLink(jargon_id=jargon_id, record_id=record_id) for record_id in ids])
     session.flush()
 
 
@@ -96,34 +102,96 @@ def attach_common_learning(session: Session, event: JargonLearningRecord) -> Opt
     return common
 
 
-def collect_learning(
-    content: str, chat: str, evidence: List[List[Dict[str, str]]], excerpts: Set[str]
-) -> Tuple[Optional[Jargon], bool, Optional[Jargon]]:
+def _load_jargons_by_terms(
+    session: Session,
+    kind: str,
+    target: str,
+    keys: List[str],
+) -> Dict[str, Jargon]:
+    """按归一化词条批量查找作用域内未归档黑话，避免逐条查询。"""
+    if not keys:
+        return {}
+    model = read_jargons(chats=[target]) if kind == "chat" else Jargon
+    rows: List[Jargon] = []
+    for start in range(0, len(keys), 200):
+        key_chunk = keys[start : start + 200]
+        rows.extend(
+            session.exec(
+                select(model).where(
+                    col(model.archived) == false(),
+                    model.scope_kind == kind,
+                    model.scope_id == target,
+                    func.lower(func.trim(col(model.content))).in_(key_chunk),
+                )
+            ).all()
+        )
+    found: Dict[str, Jargon] = {}
+    for row in rows:
+        found.setdefault(term_key(row.content), row)
+    return found
+
+
+def collect_learning_batch(
+    chat: str,
+    items: Sequence[Tuple[str, Sequence[Sequence[Mapping[str, Any]]], Set[str]]],
+) -> List[Tuple[Optional[Jargon], bool, Optional[Jargon]]]:
+    """在一次事务内批量写入同会话黑话学习记录并关联所属与全局词条。"""
+    if not items:
+        return []
+    keys = list(dict.fromkeys(term_key(content) for content, _evidence, _excerpts in items))
     with stable_jargon_membership(), get_db_session() as session:
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         groups = [group for group, _ in stored_jargon_members(session.connection(), chat)]
-        row, created = None, False
+        kind, target = ("group", groups[0]) if groups else ("chat", chat)
         if len(groups) <= 1:
             # 外部事务也可变更成员；在本轮推断前先接上尚未回放的线索。
             assign_deferred_learning(session, {chat})
-            row, created = _learning_owner(session, content, chat, groups)
-        observed = datetime.now()
-        event = JargonLearningRecord(
-            content=content,
-            session_id=chat,
-            scope_kind=row.scope_kind if row else "chat",
-            scope_id=row.scope_id if row else chat,
-            evidence=json.dumps(evidence, ensure_ascii=False),
-            excerpt="\n".join(sorted(excerpts)),
-            recorded_at=observed,
-        )
-        session.add(event)
-        session.flush()
-        if row is None:
-            session.add(JargonDeferredLearning(record_id=event.id, source_session_id=chat))
+            owners = _load_jargons_by_terms(session, kind, target, keys)
         else:
-            _attach_records(session, row, chat, [event.id], observed)
-        return row, created, attach_common_learning(session, event)
+            owners = {}
+        materialize(session.connection(), [row.id for row in owners.values() if row.id is not None and row.id < 0])
+        commons = _load_jargons_by_terms(session, "global", "", keys)
+        results: List[Tuple[Optional[Jargon], bool, Optional[Jargon]]] = []
+        for content, evidence, excerpts in items:
+            key = term_key(content)
+            row: Optional[Jargon] = None
+            created = False
+            if len(groups) <= 1:
+                row = owners.get(key)
+                if row is None:
+                    row = Jargon(content=content, meaning="", scope_kind=kind, scope_id=target)
+                    owners[key] = row
+                    created = True
+            observed = datetime.now()
+            event = JargonLearningRecord(
+                content=content,
+                session_id=chat,
+                scope_kind=row.scope_kind if row is not None else "chat",
+                scope_id=row.scope_id if row is not None else chat,
+                evidence=json.dumps(evidence, ensure_ascii=False),
+                excerpt="\n".join(sorted(excerpts)),
+                recorded_at=observed,
+            )
+            session.add(event)
+            session.flush()
+            record_id = event.id
+            if record_id is None:
+                raise RuntimeError("学习记录写入后缺少主键")
+            if row is None:
+                session.add(JargonDeferredLearning(record_id=record_id, source_session_id=chat))
+            else:
+                _attach_records(session, row, chat, [record_id], observed)
+            common = commons.get(key)
+            if common is not None:
+                _attach_records(session, common, chat, [record_id], observed)
+            results.append((row, created, common))
+        return results
+
+
+def collect_learning(
+    content: str, chat: str, evidence: List[List[Dict[str, str]]], excerpts: Set[str]
+) -> Tuple[Optional[Jargon], bool, Optional[Jargon]]:
+    return collect_learning_batch(chat, [(content, evidence, excerpts)])[0]
 
 
 def assign_deferred_learning(session: Session, chats: Set[str]) -> None:
@@ -186,8 +254,11 @@ def prepare_deferred_inference(chat: str) -> List[int]:
         assign_deferred_learning(session, {chat})
         stmt = (
             select(JargonEvidenceLink.record_id, Jargon)
-            .join(Jargon, Jargon.id == JargonEvidenceLink.jargon_id)
-            .join(JargonDeferredLearning, JargonDeferredLearning.record_id == JargonEvidenceLink.record_id)
+            .join(Jargon, col(Jargon.id) == col(JargonEvidenceLink.jargon_id))
+            .join(
+                JargonDeferredLearning,
+                col(JargonDeferredLearning.record_id) == col(JargonEvidenceLink.record_id),
+            )
             .where(
                 JargonDeferredLearning.source_session_id == chat, col(JargonDeferredLearning.needs_dispatch).is_(True)
             )
@@ -234,13 +305,15 @@ def learning_material(jargon_id: int) -> Tuple[List[str], List[List[Dict[str, st
         inherited = inherited_source(session.connection(), jargon_id)
         stmt = (
             select(JargonLearningRecord)
-            .join(JargonEvidenceLink, JargonEvidenceLink.record_id == JargonLearningRecord.id)
+            .join(JargonEvidenceLink, col(JargonEvidenceLink.record_id) == col(JargonLearningRecord.id))
             .where(JargonEvidenceLink.jargon_id == (inherited[0] if inherited else jargon_id))
         )
         recent = session.exec(stmt.order_by(col(JargonLearningRecord.id).desc()).limit(recent_limit)).all()
         first = session.exec(stmt.order_by(col(JargonLearningRecord.id)).limit(8)).all()
         deferred = session.exec(
-            stmt.join(JargonDeferredLearning, JargonDeferredLearning.record_id == JargonLearningRecord.id)
+            stmt.join(
+                JargonDeferredLearning, col(JargonDeferredLearning.record_id) == col(JargonLearningRecord.id)
+            )
             .order_by(col(JargonLearningRecord.id).desc())
             .limit(8)
         ).all()

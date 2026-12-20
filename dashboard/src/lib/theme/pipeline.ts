@@ -6,7 +6,6 @@ import {
   getReadableForeground,
   isDefaultAccentColor,
 } from './palette'
-import { getPresetById } from './presets'
 import { sanitizeCSS } from './sanitizer'
 import {
   DEFAULT_DASHBOARD_STYLE,
@@ -68,17 +67,6 @@ const buildTokens = (config: UserThemeConfig, isDark: boolean): ThemeTokens => {
       mergedTokens = mergeTokens(mergedTokens, {
         color: generatePalette(config.accentColor, isDark),
       })
-    }
-  }
-
-  if (
-    config.selectedPreset &&
-    config.selectedPreset !== 'light' &&
-    config.selectedPreset !== 'dark'
-  ) {
-    const preset = getPresetById(config.selectedPreset)
-    if (preset?.tokens) {
-      mergedTokens = mergeTokens(mergedTokens, preset.tokens)
     }
   }
 
@@ -207,7 +195,8 @@ export function applyThemePipeline(config: UserThemeConfig, isDark: boolean): vo
   const tokens = buildTokens(config, isDark)
   const dashboardStyle = config.dashboardStyle ?? DEFAULT_DASHBOARD_STYLE
   // 仅原版风格开放自定义 CSS；未来复古与千禧的外观由各自的样式表完整接管。
-  const customCSS = dashboardStyle === 'modern' ? config.styleCustomCSS?.[dashboardStyle] : undefined
+  const customCSS =
+    dashboardStyle === 'modern' ? config.styleCustomCSS?.[dashboardStyle] : undefined
   const backgroundConfig = config.styleBackgroundConfig?.[dashboardStyle]
 
   injectTokensAsCSS(tokens, root)

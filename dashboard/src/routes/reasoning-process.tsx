@@ -1,5 +1,5 @@
 import { useNavigate } from '@tanstack/react-router'
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, Fragment } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
@@ -54,7 +54,6 @@ import { useToast } from '@/hooks/use-toast'
 import { resolveApiPath } from '@/lib/api-base'
 import { useAvatarFetchEnabled, useResolvedAvatarUrl } from '@/lib/avatar-url'
 import {
-  listRelatedReasoningRecords,
   getReasoningPromptFile,
   getReasoningPromptHtmlUrl,
   importReasoningPrompt,
@@ -68,6 +67,11 @@ import {
 } from '@/lib/reasoning-process-api'
 import { cn } from '@/lib/utils'
 import {
+  formatDurationMs,
+  formatLlmRequestStatus,
+  formatSnapshotTime,
+  getLlmRequestStatusStyle,
+  isLlmRequestSuccessStatus,
   isRecord,
   parseStructuredPrompt,
   type StructuredPromptPayload,
@@ -85,6 +89,7 @@ import {
   getSessionDisplayName,
   getSessionSubtitle,
   parseMessageTagAttributes,
+  type ReasoningHeaderMeta,
   type ReasoningPromptMessageAvatarMap,
 } from './reasoning-process/context-items'
 import { RelatedStepsCard } from './reasoning-process/related-steps-card'
@@ -103,6 +108,27 @@ const ALL_GROUP_SESSIONS = '__all_group_chats__'
 const CORE_STAGE_NAMES = ['planner', 'replyer', 'replyer_creative', 'replyer_translation']
 const LLM_ERROR_STAGE_NAMES = ['llm_error']
 const REMOVED_STAGE_NAMES = ['timing_gate', 'reply_effect_judge']
+const EMPTY_AVATAR_MAP: ReasoningPromptMessageAvatarMap = {}
+
+function buildFilesQuerySignature(params: {
+  stage: string
+  session: string
+  action: string
+  search: string
+  targetStem: string
+  page: number
+  refreshKey: number
+}): string {
+  return JSON.stringify([
+    params.stage,
+    params.session,
+    params.action,
+    params.search,
+    params.targetStem,
+    params.page,
+    params.refreshKey,
+  ])
+}
 
 function SessionAvatar({ sessionInfo }: { sessionInfo?: ReasoningPromptSessionInfo }) {
   const avatarUrl = useResolvedAvatarUrl(
@@ -120,7 +146,10 @@ function SessionAvatar({ sessionInfo }: { sessionInfo?: ReasoningPromptSessionIn
     <img
       src={avatarUrl}
       alt=""
-      className={cn('h-6 w-6 shrink-0 rounded-full object-cover', loadedUrl !== avatarUrl && 'hidden')}
+      className={cn(
+        'h-6 w-6 shrink-0 rounded-full object-cover',
+        loadedUrl !== avatarUrl && 'hidden'
+      )}
       onLoad={() => setLoadedUrl(avatarUrl)}
       onError={() => setLoadedUrl(undefined)}
     />
@@ -217,12 +246,6 @@ function formatSize(size: number): string {
   return `${(size / 1024 / 1024).toFixed(1)} MB`
 }
 
-function formatDurationMs(durationMs: number | null): string {
-  if (durationMs === null || !Number.isFinite(durationMs)) return ''
-  if (durationMs < 1000) return `${durationMs.toFixed(durationMs >= 100 ? 0 : 1)} ms`
-  return `${(durationMs / 1000).toFixed(2)} s`
-}
-
 function formatTokenUsage(
   promptTokens: number | null | undefined,
   completionTokens: number | null | undefined,
@@ -239,38 +262,10 @@ function formatTokenUsage(
   return `${parts.join(' / ')} Token`
 }
 
-function formatLlmRequestStatus(status?: string): string {
-  const labels: Record<string, string> = {
-    failed: '本次失败',
-    final_failed: '最终失败',
-    retrying: '等待重试',
-    switching_model: '切换模型',
-    succeeded: '请求成功',
-    succeeded_after_retry: '重试后成功',
-  }
-  return labels[status ?? ''] ?? status ?? '状态未知'
-}
-
-function getLlmRequestStatusStyle(status?: string): string {
-  if (status === 'succeeded' || status === 'succeeded_after_retry') {
-    return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-  }
-  if (status === 'retrying' || status === 'switching_model') {
-    return 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-  }
-  return 'border-destructive/30 bg-destructive/10 text-destructive'
-}
-
-function formatSnapshotTime(value?: string): string {
-  if (!value) return ''
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN')
-}
-
 function LlmErrorDetails({ prompt }: { prompt: StructuredPromptPayload }) {
   const attempts = prompt.generation_attempts
   const status = prompt.metadata?.status
-  const succeeded = status === 'succeeded_after_retry'
+  const succeeded = isLlmRequestSuccessStatus(status)
   const summaryItems = [
     ['任务', prompt.request?.task_name],
     ['请求类型', prompt.request?.request_type || prompt.request?.kind],
@@ -399,15 +394,38 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function eraseNicknamesFromText(text: string, nameMap: Map<string, string>): string {
-  return Array.from(nameMap.entries())
+interface NicknameEraser {
+  pattern: RegExp
+  replacements: Map<string, string>
+}
+
+const nicknameEraserCache = new WeakMap<Map<string, string>, NicknameEraser | null>()
+
+function nicknameEraserFor(nameMap: Map<string, string>): NicknameEraser | null {
+  const cached = nicknameEraserCache.get(nameMap)
+  if (cached !== undefined) return cached
+  const entries = Array.from(nameMap.entries())
     .filter(([name]) => name.length > 0)
-    .sort(([left], [right]) => right.length - left.length)
-    .reduce(
-      (current, [name, anonymousName]) =>
-        current.replace(new RegExp(escapeRegExp(name), 'g'), anonymousName),
-      text
+    .sort(
+      ([left], [right]) => right.length - left.length || (left < right ? -1 : left > right ? 1 : 0)
     )
+  if (entries.length === 0) {
+    nicknameEraserCache.set(nameMap, null)
+    return null
+  }
+  const eraser: NicknameEraser = {
+    pattern: new RegExp(entries.map(([name]) => escapeRegExp(name)).join('|'), 'g'),
+    replacements: new Map(entries),
+  }
+  nicknameEraserCache.set(nameMap, eraser)
+  return eraser
+}
+
+function eraseNicknamesFromText(text: string, nameMap: Map<string, string>): string {
+  const eraser = nicknameEraserFor(nameMap)
+  if (!eraser) return text
+  eraser.pattern.lastIndex = 0
+  return text.replace(eraser.pattern, (matched) => eraser.replacements.get(matched) ?? matched)
 }
 
 function eraseNicknames(value: unknown, nameMap = new Map<string, string>()): unknown {
@@ -498,13 +516,425 @@ function combineJargonLearningUpdatePayloads(
   }
 }
 
+async function loadStructuredContent(record: ReasoningPromptFile, avatarFetchEnabled: boolean) {
+  if (!record.json_path) return null
+  const paths = record.related_json_paths.length ? record.related_json_paths : [record.json_path]
+
+  // 合并展示的黑话记录只需要主文件的关联步骤。
+  const files = await Promise.all(
+    paths.map((path) => getReasoningPromptFile(path, path === record.json_path))
+  )
+  const primary = files[paths.indexOf(record.json_path)]
+  const payloads = files.map((file) => parseStructuredPrompt(file.content))
+  const prompt =
+    record.stage === 'jargon_learning_update' && payloads.length > 1
+      ? combineJargonLearningUpdatePayloads(
+          payloads,
+          record.display_title || record.action_preview || ''
+        )
+      : payloads[0]
+  const avatarEntries = avatarFetchEnabled
+    ? await Promise.all(
+        files.flatMap((file) =>
+          Object.entries(file.message_avatars).map(async ([messageId, avatar]) => {
+            const avatar_url = avatar.avatar_url ? await resolveApiPath(avatar.avatar_url) : null
+            return [messageId, { ...avatar, avatar_url }] as const
+          })
+        )
+      )
+    : []
+  return {
+    prompt,
+    avatars: Object.fromEntries(avatarEntries),
+    relatedRecords: primary.related_records,
+    relatedError: primary.related_error,
+  }
+}
+
+type PromptContent = {
+  text: string
+  structured: {
+    prompt: StructuredPromptPayload
+    avatars: ReasoningPromptMessageAvatarMap
+    relatedRecords: ReasoningToolCallRecord[]
+    relatedError: string | null
+  } | null
+  error: string
+}
+
+function createReplayDraft(path: string | null, prompt: StructuredPromptPayload | null) {
+  if (!path || !prompt?.request_items.length) return null
+  return { path, prompt, items: createEditableReplayItems(prompt) }
+}
+
+interface ReasoningDetailPanelProps {
+  selected: ReasoningPromptFile | null
+  selectedTitle: string
+  headerMeta: ReasoningHeaderMeta
+  selectedTokenText: string
+  content: PromptContent | null
+  contentLoading: boolean
+  activePreview: 'structured' | 'text' | 'html'
+  onActivePreviewChange: (value: 'structured' | 'text' | 'html') => void
+  previewTabMode: 'structured' | 'text' | 'html' | null
+  structuredPrompt: StructuredPromptPayload | null
+  textContent: string
+  messageAvatarMap: ReasoningPromptMessageAvatarMap
+  botSelfNames: Set<string>
+  copyContent: string
+  htmlPreviewUrl: string
+  eraseNicknameOnExport: boolean
+  onEraseNicknameOnExportChange: (value: boolean) => void
+  onCopyPrompt: () => Promise<boolean>
+  onDownloadReasoningJson: () => void
+  onOpenReplay: () => void
+  onSelectRelatedRecord: (record: ReasoningToolCallRecord) => void
+}
+
+const ReasoningDetailPanel = memo(function ReasoningDetailPanel({
+  selected,
+  selectedTitle,
+  headerMeta,
+  selectedTokenText,
+  content,
+  contentLoading,
+  activePreview,
+  onActivePreviewChange,
+  previewTabMode,
+  structuredPrompt,
+  textContent,
+  messageAvatarMap,
+  botSelfNames,
+  copyContent,
+  htmlPreviewUrl,
+  eraseNicknameOnExport,
+  onEraseNicknameOnExportChange,
+  onCopyPrompt,
+  onDownloadReasoningJson,
+  onOpenReplay,
+  onSelectRelatedRecord,
+}: ReasoningDetailPanelProps) {
+  return (
+    <Tabs
+      value={activePreview}
+      onValueChange={(value) => onActivePreviewChange(value as 'structured' | 'text' | 'html')}
+      className="flex min-h-0 flex-1 flex-col max-lg:flex-none"
+    >
+      <div className="relative min-h-0 flex-1 overflow-hidden max-lg:flex-none">
+        <ScrollArea
+          data-reasoning-screen="true"
+          className="h-full transition-transform duration-300 ease-out max-lg:h-auto max-lg:flex-none max-lg:overflow-visible max-lg:[&>[data-dashboard-scrollbar]]:hidden"
+          scrollbars="vertical"
+          viewportClassName="overscroll-auto max-lg:h-auto max-lg:!overflow-visible lg:overscroll-contain"
+        >
+          <div className="min-h-full min-w-0">
+            <div
+              data-reasoning-panel-header="true"
+              className="flex min-h-10 flex-col gap-1.5 border-b px-3 py-1.5 sm:px-4 sm:py-2 xl:flex-row xl:items-center xl:justify-between"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-medium">{selectedTitle}</div>
+                {(headerMeta.sessionId || headerMeta.callId || selectedTokenText) && (
+                  <div className="text-muted-foreground mt-0.5 flex min-w-0 flex-wrap gap-x-3 gap-y-0 text-xs leading-4">
+                    {headerMeta.sessionId && (
+                      <span className="min-w-0 truncate">会话ID: {headerMeta.sessionId}</span>
+                    )}
+                    {headerMeta.callId && (
+                      <span className="min-w-0 truncate">调用ID: {headerMeta.callId}</span>
+                    )}
+                    {selectedTokenText && <span>{selectedTokenText}</span>}
+                  </div>
+                )}
+                {!selected && (
+                  <div className="text-muted-foreground truncate text-xs">
+                    从记录列表选择一条记录
+                  </div>
+                )}
+              </div>
+              {selected && (
+                <div className="text-muted-foreground flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                  {/* 只有结构化一种视图时不显示切换键；旧记录带文本或 HTML 时才需要切换 */}
+                  {(previewTabMode !== 'structured' || selected.html_path) && (
+                    <TabsList className="h-8 rounded-md">
+                      {previewTabMode === 'structured' && (
+                        <TabsTrigger value="structured" className="h-6 gap-1 px-2 text-xs">
+                          <FileJson className="h-3.5 w-3.5" />
+                          结构化
+                        </TabsTrigger>
+                      )}
+                      {previewTabMode === 'text' && (
+                        <TabsTrigger value="text" className="h-6 gap-1 px-2 text-xs">
+                          <FileText className="h-3.5 w-3.5" />
+                          文本
+                        </TabsTrigger>
+                      )}
+                      {selected.html_path && (
+                        <TabsTrigger value="html" className="h-6 gap-1 px-2 text-xs">
+                          <Code2 className="h-3.5 w-3.5" />
+                          HTML
+                        </TabsTrigger>
+                      )}
+                    </TabsList>
+                  )}
+                  <CopyButton
+                    variant="outline"
+                    size="sm"
+                    className="h-8"
+                    onCopy={onCopyPrompt}
+                    label="复制"
+                    copiedLabel="已复制"
+                    disabled={!copyContent}
+                    title="复制完整 Prompt"
+                  />
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 gap-1.5"
+                        disabled={!structuredPrompt}
+                        title="导出当前 JSON"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        导出
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="end" className="w-72">
+                      <div className="space-y-3">
+                        <div>
+                          <div className="text-sm font-semibold">导出推理过程</div>
+                          <div className="text-muted-foreground mt-1 text-xs leading-5">
+                            下载当前记录的 JSON。
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+                          <Label
+                            htmlFor="reasoning-export-erase-nickname"
+                            className="cursor-pointer text-sm font-medium"
+                          >
+                            抹去昵称
+                          </Label>
+                          <Switch
+                            id="reasoning-export-erase-nickname"
+                            checked={eraseNicknameOnExport}
+                            onCheckedChange={onEraseNicknameOnExportChange}
+                          />
+                        </div>
+                        <Button
+                          className="h-8 w-full gap-1.5"
+                          size="sm"
+                          onClick={onDownloadReasoningJson}
+                          disabled={!structuredPrompt}
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          下载 JSON
+                        </Button>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-8 gap-1.5"
+                    onClick={onOpenReplay}
+                    disabled={contentLoading || (structuredPrompt?.request_items.length ?? 0) === 0}
+                    title="编辑 Items 并重放本次请求"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    重放
+                  </Button>
+                  {selected.text_path && (
+                    <span className="inline-flex items-center gap-1">
+                      <FileText className="h-3.5 w-3.5" />
+                      txt
+                    </span>
+                  )}
+                  {selected.html_path && (
+                    <span className="inline-flex items-center gap-1">
+                      <FileCode2 className="h-3.5 w-3.5" />
+                      html
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {content?.error && (
+              <p
+                role="alert"
+                className="text-destructive px-3 py-2 text-sm whitespace-pre-wrap"
+              >
+                {content.error}
+              </p>
+            )}
+            {selected?.json_path && content?.structured && (
+              <RelatedStepsCard
+                records={content.structured.relatedRecords}
+                current={selected}
+                error={content.structured.relatedError}
+                onSelect={onSelectRelatedRecord}
+              />
+            )}
+            <TabsContent value="structured" className="m-0">
+              {contentLoading ? (
+                <div className="flex min-h-[360px] items-center justify-center p-4">
+                  <ThinkingIllustration />
+                </div>
+              ) : structuredPrompt ? (
+                <div className="space-y-2 p-2 sm:space-y-3 sm:p-3">
+                  {selected?.stage === 'llm_error' && <LlmErrorDetails prompt={structuredPrompt} />}
+
+                  {/* 最终输出放在最上面，用一道粗分割线和下面的请求过程隔开 */}
+                  <div data-reasoning-output="true" className="border-b-2 pb-3">
+                    <ContextItemTimeline
+                      title={structuredPrompt.presentation?.output_title || '输出 Items'}
+                      items={structuredPrompt.output_items}
+                      avatarMap={messageAvatarMap}
+                      botSelfNames={botSelfNames}
+                    />
+                    {selected?.stage === 'expression_selector' && (
+                      <div className="mt-3 space-y-1.5 text-sm">
+                        <div className="font-medium">已选表达</div>
+                        {selected.selected_expressions?.length ? (
+                          selected.selected_expressions.map((expression, index) => (
+                            <div key={index} className="break-words whitespace-pre-wrap">
+                              {expression.situation} → {expression.style}
+                            </div>
+                          ))
+                        ) : (
+                          <div className="text-muted-foreground">
+                            {selected.selected_expressions ? '未选择表达' : '无法从记录还原已选表达'}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {headerMeta.remainingText && (
+                    <div className="rounded-md border p-2.5 sm:p-3">
+                      <NaturalLanguageText
+                        text={headerMeta.remainingText}
+                        avatarMap={messageAvatarMap}
+                      />
+                    </div>
+                  )}
+
+                  {structuredPrompt.jargon_learning_calls &&
+                    structuredPrompt.jargon_learning_calls.length > 0 && (
+                      <div className="space-y-3">
+                        {structuredPrompt.jargon_learning_calls.map((llmCall, callIndex) => (
+                          <div
+                            key={`${llmCall.inference_stage}-${callIndex}`}
+                            className="space-y-2 rounded-md border p-2.5 sm:p-3"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge variant="secondary">
+                                #{callIndex + 1} {llmCall.inference_stage}
+                              </Badge>
+                              {llmCall.metadata?.model_name && (
+                                <span className="text-muted-foreground inline-flex items-center gap-1 text-xs">
+                                  <Cpu className="h-3.5 w-3.5" />
+                                  {llmCall.metadata.model_name}
+                                </span>
+                              )}
+                              {typeof llmCall.metadata?.duration_ms === 'number' && (
+                                <span className="text-muted-foreground inline-flex items-center gap-1 text-xs">
+                                  <Timer className="h-3.5 w-3.5" />
+                                  {formatDurationMs(llmCall.metadata.duration_ms)}
+                                </span>
+                              )}
+                            </div>
+
+                            <ContextItemTimeline
+                              title="请求 Items"
+                              items={llmCall.request_items}
+                              avatarMap={messageAvatarMap}
+                              botSelfNames={botSelfNames}
+                            />
+
+                            <GenerationAttemptTimeline
+                              attempts={llmCall.generation_attempts}
+                              referenceRequestItems={llmCall.request_items}
+                            />
+
+                            <ContextItemTimeline
+                              title="输出 Items"
+                              items={llmCall.output_items}
+                              avatarMap={messageAvatarMap}
+                              botSelfNames={botSelfNames}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                  <ContextItemTimeline
+                    title="请求 Items"
+                    items={structuredPrompt.request_items}
+                    avatarMap={messageAvatarMap}
+                    botSelfNames={botSelfNames}
+                  />
+
+                  {selected?.stage !== 'llm_error' && (
+                    <GenerationAttemptTimeline
+                      attempts={structuredPrompt.generation_attempts}
+                      referenceRequestItems={structuredPrompt.request_items}
+                    />
+                  )}
+
+                  {structuredPrompt.tool_definitions &&
+                    structuredPrompt.tool_definitions.length > 0 && (
+                      <ToolDefinitionsCollapsible
+                        toolDefinitions={structuredPrompt.tool_definitions}
+                      />
+                    )}
+                </div>
+              ) : content?.error ? null : (
+                <div className="text-muted-foreground flex min-h-[360px] items-center justify-center text-sm">
+                  没有结构化内容
+                </div>
+              )}
+            </TabsContent>
+
+            <TabsContent value="text" className="m-0">
+              {contentLoading ? (
+                <div className="flex min-h-[360px] items-center justify-center p-4">
+                  <ThinkingIllustration />
+                </div>
+              ) : content?.error && !textContent ? null : (
+                <pre className="text-foreground min-h-[280px] p-3 font-mono text-xs leading-5 break-words whitespace-pre-wrap sm:min-h-[360px] sm:p-4">
+                  {textContent || '没有文本内容'}
+                </pre>
+              )}
+            </TabsContent>
+
+            <TabsContent value="html" className="m-0">
+              {selected?.html_path && htmlPreviewUrl ? (
+                <iframe
+                  title="推理过程 HTML 预览"
+                  src={htmlPreviewUrl}
+                  sandbox=""
+                  className="h-[58vh] min-h-[320px] w-full border-0 bg-white sm:h-[70vh] sm:min-h-[420px]"
+                />
+              ) : (
+                <div className="text-muted-foreground flex min-h-[360px] items-center justify-center text-sm">
+                  没有 HTML 预览
+                </div>
+              )}
+            </TabsContent>
+          </div>
+        </ScrollArea>
+      </div>
+    </Tabs>
+  )
+})
+
 interface ReasoningProcessPageProps {
   embedded?: boolean
   toolbarContainerId?: string
   toolbarVisible?: boolean
   /** 标签行右侧的状态位，类型总览时显示近期活跃的模块数 */
   statusContainerId?: string
-  onToolbarContentVisibleChange?: (visible: boolean) => void
 }
 
 export function ReasoningProcessPage({
@@ -512,7 +942,6 @@ export function ReasoningProcessPage({
   toolbarContainerId,
   toolbarVisible = true,
   statusContainerId,
-  onToolbarContentVisibleChange,
 }: ReasoningProcessPageProps) {
   const { toast } = useToast()
   const navigate = useNavigate()
@@ -532,19 +961,18 @@ export function ReasoningProcessPage({
   const [stage, setStage] = useState(initialStage)
   const [session, setSession] = useState(initialSession)
   const [actionFilter, setActionFilter] = useState('')
+  const [debouncedActionFilter, setDebouncedActionFilter] = useState('')
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [page, setPage] = useState(1)
   const [targetStem, setTargetStem] = useState(initialTargetStem)
   const [refreshKey, setRefreshKey] = useState(0)
   const [total, setTotal] = useState(0)
   const [selected, setSelected] = useState<ReasoningPromptFile | null>(null)
-  const [textContent, setTextContent] = useState('')
-  const [jsonContent, setJsonContent] = useState('')
-  const [messageAvatarMap, setMessageAvatarMap] = useState<ReasoningPromptMessageAvatarMap>({})
+  const [content, setContent] = useState<PromptContent | null>(null)
   const [activePreview, setActivePreview] = useState<'structured' | 'text' | 'html'>('structured')
   const [htmlPreviewUrl, setHtmlPreviewUrl] = useState('')
   const [loading, setLoading] = useState(false)
-  const [contentLoading, setContentLoading] = useState(false)
   const [clearingStage, setClearingStage] = useState<string | null>(null)
   const [pendingClearStage, setPendingClearStage] = useState<ReasoningPromptStageInfo | null>(null)
   const [collapsedStageRows, setCollapsedStageRows] = useState<Set<string>>(
@@ -560,12 +988,11 @@ export function ReasoningProcessPage({
   const [statusRoot, setStatusRoot] = useState<HTMLElement | null>(null)
   const [stageSearch, setStageSearch] = useState('')
   const [stageGroupsOpen, setStageGroupsOpen] = useState(false)
-  const [replayPanelOpen, setReplayPanelOpen] = useState(false)
-  const [replayItems, setReplayItems] = useState<EditableReplayItem[]>([])
+  const [replay, setReplay] = useState<ReturnType<typeof createReplayDraft>>(null)
+  const draft = replay?.path === selected?.json_path ? replay : null
+  const replayTextOverridesRef = useRef(new Map<string, Record<number, string>>())
+  const satisfiedQuerySignatureRef = useRef<string | null>(null)
   const [eraseNicknameOnExport, setEraseNicknameOnExport] = useState(true)
-  const [relatedRecords, setRelatedRecords] = useState<ReasoningToolCallRecord[]>([])
-  const [relatedLoading, setRelatedLoading] = useState(false)
-  const [relatedError, setRelatedError] = useState<string | null>(null)
   const importInputRef = useRef<HTMLInputElement>(null)
   const [importing, setImporting] = useState(false)
 
@@ -578,10 +1005,15 @@ export function ReasoningProcessPage({
   const sessionInfoByName = useMemo(() => {
     return new Map(sessionInfos.map((item) => [item.name, item]))
   }, [sessionInfos])
-  const structuredPrompt = useMemo(() => parseStructuredPrompt(jsonContent), [jsonContent])
+  const contentLoading = selected !== null && content === null
+  const structuredPrompt = content?.structured?.prompt ?? null
+  const textContent = content?.text ?? ''
+  const messageAvatarMap = content?.structured?.avatars ?? EMPTY_AVATAR_MAP
+  const copyContent = useMemo(
+    () => textContent || buildStructuredPromptCopyText(structuredPrompt),
+    [textContent, structuredPrompt]
+  )
   const avatarFetchEnabled = useAvatarFetchEnabled()
-  // 类型总览和会话浏览都有工具行（搜索、筛选、导入、刷新），始终占用日志页的工具位
-  const hasToolbarContent = true
   const recentStageNames = useMemo(() => {
     const threshold = Date.now() / 1000 - 3600
     return new Set(
@@ -590,50 +1022,22 @@ export function ReasoningProcessPage({
   }, [stageCards])
 
   useEffect(() => {
-    if (!replayPanelOpen) {
-      setReplayItems([])
-      return
-    }
-
-    setReplayItems(createEditableReplayItems(structuredPrompt))
-  }, [replayPanelOpen, selected?.session_id, selected?.stage, selected?.stem, structuredPrompt])
-
-  useEffect(() => {
     setToolbarRoot(toolbarContainerId ? document.getElementById(toolbarContainerId) : null)
   }, [toolbarContainerId])
-
-  // 同轮次关联走索引；旧记录仍按已有的精确调用关系定位。
-  const selectedSessionId = selected?.session_id
-  const selectedStage = selected?.stage
-  const selectedStem = selected?.stem
-  const selectedJsonPath = selected?.json_path
-  useEffect(() => {
-    let ignore = false
-    setRelatedRecords([])
-    setRelatedError(null)
-    setRelatedLoading(false)
-    if (!selectedSessionId || !selectedStage || !selectedStem || !selectedJsonPath) return
-    setRelatedLoading(true)
-    listRelatedReasoningRecords({ session: selectedSessionId, stage: selectedStage, stem: selectedStem })
-      .then((data) => { if (!ignore) setRelatedRecords(data.records) })
-      .catch((err) => { if (!ignore) setRelatedError(err instanceof Error ? err.message : '加载关联步骤失败') })
-      .finally(() => { if (!ignore) setRelatedLoading(false) })
-    return () => { ignore = true }
-  }, [selectedSessionId, selectedStage, selectedStem, selectedJsonPath, refreshKey])
 
   useEffect(() => {
     setStatusRoot(statusContainerId ? document.getElementById(statusContainerId) : null)
   }, [statusContainerId])
 
   useEffect(() => {
-    onToolbarContentVisibleChange?.(hasToolbarContent)
-  }, [hasToolbarContent, onToolbarContentVisibleChange])
-
-  useEffect(() => {
     if (!browsingStage || !selected) {
-      setReplayPanelOpen(false)
+      setReplay(null)
     }
   }, [browsingStage, selected])
+
+  useEffect(() => {
+    replayTextOverridesRef.current.clear()
+  }, [draft?.path])
 
   useEffect(() => {
     let ignore = false
@@ -663,23 +1067,55 @@ export function ReasoningProcessPage({
   }, [browsingStage, refreshKey])
 
   useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedActionFilter(actionFilter), 280)
+    return () => window.clearTimeout(timer)
+  }, [actionFilter])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search), 280)
+    return () => window.clearTimeout(timer)
+  }, [search])
+
+  useEffect(() => {
+    if (!browsingStage) {
+      satisfiedQuerySignatureRef.current = null
+      return
+    }
+
+    const requestSignature = buildFilesQuerySignature({
+      stage,
+      session,
+      action: debouncedActionFilter,
+      search: debouncedSearch,
+      targetStem,
+      page,
+      refreshKey,
+    })
+    if (satisfiedQuerySignatureRef.current === requestSignature) {
+      satisfiedQuerySignatureRef.current = null
+      setLoading(false)
+      return
+    }
+    satisfiedQuerySignatureRef.current = null
+
+    const controller = new AbortController()
     let ignore = false
 
     async function loadFiles() {
-      if (!browsingStage) return
       setLoading(true)
       setError(null)
       try {
         const data = await listReasoningPromptFiles({
           stage,
           session,
-          action: actionFilter,
-          search,
+          action: debouncedActionFilter,
+          search: debouncedSearch,
           targetStem,
           page,
           pageSize: PAGE_SIZE,
+          signal: controller.signal,
         })
-        if (ignore) return
+        if (ignore || controller.signal.aborted) return
         const targetItem = targetStem
           ? (data.items.find(
               (item) =>
@@ -688,16 +1124,34 @@ export function ReasoningProcessPage({
                 item.stem === targetStem
             ) ?? data.items.find((item) => item.stem === targetStem))
           : undefined
+        const nextSession =
+          data.selected_session && data.selected_session !== session
+            ? data.selected_session
+            : session
+        const nextPage = data.page !== page ? data.page : page
+        const nextTargetStem = targetItem ? '' : targetStem
+        const nextSignature = buildFilesQuerySignature({
+          stage,
+          session: nextSession,
+          action: debouncedActionFilter,
+          search: debouncedSearch,
+          targetStem: nextTargetStem,
+          page: nextPage,
+          refreshKey,
+        })
+        // 仅当后端回写规范化后的 session/page/targetStem 改变了查询签名时，跳过下一次相同查询的自激重拉。
+        satisfiedQuerySignatureRef.current =
+          nextSignature !== requestSignature ? nextSignature : null
         setItems(data.items)
         setStages(data.stages)
         setStageInfos(data.stage_infos ?? [])
         setSessions(data.sessions)
         setSessionInfos(data.session_infos ?? [])
-        if (data.selected_session && data.selected_session !== session) {
-          setSession(data.selected_session)
+        if (nextSession !== session) {
+          setSession(nextSession)
         }
-        if (data.page !== page) {
-          setPage(data.page)
+        if (nextPage !== page) {
+          setPage(nextPage)
         }
         setTotal(data.total)
         setSelected((current) => {
@@ -721,106 +1175,63 @@ export function ReasoningProcessPage({
           setTargetStem('')
         }
       } catch (err) {
-        if (!ignore) setError(err instanceof Error ? err.message : '加载推理过程失败')
+        if (ignore || controller.signal.aborted) return
+        setError(err instanceof Error ? err.message : '加载推理过程失败')
       } finally {
-        if (!ignore) setLoading(false)
+        if (!ignore && !controller.signal.aborted) setLoading(false)
       }
     }
 
     void loadFiles()
     return () => {
       ignore = true
+      controller.abort()
     }
-  }, [actionFilter, browsingStage, page, refreshKey, search, session, stage, targetStem])
+  }, [
+    browsingStage,
+    debouncedActionFilter,
+    debouncedSearch,
+    page,
+    refreshKey,
+    session,
+    stage,
+    targetStem,
+  ])
 
   useEffect(() => {
     let ignore = false
 
-    async function loadContent() {
-      setMessageAvatarMap({})
-      if (!selected?.text_path) {
-        setTextContent('')
-      } else {
-        setContentLoading(true)
-        try {
-          const data = await getReasoningPromptFile(selected.text_path)
-          if (!ignore) setTextContent(data.content)
-        } catch (err) {
-          if (!ignore) {
-            setTextContent(err instanceof Error ? err.message : '读取文本失败')
-          }
-        } finally {
-          if (!ignore) setContentLoading(false)
-        }
-      }
+    async function loadContent(record: ReasoningPromptFile) {
+      // 旧记录可以同时带 TXT 与 JSON，任一份读取失败时仍展示另一份正文。
+      const [text, json] = await Promise.allSettled([
+        record.text_path ? getReasoningPromptFile(record.text_path) : null,
+        loadStructuredContent(record, avatarFetchEnabled),
+      ])
+      if (ignore) return
 
-      const jsonPaths = selected?.related_json_paths?.length
-        ? selected.related_json_paths
-        : selected?.json_path
-          ? [selected.json_path]
-          : []
-
-      if (jsonPaths.length === 0) {
-        setJsonContent('')
-        setMessageAvatarMap({})
-        return
-      }
-
-      setJsonContent('')
-      setMessageAvatarMap({})
-      setContentLoading(true)
-      try {
-        const loadedJsonFiles = await Promise.all(
-          jsonPaths.map((path) => getReasoningPromptFile(path))
+      const errors: string[] = []
+      if (text.status === 'rejected') {
+        errors.push(
+          `读取文本失败：${text.reason instanceof Error ? text.reason.message : text.reason}`
         )
-        const data = loadedJsonFiles[0]
-        const avatarEntries = avatarFetchEnabled
-          ? await Promise.all(
-              loadedJsonFiles.flatMap((file) =>
-                Object.entries(file.message_avatars ?? {}).map(
-                  async ([messageId, avatar]) =>
-                    [
-                      messageId,
-                      {
-                        ...avatar,
-                        avatar_url: avatar.avatar_url
-                          ? await resolveApiPath(avatar.avatar_url)
-                          : null,
-                      },
-                    ] as const
-                )
-              )
-            )
-          : []
-        const loadedPayloads = loadedJsonFiles
-          .map((file) => parseStructuredPrompt(file.content))
-          .filter((payload): payload is StructuredPromptPayload => Boolean(payload))
-        const combinedContent =
-          selected?.stage === 'jargon_learning_update' && loadedPayloads.length > 1
-            ? JSON.stringify(
-                combineJargonLearningUpdatePayloads(
-                  loadedPayloads,
-                  selected?.display_title || selected?.action_preview || ''
-                ),
-                null,
-                2
-              )
-            : data.content
-        if (!ignore) {
-          setJsonContent(combinedContent)
-          setMessageAvatarMap(Object.fromEntries(avatarEntries))
-        }
-      } catch (err) {
-        if (!ignore) {
-          setJsonContent('')
-          setMessageAvatarMap({})
-          setTextContent(
-            (current) => current || (err instanceof Error ? err.message : '读取结构化内容失败')
-          )
-        }
-      } finally {
-        if (!ignore) setContentLoading(false)
       }
+      if (json.status === 'rejected') {
+        errors.push(
+          `读取结构化内容失败：${json.reason instanceof Error ? json.reason.message : json.reason}`
+        )
+      }
+      const structured = json.status === 'fulfilled' ? json.value : null
+      setContent({
+        text: text.status === 'fulfilled' && text.value ? text.value.content : '',
+        structured,
+        error: errors.join('\n'),
+      })
+      // 刷新同一条记录只更新预览，切换到新记录才重新生成重放草稿。
+      setReplay((current) =>
+        current && current.path !== record.json_path
+          ? createReplayDraft(record.json_path, structured?.prompt ?? null)
+          : current
+      )
     }
 
     async function loadHtmlPreviewUrl() {
@@ -839,12 +1250,13 @@ export function ReasoningProcessPage({
     } else {
       setActivePreview('text')
     }
-    loadContent()
+    setContent(null)
+    if (selected) void loadContent(selected)
     loadHtmlPreviewUrl()
     return () => {
       ignore = true
     }
-  }, [avatarFetchEnabled, selected])
+  }, [avatarFetchEnabled, selected, refreshKey])
 
   function resetToFirstPage(nextAction: () => void) {
     nextAction()
@@ -857,7 +1269,9 @@ export function ReasoningProcessPage({
       setStage(nextStage)
       setSession(AUTO_SESSION)
       setActionFilter('')
+      setDebouncedActionFilter('')
       setSearch('')
+      setDebouncedSearch('')
       setItems([])
       setSessions([])
       setSessionInfos([])
@@ -867,18 +1281,20 @@ export function ReasoningProcessPage({
     })
   }
 
-  function openReasoningRecord(target: ReasoningToolCallRecord) {
+  const openReasoningRecord = useCallback((target: ReasoningToolCallRecord) => {
     setStage(target.stage)
     setSession(target.session)
     setActionFilter('')
+    setDebouncedActionFilter('')
     setSearch('')
+    setDebouncedSearch('')
     setItems([])
     setTotal(0)
     setSelected(null)
     setPage(1)
     setTargetStem(target.stem)
     setBrowsingStage(true)
-  }
+  }, [])
 
   async function handleConfirmClearStage() {
     if (!pendingClearStage) return
@@ -915,9 +1331,12 @@ export function ReasoningProcessPage({
     }
   }
 
-  async function handleCopyPrompt(): Promise<boolean> {
-    const copyContent =
-      textContent || buildStructuredPromptCopyText(structuredPrompt) || jsonContent
+  const selectedSessionInfo = selected ? sessionInfoByName.get(selected.session_id) : undefined
+  const selectedTitle = selected
+    ? getReasoningRecordTitle(selected, selectedSessionInfo)
+    : '未选择记录'
+
+  const handleCopyPrompt = useCallback(async (): Promise<boolean> => {
     if (!copyContent || contentLoading) {
       toast({
         title: '暂无可复制内容',
@@ -942,10 +1361,10 @@ export function ReasoningProcessPage({
       })
       return false
     }
-  }
+  }, [contentLoading, copyContent, selected, selectedSessionInfo, toast])
 
-  function handleDownloadReasoningJson() {
-    if (!jsonContent.trim() || contentLoading) {
+  const handleDownloadReasoningJson = useCallback(() => {
+    if (!structuredPrompt) {
       toast({
         title: '暂无可导出内容',
         description: '请先选择一条包含 JSON 的推理过程记录',
@@ -955,10 +1374,9 @@ export function ReasoningProcessPage({
     }
 
     try {
-      const parsedContent = structuredPrompt ?? (JSON.parse(jsonContent) as unknown)
       const exportContent = eraseNicknameOnExport
-        ? eraseReasoningNicknames(parsedContent)
-        : parsedContent
+        ? eraseReasoningNicknames(structuredPrompt)
+        : structuredPrompt
       const filenameParts = [
         'reasoning',
         selected?.stage,
@@ -981,7 +1399,7 @@ export function ReasoningProcessPage({
         variant: 'destructive',
       })
     }
-  }
+  }, [eraseNicknameOnExport, selected, selectedSessionInfo, structuredPrompt, toast])
 
   async function handleImportReasoning(file: File | undefined) {
     if (!file) return
@@ -993,7 +1411,9 @@ export function ReasoningProcessPage({
       setStage(result.stage)
       setSession(result.session)
       setActionFilter('')
+      setDebouncedActionFilter('')
       setSearch('')
+      setDebouncedSearch('')
       setPage(1)
       setSelected(null)
       setTargetStem(result.stem)
@@ -1001,7 +1421,11 @@ export function ReasoningProcessPage({
       setRefreshKey((current) => current + 1)
       toast({ title: '已导入推理记录' })
     } catch (err) {
-      toast({ title: '导入失败', description: err instanceof Error ? err.message : '请检查 JSON 文件', variant: 'destructive' })
+      toast({
+        title: '导入失败',
+        description: err instanceof Error ? err.message : '请检查 JSON 文件',
+        variant: 'destructive',
+      })
     } finally {
       setImporting(false)
       if (importInputRef.current) importInputRef.current.value = ''
@@ -1009,30 +1433,47 @@ export function ReasoningProcessPage({
   }
 
   const renderImportButton = () => (
-    <Button variant="outline" size="sm" disabled={importing} onClick={() => importInputRef.current?.click()}>
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={importing}
+      onClick={() => importInputRef.current?.click()}
+    >
       {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
       导入推理
     </Button>
   )
 
-  const updateReplayItem = (id: string, patch: Partial<EditableReplayItem>) => {
-    setReplayItems((current) =>
-      current.map((item) => (item.id === id ? { ...item, ...patch } : item))
-    )
-  }
-
-  const addReplayItem = () => {
-    setReplayItems((current) => [...current, createBlankReplayItem()])
-  }
-
-  const deleteReplayItem = (id: string) => {
-    setReplayItems((current) => current.filter((item) => item.id !== id))
-  }
-
-  const selectedSessionInfo = selected ? sessionInfoByName.get(selected.session_id) : undefined
-  const selectedTitle = selected
-    ? getReasoningRecordTitle(selected, selectedSessionInfo)
-    : '未选择记录'
+  const editReplayItems = useCallback(
+    (edit: (items: EditableReplayItem[]) => EditableReplayItem[]) => {
+      setReplay((current) => current && { ...current, items: edit(current.items) })
+    },
+    []
+  )
+  const updateReplayItem = useCallback(
+    (id: string, patch: Partial<EditableReplayItem>) => {
+      editReplayItems((currentItems) =>
+        currentItems.map((item) => (item.id === id ? { ...item, ...patch } : item))
+      )
+    },
+    [editReplayItems]
+  )
+  const addReplayItem = useCallback(() => {
+    editReplayItems((currentItems) => [...currentItems, createBlankReplayItem()])
+  }, [editReplayItems])
+  const deleteReplayItem = useCallback(
+    (id: string) => {
+      replayTextOverridesRef.current.delete(id)
+      editReplayItems((currentItems) => currentItems.filter((item) => item.id !== id))
+    },
+    [editReplayItems]
+  )
+  const handleOpenReplay = useCallback(() => {
+    setReplay(createReplayDraft(selected?.json_path ?? null, structuredPrompt))
+  }, [selected?.json_path, structuredPrompt])
+  const handleCloseReplay = useCallback(() => {
+    setReplay(null)
+  }, [])
   const botSelfNames = useMemo(() => extractBotSelfNames(structuredPrompt), [structuredPrompt])
   const previewTabMode = selected?.json_path
     ? 'structured'
@@ -1138,7 +1579,9 @@ export function ReasoningProcessPage({
                   <div className="min-w-0">
                     <div className="truncate">{sessionDisplayName}</div>
                     {sessionSubtitle && (
-                      <div className="text-muted-foreground truncate text-xs">{sessionSubtitle}</div>
+                      <div className="text-muted-foreground truncate text-xs">
+                        {sessionSubtitle}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1196,7 +1639,9 @@ export function ReasoningProcessPage({
     count: row.items.length,
   }))
   const selectedStageGroups = new Set(
-    stageGroupOptions.filter((option) => !collapsedStageRows.has(option.id)).map((option) => option.id)
+    stageGroupOptions
+      .filter((option) => !collapsedStageRows.has(option.id))
+      .map((option) => option.id)
   )
   const normalizedStageSearch = stageSearch.trim().toLowerCase()
   const visibleStageRows = stageCategoryRows
@@ -1255,7 +1700,9 @@ export function ReasoningProcessPage({
           selected={selectedStageGroups}
           onToggle={toggleStageGroup}
           onSelectAll={() => setCollapsedStageRows(new Set())}
-          onSelectNone={() => setCollapsedStageRows(new Set(stageGroupOptions.map((option) => option.id)))}
+          onSelectNone={() =>
+            setCollapsedStageRows(new Set(stageGroupOptions.map((option) => option.id)))
+          }
         />
       )}
     </div>
@@ -1270,12 +1717,17 @@ export function ReasoningProcessPage({
   )
   const toolbarContent = browsingStage ? browsingToolbar : overviewToolbar
   const toolbarPortal =
-    embedded && toolbarVisible && toolbarRoot ? createPortal(toolbarContent, toolbarRoot) : null
-  const showToolbarInline = !embedded || !toolbarRoot
+    embedded && toolbarVisible && toolbarRoot && !browsingStage
+      ? createPortal(overviewToolbar, toolbarRoot)
+      : null
+  const showToolbarInline = !embedded || (!browsingStage && !toolbarRoot)
   const statusPortal =
     embedded && toolbarVisible && statusRoot && !browsingStage
       ? createPortal(
-          <span data-reasoning-status="true" className="flex items-center gap-2 text-xs whitespace-nowrap">
+          <span
+            data-reasoning-status="true"
+            className="flex items-center gap-2 text-xs whitespace-nowrap"
+          >
             <StatusLight status={recentStageNames.size > 0 ? 'on' : 'off'} decorative />
             一小时内有请求
             <span className="text-muted-foreground tabular-nums">
@@ -1297,16 +1749,24 @@ export function ReasoningProcessPage({
       <div role="row" data-rows-head="true" className={STAGE_TABLE_GRID}>
         <span role="columnheader" aria-label="状态" />
         <span role="columnheader">模块</span>
-        <span role="columnheader" className="text-right max-sm:hidden">会话</span>
-        <span role="columnheader" className="max-sm:hidden">最近一次</span>
-        <span role="columnheader" className="sr-only">操作</span>
+        <span role="columnheader" className="text-right max-sm:hidden">
+          会话
+        </span>
+        <span role="columnheader" className="max-sm:hidden">
+          最近一次
+        </span>
+        <span role="columnheader" className="sr-only">
+          操作
+        </span>
       </div>
       {visibleStageRows.map((row) => (
         <Fragment key={row.key}>
           <div role="row" data-rows-group="true">
             <span role="cell">
               <span>{row.label}</span>
-              <span className="text-muted-foreground ml-2 font-normal tabular-nums">{row.items.length} 个模块</span>
+              <span className="text-muted-foreground ml-2 font-normal tabular-nums">
+                {row.items.length} 个模块
+              </span>
             </span>
           </div>
           {row.items.map((item) => {
@@ -1334,16 +1794,24 @@ export function ReasoningProcessPage({
                     onClick={() => enterStage(item.name)}
                     className="focus-visible:ring-ring flex max-w-full min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 text-left after:absolute after:inset-0 after:content-[''] focus-visible:ring-2 focus-visible:outline-none"
                   >
-                    <span className="text-primary font-mono text-[13px] tracking-wide break-all">{item.name}</span>
-                    {' '}
-                    {stageLabel !== item.name && <span className="font-semibold">{stageLabel}</span>}
+                    <span className="text-primary font-mono text-[13px] tracking-wide break-all">
+                      {item.name}
+                    </span>{' '}
+                    {stageLabel !== item.name && (
+                      <span className="font-semibold">{stageLabel}</span>
+                    )}
                   </button>
                   <span className="text-muted-foreground block text-xs sm:hidden">
                     {item.session_count} 个会话
                   </span>
                 </span>
-                <span role="cell" className="text-right tabular-nums max-sm:hidden">{item.session_count}</span>
-                <span role="cell" className="text-muted-foreground text-xs tabular-nums max-sm:hidden">
+                <span role="cell" className="text-right tabular-nums max-sm:hidden">
+                  {item.session_count}
+                </span>
+                <span
+                  role="cell"
+                  className="text-muted-foreground text-xs tabular-nums max-sm:hidden"
+                >
                   {item.latest_modified_at > 0 ? formatTime(null, item.latest_modified_at) : '—'}
                 </span>
                 <span role="cell" className="relative z-10 flex justify-end">
@@ -1397,7 +1865,10 @@ export function ReasoningProcessPage({
             aria-label="导出推理过程"
             onClick={handleDownloadReasoningJson}
             data-mobile-header-icon-button="true"
-            className={cn('flex h-11 w-11 items-center justify-center rounded-full', MOBILE_GLASS_CLASS)}
+            className={cn(
+              'flex h-11 w-11 items-center justify-center rounded-full',
+              MOBILE_GLASS_CLASS
+            )}
           >
             <Download className="h-5 w-5" strokeWidth={1.7} />
           </button>
@@ -1405,7 +1876,13 @@ export function ReasoningProcessPage({
       )}
       {toolbarPortal}
       {statusPortal}
-      <input ref={importInputRef} type="file" accept=".json,application/json" className="hidden" onChange={(event) => void handleImportReasoning(event.target.files?.[0])} />
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        onChange={(event) => void handleImportReasoning(event.target.files?.[0])}
+      />
       <AlertDialog
         open={Boolean(pendingClearStage)}
         onOpenChange={(open) => {
@@ -1467,8 +1944,8 @@ export function ReasoningProcessPage({
         <div
           className={cn(
             // 移动端各面板按内容高度排列且不收缩，避免列表溢出后与详情重叠；桌面端各栏各自滚动
-            'flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto transition-[gap,grid-template-columns] duration-300 ease-out max-lg:[&>div]:shrink-0 lg:grid lg:overflow-visible',
-            replayPanelOpen
+            'flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto transition-[gap,grid-template-columns] duration-300 ease-out lg:grid lg:overflow-visible max-lg:[&>div]:shrink-0',
+            draft
               ? 'lg:grid-cols-[320px_minmax(0,1fr)_420px] xl:grid-cols-[360px_minmax(0,1fr)_460px]'
               : 'lg:grid-cols-[340px_minmax(0,1fr)] xl:grid-cols-[380px_minmax(0,1fr)]'
           )}
@@ -1483,6 +1960,7 @@ export function ReasoningProcessPage({
                 className="flex flex-shrink-0 flex-col gap-2 border-b p-2"
               >
                 <div className="flex items-center gap-2">
+                  {renderReturnButton(true)}
                   {renderTypeButton(true)}
                   <div className="min-w-0 flex-1">{renderSessionSelect('sidebarRow')}</div>
                   {renderRefreshButton('toolbar')}
@@ -1506,9 +1984,7 @@ export function ReasoningProcessPage({
                   const durationText = formatDurationMs(item.duration_ms)
                   const metadataText = getReasoningMetadataText(item)
                   const rawPreviewText =
-                    item.display_title ||
-                    item.output_preview ||
-                    item.action_preview
+                    item.display_title || item.output_preview || item.action_preview
                   // 规划器没有调用任何工具时，这一轮就是不回复；用次要颜色标出，不和有动作的记录抢视线
                   const noReply = !rawPreviewText && item.stage === 'planner'
                   const previewText = rawPreviewText
@@ -1534,19 +2010,17 @@ export function ReasoningProcessPage({
                         <div className="min-w-0 flex-1">
                           {previewText && (
                             <div className="flex min-w-0 items-start gap-1.5">
-                              {previewText && (
-                                <div
-                                  className={cn(
-                                    'line-clamp-2 min-w-0 text-sm',
-                                    noReply
-                                      ? 'text-muted-foreground font-normal'
-                                      : 'text-foreground font-medium'
-                                  )}
-                                  title={previewText}
-                                >
-                                  {previewText}
-                                </div>
-                              )}
+                              <div
+                                className={cn(
+                                  'line-clamp-2 min-w-0 text-sm',
+                                  noReply
+                                    ? 'text-muted-foreground font-normal'
+                                    : 'text-foreground font-medium'
+                                )}
+                                title={previewText}
+                              >
+                                {previewText}
+                              </div>
                             </div>
                           )}
                         </div>
@@ -1641,345 +2115,54 @@ export function ReasoningProcessPage({
               !selected && 'max-lg:hidden'
             )}
           >
-            {replayPanelOpen ? (
+            {draft ? (
               <ReplayItemEditorColumn
+                key={draft.path}
                 selectedTitle={selectedTitle}
-                items={replayItems}
+                items={draft.items}
                 updateItem={updateReplayItem}
                 addItem={addReplayItem}
                 deleteItem={deleteReplayItem}
-                onClose={() => setReplayPanelOpen(false)}
+                onClose={handleCloseReplay}
+                textOverridesRef={replayTextOverridesRef}
               />
             ) : (
-              <Tabs
-                value={activePreview}
-                onValueChange={(value) => setActivePreview(value as 'structured' | 'text' | 'html')}
-                className="flex min-h-0 flex-1 flex-col max-lg:flex-none"
-              >
-                <div className="relative min-h-0 flex-1 overflow-hidden max-lg:flex-none">
-                  <ScrollArea
-                    data-reasoning-screen="true"
-                    className="h-full transition-transform duration-300 ease-out max-lg:h-auto max-lg:flex-none max-lg:overflow-visible max-lg:[&>[data-dashboard-scrollbar]]:hidden"
-                    scrollbars="vertical"
-                    viewportClassName="overscroll-auto max-lg:h-auto max-lg:!overflow-visible lg:overscroll-contain"
-                  >
-                    <div className="min-h-full min-w-0">
-                      <div
-                        data-reasoning-panel-header="true"
-                        className="flex min-h-10 flex-col gap-1.5 border-b px-3 py-1.5 sm:px-4 sm:py-2 xl:flex-row xl:items-center xl:justify-between"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-sm font-medium">{selectedTitle}</div>
-                          {(headerMeta.sessionId || headerMeta.callId || selectedTokenText) && (
-                            <div className="text-muted-foreground mt-0.5 flex min-w-0 flex-wrap gap-x-3 gap-y-0 text-xs leading-4">
-                              {headerMeta.sessionId && (
-                                <span className="min-w-0 truncate">
-                                  会话ID: {headerMeta.sessionId}
-                                </span>
-                              )}
-                              {headerMeta.callId && (
-                                <span className="min-w-0 truncate">
-                                  调用ID: {headerMeta.callId}
-                                </span>
-                              )}
-                              {selectedTokenText && <span>{selectedTokenText}</span>}
-                            </div>
-                          )}
-                          {!selected && (
-                            <div className="text-muted-foreground truncate text-xs">
-                              从记录列表选择一条记录
-                            </div>
-                          )}
-                        </div>
-                        {selected && (
-                          <div className="text-muted-foreground flex min-w-0 flex-wrap items-center gap-2 text-xs">
-                            {/* 只有结构化一种视图时不显示切换键；旧记录带文本或 HTML 时才需要切换 */}
-                            {(previewTabMode !== 'structured' || selected.html_path) && (
-                              <TabsList className="h-8 rounded-md">
-                                {previewTabMode === 'structured' && (
-                                  <TabsTrigger
-                                    value="structured"
-                                    className="h-6 gap-1 px-2 text-xs"
-                                  >
-                                    <FileJson className="h-3.5 w-3.5" />
-                                    结构化
-                                  </TabsTrigger>
-                                )}
-                                {previewTabMode === 'text' && (
-                                  <TabsTrigger value="text" className="h-6 gap-1 px-2 text-xs">
-                                    <FileText className="h-3.5 w-3.5" />
-                                    文本
-                                  </TabsTrigger>
-                                )}
-                                {selected.html_path && (
-                                  <TabsTrigger value="html" className="h-6 gap-1 px-2 text-xs">
-                                    <Code2 className="h-3.5 w-3.5" />
-                                    HTML
-                                  </TabsTrigger>
-                                )}
-                              </TabsList>
-                            )}
-                            <CopyButton
-                              variant="outline"
-                              size="sm"
-                              className="h-8"
-                              onCopy={handleCopyPrompt}
-                              label="复制"
-                              copiedLabel="已复制"
-                              disabled={
-                                contentLoading ||
-                                !(
-                                  textContent ||
-                                  buildStructuredPromptCopyText(structuredPrompt) ||
-                                  jsonContent
-                                )
-                              }
-                              title="复制完整 Prompt"
-                            />
-                            <Popover>
-                              <PopoverTrigger asChild>
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  className="h-8 gap-1.5"
-                                  disabled={contentLoading || !jsonContent.trim()}
-                                  title="导出当前 JSON"
-                                >
-                                  <Download className="h-3.5 w-3.5" />
-                                  导出
-                                </Button>
-                              </PopoverTrigger>
-                              <PopoverContent align="end" className="w-72">
-                                <div className="space-y-3">
-                                  <div>
-                                    <div className="text-sm font-semibold">导出推理过程</div>
-                                    <div className="text-muted-foreground mt-1 text-xs leading-5">
-                                      下载当前记录的 JSON。
-                                    </div>
-                                  </div>
-                                  <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
-                                    <Label
-                                      htmlFor="reasoning-export-erase-nickname"
-                                      className="cursor-pointer text-sm font-medium"
-                                    >
-                                      抹去昵称
-                                    </Label>
-                                    <Switch
-                                      id="reasoning-export-erase-nickname"
-                                      checked={eraseNicknameOnExport}
-                                      onCheckedChange={setEraseNicknameOnExport}
-                                    />
-                                  </div>
-                                  <Button
-                                    className="h-8 w-full gap-1.5"
-                                    size="sm"
-                                    onClick={handleDownloadReasoningJson}
-                                    disabled={contentLoading || !jsonContent.trim()}
-                                  >
-                                    <Download className="h-3.5 w-3.5" />
-                                    下载 JSON
-                                  </Button>
-                                </div>
-                              </PopoverContent>
-                            </Popover>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              className="h-8 gap-1.5"
-                              onClick={() => setReplayPanelOpen(true)}
-                              disabled={
-                                contentLoading ||
-                                (structuredPrompt?.request_items.length ?? 0) === 0
-                              }
-                              title="编辑 Items 并重放本次请求"
-                            >
-                              <Play className="h-3.5 w-3.5" />
-                              重放
-                            </Button>
-                            {selected.text_path && (
-                              <span className="inline-flex items-center gap-1">
-                                <FileText className="h-3.5 w-3.5" />
-                                txt
-                              </span>
-                            )}
-                            {selected.html_path && (
-                              <span className="inline-flex items-center gap-1">
-                                <FileCode2 className="h-3.5 w-3.5" />
-                                html
-                              </span>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      {selected?.json_path && (
-                        <RelatedStepsCard records={relatedRecords} current={selected} loading={relatedLoading}
-                          error={relatedError} onSelect={openReasoningRecord} />
-                      )}
-                      <TabsContent value="structured" className="m-0">
-                        {contentLoading ? (
-                          <div className="flex min-h-[360px] items-center justify-center p-4">
-                            <ThinkingIllustration />
-                          </div>
-                        ) : structuredPrompt ? (
-                          <div className="space-y-2 p-2 sm:space-y-3 sm:p-3">
-                            {selected?.stage === 'llm_error' && (
-                              <LlmErrorDetails prompt={structuredPrompt} />
-                            )}
-
-                            {/* 最终输出放在最上面，用一道粗分割线和下面的请求过程隔开 */}
-                            <div data-reasoning-output="true" className="border-b-2 pb-3">
-                              <ContextItemTimeline
-                                title={structuredPrompt.presentation?.output_title || '输出 Items'}
-                                items={structuredPrompt.output_items}
-                                avatarMap={messageAvatarMap}
-                                botSelfNames={botSelfNames}
-                              />
-                              {selected?.stage === 'expression_selector' && (
-                                <div className="mt-3 space-y-1.5 text-sm">
-                                  <div className="font-medium">已选表达</div>
-                                  {selected.selected_expressions?.length ? (
-                                    selected.selected_expressions.map((expression, index) => (
-                                      <div key={index} className="break-words whitespace-pre-wrap">
-                                        {expression.situation} → {expression.style}
-                                      </div>
-                                    ))
-                                  ) : (
-                                    <div className="text-muted-foreground">
-                                      {selected.selected_expressions
-                                        ? '未选择表达' : '无法从记录还原已选表达'}
-                                    </div>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-
-                            {headerMeta.remainingText && (
-                              <div className="rounded-md border p-2.5 sm:p-3">
-                                <NaturalLanguageText
-                                  text={headerMeta.remainingText}
-                                  avatarMap={messageAvatarMap}
-                                />
-                              </div>
-                            )}
-
-                            {structuredPrompt.jargon_learning_calls &&
-                              structuredPrompt.jargon_learning_calls.length > 0 && (
-                                <div className="space-y-3">
-                                  {structuredPrompt.jargon_learning_calls.map(
-                                    (llmCall, callIndex) => (
-                                      <div
-                                        key={`${llmCall.inference_stage}-${callIndex}`}
-                                        className="space-y-2 rounded-md border p-2.5 sm:p-3"
-                                      >
-                                        <div className="flex flex-wrap items-center gap-2">
-                                          <Badge variant="secondary">
-                                            #{callIndex + 1} {llmCall.inference_stage}
-                                          </Badge>
-                                          {llmCall.metadata?.model_name && (
-                                            <span className="text-muted-foreground inline-flex items-center gap-1 text-xs">
-                                              <Cpu className="h-3.5 w-3.5" />
-                                              {llmCall.metadata.model_name}
-                                            </span>
-                                          )}
-                                          {typeof llmCall.metadata?.duration_ms === 'number' && (
-                                            <span className="text-muted-foreground inline-flex items-center gap-1 text-xs">
-                                              <Timer className="h-3.5 w-3.5" />
-                                              {formatDurationMs(llmCall.metadata.duration_ms)}
-                                            </span>
-                                          )}
-                                        </div>
-
-                                        <ContextItemTimeline
-                                          title="请求 Items"
-                                          items={llmCall.request_items}
-                                          avatarMap={messageAvatarMap}
-                                          botSelfNames={botSelfNames}
-                                        />
-
-                                        <GenerationAttemptTimeline
-                                          attempts={llmCall.generation_attempts}
-                                          referenceRequestItems={llmCall.request_items}
-                                        />
-
-                                        <ContextItemTimeline
-                                          title="输出 Items"
-                                          items={llmCall.output_items}
-                                          avatarMap={messageAvatarMap}
-                                          botSelfNames={botSelfNames}
-                                        />
-                                      </div>
-                                    )
-                                  )}
-                                </div>
-                              )}
-
-                            <ContextItemTimeline
-                              title="请求 Items"
-                              items={structuredPrompt.request_items}
-                              avatarMap={messageAvatarMap}
-                              botSelfNames={botSelfNames}
-                            />
-
-                            <GenerationAttemptTimeline
-                              attempts={structuredPrompt.generation_attempts}
-                              referenceRequestItems={structuredPrompt.request_items}
-                            />
-
-                            {structuredPrompt.tool_definitions &&
-                              structuredPrompt.tool_definitions.length > 0 && (
-                                <ToolDefinitionsCollapsible
-                                  toolDefinitions={structuredPrompt.tool_definitions}
-                                />
-                              )}
-                          </div>
-                        ) : (
-                          <div className="text-muted-foreground flex min-h-[360px] items-center justify-center text-sm">
-                            没有结构化内容
-                          </div>
-                        )}
-                      </TabsContent>
-
-                      <TabsContent value="text" className="m-0">
-                        {contentLoading ? (
-                          <div className="flex min-h-[360px] items-center justify-center p-4">
-                            <ThinkingIllustration />
-                          </div>
-                        ) : (
-                          <pre className="text-foreground min-h-[280px] p-3 font-mono text-xs leading-5 break-words whitespace-pre-wrap sm:min-h-[360px] sm:p-4">
-                            {textContent || '没有文本内容'}
-                          </pre>
-                        )}
-                      </TabsContent>
-
-                      <TabsContent value="html" className="m-0">
-                        {selected?.html_path && htmlPreviewUrl ? (
-                          <iframe
-                            title="推理过程 HTML 预览"
-                            src={htmlPreviewUrl}
-                            sandbox=""
-                            className="h-[58vh] min-h-[320px] w-full border-0 bg-white sm:h-[70vh] sm:min-h-[420px]"
-                          />
-                        ) : (
-                          <div className="text-muted-foreground flex min-h-[360px] items-center justify-center text-sm">
-                            没有 HTML 预览
-                          </div>
-                        )}
-                      </TabsContent>
-                    </div>
-                  </ScrollArea>
-                </div>
-              </Tabs>
+              <ReasoningDetailPanel
+                selected={selected}
+                selectedTitle={selectedTitle}
+                headerMeta={headerMeta}
+                selectedTokenText={selectedTokenText}
+                content={content}
+                contentLoading={contentLoading}
+                activePreview={activePreview}
+                onActivePreviewChange={setActivePreview}
+                previewTabMode={previewTabMode}
+                structuredPrompt={structuredPrompt}
+                textContent={textContent}
+                messageAvatarMap={messageAvatarMap}
+                botSelfNames={botSelfNames}
+                copyContent={copyContent}
+                htmlPreviewUrl={htmlPreviewUrl}
+                eraseNicknameOnExport={eraseNicknameOnExport}
+                onEraseNicknameOnExportChange={setEraseNicknameOnExport}
+                onCopyPrompt={handleCopyPrompt}
+                onDownloadReasoningJson={handleDownloadReasoningJson}
+                onOpenReplay={handleOpenReplay}
+                onSelectRelatedRecord={openReasoningRecord}
+              />
             )}
           </div>
-          <ReasoningReplayPanel
-            open={replayPanelOpen}
-            onClose={() => setReplayPanelOpen(false)}
-            selected={selected}
-            selectedTitle={selectedTitle}
-            structuredPrompt={structuredPrompt}
-            items={replayItems}
-          />
+          {draft && (
+            <ReasoningReplayPanel
+              key={draft.path}
+              onClose={handleCloseReplay}
+              selected={selected}
+              selectedTitle={selectedTitle}
+              structuredPrompt={draft.prompt}
+              items={draft.items}
+              textOverridesRef={replayTextOverridesRef}
+            />
+          )}
         </div>
       )}
     </div>

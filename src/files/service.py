@@ -1,41 +1,39 @@
 """独立于 Agent 和电脑的附件服务；所有归属来自真实聊天流。"""
 
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import secrets
 import threading
 import time
 
+from src.common.async_work import run_sync_work
 from src.common.runtime_context import runtime_context
+from src.common.runtime_loop import run_on_main_loop
 
 from .config import files_enabled
-from .network import download_chunks
 from .models import FileAsset
+from .network import download_chunks
 from .store import FileStore
 
 if TYPE_CHECKING:
     from src.chat.message_receive.chat_manager import BotChatSession
     from src.chat.message_receive.message import SessionMessage
 
-T = TypeVar("T")
-
-
-async def disk_call(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-    # 取消协程时先等待正在写盘的线程结束，再允许清理同一附件。
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
+# 保持既有模块导入兼容，统一复用 common.async_work.run_sync_work
+disk_call = run_sync_work
+_ACCESS_REFRESH_INTERVAL_SECONDS = 300.0
+_TEXT_CACHE_MAX_ENTRIES = 16
+_TEXT_CACHE_MAX_CHARS = 8 * 1024 * 1024
 
 
 class FileService:
@@ -47,6 +45,8 @@ class FileService:
         self._lock = threading.Lock()
         self._tickets: Dict[str, Dict[str, Any]] = {}
         self._active_readers = 0
+        self._text_cache: "OrderedDict[Tuple[str, str, str], Tuple[int, int, str]]" = OrderedDict()
+        self._text_cache_chars = 0
 
     @property
     def enabled(self) -> bool:
@@ -129,6 +129,9 @@ class FileService:
         return f"{base}/api/files/bots/{runtime_context().bot_id}/transfers/{token}"
 
     async def resolve_url(self, source: Dict[str, Any]) -> str:
+        return await run_on_main_loop(self._resolve_url_on_main_loop(source))
+
+    async def _resolve_url_on_main_loop(self, source: Dict[str, Any]) -> str:
         from src.platform_io import get_platform_io_manager
         from src.plugin_runtime.integration import get_plugin_runtime_manager
 
@@ -157,7 +160,8 @@ class FileService:
         self.require_enabled()
         asset = await disk_call(self.store.get, file_ref, session_id, admin=admin)
         if asset.state == "ready":
-            await disk_call(self.store.touch, file_ref, session_id, admin=admin)
+            if time.time() - asset.accessed_at >= _ACCESS_REFRESH_INTERVAL_SECONDS:
+                await disk_call(self.store.touch, file_ref, session_id, admin=admin)
             return asset
         asset = await disk_call(self.store.begin_download, file_ref, session_id, admin=admin)
         if asset.state == "ready":
@@ -202,6 +206,46 @@ class FileService:
         finally:
             self.release_read()
 
+    def _evict_cached_text(self, cache_key: Tuple[str, str, str]) -> None:
+        with self._lock:
+            removed = self._text_cache.pop(cache_key, None)
+            if removed is not None:
+                self._text_cache_chars = max(0, self._text_cache_chars - len(removed[2]))
+
+    def _get_cached_text(self, cache_key: Tuple[str, str, str], asset: FileAsset) -> Optional[str]:
+        with self._lock:
+            entry = self._text_cache.get(cache_key)
+            if entry is None:
+                return None
+            self._text_cache.move_to_end(cache_key)
+        cached_size, cached_mtime_ns, cached_text = entry
+        try:
+            file_stat = self.store.path(asset.file_ref).stat()
+        except OSError:
+            self._evict_cached_text(cache_key)
+            return None
+        if file_stat.st_size != asset.size or file_stat.st_size != cached_size or file_stat.st_mtime_ns != cached_mtime_ns:
+            self._evict_cached_text(cache_key)
+            return None
+        return cached_text
+
+    def _put_cached_text(self, cache_key: Tuple[str, str, str], asset: FileAsset, text: str) -> None:
+        if len(text) > _TEXT_CACHE_MAX_CHARS:
+            return
+        with contextlib.suppress(OSError):
+            file_stat = self.store.path(asset.file_ref).stat()
+            if file_stat.st_size != asset.size:
+                return
+            with self._lock:
+                previous = self._text_cache.pop(cache_key, None)
+                if previous is not None:
+                    self._text_cache_chars = max(0, self._text_cache_chars - len(previous[2]))
+                self._text_cache[cache_key] = (file_stat.st_size, file_stat.st_mtime_ns, text)
+                self._text_cache_chars += len(text)
+                while len(self._text_cache) > _TEXT_CACHE_MAX_ENTRIES or self._text_cache_chars > _TEXT_CACHE_MAX_CHARS:
+                    _evicted_key, evicted_value = self._text_cache.popitem(last=False)
+                    self._text_cache_chars = max(0, self._text_cache_chars - len(evicted_value[2]))
+
     def _read_text(self, file_ref: str, session_id: Optional[str], *, admin: bool,
                    offset: int, limit: int, encoding: str) -> Dict[str, Any]:
         if offset < 0 or not 1 <= limit <= 32000:
@@ -213,18 +257,31 @@ class FileService:
             raise ValueError(f"文本解析超过 {self.store.config.max_text_mib} MiB 上限，仍可下载原文件")
         if Path(asset.name).suffix.lower() not in (".txt", ".md", ".markdown", ".csv", ".json"):
             raise ValueError("第一期仅解析 TXT、Markdown、CSV、JSON 文本")
-        try:
-            data = self.store.read_bytes(file_ref, session_id, admin=admin)
-            text = data.decode(encoding)
-            if "\x00" in text:
-                raise ValueError("文件包含二进制内容")
-            self.store.record_parse(file_ref, encoding)
-            return {"file_ref": file_ref, "text": text[offset:offset + limit], "offset": offset,
-                    "next_offset": min(offset + limit, len(text)), "total_characters": len(text),
-                    "untrusted_content": True}
-        except (UnicodeError, ValueError) as exc:
-            self.store.record_parse(file_ref, encoding, str(exc))
-            raise
+        if asset.state != "ready":
+            raise FileNotFoundError("附件内容尚未就绪")
+        cache_key = (file_ref, asset.sha256, encoding)
+        text = self._get_cached_text(cache_key, asset)
+        cache_hit = text is not None
+        if text is None:
+            try:
+                data = self.store.read_bytes(file_ref, session_id, admin=admin)
+                text = data.decode(encoding)
+                if "\x00" in text:
+                    raise ValueError("文件包含二进制内容")
+            except (UnicodeError, ValueError) as exc:
+                self.store.record_parse(file_ref, encoding, str(exc))
+                raise
+        self.store.record_parse(file_ref, encoding)
+        if not cache_hit:
+            self._put_cached_text(cache_key, asset, text)
+        return {
+            "file_ref": file_ref,
+            "text": text[offset:offset + limit],
+            "offset": offset,
+            "next_offset": min(offset + limit, len(text)),
+            "total_characters": len(text),
+            "untrusted_content": True,
+        }
 
     async def send(self, file_ref: str, session_id: str, *, admin: bool = False) -> Dict[str, Any]:
         from src.services.send_service import custom_to_stream_with_message
@@ -233,8 +290,14 @@ class FileService:
         asset = await self.ensure(file_ref, session_id, admin=admin)
         if admin:
             await disk_call(self.store.grant, file_ref, session_id)
-        message = await custom_to_stream_with_message("file", self.store.public(asset), session_id,
-                                                      sync_to_maisaka_history=True)
+        message = await run_on_main_loop(
+            custom_to_stream_with_message(
+                "file",
+                self.store.public(asset),
+                session_id,
+                sync_to_maisaka_history=True,
+            )
+        )
         # 发送超时可能已经到达平台，不能盲目重试而产生重复附件。
         return {"file_ref": file_ref, "status": "sent" if message is not None else "unknown",
                 "message_id": message.message_id if message is not None else "",
@@ -269,10 +332,13 @@ class FileService:
                                         component.name, int(component.size or 0), component.mime_type, source, key)
             component.file_ref, component.name, component.size = asset.file_ref, asset.name, str(asset.size)
             component.url, component.base64_data = "", ""
-            if previous_text in message.processed_plain_text:
-                message.processed_plain_text = message.processed_plain_text.replace(previous_text, component.to_plain_text(), 1)
+            plain_text = message.processed_plain_text
+            if plain_text is None:
+                raise TypeError("消息正文尚未生成，无法登记附件")
+            if previous_text in plain_text:
+                message.processed_plain_text = plain_text.replace(previous_text, component.to_plain_text(), 1)
             else:
-                message.processed_plain_text += "\n" + component.to_plain_text()
+                message.processed_plain_text = plain_text + "\n" + component.to_plain_text()
 
 
 @lru_cache(maxsize=1)

@@ -1,21 +1,43 @@
+from threading import get_ident
 from types import SimpleNamespace
-from typing import List
+from typing import Any, Callable, Dict, List, Optional, cast
+
 import json
 
 import pytest
 
+from src.A_memorix.core.retrieval.dual_path import DualPathRetriever
+from src.A_memorix.core.storage.metadata_store import MetadataStore
 from src.A_memorix.core.utils import person_profile_service as profile_service_module
-from src.A_memorix.core.utils.person_profile_service import PROFILE_CLASSIFICATION_REQUEST_TYPE, PersonProfileService
+from src.A_memorix.core.utils.model_routing import ResolvedLLMModel
+from src.A_memorix.core.utils.person_profile_service import (
+    PROFILE_CLASSIFICATION_REQUEST_TYPE,
+    PROFILE_RETRIEVAL_ALIAS_LIMIT,
+    PersonProfileService,
+)
 from src.A_memorix.core.utils.profile_text import parse_profile_sections
 
 
 class FakeMetadataStore:
+    def query(self, sql, params=()):
+        assert "person_fact_verification" in sql
+        return [{"pid": pid, "direct": '["person-fact-1"]', "proven": '["chat-summary-1"]', "revoked": "[]"}
+                for pid in json.loads(params[-1])]
+
+    def get_paragraphs_by_hashes(self, hashes):
+        rows = {key: row for key in hashes if (row := self.get_paragraph(key)) is not None}
+        if "chat-summary-1" in rows and self.retriever:
+            rows["chat-summary-1"].update(content=self.retriever.content, metadata=self.retriever.metadata)
+        if "person-fact-1" in rows and self.fact_claims:
+            rows["person-fact-1"]["content"] = "\n".join(c["value_text"] for c in self.fact_claims)
+        return rows
+
     @staticmethod
     def get_paragraphs_by_relation_hashes(relation_hashes):
         return {}
 
     @staticmethod
-    def project_fact_paragraph(paragraph):
+    def project_fact_paragraph(paragraph, person_id=""):
         return paragraph
 
     @staticmethod
@@ -23,6 +45,7 @@ class FakeMetadataStore:
         return None
 
     def __init__(self) -> None:
+        self.retriever: Optional["FakeRetriever"] = None
         self.snapshots: list[dict] = []
         self.refresh_count = 0
         self.fact_claims: list[dict] = [
@@ -34,7 +57,7 @@ class FakeMetadataStore:
                 "status": "active",
             }
         ]
-        self.alias_override = None
+        self.alias_override: Optional[Dict[str, Any]] = None
 
     def get_latest_person_profile_snapshot(self, person_id: str):
         return next(
@@ -146,7 +169,7 @@ class FakeRetriever:
     def __init__(self) -> None:
         self.score = 0.95
         self.content = "机器人建议测试用户以后叫星灯。"
-        self.metadata = {"source_type": "chat_summary", "person_id": "person-1"}
+        self.metadata: Dict[str, Any] = {"source_type": "chat_summary", "person_id": "person-1"}
 
     async def retrieve(self, query: str, top_k: int):
         del query, top_k
@@ -161,13 +184,113 @@ class FakeRetriever:
         ]
 
 
+def _profile_service(metadata_store: FakeMetadataStore, retriever: Optional[FakeRetriever] = None) -> PersonProfileService:
+    metadata_store.retriever = retriever
+    return PersonProfileService(
+        metadata_store=cast(MetadataStore, metadata_store),
+        retriever=cast(Optional[DualPathRetriever], retriever),
+    )
+
+
+@pytest.mark.asyncio
+async def test_large_alias_history_bounds_refresh_without_losing_aliases(monkeypatch) -> None:
+    store = FakeMetadataStore()
+    retriever = FakeRetriever()
+    queries = []
+    relation_queries = []
+    loop_thread = get_ident()
+    aliases = [f"昵称-{index}" for index in range(916)]
+    original_retrieve = retriever.retrieve
+
+    async def retrieve(query: str, top_k: int):
+        queries.append(query)
+        return await original_retrieve(query, top_k)
+
+    def get_relations(**kwargs):
+        assert get_ident() != loop_thread
+        relation_queries.append(kwargs)
+        return []
+
+    def unexpected_suggestions(entity_name: str):
+        pytest.fail("画像刷新和缓存读取不应查询待确认别名")
+
+    monkeypatch.setattr(retriever, "retrieve", retrieve)
+    monkeypatch.setattr(store, "get_relations", get_relations)
+    monkeypatch.setattr(store, "get_paragraphs_by_entity", unexpected_suggestions)
+    # 数据库读写和证据投影均需在工作线程中执行，包括缓存命中路径。
+    for name in (
+        "get_latest_person_profile_snapshot",
+        "get_person_profile_alias_override",
+        "get_paragraphs_by_source",
+        "get_paragraph",
+        "project_fact_paragraph",
+        "get_paragraph_stale_relation_marks_batch",
+        "get_relation_status_batch",
+        "list_person_profile_fact_claims",
+        "get_person_profile_override",
+        "upsert_person_profile_snapshot",
+        "refresh_person_profile_snapshot_cache",
+    ):
+        original = getattr(store, name)
+
+        def checked(*args, _original=original, **kwargs):
+            assert get_ident() != loop_thread
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(store, name, checked)
+    service = _profile_service(metadata_store=store, retriever=retriever)
+    monkeypatch.setattr(service, "_get_derived_person_aliases", lambda pid: (aliases, aliases[0]))
+    monkeypatch.setattr(service, "_resolve_profile_classification_model", lambda: None)
+
+    refreshed = await service.query_person_profile(person_id="person-1", top_k=12, force_refresh=True)
+    cached = await service.query_person_profile(person_id="person-1")
+
+    assert refreshed["success"] and cached["from_cache"]
+    assert refreshed["aliases"] == aliases
+    # 身份核验后直接按人物 ID 批量取证，不应再按昵称逐个检索。
+    assert not queries and not relation_queries
+
+
+def test_alias_suggestions_use_bounded_distinct_names(monkeypatch) -> None:
+    store = FakeMetadataStore()
+    queries = []
+    monkeypatch.setattr(store, "get_paragraphs_by_entity", lambda alias: queries.append(alias) or [])
+    service = _profile_service(metadata_store=store, retriever=FakeRetriever())
+    aliases = ["", " Main ", "main", *[f"old-{i}" for i in range(916)]]
+
+    service._collect_alias_suggestions_from_memory("person-1", aliases)
+
+    assert len(queries) == PROFILE_RETRIEVAL_ALIAS_LIMIT
+    assert queries[0] == "Main"
+    assert queries[1] == "old-0"
+
+
+@pytest.mark.asyncio
+async def test_content_evidence_queries_are_bounded_and_run_in_worker(monkeypatch) -> None:
+    store = FakeMetadataStore()
+    loop_thread = get_ident()
+    queries = []
+
+    def search(alias: str):
+        assert get_ident() != loop_thread
+        queries.append(alias)
+        return []
+
+    monkeypatch.setattr(store, "search_paragraphs_by_content", search, raising=False)
+    service = _profile_service(metadata_store=store)
+    evidence = await service._collect_vector_evidence([f"name-{i}" for i in range(916)], person_id="person-1")
+
+    assert evidence == []
+    assert len(queries) == PROFILE_RETRIEVAL_ALIAS_LIMIT
+
+
 def test_person_profile_manual_aliases_replace_derived_aliases() -> None:
     metadata_store = FakeMetadataStore()
     metadata_store.alias_override = {
         "person_id": "person-1",
         "aliases": ["新别名", "正式称呼"],
     }
-    service = PersonProfileService(metadata_store=metadata_store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=metadata_store, retriever=FakeRetriever())
     service._get_derived_person_aliases = lambda person_id: (["旧昵称"], "正式称呼")
 
     details = service.get_person_alias_details("person-1")
@@ -193,7 +316,7 @@ def test_person_profile_cooccurring_entities_are_suggestions_not_effective_alias
         {"name": "产品经理"},
         {"name": "向量索引"},
     ]
-    service = PersonProfileService(metadata_store=metadata_store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=metadata_store, retriever=FakeRetriever())
     service._get_derived_person_aliases = lambda person_id: (["测试用户"], "测试用户")
 
     details = service.get_person_alias_details("person-1")
@@ -220,7 +343,7 @@ def test_person_profile_alias_suggestions_merge_paragraphs_from_trusted_names() 
         "paragraph-1": [{"name": "测试用户"}, {"name": "产品经理"}],
         "paragraph-2": [{"name": "小测"}, {"name": "摄影"}],
     }[paragraph_hash]
-    service = PersonProfileService(metadata_store=metadata_store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=metadata_store, retriever=FakeRetriever())
     service._get_derived_person_aliases = lambda person_id: (["测试用户", "小测"], "测试用户")
 
     details = service.get_person_alias_details("person-1")
@@ -252,7 +375,7 @@ def test_person_profile_without_master_record_uses_person_id_as_trusted_alias(mo
         {"name": "产品经理"},
     ]
     monkeypatch.setattr(profile_service_module, "get_db_session", lambda **kwargs: EmptyPersonSession())
-    service = PersonProfileService(metadata_store=metadata_store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=metadata_store, retriever=FakeRetriever())
 
     details = service.get_person_alias_details("person-1")
 
@@ -262,10 +385,67 @@ def test_person_profile_without_master_record_uses_person_id_as_trusted_alias(mo
     assert details["primary_name"] == "person-1"
 
 
+def test_current_names_precede_large_historical_alias_list(monkeypatch) -> None:
+    record = SimpleNamespace(
+        person_name="当前名称", user_nickname="当前昵称", group_cardname="[]", memory_points="[]", user_id="1"
+    )
+
+    class PersonSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def exec(self, statement):
+            return self
+
+        def first(self):
+            return record
+
+    history = [f"历史-{i}" for i in range(916)]
+    store = FakeMetadataStore()
+    monkeypatch.setattr(store, "get_person_identity", lambda pid: {"canonical_name": "主名称", "aliases": history})
+    monkeypatch.setattr(profile_service_module, "get_db_session", lambda **kwargs: PersonSession())
+    service = _profile_service(metadata_store=store, retriever=FakeRetriever())
+
+    aliases, primary_name = service.get_person_aliases("person-1")
+
+    assert primary_name == "主名称"
+    assert service._select_retrieval_aliases(aliases)[:3] == ["主名称", "当前名称", "当前昵称"]
+    assert set(history).issubset(aliases)
+
+
+@pytest.mark.asyncio
+async def test_profile_classification_prompt_has_bounded_aliases(monkeypatch) -> None:
+    service = _profile_service(metadata_store=FakeMetadataStore(), retriever=FakeRetriever())
+    monkeypatch.setattr(service, "_resolve_profile_classification_model", lambda: SimpleNamespace())
+    aliases = [f"alias-{i:04}" for i in range(916)]
+    prompts = []
+
+    async def generate(model, request_type, prompt, **kwargs):
+        prompts.append(prompt)
+        return SimpleNamespace(success=True, completion=SimpleNamespace(response="{}"))
+
+    monkeypatch.setattr(profile_service_module, "generate_with_resolved_model", generate)
+    await service._classify_profile_evidence(
+        person_id="person-1",
+        primary_name=aliases[0],
+        aliases=aliases,
+        relation_edges=[],
+        vector_evidence=[{"content": "喜欢绘画"}],
+    )
+
+    assert len(prompts) == 1
+    assert aliases[PROFILE_RETRIEVAL_ALIAS_LIMIT - 1] in prompts[0]
+    assert aliases[PROFILE_RETRIEVAL_ALIAS_LIMIT] not in prompts[0]
+    assert aliases[-1] not in prompts[0]
+
+
 @pytest.mark.asyncio
 async def test_person_profile_keeps_chat_summary_as_recent_interaction_not_stable_profile():
     metadata_store = FakeMetadataStore()
-    service = PersonProfileService(metadata_store=metadata_store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=metadata_store, retriever=FakeRetriever())
     service.get_person_aliases = lambda person_id: (["测试用户"], "测试用户")
     service._resolve_profile_classification_model = lambda: None
 
@@ -289,13 +469,13 @@ async def test_person_profile_keeps_chat_summary_as_recent_interaction_not_stabl
 async def test_profile_refresh_short_circuits_when_only_retrieval_score_changes() -> None:
     metadata_store = FakeMetadataStore()
     retriever = FakeRetriever()
-    service = PersonProfileService(metadata_store=metadata_store, retriever=retriever)
+    service = _profile_service(metadata_store=metadata_store, retriever=retriever)
     service.get_person_aliases = lambda person_id: (["测试用户", "小测"], "测试用户")
     service._resolve_profile_classification_model = lambda: None
 
     first = await service.query_person_profile(person_id="person-1", top_k=6, force_refresh=True)
     retriever.score = 0.51
-    second = await service.query_person_profile(person_id="person-1", top_k=6, force_refresh=True)
+    second = await service.query_person_profile(person_id="person-1", top_k=6, force_refresh=False)
 
     assert first["from_cache"] is False
     assert second["from_cache"] is True
@@ -311,19 +491,25 @@ async def test_profile_refresh_skips_llm_when_nested_retrieval_scores_change(mon
     retriever = FakeRetriever()
     retriever.metadata.update(
         {
-            "score_breakdown": {"graph_reliability": 0.19199791869543034, "graph_grounding_quality": 0.2953814133775851},
+            "score_breakdown": {
+                "graph_reliability": 0.19199791869543034,
+                "graph_grounding_quality": 0.2953814133775851,
+            },
             "bm25_score": 0.7,
             "ppr_signal": 0.5,
             "ppr_focus_entity_count": 1,
             "ppr_boost": 0.03,
         }
     )
-    service = PersonProfileService(metadata_store=metadata_store, retriever=retriever)
+    service = _profile_service(metadata_store=metadata_store, retriever=retriever)
     service.get_person_aliases = lambda person_id: (["测试用户"], "测试用户")
-    service._resolve_profile_classification_model = lambda: SimpleNamespace(
-        task_name="memory",
-        selected_model_name=None,
-        task_config=SimpleNamespace(model_list=["test-model"]),
+    service._resolve_profile_classification_model = cast(
+        Callable[[], Optional[ResolvedLLMModel]],
+        lambda: SimpleNamespace(
+            task_name="memory",
+            selected_model_name=None,
+            task_config=SimpleNamespace(model_list=["test-model"]),
+        ),
     )
     prompts: List[str] = []
 
@@ -340,14 +526,17 @@ async def test_profile_refresh_skips_llm_when_nested_retrieval_scores_change(mon
     retriever.score = 0.51
     retriever.metadata.update(
         {
-            "score_breakdown": {"graph_reliability": 0.19201712884036976, "graph_grounding_quality": 0.2954109674467227},
+            "score_breakdown": {
+                "graph_reliability": 0.19201712884036976,
+                "graph_grounding_quality": 0.2954109674467227,
+            },
             "bm25_score": 0.9,
             "ppr_signal": 0.8,
             "ppr_focus_entity_count": 2,
             "ppr_boost": 0.048,
         }
     )
-    second = await service.query_person_profile(person_id="person-1", top_k=6, force_refresh=True)
+    second = await service.query_person_profile(person_id="person-1", top_k=6, force_refresh=False)
 
     assert second["evidence_unchanged"] is True
     assert second["profile_version"] == first["profile_version"] == 1
@@ -359,7 +548,7 @@ async def test_profile_refresh_skips_llm_when_nested_retrieval_scores_change(mon
 
 @pytest.mark.parametrize("field", ["source_type", "custom_evidence_note"])
 def test_profile_fingerprint_tracks_non_scoring_evidence_metadata(field: str) -> None:
-    service = PersonProfileService(metadata_store=FakeMetadataStore(), retriever=FakeRetriever())
+    service = _profile_service(metadata_store=FakeMetadataStore(), retriever=FakeRetriever())
     service._resolve_profile_classification_model = lambda: None
     evidence = {"hash": "p-1", "type": "paragraph", "content": "测试证据", "metadata": {"source_type": "chat_summary"}}
     inputs = {
@@ -380,13 +569,13 @@ def test_profile_fingerprint_tracks_non_scoring_evidence_metadata(field: str) ->
 async def test_profile_refresh_creates_version_when_same_evidence_id_content_changes() -> None:
     metadata_store = FakeMetadataStore()
     retriever = FakeRetriever()
-    service = PersonProfileService(metadata_store=metadata_store, retriever=retriever)
+    service = _profile_service(metadata_store=metadata_store, retriever=retriever)
     service.get_person_aliases = lambda person_id: (["测试用户"], "测试用户")
     service._resolve_profile_classification_model = lambda: None
 
     first = await service.query_person_profile(person_id="person-1", top_k=6, force_refresh=True)
     retriever.content = "机器人建议测试用户以后叫月灯。"
-    second = await service.query_person_profile(person_id="person-1", top_k=6, force_refresh=True)
+    second = await service.query_person_profile(person_id="person-1", top_k=6, force_refresh=False)
 
     assert first["profile_version"] == 1
     assert second["from_cache"] is False
@@ -399,11 +588,14 @@ async def test_profile_refresh_creates_version_when_same_evidence_id_content_cha
 async def test_profile_classification_uses_llm_buckets_and_guards_uncertain_stable_facts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service = PersonProfileService(metadata_store=FakeMetadataStore(), retriever=FakeRetriever())
-    service._resolve_profile_classification_model = lambda: SimpleNamespace(
-        is_single_model=False,
-        task_name="memory",
-        task_config=SimpleNamespace(),
+    service = _profile_service(metadata_store=FakeMetadataStore(), retriever=FakeRetriever())
+    service._resolve_profile_classification_model = cast(
+        Callable[[], Optional[ResolvedLLMModel]],
+        lambda: SimpleNamespace(
+            is_single_model=False,
+            task_name="memory",
+            task_config=SimpleNamespace(),
+        ),
     )
 
     async def fake_generate_with_resolved_model(*args, **kwargs):
@@ -411,7 +603,7 @@ async def test_profile_classification_uses_llm_buckets_and_guards_uncertain_stab
         assert model.task_name == "memory"
         assert request_type == PROFILE_CLASSIFICATION_REQUEST_TYPE
         assert "测试用户喜欢直接沟通" in prompt
-        assert kwargs["temperature"] == 0.1
+        assert "temperature" not in kwargs
         return SimpleNamespace(
             success=True,
             completion=SimpleNamespace(
@@ -451,6 +643,23 @@ async def test_profile_classification_uses_llm_buckets_and_guards_uncertain_stab
 
 
 @pytest.mark.asyncio
+async def test_only_manual_claims_are_visible_without_a_verified_paragraph(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = FakeMetadataStore()
+    store.fact_claims = [
+        {"claim_id": authority, "value_text": text, "profile_section": "stable_facts", "authority": authority}
+        for authority, text in [("manual", "管理员确认的事实"), ("direct_user", "未核验的事实")]
+    ]
+    service = _profile_service(store, FakeRetriever())
+    monkeypatch.setattr(service, "get_person_aliases", lambda pid: (["甲"], "甲"))
+    monkeypatch.setattr(service, "_resolve_profile_classification_model", lambda: None)
+    monkeypatch.setattr(service, "_verified_profile_evidence", lambda pid, limit: [])
+    profile = await service.query_person_profile(person_id="person-1")
+    assert "管理员确认的事实" in profile["profile_text"]
+    assert "未核验的事实" not in profile["profile_text"]
+    assert store.snapshots[-1]["fact_claim_ids"] == ["manual"]
+
+
+@pytest.mark.asyncio
 async def test_profile_projects_ledger_claims_before_retrieval_evidence() -> None:
     metadata_store = FakeMetadataStore()
     metadata_store.fact_claims = [
@@ -463,7 +672,7 @@ async def test_profile_projects_ledger_claims_before_retrieval_evidence() -> Non
         }
         for index in range(1, 9)
     ]
-    service = PersonProfileService(metadata_store=metadata_store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=metadata_store, retriever=FakeRetriever())
     service.get_person_aliases = lambda person_id: (["测试用户"], "测试用户")
     service._resolve_profile_classification_model = lambda: None
 
@@ -489,7 +698,7 @@ async def test_model_derived_person_fact_is_confined_to_uncertain_projection() -
             "status": "active",
         }
     ]
-    service = PersonProfileService(metadata_store=metadata_store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=metadata_store, retriever=FakeRetriever())
     service.get_person_aliases = lambda person_id: (["测试用户"], "测试用户")
     service._resolve_profile_classification_model = lambda: None
 
@@ -504,7 +713,7 @@ async def test_model_derived_person_fact_is_confined_to_uncertain_projection() -
 async def test_model_classification_can_write_stable_profile() -> None:
     metadata_store = FakeMetadataStore()
     metadata_store.fact_claims = []
-    service = PersonProfileService(metadata_store=metadata_store, retriever=FakeRetriever())
+    service = _profile_service(metadata_store=metadata_store, retriever=FakeRetriever())
     service.get_person_aliases = lambda person_id: (["测试用户"], "测试用户")
 
     async def model_classification(**kwargs):

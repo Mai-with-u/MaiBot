@@ -11,6 +11,8 @@ export function collectChatSettings(schema: ConfigSchema, path: string[] = []): 
   return schema.fields.flatMap((field): ChatField[] => {
     if (field['x-chat-settings']) return [{ field, schema, path }]
     const nested = schema.nested?.[field.name]
-    return field.type === 'object' && nested ? collectChatSettings(nested, [...path, field.name]) : []
+    return field.type === 'object' && nested
+      ? collectChatSettings(nested, [...path, field.name])
+      : []
   })
 }

@@ -18,8 +18,15 @@ import type {
 
 const API_BASE = '/api/webui/emoji'
 
-export function getEmojiSelectionIds(query: { search?: string; status?: EmojiStatus | 'locked'; format?: string }, signal: AbortSignal) {
-  return backendApi.get<number[]>(`${API_BASE}/selection-ids`, { query, signal, errorMessage: '选择全部表情失败' })
+export function getEmojiSelectionIds(
+  query: { search?: string; status?: EmojiStatus | 'locked'; format?: string },
+  signal: AbortSignal
+) {
+  return backendApi.get<number[]>(`${API_BASE}/selection-ids`, {
+    query,
+    signal,
+    errorMessage: '选择全部表情失败',
+  })
 }
 
 /**
@@ -154,16 +161,24 @@ export function getEmojiUploadUrl(): string {
 }
 
 export function getEmojiRecognitionModels(signal: AbortSignal) {
-  return backendApi.get<string[]>(`${API_BASE}/recognize/models`, { signal, errorMessage: '获取识别模型失败' })
+  return backendApi.get<string[]>(`${API_BASE}/recognize/models`, {
+    signal,
+    errorMessage: '获取识别模型失败',
+  })
 }
 
 export function recognizeEmoji(file: File, signal: AbortSignal, modelName?: string) {
   const body = new FormData()
   body.append('file', file)
   if (modelName) body.append('model_name', modelName)
-  return backendApi.post<{ emotion_tags: string[]; content_tags: string[] }>(`${API_BASE}/recognize`, {
-    body, signal, errorMessage: '自动识别失败',
-  })
+  return backendApi.post<{ emotion_tags: string[]; content_tags: string[] }>(
+    `${API_BASE}/recognize`,
+    {
+      body,
+      signal,
+      errorMessage: '自动识别失败',
+    }
+  )
 }
 
 /**

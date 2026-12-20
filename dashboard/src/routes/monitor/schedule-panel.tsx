@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { useMemo, useState } from 'react'
 
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -12,7 +13,7 @@ interface ScheduleItem {
   text: string
   session_id: string
   session_name: string
-  trigger_people: { name: string, user_id: string }[]
+  trigger_people: { name: string; user_id: string }[]
   kind: 'bot' | 'user'
   created_at: number
   due_at: number | null
@@ -36,54 +37,37 @@ function formatDate(timestamp: number): string {
 
 /** 所有聊天流的事项快照，仅在展开时读取并定时刷新。 */
 export function ScheduleInspectorView({ sessionId }: { sessionId: string | null }) {
-  const [items, setItems] = useState<ScheduleItem[] | null>(null)
   const [includeCompleted, setIncludeCompleted] = useState(false)
   const [query, setQuery] = useState('')
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    const controller = new AbortController()
-    let inFlight = false
-    const load = async () => {
-      if (inFlight) return
-      inFlight = true
-      try {
-        const result = await backendApi.get<{ items: ScheduleItem[] }>('/api/webui/schedules', {
-          query: { include_completed: includeCompleted },
-          signal: controller.signal,
-        })
-        if (!controller.signal.aborted) {
-          setItems(result.items)
-          setError(null)
-        }
-      } catch (cause) {
-        if (!controller.signal.aborted) {
-          setError(cause instanceof Error ? cause.message : '读取事项失败')
-        }
-      } finally {
-        inFlight = false
-      }
-    }
-    setItems(null)
-    setError(null)
-    void load()
-    const timer = window.setInterval(() => void load(), 3000)
-    return () => {
-      controller.abort()
-      window.clearInterval(timer)
-    }
-  }, [includeCompleted])
+  const { data, error, isPending } = useQuery({
+    queryKey: ['monitor', 'schedules', includeCompleted],
+    queryFn: ({ signal }) =>
+      backendApi.get<{ items: ScheduleItem[] }>('/api/webui/schedules', {
+        query: { include_completed: includeCompleted },
+        signal,
+      }),
+    enabled: () => document.visibilityState === 'visible',
+    refetchInterval: 3000,
+    refetchOnWindowFocus: 'always',
+    gcTime: 0,
+  })
+  const items = data?.items
 
   const visibleItems = useMemo(() => {
     const normalized = query.trim().toLowerCase()
     return (items ?? [])
-      .filter((item) => !normalized || `${item.text} ${item.session_name}`.toLowerCase().includes(normalized))
+      .filter(
+        (item) =>
+          !normalized || `${item.text} ${item.session_name}`.toLowerCase().includes(normalized)
+      )
       .sort((a, b) => {
         const archivedA = a.status === 'completed' || a.status === 'cancelled'
         const archivedB = b.status === 'completed' || b.status === 'cancelled'
-        return Number(archivedA) - Number(archivedB)
-          || (a.due_at ?? Infinity) - (b.due_at ?? Infinity)
-          || b.created_at - a.created_at
+        return (
+          Number(archivedA) - Number(archivedB) ||
+          (a.due_at ?? Infinity) - (b.due_at ?? Infinity) ||
+          b.created_at - a.created_at
+        )
       })
   }, [items, query])
 
@@ -97,17 +81,32 @@ export function ScheduleInspectorView({ sessionId }: { sessionId: string | null 
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-        <label htmlFor="schedule-include-completed" className="flex w-fit cursor-pointer items-center gap-2 text-xs">
-          <Checkbox id="schedule-include-completed" checked={includeCompleted} onCheckedChange={(checked) => setIncludeCompleted(checked === true)} />
+        <label
+          htmlFor="schedule-include-completed"
+          className="flex w-fit cursor-pointer items-center gap-2 text-xs"
+        >
+          <Checkbox
+            id="schedule-include-completed"
+            checked={includeCompleted}
+            onCheckedChange={(checked) => setIncludeCompleted(checked === true)}
+          />
           显示已完成和已取消
         </label>
       </div>
-      {error && <InspectorRow className="text-destructive break-words">读取事项失败：{error}</InspectorRow>}
-      {!error && items === null && <InspectorRow className="text-muted-foreground">正在读取…</InspectorRow>}
-      {items !== null && (
+      {error && (
+        <InspectorRow className="text-destructive break-words">
+          读取事项失败：{error.message}
+        </InspectorRow>
+      )}
+      {isPending && <InspectorRow className="text-muted-foreground">正在读取…</InspectorRow>}
+      {items && (
         <>
           {sessionId && (
-            <ScheduleSection title="当前聊天事项" items={visibleItems.filter((item) => item.session_id === sessionId)} query={query} />
+            <ScheduleSection
+              title="当前聊天事项"
+              items={visibleItems.filter((item) => item.session_id === sessionId)}
+              query={query}
+            />
           )}
           <ScheduleSection title="所有事项" items={visibleItems} query={query} />
         </>
@@ -116,28 +115,55 @@ export function ScheduleInspectorView({ sessionId }: { sessionId: string | null 
   )
 }
 
-function ScheduleSection({ title, items, query }: { title: string; items: ScheduleItem[]; query: string }) {
+function ScheduleSection({
+  title,
+  items,
+  query,
+}: {
+  title: string
+  items: ScheduleItem[]
+  query: string
+}) {
   return (
     <>
       <InspectorSection title={title} meta={`${items.length} 项`} />
       {items.length === 0 && (
-        <InspectorRow className="text-muted-foreground">{query.trim() ? '没有匹配的事项' : '暂无事项'}</InspectorRow>
+        <InspectorRow className="text-muted-foreground">
+          {query.trim() ? '没有匹配的事项' : '暂无事项'}
+        </InspectorRow>
       )}
       {items.map((item) => (
         <InspectorRow key={item.id} className="flex-col !items-stretch gap-1.5">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="text-muted-foreground min-w-0 flex-1 truncate" title={item.session_name}>{item.session_name}</span>
-            <Badge variant={item.status === 'failed' ? 'destructive' : 'outline'}>{STATUS_LABELS[item.status]}</Badge>
+            <span
+              className="text-muted-foreground min-w-0 flex-1 truncate"
+              title={item.session_name}
+            >
+              {item.session_name}
+            </span>
+            <Badge variant={item.status === 'failed' ? 'destructive' : 'outline'}>
+              {STATUS_LABELS[item.status]}
+            </Badge>
           </div>
-          <p className="whitespace-pre-wrap break-words">{item.text}</p>
+          <p className="break-words whitespace-pre-wrap">{item.text}</p>
           {item.trigger_people.length > 0 && (
             <p className="text-muted-foreground break-words">
-              发起人：{item.trigger_people.map(({ name, user_id }) => `${name}（${user_id}）`).join('、')}
+              发起人：
+              {item.trigger_people.map(({ name, user_id }) => `${name}（${user_id}）`).join('、')}
             </p>
           )}
-          <p className="text-muted-foreground">{item.kind === 'bot' ? '麦麦日程' : '用户待办'} · {item.due_at === null ? '未设置时间' : formatDate(item.due_at)}</p>
-          {item.condition && <p className="text-muted-foreground whitespace-pre-wrap break-words">触发条件：{item.condition}</p>}
-          {item.error && <p className="text-destructive whitespace-pre-wrap break-words">{item.error}</p>}
+          <p className="text-muted-foreground">
+            {item.kind === 'bot' ? '麦麦日程' : '用户待办'} ·{' '}
+            {item.due_at === null ? '未设置时间' : formatDate(item.due_at)}
+          </p>
+          {item.condition && (
+            <p className="text-muted-foreground break-words whitespace-pre-wrap">
+              触发条件：{item.condition}
+            </p>
+          )}
+          {item.error && (
+            <p className="text-destructive break-words whitespace-pre-wrap">{item.error}</p>
+          )}
         </InspectorRow>
       ))}
     </>

@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Coroutine, Generic, Tuple, TypeVar, cast
+from typing import Tuple, TypeVar
 
 import asyncio
 
@@ -20,23 +20,8 @@ from .base_client import (
 )
 from .embedding_rate_limit import get_embedding_rate_limit
 
-RawStreamT = TypeVar("RawStreamT")
-"""流式原始响应类型变量。"""
-
-RawResponseT = TypeVar("RawResponseT")
-"""非流式原始响应类型变量。"""
-
 TaskResultT = TypeVar("TaskResultT")
 """异步任务返回值类型变量。"""
-
-ProviderStreamResponseHandler = Callable[
-    [RawStreamT, asyncio.Event | None],
-    Coroutine[Any, Any, Tuple[APIResponse, UsageTuple | None]],
-]
-"""Provider 专用流式响应处理函数类型。"""
-
-ProviderResponseParser = Callable[[RawResponseT], Tuple[APIResponse, UsageTuple | None]]
-"""Provider 专用非流式响应解析函数类型。"""
 
 logger = get_logger("llm_adapter_base")
 
@@ -109,7 +94,7 @@ async def await_task_with_interrupt(
                 logger.debug("await_task_with_interrupt: 取消子任务后清理时抛出异常", exc_info=True)
 
 
-class AdapterClient(BaseClient, ABC, Generic[RawStreamT, RawResponseT]):
+class AdapterClient(BaseClient, ABC):
     """提供统一请求执行骨架的 Provider 适配基类。"""
 
     async def get_response(self, request: ResponseRequest) -> APIResponse:
@@ -122,13 +107,7 @@ class AdapterClient(BaseClient, ABC, Generic[RawStreamT, RawResponseT]):
             APIResponse: 解析完成的统一响应对象。
         """
         validate_context_items(request.context_items, ContextProtocolMode.REQUEST_CONTEXT)
-        stream_response_handler = self._resolve_stream_response_handler(request)
-        response_parser = self._resolve_response_parser(request)
-        response, usage_record = await self._execute_response_request(
-            request,
-            stream_response_handler,
-            response_parser,
-        )
+        response, usage_record = await self._execute_response_request(request)
         validate_context_items(response.output_items, ContextProtocolMode.MODEL_OUTPUT)
         response.bind_logical_turn(request.logical_turn_id)
         response = self._attach_usage_record(response, request.model_info, usage_record)
@@ -173,6 +152,8 @@ class AdapterClient(BaseClient, ABC, Generic[RawStreamT, RawResponseT]):
                 wait_seconds += delay
                 if request.trace_context is not None:
                     request.trace_context.rate_limit_wait_seconds += delay
+        else:
+            raise RuntimeError("嵌入请求未执行")
         response.rate_limit_wait_seconds = (
             request.trace_context.rate_limit_wait_seconds if request.trace_context is not None else wait_seconds
         )
@@ -196,60 +177,6 @@ class AdapterClient(BaseClient, ABC, Generic[RawStreamT, RawResponseT]):
         response, usage_record = await self._execute_audio_transcription_request(request)
         return self._attach_usage_record(response, request.model_info, usage_record)
 
-    def _resolve_stream_response_handler(
-        self,
-        request: ResponseRequest,
-    ) -> ProviderStreamResponseHandler[RawStreamT]:
-        """解析实际使用的流式响应处理器。
-
-        Args:
-            request: 统一响应请求对象。
-
-        Returns:
-            ProviderStreamResponseHandler[RawStreamT]: 流式响应处理器。
-        """
-        if request.stream_response_handler is not None:
-            return cast(ProviderStreamResponseHandler[RawStreamT], request.stream_response_handler)
-        return self._build_default_stream_response_handler(request)
-
-    def _resolve_response_parser(
-        self,
-        request: ResponseRequest,
-    ) -> ProviderResponseParser[RawResponseT]:
-        """解析实际使用的非流式响应解析器。
-
-        Args:
-            request: 统一响应请求对象。
-
-        Returns:
-            ProviderResponseParser[RawResponseT]: 非流式响应解析器。
-        """
-        if request.async_response_parser is not None:
-            return cast(ProviderResponseParser[RawResponseT], request.async_response_parser)
-        return self._build_default_response_parser(request)
-
-    @staticmethod
-    def _build_usage_record(model_info: ModelInfo, usage_record: UsageTuple) -> UsageRecord:
-        """根据统一使用量三元组构建 `UsageRecord`。
-
-        Args:
-            model_info: 模型信息。
-            usage_record: 使用量三元组。
-
-        Returns:
-            UsageRecord: 可直接挂载到 `APIResponse` 的使用记录对象。
-        """
-        return UsageRecord(
-            model_name=model_info.name,
-            provider_name=model_info.api_provider,
-            prompt_tokens=usage_record[0],
-            completion_tokens=usage_record[1],
-            total_tokens=usage_record[2],
-            prompt_cache_hit_tokens=usage_record[3] if len(usage_record) > 3 else 0,
-            prompt_cache_miss_tokens=usage_record[4] if len(usage_record) > 4 else 0,
-            prompt_cache_reported=bool(usage_record[5]) if len(usage_record) > 5 else False,
-        )
-
     def _attach_usage_record(
         self,
         response: APIResponse,
@@ -267,52 +194,18 @@ class AdapterClient(BaseClient, ABC, Generic[RawStreamT, RawResponseT]):
             APIResponse: 附加使用量后的响应对象。
         """
         if usage_record is not None:
-            response.usage = self._build_usage_record(model_info, usage_record)
+            response.usage = UsageRecord.from_tuple(model_info, usage_record)
         return response
-
-    @abstractmethod
-    def _build_default_stream_response_handler(
-        self,
-        request: ResponseRequest,
-    ) -> ProviderStreamResponseHandler[RawStreamT]:
-        """构建默认流式响应处理器。
-
-        Args:
-            request: 统一响应请求对象。
-
-        Returns:
-            ProviderStreamResponseHandler[RawStreamT]: 默认流式处理器。
-        """
-        raise NotImplementedError
-
-    @abstractmethod
-    def _build_default_response_parser(
-        self,
-        request: ResponseRequest,
-    ) -> ProviderResponseParser[RawResponseT]:
-        """构建默认非流式响应解析器。
-
-        Args:
-            request: 统一响应请求对象。
-
-        Returns:
-            ProviderResponseParser[RawResponseT]: 默认非流式解析器。
-        """
-        raise NotImplementedError
 
     @abstractmethod
     async def _execute_response_request(
         self,
         request: ResponseRequest,
-        stream_response_handler: ProviderStreamResponseHandler[RawStreamT],
-        response_parser: ProviderResponseParser[RawResponseT],
     ) -> Tuple[APIResponse, UsageTuple | None]:
         """执行 Provider 的文本/多模态响应请求。
 
         Args:
             request: 统一响应请求对象。
-            stream_response_handler: 流式响应处理器。
-            response_parser: 非流式响应解析器。
 
         Returns:
             Tuple[APIResponse, UsageTuple | None]: 统一响应对象与可选使用量信息。

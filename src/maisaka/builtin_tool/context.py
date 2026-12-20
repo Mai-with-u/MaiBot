@@ -9,12 +9,11 @@ from typing import Any, Awaitable, Dict, List, Optional, Sequence, TYPE_CHECKING
 from uuid import uuid4
 
 import asyncio
+import json
 
 from src.chat.message_receive.message import SessionMessage
 from src.chat.utils.utils import (
     ProcessedResponseSegment,
-    process_llm_response,
-    process_llm_response_segments,
     process_llm_response_segments_async,
 )
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
@@ -103,173 +102,6 @@ class BuiltinToolRuntimeContext:
             metadata=dict(metadata or {}),
         )
 
-    @staticmethod
-    def normalize_words(raw_words: Any) -> List[str]:
-        """清洗黑话查询词条列表。"""
-
-        if not isinstance(raw_words, list):
-            return []
-
-        normalized_words: List[str] = []
-        seen_words: set[str] = set()
-        for item in raw_words:
-            if not isinstance(item, str):
-                continue
-            word = item.strip()
-            if not word or word in seen_words:
-                continue
-            seen_words.add(word)
-            normalized_words.append(word)
-        return normalized_words
-
-    @staticmethod
-    def normalize_jargon_query_results(raw_results: Any) -> List[Dict[str, object]]:
-        """规范化黑话查询结果列表。"""
-
-        if not isinstance(raw_results, list):
-            return []
-
-        normalized_results: List[Dict[str, object]] = []
-        for raw_item in raw_results:
-            if not isinstance(raw_item, dict):
-                continue
-            word = str(raw_item.get("word") or "").strip()
-            matches = raw_item.get("matches")
-            normalized_matches: List[Dict[str, str]] = []
-            if isinstance(matches, list):
-                for match in matches:
-                    if not isinstance(match, dict):
-                        continue
-                    content = str(match.get("content") or "").strip()
-                    meaning = str(match.get("meaning") or "").strip()
-                    if not content or not meaning:
-                        continue
-                    normalized_matches.append({"content": content, "meaning": meaning})
-
-            normalized_results.append(
-                {
-                    "word": word,
-                    "found": bool(raw_item.get("found", bool(normalized_matches))),
-                    "matches": normalized_matches,
-                }
-            )
-        return normalized_results
-
-    @staticmethod
-    def post_process_reply_text(
-        reply_text: str,
-        *,
-        skip_post_process: bool = False,
-        enable_splitter: bool = True,
-    ) -> List[str]:
-        """沿用旧回复链的文本后处理，执行分段。"""
-
-        if skip_post_process:
-            return [reply_text]
-
-        processed_segments: List[str] = []
-        for segment in process_llm_response(
-            reply_text,
-            enable_splitter=enable_splitter,
-        ):
-            normalized_segment = segment.strip()
-            if normalized_segment:
-                processed_segments.append(normalized_segment)
-
-        if processed_segments:
-            return processed_segments
-        return [reply_text.strip()]
-
-    @staticmethod
-    def post_process_reply_segments(
-        reply_text: str,
-        *,
-        skip_post_process: bool = False,
-        enable_splitter: bool = True,
-    ) -> List[ProcessedResponseSegment]:
-        """执行文本后处理，并保留错别字纠正段的引用提示。"""
-
-        if skip_post_process:
-            return [ProcessedResponseSegment(reply_text.strip())]
-
-        processed_segments: List[ProcessedResponseSegment] = []
-        for segment in process_llm_response_segments(
-            reply_text,
-            enable_splitter=enable_splitter,
-        ):
-            normalized_text = segment.text.strip()
-            if normalized_text:
-                processed_segments.append(
-                    ProcessedResponseSegment(
-                        normalized_text,
-                        quote_previous=segment.quote_previous,
-                        is_correction=segment.is_correction,
-                    )
-                )
-
-        if processed_segments:
-            return processed_segments
-        return [ProcessedResponseSegment(reply_text.strip())]
-
-    def post_process_reply_message_items(
-        self,
-        reply_text: str,
-        *,
-        skip_post_process: bool = False,
-        enable_splitter: bool = True,
-    ) -> List[PostProcessedReplyMessage]:
-        """将纯文本回复处理为带发送提示的组件序列。"""
-
-        return [
-            PostProcessedReplyMessage(
-                sequence=MessageSequence([TextComponent(segment.text)]),
-                quote_previous=segment.quote_previous,
-            )
-            for segment in self.post_process_reply_segments(
-                reply_text,
-                skip_post_process=skip_post_process,
-                enable_splitter=enable_splitter,
-            )
-        ]
-
-    async def post_process_reply_message_sequences_async(
-        self,
-        reply_text: str,
-        attachments: Optional[Dict[str, Any]] = None,
-        *,
-        skip_post_process: bool = False,
-        enable_splitter: bool = True,
-        enable_chinese_typo: bool = True,
-    ) -> List[MessageSequence]:
-        """将 replyer 输出处理为可发送组件序列。"""
-
-        items = await self.post_process_reply_message_items_async(
-            reply_text,
-            attachments,
-            skip_post_process=skip_post_process,
-            enable_splitter=enable_splitter,
-            enable_chinese_typo=enable_chinese_typo,
-        )
-        return [item.sequence for item in items]
-
-    def post_process_reply_message_sequences(
-        self,
-        reply_text: str,
-        *,
-        skip_post_process: bool = False,
-        enable_splitter: bool = True,
-    ) -> List[MessageSequence]:
-        """将纯文本回复处理为可发送组件序列。"""
-
-        return [
-            item.sequence
-            for item in self.post_process_reply_message_items(
-                reply_text,
-                skip_post_process=skip_post_process,
-                enable_splitter=enable_splitter,
-            )
-        ]
-
     def _resolve_at_attachment(self, raw_target: Any) -> AtComponent:
         """把 attach_at 参数解析为对目标消息发送者的 at 组件。"""
 
@@ -317,19 +149,41 @@ class BuiltinToolRuntimeContext:
 
         return await resolve_context_image(self.runtime, target_message_id, image_index)
 
+    @staticmethod
+    def _normalize_emoji_attachment_reference(reference: Any) -> Any:
+        """把序列化成字符串的表情引用还原为对象。"""
+
+        if not isinstance(reference, str):
+            return reference
+        stripped = reference.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            return reference
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError("attach_emoji 的 JSON 对象无法解析。") from exc
+        if isinstance(parsed, dict):
+            return parsed
+        raise ValueError("attach_emoji 需要上下文表情引用、情绪或画面描述。")
+
     async def _resolve_emoji_attachment(self, reference: Any) -> EmojiComponent:
         """把 attach_emoji 参数解析为表情包组件。"""
 
+        reference = self._normalize_emoji_attachment_reference(reference)
         if isinstance(reference, str):
             return await self.load_emoji_by_description(reference, self.runtime.session_id)
         if isinstance(reference, dict):
             if reference.keys() & {"emotion", "content"}:
                 if reference.keys() - {"emotion", "content"} or any(
-                    not isinstance(value, str) or not value.strip() for value in reference.values()
+                    not isinstance(value, str) for value in reference.values()
                 ):
-                    raise ValueError("语义表情引用只能填写非空的 emotion 和 content 文本。")
+                    raise ValueError("语义表情引用只能填写 emotion 和 content 文本。")
+                emotion = reference.get("emotion", "").strip()
+                content = reference.get("content", "").strip()
+                if not emotion and not content:
+                    raise ValueError("语义表情引用至少需要一项非空的情绪或画面描述。")
                 return await self.load_emoji_by_description(
-                    reference.get("emotion", ""), self.runtime.session_id, content=reference.get("content", ""),
+                    emotion, self.runtime.session_id, content=content,
                 )
             source_id = reference.get("msg_id")
             index = reference.get("index", 0)
@@ -500,16 +354,35 @@ class BuiltinToolRuntimeContext:
         emoji = None
         if raw_emoji is not None:
             source = {dict: "context", str: "semantic"}.get(type(raw_emoji), "invalid")
-            if isinstance(raw_emoji, dict) and raw_emoji.keys() & {"emotion", "content"}:
-                source = "semantic"
+            normalized_emoji = raw_emoji
             try:
-                emoji = await self._resolve_emoji_attachment(raw_emoji)
+                normalized_emoji = self._normalize_emoji_attachment_reference(raw_emoji)
+                source = {dict: "context", str: "semantic"}.get(type(normalized_emoji), "invalid")
+                if isinstance(normalized_emoji, dict) and normalized_emoji.keys() & {"emotion", "content"}:
+                    source = "semantic"
+                emoji = await self._resolve_emoji_attachment(normalized_emoji)
             except Exception as exc:
                 logger.warning(
                     f"attach_emoji resolution=failed source={source} error={type(exc).__name__}", exc_info=True
                 )
             else:
-                logger.info(f"attach_emoji resolution=resolved source={source}")
+                emotion = ""
+                content = ""
+                if isinstance(normalized_emoji, dict):
+                    raw_emotion = normalized_emoji.get("emotion", "")
+                    raw_content = normalized_emoji.get("content", "")
+                    if isinstance(raw_emotion, str):
+                        emotion = raw_emotion.strip()
+                    if isinstance(raw_content, str):
+                        content = raw_content.strip()
+                elif isinstance(normalized_emoji, str):
+                    emotion = normalized_emoji.strip()
+                detail = ""
+                if emotion:
+                    detail += f" emotion={emotion}"
+                if content:
+                    detail += f" content={content}"
+                logger.info(f"attach_emoji resolution=resolved source={source}{detail}")
 
         return ResolvedReplyAttachments(at_components, image_components, emoji)
 

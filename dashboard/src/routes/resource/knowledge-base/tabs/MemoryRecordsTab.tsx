@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -318,7 +318,11 @@ function RelatedRecordsList({
   )
 }
 
-export function MemoryRecordsTab({ onAction, onCorrectionPlan, searchModeTabs }: MemoryRecordsTabProps) {
+export const MemoryRecordsTab = memo(function MemoryRecordsTab({
+  onAction,
+  onCorrectionPlan,
+  searchModeTabs,
+}: MemoryRecordsTabProps) {
   const { toast } = useToast()
   const queryClient = useQueryClient()
   const [draftQuery, setDraftQuery] = useState('')
@@ -1188,4 +1192,4 @@ export function MemoryRecordsTab({ onAction, onCorrectionPlan, searchModeTabs }:
       ) : null}
     </TabsContent>
   )
-}
+})

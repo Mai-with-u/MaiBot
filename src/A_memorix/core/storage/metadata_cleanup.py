@@ -208,12 +208,15 @@ class MetadataCleanupMixin:
         jobs: Sequence[Dict[str, Any]],
         conn: Optional[sqlite3.Connection] = None,
     ) -> int:
-        """在调用方事务中写入幂等清理任务。"""
+        """随删除事务写入清理任务，独立入队时整批提交后供其他线程领取。"""
+        if conn is None:
+            with self.transaction(immediate=True) as connection:
+                return self.enqueue_storage_cleanup_jobs(operation_id=operation_id, jobs=jobs, conn=connection)
+
         operation_token = str(operation_id or "").strip()
         if not operation_token:
             raise ValueError("operation_id 不能为空")
 
-        target_conn = conn or self._conn
         now = datetime.now().timestamp()
         inserted = 0
         for job in jobs:
@@ -245,7 +248,7 @@ class MetadataCleanupMixin:
                 action=action,
                 payload=payload,
             )
-            cursor = target_conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT OR IGNORE INTO storage_cleanup_jobs (
                     operation_id, resource_type, resource_id, action,

@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any, Dict
 
 import pytest
 
@@ -6,13 +7,28 @@ from src.A_memorix.core.storage.metadata_fact import FACT_SCHEMA_STATEMENTS
 from src.A_memorix.core.storage.metadata_store import MetadataStore
 
 
+def _require_connection(store: MetadataStore):
+    connection = store._conn
+    if connection is None:
+        raise AssertionError("metadata store 未连接")
+    return connection
+
+
+def _require_claim(store: MetadataStore, claim_id: str) -> Dict[str, Any]:
+    claim = store.get_fact_claim(claim_id)
+    if claim is None:
+        raise AssertionError(f"fact claim 不存在: {claim_id}")
+    return claim
+
+
 def _fact_store(tmp_path: Path) -> MetadataStore:
     store = MetadataStore(data_dir=tmp_path)
     store.connect()
-    cursor = store._conn.cursor()
+    connection = _require_connection(store)
+    cursor = connection.cursor()
     for statement in FACT_SCHEMA_STATEMENTS:
         cursor.execute(statement)
-    store._conn.commit()
+    connection.commit()
     return store
 
 
@@ -100,7 +116,7 @@ def test_refuting_evidence_is_audited_without_implicitly_changing_truth_state(tm
 
         assert refute["created"] is True
         assert duplicate["idempotent"] is True
-        assert store.get_fact_claim(claim["claim_id"])["status"] == "active"
+        assert _require_claim(store, claim["claim_id"])["status"] == "active"
         assert [item["stance"] for item in store.get_fact_evidence(claim["claim_id"])] == [
             "refute",
             "support",
@@ -180,7 +196,7 @@ def test_single_fact_requires_explicit_supersession(tmp_path: Path) -> None:
 
         assert replacement["status"] == "active"
         assert replacement["superseded_claim_ids"] == [old["claim_id"]]
-        assert store.get_fact_claim(old["claim_id"])["status"] == "superseded"
+        assert _require_claim(store, old["claim_id"])["status"] == "superseded"
         assert [item["claim_id"] for item in store.list_current_person_fact_claims("person-1")] == [
             replacement["claim_id"]
         ]
@@ -267,6 +283,8 @@ def test_person_fact_backfill_preserves_content_without_semantic_guessing(tmp_pa
         assert all(str(item["fact_key"]).startswith("statement:") for item in claims)
         for paragraph_hash in paragraph_hashes:
             paragraph = store.get_paragraph(paragraph_hash)
+            if paragraph is None:
+                raise AssertionError(f"paragraph 不存在: {paragraph_hash}")
             assert len(paragraph["metadata"]["fact_claim_ids"]) == 1
     finally:
         store.close()
@@ -306,7 +324,7 @@ def test_fact_evidence_detach_and_restore_are_transaction_friendly(tmp_path: Pat
 
         assert detached["detached_evidence_count"] == 2
         assert detached["retracted_claim_ids"] == [claim["claim_id"]]
-        assert store.get_fact_claim(claim["claim_id"])["status"] == "retracted"
+        assert _require_claim(store, claim["claim_id"])["status"] == "retracted"
         assert store.get_fact_evidence(claim["claim_id"]) == []
 
         with store.transaction(immediate=True) as connection:
@@ -319,7 +337,7 @@ def test_fact_evidence_detach_and_restore_are_transaction_friendly(tmp_path: Pat
 
         assert restored["restored_claim_ids"] == [claim["claim_id"]]
         assert restored["restored_evidence_count"] == 2
-        assert store.get_fact_claim(claim["claim_id"])["status"] == "active"
+        assert _require_claim(store, claim["claim_id"])["status"] == "active"
         assert len(store.get_fact_evidence(claim["claim_id"])) == 2
         assert [item["transition_type"] for item in store.get_fact_transitions(claim["claim_id"])][-2:] == [
             "detach_evidence",
@@ -361,7 +379,7 @@ def test_detaching_one_of_multiple_supports_does_not_retract_claim(tmp_path: Pat
 
         assert detached["detached_evidence_count"] == 1
         assert detached["retracted_claim_ids"] == []
-        assert store.get_fact_claim(claim["claim_id"])["status"] == "active"
+        assert _require_claim(store, claim["claim_id"])["status"] == "active"
         assert [item["evidence_id"] for item in store.get_fact_evidence(claim["claim_id"])] == ["paragraph-2"]
     finally:
         store.close()
@@ -410,7 +428,7 @@ def test_stale_evidence_snapshot_does_not_overwrite_newer_supersession(tmp_path:
         )
 
         assert replacement["status"] == "active"
-        assert store.get_fact_claim(old["claim_id"])["status"] == "superseded"
+        assert _require_claim(store, old["claim_id"])["status"] == "superseded"
         assert restored == {"restored_claim_ids": [], "restored_evidence_count": 1}
         assert duplicate == {"restored_claim_ids": [], "restored_evidence_count": 0}
         assert len(store.get_fact_evidence(old["claim_id"])) == 1
@@ -440,6 +458,6 @@ def test_physical_paragraph_purge_detaches_fact_evidence(tmp_path: Path) -> None
 
         assert store.get_paragraph(paragraph_hash) is None
         assert store.get_fact_evidence(claim["claim_id"]) == []
-        assert store.get_fact_claim(claim["claim_id"])["status"] == "retracted"
+        assert _require_claim(store, claim["claim_id"])["status"] == "retracted"
     finally:
         store.close()

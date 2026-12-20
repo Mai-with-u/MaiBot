@@ -1,7 +1,10 @@
 """统计缓存文件：按实例目录隔离、原子落盘、从 local_store 迁移、重启后读回详细统计快照。"""
 
-import json
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
 
+import asyncio
+import json
 import pytest
 
 from src.services import statistics_cache_files, statistics_service
@@ -100,6 +103,41 @@ def test_detailed_snapshot_survives_restart(instance_dir, monkeypatch):
     monkeypatch.setattr(statistics_service, "_detailed_statistics_snapshot", None)
     cache.clear_memory()
     assert statistics_service.get_detailed_statistics_snapshot() == snapshot
+
+
+def test_dashboard_miss_preserves_other_windows_and_their_age(instance_dir, monkeypatch):
+    cache = StatisticsCacheFile("dashboard_cache.json")
+    monkeypatch.setattr(statistics_service, "dashboard_statistics_cache", cache)
+    data = statistics_service.build_empty_dashboard_statistics()
+    compute = AsyncMock(return_value=data)
+    monkeypatch.setattr(statistics_service, "compute_dashboard_statistics", compute)
+    earlier = datetime.now() - timedelta(hours=2)
+    statistics_service.store_dashboard_statistics_cache({720: data}, generated_at=earlier)
+
+    asyncio.run(statistics_service.get_dashboard_statistics(24))
+    cache.clear_memory()
+    asyncio.run(statistics_service.get_dashboard_statistics(24))
+    compute.assert_awaited_once()
+    assert statistics_service.get_cached_dashboard_statistics(720) is None
+    original = statistics_service.get_cached_dashboard_statistics(720, max_age_seconds=3 * 3600)
+    assert original is not None
+    assert original.hourly_data[-1].timestamp == earlier.strftime("%Y-%m-%dT%H:00:00")
+
+
+def test_dashboard_miss_does_not_promote_incompatible_entries(instance_dir, monkeypatch):
+    cache = StatisticsCacheFile("dashboard_cache.json")
+    monkeypatch.setattr(statistics_service, "dashboard_statistics_cache", cache)
+    data = statistics_service.build_empty_dashboard_statistics()
+    monkeypatch.setattr(statistics_service, "compute_dashboard_statistics", AsyncMock(return_value=data))
+    asyncio.run(statistics_service.refresh_dashboard_statistics_cache((168,)))
+    snapshot = cache.load()
+    assert isinstance(snapshot, dict)
+    cache.save({**snapshot, "version": statistics_service.DASHBOARD_STATISTICS_CACHE_VERSION - 1})
+
+    asyncio.run(statistics_service.get_dashboard_statistics(24))
+
+    assert statistics_service.get_cached_dashboard_statistics(168) is None
+    assert statistics_service.get_cached_dashboard_statistics(24) is not None
 
 
 def test_default_cache_files_use_expected_names():

@@ -39,24 +39,51 @@
 }
 
 @keyframes desktop-pet-bob {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-4px); }
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
 }
 @keyframes desktop-pet-sway {
-  0%, 100% { transform: rotate(-2.5deg); }
-  50% { transform: rotate(2.5deg); }
+  0%,
+  100% {
+    transform: rotate(-2.5deg);
+  }
+  50% {
+    transform: rotate(2.5deg);
+  }
 }
 @keyframes desktop-pet-blink {
-  0%, 94%, 100% { transform: scaleY(1); }
-  95%, 98% { transform: scaleY(0.12); }
+  0%,
+  94%,
+  100% {
+    transform: scaleY(1);
+  }
+  95%,
+  98% {
+    transform: scaleY(0.12);
+  }
 }
 @keyframes desktop-pet-sprout {
-  0%, 100% { transform: rotate(-4deg); }
-  50% { transform: rotate(4deg); }
+  0%,
+  100% {
+    transform: rotate(-4deg);
+  }
+  50% {
+    transform: rotate(4deg);
+  }
 }
 @keyframes desktop-pet-tail {
-  0%, 100% { transform: rotate(0); }
-  50% { transform: rotate(-6deg); }
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+  50% {
+    transform: rotate(-6deg);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

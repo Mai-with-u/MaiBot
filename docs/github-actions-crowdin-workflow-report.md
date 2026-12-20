@@ -1,5 +1,11 @@
 # GitHub-Side Localization Workflow Report
 
+> **2026-12 更新说明**：本报告最初面向 `r-dev` 阶段编写；当前仓库开发分支已统一为 `dev`，同时工作流已精简合并：
+> - 原 `crowdin-bootstrap.yml` 已并入 [`crowdin-sync.yml`](../.github/workflows/crowdin-sync.yml)（通过 `workflow_dispatch` 的 `mode=bootstrap` 触发）；
+> - 原 `precheck.yml` 已并入 [`pr-automation.yml`](../.github/workflows/pr-automation.yml)（`triage-labels`）；
+> - 原 `ruff-pr.yml` 已并入 [`python-ci.yml`](../.github/workflows/python-ci.yml)（`lint-and-deps`）。
+> 最新操作命令请以 [`docs/i18n.md`](./i18n.md) 为准。
+
 ## Scope
 
 This document defines the repository-side localization workflow for Option B.

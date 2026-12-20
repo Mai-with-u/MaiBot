@@ -6,13 +6,23 @@ import json
 
 import pytest
 
+from src.llm_models.payload_content.tool_option import ToolDefinitionInput, ToolOption
 from src.webui.services import ai_search_market as market
 from src.webui.services import ai_search_plugin_config as config
 
 
+def _tool_name(tool: ToolDefinitionInput) -> str:
+    if isinstance(tool, ToolOption):
+        return tool.name
+    name = tool["name"]
+    if not isinstance(name, str):
+        raise TypeError("工具名称必须是字符串")
+    return name
+
+
 @pytest.mark.asyncio
 async def test_installed_plugin_tool_reports_redacted_runtime_load_errors(monkeypatch):
-    from src.webui.routers.plugin import management
+    from src.webui.services import plugin_config_service
 
     plugins = [
         {
@@ -29,7 +39,11 @@ async def test_installed_plugin_tool_reports_redacted_runtime_load_errors(monkey
             ("test.ready", "success", ""),
         )
     ]
-    monkeypatch.setattr(management, "get_installed_plugins", AsyncMock(return_value={"plugins": plugins}))
+    monkeypatch.setattr(
+        plugin_config_service,
+        "get_installed_plugins_payload",
+        AsyncMock(return_value={"plugins": plugins}),
+    )
 
     result = await market.AISearchMarketStore().execute("list_installed_plugins", {})
     installed = {plugin["id"]: plugin for plugin in result["plugins"]}
@@ -214,7 +228,7 @@ async def test_prepare_install_only_produces_manual_confirmation_request(monkeyp
     assert repeated["install_request"]["id"] == request["id"]
     assert len(store.install_requests) == 1
     assert "install_plugin" not in market.PLUGIN_TOOL_NAMES
-    assert "install_plugin" not in {tool["name"] for tool in market.build_market_tools()}
+    assert "install_plugin" not in {_tool_name(tool) for tool in market.build_market_tools()}
 
 
 @pytest.mark.asyncio

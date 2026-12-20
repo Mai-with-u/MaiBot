@@ -22,9 +22,13 @@ const { toastMock, progressClient } = vi.hoisted(() => {
 
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: toastMock }) }))
 
-vi.mock('@/lib/plugin-progress-client', () => ({
-  pluginProgressClient: { subscribe: progressClient.subscribe },
-}))
+vi.mock('@/lib/plugin-progress-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/plugin-progress-client')>()
+  return {
+    ...actual,
+    pluginProgressClient: { subscribe: progressClient.subscribe },
+  }
+})
 
 vi.mock('@/lib/plugin-api', () => ({
   uninstallPlugin: vi.fn(),
@@ -125,28 +129,41 @@ afterEach(() => {
 })
 
 describe('usePluginLifecycle 缺口', () => {
-  it('打开对话框会重新订阅进度；关闭后忽略后续事件', async () => {
+  it('打开对话框复用单次进度订阅；关闭后忽略后续事件并在卸载时退订', async () => {
     const plugin = makePlugin('test.emoji', { manifest: { name: 'Emoji Plugin' } })
-    const { result } = renderLifecycle()
+    const { result, unmount } = renderLifecycle()
     await waitFor(() => expect(progressClient.subscribe).toHaveBeenCalledTimes(1))
 
     act(() => result.current.openDeletePluginDialog(plugin, makeClickEvent()))
-    await waitFor(() => expect(progressClient.subscribe).toHaveBeenCalledTimes(2))
-    expect(progressClient.cleanup).toHaveBeenCalled()
+    expect(progressClient.subscribe).toHaveBeenCalledTimes(1)
+    expect(progressClient.cleanup).not.toHaveBeenCalled()
 
     act(() => result.current.closeDeletePluginDialog())
     expect(result.current.deletingPlugin).toBeNull()
 
     act(() => {
       progressClient.emit(
-        makeProgress({ operation: 'uninstall', stage: 'loading', plugin_id: 'test.emoji', progress: 40 })
+        makeProgress({
+          operation: 'uninstall',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 40,
+        })
       )
       progressClient.emit(
-        makeProgress({ operation: 'update', stage: 'loading', plugin_id: 'test.emoji', progress: 70 })
+        makeProgress({
+          operation: 'update',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 70,
+        })
       )
     })
     expect(result.current.deleteProgress).toBeNull()
     expect(result.current.updateProgress).toBeNull()
+
+    unmount()
+    expect(progressClient.cleanup).toHaveBeenCalledTimes(1)
   })
 
   it('只写入进行中且当前操作与 plugin_id 匹配的进度', async () => {
@@ -180,7 +197,12 @@ describe('usePluginLifecycle 缺口', () => {
 
     act(() => {
       progressClient.emit(
-        makeProgress({ operation: 'update', stage: 'loading', plugin_id: 'test.emoji', progress: 88 })
+        makeProgress({
+          operation: 'update',
+          stage: 'loading',
+          plugin_id: 'test.emoji',
+          progress: 88,
+        })
       )
       progressClient.emit(
         makeProgress({

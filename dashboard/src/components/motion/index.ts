@@ -25,7 +25,6 @@ export {
   MotionFloating,
   MotionOverlayBackdrop,
   MotionPage,
-  MotionPresence,
   MotionStaggerItem,
   MotionTabContent,
   type MotionCollapseProps,

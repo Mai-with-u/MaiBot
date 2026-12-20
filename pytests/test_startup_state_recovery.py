@@ -24,7 +24,9 @@ async def test_corrupt_todos_do_not_block_service_start(tmp_path, monkeypatch, c
     try:
         await service.start()
         assert service._worker is not None
-        assert service._store.list() == []
+        store = service._store
+        assert store is not None
+        assert store.list() == []
         backup, = directory.glob("session-a.json.corrupt-*")
         assert backup.read_bytes() == contents
         result = await service.command({"action": "add", "text": "恢复后的提醒", "options": {
@@ -73,7 +75,9 @@ async def test_corrupt_agent_runtime_does_not_block_start(tmp_path, monkeypatch,
         agent.load.assert_awaited_once()
         backup, = tmp_path.glob("runtime.json.corrupt-*")
         assert backup.read_bytes() == contents
-        assert AgentService(tmp_path)._load_runtime_state()["manual_pause"] is True
+        state = AgentService(tmp_path)._load_runtime_state()
+        assert state is not None
+        assert state["manual_pause"] is True
     finally:
         await service.stop()
 
@@ -92,7 +96,6 @@ def test_valid_agent_runtime_is_preserved(tmp_path, state):
 
 @pytest.mark.parametrize("failure", ["commit", "serialize"])
 def test_raw_bot_config_failure_preserves_original(tmp_path, monkeypatch, failure):
-    from fastapi import HTTPException
     from src.webui.routers import config as config_routes
 
     path = tmp_path / "bot_config.toml"
@@ -109,7 +112,6 @@ def test_raw_bot_config_failure_preserves_original(tmp_path, monkeypatch, failur
     else:
         monkeypatch.setattr(config_routes, "shared_settings_path", lambda: tmp_path)
         monkeypatch.setattr(config_routes, "strip_shared_settings", fail)
-    with pytest.raises(HTTPException) as caught:
+    with pytest.raises(OSError, match="save interrupted"):
         config_routes.update_bot_config_raw(original.decode("utf-8"))
-    assert caught.value.status_code == 500
     assert path.read_bytes() == original

@@ -4,10 +4,22 @@ import { menuIconNames, millenniumNames } from './millennium-icon-set'
 import toolbarSprite from '@/assets/observation-toolbar.svg'
 
 const toolbarNames = [
-  'record', 'stats', 'context', 'subagents', 'schedules', 'edit', 'top', 'previous', 'bottom', 'clear',
+  'record',
+  'stats',
+  'context',
+  'subagents',
+  'schedules',
+  'edit',
+  'top',
+  'previous',
+  'bottom',
+  'clear',
 ] as const
 
-type PixelIconName = typeof toolbarNames[number] | typeof millenniumNames[number] | typeof menuIconNames[number]
+type PixelIconName =
+  | (typeof toolbarNames)[number]
+  | (typeof millenniumNames)[number]
+  | (typeof menuIconNames)[number]
 
 const sprites = new Map<PixelIconName, { src: string; slot: number; count: number; size: number }>()
 for (const [names, src, size] of [

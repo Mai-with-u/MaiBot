@@ -25,8 +25,6 @@ from src.plugin_runtime.protocol.envelope import (
     InspectPluginConfigPayload,
     InspectPluginConfigResultPayload,
     MessageType,
-    ReloadPluginPayload,
-    ReloadPluginResultPayload,
     ReloadPluginsPayload,
     ReloadPluginsResultPayload,
     RunnerReadyPayload,
@@ -304,17 +302,11 @@ def activation_runtime(tmp_path: Path, monkeypatch):
 
 
 async def _reload(runner: PluginRunner, operation: str, plugin_ids: List[str]):
-    if operation == "single":
-        assert len(plugin_ids) == 1
-        payload = ReloadPluginPayload(plugin_id=plugin_ids[0], reason="test_operator")
-        response = await runner._handle_reload_plugin(_request("plugin.reload", payload.model_dump()))
-        result_type = ReloadPluginResultPayload
-    else:
-        payload = ReloadPluginsPayload(plugin_ids=plugin_ids, reason="test_operator")
-        response = await runner._handle_reload_plugins(_request("plugin.reload_batch", payload.model_dump()))
-        result_type = ReloadPluginsResultPayload
+    del operation
+    payload = ReloadPluginsPayload(plugin_ids=plugin_ids, reason="test_operator")
+    response = await runner._handle_reload_plugins(_request("plugin.reload_batch", payload.model_dump()))
     assert response.error is None
-    return result_type.model_validate(response.payload)
+    return ReloadPluginsResultPayload.model_validate(response.payload)
 
 
 @pytest.mark.asyncio
@@ -762,7 +754,9 @@ async def test_host_config_change_unloads_sdk_config_model_plugin_disabled_on_di
         [FileChange(change_type=Change.modified, path=paths[_CONFIG_MODEL] / "config.toml")],
     )
 
-    await manager._plugin_change_task
+    change_task = manager._plugin_change_task
+    assert change_task is not None
+    await change_task
     assert handled == ["config_disabled"]
     assert _CONFIG_MODEL not in transport.registered
     assert runner._loader.get_plugin(_CONFIG_MODEL) is None

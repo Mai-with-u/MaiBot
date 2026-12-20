@@ -4,8 +4,14 @@ import { useEffect, useRef, useState } from 'react'
 
 import type { JargonConflictAction, JargonImportConflict } from '@/types/jargon'
 import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { LearningCandidateRow } from '@/components/learning-candidate-row'
 import { Button } from '@/components/ui/button'
@@ -245,7 +251,14 @@ export function LearningCreateDialog({
       const items = selectedIndices.map((index) => editedCandidates[index])
       const result =
         kind === 'jargon'
-          ? await importLearningCandidates(kind, targets, items, isGlobal, reviewConflict, lockMeaning)
+          ? await importLearningCandidates(
+              kind,
+              targets,
+              items,
+              isGlobal,
+              reviewConflict,
+              lockMeaning
+            )
           : await importLearningCandidates(kind, targets, items, isGlobal)
       if (!result.success) throw new Error(result.message)
       onSuccess(isGlobal)
@@ -484,8 +497,11 @@ export function LearningCreateDialog({
                     </label>
                     {kind === 'jargon' && (
                       <Label className="flex items-center gap-2">
-                        <Checkbox checked={lockMeaning} disabled={importing}
-                          onCheckedChange={(checked) => setLockMeaning(checked === true)} />
+                        <Checkbox
+                          checked={lockMeaning}
+                          disabled={importing}
+                          onCheckedChange={(checked) => setLockMeaning(checked === true)}
+                        />
                         锁定含义
                       </Label>
                     )}
@@ -635,37 +651,65 @@ export function LearningCreateDialog({
             </Button>
           )}
         </DialogFooter>
-        <AlertDialog open={duplicate !== null} onOpenChange={(next) => { if (!next) resolveConflict('skip') }}>
+        <AlertDialog
+          open={duplicate !== null}
+          onOpenChange={(next) => {
+            if (!next) resolveConflict('skip')
+          }}
+        >
           <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>「{duplicate?.conflict.content}」已有释义</AlertDialogTitle>
-              <AlertDialogDescription>合并会把新释义另起一段，追加到各作用域的已有释义后。</AlertDialogDescription>
+              <AlertDialogDescription>
+                合并会把新释义另起一段，追加到各作用域的已有释义后。
+              </AlertDialogDescription>
             </AlertDialogHeader>
             {duplicate && (
               <div className="max-h-[45vh] space-y-3 overflow-y-auto text-sm">
                 {duplicate.conflict.records.map((record) => (
                   <div key={record.id}>
-                    <p className="text-muted-foreground">已有释义 · {record.is_global ? '通用词库' : record.group_name ??
-                      record.session_ids.map((id) => targets.find((target) => target.value === id)?.label ?? id).join('、')}</p>
-                    <p className="whitespace-pre-wrap break-words">{record.meaning || '暂无释义'}</p>
+                    <p className="text-muted-foreground">
+                      已有释义 ·{' '}
+                      {record.is_global
+                        ? '通用词库'
+                        : (record.group_name ??
+                          record.session_ids
+                            .map((id) => targets.find((target) => target.value === id)?.label ?? id)
+                            .join('、'))}
+                    </p>
+                    <p className="break-words whitespace-pre-wrap">
+                      {record.meaning || '暂无释义'}
+                    </p>
                   </div>
                 ))}
                 <div>
                   <p className="text-muted-foreground">新释义</p>
-                  <p className="whitespace-pre-wrap break-words">{duplicate.meaning}</p>
+                  <p className="break-words whitespace-pre-wrap">{duplicate.meaning}</p>
                 </div>
               </div>
             )}
             {duplicate && duplicate.remaining > 1 && (
               <div className="flex items-center gap-2">
-                <Checkbox id="jargon-replace-all" checked={applyToAll} onCheckedChange={(value) => setApplyToAll(value === true)} />
-                <Label htmlFor="jargon-replace-all">应用到剩余 {duplicate.remaining} 个重复词条</Label>
+                <Checkbox
+                  id="jargon-replace-all"
+                  checked={applyToAll}
+                  onCheckedChange={(value) => setApplyToAll(value === true)}
+                />
+                <Label htmlFor="jargon-replace-all">
+                  应用到剩余 {duplicate.remaining} 个重复词条
+                </Label>
               </div>
             )}
             <AlertDialogFooter>
-              <AlertDialogCancel onClick={() => resolveConflict('skip', applyToAll)}>跳过此词</AlertDialogCancel>
-              <AlertDialogAction onClick={() => resolveConflict('merge', applyToAll)}>合并释义</AlertDialogAction>
-              <AlertDialogAction onClick={() => resolveConflict('replace', applyToAll)}>确认替换</AlertDialogAction>
+              <AlertDialogCancel onClick={() => resolveConflict('skip', applyToAll)}>
+                跳过此词
+              </AlertDialogCancel>
+              <AlertDialogAction onClick={() => resolveConflict('merge', applyToAll)}>
+                合并释义
+              </AlertDialogAction>
+              <AlertDialogAction onClick={() => resolveConflict('replace', applyToAll)}>
+                确认替换
+              </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>

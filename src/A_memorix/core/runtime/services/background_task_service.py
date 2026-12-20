@@ -16,6 +16,8 @@ from .base import KernelServiceBase
 logger = get_logger("A_Memorix.SDKMemoryKernel")
 
 RUNTIME_VECTOR_TRAIN_CHECK_INTERVAL_SECONDS = 60.0
+BACKFILL_PRESSURE_WINDOW_SECONDS = 2.0
+BACKFILL_MAX_DEFERRAL_SECONDS = 5.0
 
 
 class MemoryBackgroundTaskService(KernelServiceBase):
@@ -29,6 +31,8 @@ class MemoryBackgroundTaskService(KernelServiceBase):
             self._ensure_background_task("vector_index_training", self._vector_index_training_loop)
             self._ensure_background_task("memory_maintenance", self._memory_maintenance_loop)
             self._ensure_background_task("storage_cleanup", self._storage_cleanup_loop)
+            if self._cfg("person_profile.attribution_verification_enabled", True):
+                self._ensure_background_task("person_fact_verification", self._person_verification_loop)
             self._ensure_background_task("person_profile_refresh", self._person_profile_refresh_loop)
             self._ensure_background_task("person_profile_refresh_queue", self._person_profile_refresh_queue_loop)
             self._ensure_background_task("feedback_correction", self._feedback_correction_loop)
@@ -49,6 +53,22 @@ class MemoryBackgroundTaskService(KernelServiceBase):
         if task is not None and not task.done():
             return
         self._background_tasks[name] = asyncio.create_task(factory(), name=f"A_Memorix.{name}")
+
+    async def _person_verification_loop(self) -> None:
+        while not self._background_stopping:
+            await self._sleep_background(5.0)
+            if self._background_stopping:
+                return
+            try:
+                await cancellation_safe_to_thread(self.metadata_store.verify_person_fact_batch)
+                await cancellation_safe_to_thread(self.metadata_store.recover_observed_names, 8)
+                await cancellation_safe_to_thread(self.metadata_store.recover_active_group_names, 32)
+                candidate = await cancellation_safe_to_thread(self.metadata_store.take_due_writeback_candidate)
+                if candidate:
+                    await self._ingest_service.ingest_text(**candidate)
+            except Exception:
+                logger.exception("人物归属后台核验失败")
+                await self._sleep_background(60.0)
 
     async def _sleep_background(self, seconds: float) -> None:
         await asyncio.sleep(max(0.0, float(seconds or 0.0)))
@@ -207,11 +227,11 @@ class MemoryBackgroundTaskService(KernelServiceBase):
         try:
             while not self._background_stopping:
                 interval_minutes = max(1.0, float(self._cfg("advanced.auto_save_interval_minutes", 5) or 5))
-                await asyncio.sleep(interval_minutes * 60.0)
+                await self._sleep_background(interval_minutes * 60.0)
                 if self._background_stopping:
                     break
                 if bool(self._cfg("advanced.enable_auto_save", True)):
-                    self._persist()
+                    await self._runtime_dependency_service.persist_in_background()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -282,12 +302,12 @@ class MemoryBackgroundTaskService(KernelServiceBase):
             for name, store in self._runtime_vector_training_targets():
                 if self._background_stopping:
                     break
-                if not store.needs_training(runtime_threshold):
+                if not await cancellation_safe_to_thread(store.needs_training, runtime_threshold):
                     continue
                 summary = await self._warmup_vector_store_in_thread(store)
                 summaries[name] = summary
                 if bool(summary.get("trained", False)):
-                    self._save_vector_store(store)
+                    await cancellation_safe_to_thread(self._save_vector_store, store)
                     logger.info(
                         "运行期向量索引训练完成: "
                         f"pool={name}, vectors={summary.get('bin_count', 0)}, "
@@ -363,13 +383,21 @@ class MemoryBackgroundTaskService(KernelServiceBase):
     async def _paragraph_vector_backfill_loop(self) -> None:
         try:
             while not self._background_stopping:
-                await asyncio.sleep(self._paragraph_vector_backfill_interval_seconds())
+                interval = self._paragraph_vector_backfill_interval_seconds()
+                wake_at = time.monotonic() + interval
+                await self._sleep_background(interval)
                 if self._background_stopping:
                     break
                 if not self._paragraph_vector_backfill_enabled():
                     continue
                 if self._is_embedding_degraded():
                     continue
+                if self._cfg("embedding.paragraph_vector_backfill.adaptive_scheduling", False):
+                    await self._wait_for_backfill_capacity(wake_at)
+                    if self._background_stopping:
+                        break
+                    if not self._paragraph_vector_backfill_enabled() or self._is_embedding_degraded():
+                        continue
                 await self._run_paragraph_backfill_once(
                     limit=self._paragraph_vector_backfill_batch_size(),
                     max_retry=self._paragraph_vector_backfill_max_retry(),
@@ -379,6 +407,23 @@ class MemoryBackgroundTaskService(KernelServiceBase):
             raise
         except Exception as exc:
             logger.warning(f"paragraph_vector_backfill loop 异常: {exc}")
+
+    async def _wait_for_backfill_capacity(self, wake_at: float) -> None:
+        """只在领任务前让出时间。即使检索持续繁忙，每轮也保留一次回填机会。"""
+        now = time.monotonic()
+        deadline = now + BACKFILL_MAX_DEFERRAL_SECONDS
+        while not self._background_stopping:
+            loop_late = now - wake_at >= 0.1
+            search_waited = any(
+                store.has_search_pressure(now, BACKFILL_PRESSURE_WINDOW_SECONDS)
+                for _, store in self._runtime_vector_training_targets()
+            )
+            if not (loop_late or search_waited) or now >= deadline:
+                return
+            delay = min(0.5, deadline - now)
+            wake_at = now + delay
+            await self._sleep_background(delay)
+            now = time.monotonic()
 
     async def _legacy_vector_copy_loop(self) -> None:
         """持续复制可信旧向量；该任务从不调用 embedding。"""
@@ -428,13 +473,14 @@ class MemoryBackgroundTaskService(KernelServiceBase):
                 with summarize_retrieval_logs() as retrieval:
                     for person_id in candidates:
                         try:
-                            if self._has_pending_person_profile_refresh(person_id):
+                            if await cancellation_safe_to_thread(self._has_pending_person_profile_refresh, person_id):
                                 queued += 1
                                 continue
                             profile = await self.refresh_person_profile(
                                 person_id,
                                 limit=max(4, int(self._cfg("person_profile.top_k_evidence", 12) or 12)),
                                 mark_active=False,
+                                force_refresh=False,
                             )
                         except Exception as exc:
                             logger.warning("定时刷新人物画像失败", person_id=person_id, error=str(exc))

@@ -5,20 +5,27 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+import errno
 import json
 import os
 import shutil
+import tempfile
 import tomlkit
 import zipfile
 
+from src.common.logger import get_logger
 from src.common.process_lease import ProcessLease
 from src.config.shared_models import CATALOG_FILENAME, merge_catalog, read_catalog
 from src.config.shared_settings import merge_retention, read_retention, strip_retention
 
 from .config_migration import strip_host_settings
 from .config_transaction import write_private
+from .layout import import_journal_path, pending_import_error
 from .model_migration import plan_model_catalog
-from .registry import BotRecord
+from .registry import BotRecord, Registry
+
+
+logger = get_logger("host.transfer_storage")
 
 
 def portable_config(bot: BotRecord, host: Path, staging: Path):
@@ -79,34 +86,57 @@ def _target(bot: BotRecord, host: Path, name: str) -> Path:
     return target
 
 
+def _replace_file(source: Path, target: Path) -> None:
+    try:
+        os.replace(source, target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        descriptor, name = tempfile.mkstemp(dir=target.parent)
+        os.close(descriptor)
+        temporary = Path(name)
+        try:
+            shutil.copyfile(source, temporary)
+            os.replace(temporary, target)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        source.unlink(missing_ok=True)
+
+
 def recover_import(bot: BotRecord, host: Path) -> None:
-    journal = bot.directory / "temp" / "data-import" / "transaction.json"
-    if not journal.exists():
+    """调用方持有实例和公共模型租约，回滚结束后才移除事务记录。"""
+    journal = import_journal_path(bot)
+    try:
+        record = json.loads(journal.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return
-    record = json.loads(journal.read_text(encoding="utf-8"))
     work = journal.parent / record["id"]
     if not work.resolve().is_relative_to(journal.parent.resolve()):
         raise ValueError("无效的导入恢复目录")
+    logger.warning(f"开始回滚 Bot {bot.name} 的未完成导入，事务目录 {work}")
     for index, entry in reversed(list(enumerate(record["files"]))):
         target = _target(bot, host, entry["name"])
         backup, staged = work / "backup" / str(index), work / "prepared" / str(index)
         if entry["existed"]:
             if backup.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(backup, target)
+                _replace_file(backup, target)
         elif not staged.exists():
             target.unlink(missing_ok=True)
     journal.unlink()
+    logger.info(f"Bot {bot.name} 导入回滚完成，事务目录 {work}")
 
 
 def import_archive(bot: BotRecord, host: Path, service: Any, archive_path: Path, parts: Set[str], job: Any) -> None:
-    base = bot.directory / "temp" / "data-import"
+    journal = import_journal_path(bot)
+    base = journal.parent
     work = base / uuid4().hex
     incoming = work / "incoming"
-    incoming.mkdir(parents=True)
     # 一次只修改目标 Bot；共享目录锁覆盖读取、增量合并、提交和回滚。
     with ProcessLease(host / "model-config.lock"):
         recover_import(bot, host)
+        incoming.mkdir(parents=True)
         with zipfile.ZipFile(archive_path) as archive:
             job.manifest = service._load_archive_manifest(archive)
             service._validate_archive_members(archive)
@@ -165,6 +195,10 @@ def import_archive(bot: BotRecord, host: Path, service: Any, archive_path: Path,
                         removals.append((None, sidecar))
         entries.extend(removals)
         if staged_catalog is not None and staged_catalog.read_bytes() != catalog.read_bytes():
+            # 其他实例尚未回滚的公共目录备份可能覆盖这次增量合并。
+            for other in Registry(host.parent).list_bots():
+                if blocker := pending_import_error(other):
+                    raise ValueError(blocker)
             entries.append((staged_catalog, "@catalog"))
         (work / "prepared").mkdir()
         (work / "backup").mkdir()
@@ -178,7 +212,6 @@ def import_archive(bot: BotRecord, host: Path, service: Any, archive_path: Path,
             if target.exists():
                 shutil.copyfile(target, work / "backup" / str(index))
             records.append({"name": name, "existed": target.exists(), "delete": source is None})
-        journal = base / "transaction.json"
         write_private(journal, json.dumps({"id": work.name, "files": records}, ensure_ascii=False))
         job.total_files = len(records)
         try:
@@ -188,7 +221,7 @@ def import_archive(bot: BotRecord, host: Path, service: Any, archive_path: Path,
                 if record["delete"]:
                     target.unlink()
                 else:
-                    os.replace(work / "prepared" / str(index), target)
+                    _replace_file(work / "prepared" / str(index), target)
                 job.processed_files = index + 1
                 job.progress = int(100 * job.processed_files / max(1, job.total_files))
             # 保留原始文件与清单，便于用户检查；不把旧包导入任务误报为全工作区恢复。

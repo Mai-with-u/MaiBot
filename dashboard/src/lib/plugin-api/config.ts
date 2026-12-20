@@ -7,7 +7,13 @@
  */
 import { ApiError, backendApi, requireSuccess } from '@/lib/http'
 
-import type { ConfigWidgetSnapshot, PluginConfigBundle, PluginConfigSchema, PluginRuntimeComponent, RuntimeCommand } from './types'
+import type {
+  ConfigWidgetSnapshot,
+  PluginConfigBundle,
+  PluginConfigSchema,
+  PluginRuntimeComponent,
+  RuntimeCommand,
+} from './types'
 
 const API_BASE = '/api/webui/plugins/config'
 const RUNTIME_API_BASE = '/api/webui/plugins/runtime'
@@ -112,13 +118,15 @@ export async function updatePluginConfigRaw(
   pluginId: string,
   configToml: string
 ): Promise<{ success: boolean; message: string; note?: string; runtime_status?: string }> {
-  return backendApi.put<{ success: boolean; message: string; note?: string; runtime_status?: string }>(
-    `${API_BASE}/${pluginId}/raw`,
-    {
-      body: { config: configToml },
-      errorMessage: '更新插件配置失败',
-    }
-  )
+  return backendApi.put<{
+    success: boolean
+    message: string
+    note?: string
+    runtime_status?: string
+  }>(`${API_BASE}/${pluginId}/raw`, {
+    body: { config: configToml },
+    errorMessage: '更新插件配置失败',
+  })
 }
 
 /**
@@ -138,13 +146,20 @@ export async function resetPluginConfig(
 /**
  * 切换插件启用状态
  */
-export async function togglePlugin(
-  pluginId: string
-): Promise<{ success: boolean; enabled: boolean; message: string; note?: string; runtime_status?: string }> {
-  return backendApi.post<{ success: boolean; enabled: boolean; message: string; note?: string; runtime_status?: string }>(
-    `${API_BASE}/${pluginId}/toggle`,
-    { errorMessage: '切换插件状态失败' }
-  )
+export async function togglePlugin(pluginId: string): Promise<{
+  success: boolean
+  enabled: boolean
+  message: string
+  note?: string
+  runtime_status?: string
+}> {
+  return backendApi.post<{
+    success: boolean
+    enabled: boolean
+    message: string
+    note?: string
+    runtime_status?: string
+  }>(`${API_BASE}/${pluginId}/toggle`, { errorMessage: '切换插件状态失败' })
 }
 
 /**
@@ -172,16 +187,24 @@ export async function getRuntimeCommands(): Promise<RuntimeCommand[]> {
   return requireSuccess(data, '获取命令列表失败').commands ?? []
 }
 
-
-export function getConfigWidgets(pluginId: string, signal?: AbortSignal): Promise<ConfigWidgetSnapshot> {
+export function getConfigWidgets(
+  pluginId: string,
+  signal?: AbortSignal
+): Promise<ConfigWidgetSnapshot> {
   return backendApi.get(`${API_BASE}/${encodeURIComponent(pluginId)}/widgets`, {
     errorMessage: '获取插件运行状态失败',
     signal,
   })
 }
 
-export function invokeConfigWidget(pluginId: string, actionId: string): Promise<ConfigWidgetSnapshot> {
-  return backendApi.post(`${API_BASE}/${encodeURIComponent(pluginId)}/widgets/${encodeURIComponent(actionId)}`, {
-    errorMessage: '插件操作失败',
-  })
+export function invokeConfigWidget(
+  pluginId: string,
+  actionId: string
+): Promise<ConfigWidgetSnapshot> {
+  return backendApi.post(
+    `${API_BASE}/${encodeURIComponent(pluginId)}/widgets/${encodeURIComponent(actionId)}`,
+    {
+      errorMessage: '插件操作失败',
+    }
+  )
 }

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, List, cast
+from unittest.mock import Mock
 import json
 import os
 import shutil
+import time
 
 import numpy as np
 import pytest
@@ -16,9 +20,24 @@ from src.A_memorix.core.storage.vector_store import (
     VectorStore,
     VectorStoreIntegrityError,
 )
+from src.common.atomic_file import open_shared_reader
 
 
 pytestmark = pytest.mark.skipif(not HAS_FAISS, reason="Faiss 未安装")
+
+
+def _require_fallback_index(store: VectorStore):
+    index = store._fallback_index
+    if index is None:
+        raise AssertionError("fallback index 未初始化")
+    return index
+
+
+def _require_primary_index(store: VectorStore):
+    index = store._index
+    if index is None:
+        raise AssertionError("index 未初始化")
+    return index
 
 
 class _SimulatedProcessExit(BaseException):
@@ -37,11 +56,101 @@ def _orthogonal_vectors() -> np.ndarray:
     return np.eye(4, dtype=np.float32)
 
 
+@pytest.mark.parametrize("stride", [0, 1, 2, 7])
+def test_vector_reads_bound_disk_blocks_and_preserve_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stride: int,
+) -> None:
+    dimension = 64
+    keys = [str(i) for i in range(39)]
+    store = VectorStore(dimension, data_dir=tmp_path, buffer_size=1)
+    vectors = np.random.default_rng(19).standard_normal((len(keys), dimension), dtype=np.float32)
+    store.add(vectors, keys)
+    requested = keys[::stride] if stride else keys[:8] + keys[20:]
+    reference = np.fromfile(store._bin_path, dtype=np.float16).reshape(-1, dimension).astype(np.float32)
+    vector_store_module.faiss.normalize_L2(reference)
+    monkeypatch.setattr(store, "REPLAY_BUFFER_BYTES", 3 * dimension * 8)
+    open_path = Path.open
+    reads = []
+
+    def track_read(path, *args, **kwargs):
+        reader = open_path(path, *args, **kwargs)
+        if path == store._bin_path and args == ("rb",):
+            read = reader.read
+
+            def counted(size):
+                reads.append((reader.tell(), size))
+                return read(size)
+
+            reader.read = counted
+        return reader
+
+    monkeypatch.setattr(Path, "open", track_read)
+    batches = list(store.iter_vectors_by_ids([*reversed(requested), "absent", requested[0]], batch_size=5))
+    assert [key for batch in batches for key in batch] == requested
+    assert all(len(batch) == 5 for batch in batches[:-1])
+    assert max(size for _, size in reads) <= 3 * dimension * 2
+    if stride <= 2:
+        assert sum(size for _, size in reads) == len(keys) * dimension * 2
+        assert all(pos + size == following for (pos, size), (following, _) in pairwise(reads))
+    else:
+        assert reads == [(int(key) * dimension * 2, dimension * 2) for key in requested]
+    for batch in batches:
+        for key, value in batch.items():
+            np.testing.assert_array_equal(value, reference[int(key)])
+            assert value.flags.owndata
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_replay_byte_budget_preserves_rows_across_chunks(tmp_path, monkeypatch, deleted):
+    dimension = 64
+    rows = 23
+    store = VectorStore(dimension, data_dir=tmp_path)
+    vectors = np.random.default_rng(24).normal(size=(rows, dimension)).astype(np.float16)
+    ids = np.arange(rows, dtype=">i8")
+    vectors.tofile(store._bin_path)
+    ids.tofile(store._ids_bin_path)
+    if deleted:
+        store._deleted_ids.update([0, 3, 4, rows - 1])
+    monkeypatch.setattr(store, "REPLAY_BUFFER_BYTES", 2400)
+    chunks = []
+
+    def record_batch(batch, batch_ids):
+        chunks.append((batch.copy(), batch_ids.copy()))
+
+    store._replay_vectors_to_index(Mock(add_with_ids=record_batch))
+    expected = vectors.astype(np.float32)
+    vector_store_module.faiss.normalize_L2(expected)
+    live = [i for i in range(rows) if i not in store._deleted_ids]
+    assert len(chunks) > 1
+    assert all(len(batch) <= (3 if deleted else 6) for batch, _ in chunks)
+    np.testing.assert_array_equal(np.concatenate([batch for batch, _ in chunks]), expected[live])
+    np.testing.assert_array_equal(np.concatenate([ids for _, ids in chunks]), live)
+
+
 def _assert_unique_search_results(store: VectorStore, *, expected_count: int) -> None:
     ids, _scores = store.search(_orthogonal_vectors()[0], k=expected_count)
 
     assert len(ids) == expected_count
     assert len(set(ids)) == expected_count
+
+
+def test_search_contention_visible_while_request_is_waiting(tmp_path):
+    store = VectorStore(2, data_dir=tmp_path)
+    store.add(_vector(), ["a"])
+    assert not store.has_search_pressure(time.monotonic(), 2)
+    with ThreadPoolExecutor(1) as pool:
+        with store._lock:
+            searching = pool.submit(store.search, _vector(), k=1)
+            deadline = time.monotonic() + 3
+            while not store.has_search_pressure(time.monotonic(), 2):
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            assert not searching.done()
+        assert searching.result(3)[0] == ["a"]
+    assert store.has_search_pressure(time.monotonic(), 2)
+    assert not store.has_search_pressure(time.monotonic() + 3, 2)
 
 
 def _convert_to_v1_with_fingerprint(data_dir: Path, fingerprint: dict[str, Any]) -> None:
@@ -82,6 +191,145 @@ def test_search_applies_allowed_ids_before_top_k(tmp_path: Path) -> None:
 
     assert ids == ["allowed"]
     assert scores == pytest.approx([0.8])
+
+
+@pytest.mark.parametrize("trained", [False, True])
+def test_narrow_scope_uses_one_filtered_index_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trained: bool
+) -> None:
+    store = VectorStore(dimension=4, data_dir=tmp_path, buffer_size=128)
+    vectors = np.random.default_rng(7).normal(size=(128, 4)).astype(np.float32)
+    store.add(vectors, [str(i) for i in range(128)])
+    store.min_train_threshold = 4
+    store.warmup_index(force_train=trained)
+    all_ids, all_scores = store.search(vectors[0], k=128)
+    allowed = {all_ids[-1], all_ids[-3], "absent"}
+    expected = [(key, score) for key, score in zip(all_ids, all_scores, strict=True) if key in allowed]
+
+    index = store._index if trained else store._fallback_index
+    assert index is not None
+    search = index.search
+    calls = []
+
+    def record_search(query, k, **kwargs):
+        calls.append(k)
+        return search(query, k, **kwargs)
+
+    monkeypatch.setattr(index, "search", record_search)
+    ids, scores = store.search(vectors[0], k=10, allowed_ids=allowed)
+    assert list(zip(ids, scores, strict=True)) == expected
+    assert calls == [2]
+
+
+@pytest.mark.parametrize("trained", [False, True])
+def test_scoped_search_preserves_global_tie_order(tmp_path: Path, trained: bool) -> None:
+    store = VectorStore(dimension=2, data_dir=tmp_path, buffer_size=16)
+    store.add(np.tile(_vector(), (16, 1)), [str(i) for i in range(16)])
+    store.min_train_threshold = 1
+    store.warmup_index(force_train=trained)
+    index = store._index if trained else store._fallback_index
+    assert index is not None
+    allowed = {"0", "1", "2", "3"}
+    # 旧检索先取 2*k 个全局候选；同分时保留这个窗口内的 FAISS 顺序。
+    scores, ids = index.search(_vector(), 4)
+    expected = [(store._int_to_str_map[i], float(s)) for i, s in zip(ids[0], scores[0], strict=True)]
+    expected = [(key, score) for key, score in expected if key in allowed][:2]
+    keys, scores = store.search(_vector(), k=2, allowed_ids=allowed)
+    assert list(zip(keys, scores, strict=True)) == expected
+
+
+def test_save_reuses_unchanged_index_and_publishes_restored_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = VectorStore(dimension=2, data_dir=tmp_path, buffer_size=1)
+    store.add(np.eye(2, dtype=np.float32), ["a", "b"])
+    store.min_train_threshold = 1
+    assert store.warmup_index(force_train=True)["trained"]
+    write_index = vector_store_module.faiss.write_index
+    writes = []
+
+    def record_write(index, filename):
+        writes.append(index.ntotal)
+        write_index(index, filename)
+
+    monkeypatch.setattr(vector_store_module.faiss, "write_index", record_write)
+    store.save()
+    store.save(embedding_fingerprint={"hash": "new"})
+    assert writes == [2]
+    store.delete(["a"])
+    store.save()
+    store.restore(["a"])
+    index_file = tmp_path / "vectors.index"
+    before = index_file.read_bytes()
+
+    def fail_publish(index, filename):
+        write_index(index, filename)
+        raise OSError("index write interrupted")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(vector_store_module.faiss, "write_index", fail_publish)
+        with pytest.raises(OSError, match="index write interrupted"):
+            store.save()
+    assert index_file.read_bytes() == before
+    store.save()
+    assert writes == [2, 1, 2]
+    (tmp_path / "vectors.index").unlink()
+    store.save()
+    assert writes == [2, 1, 2, 2]
+    reloaded = VectorStore(dimension=2, data_dir=tmp_path)
+    reloaded.load(expected_embedding_fingerprint={"hash": "new"})
+    assert set(reloaded.search(_vector()[0], k=2)[0]) == {"a", "b"}
+
+
+def test_reading_one_vector_skips_unmatched_payloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = VectorStore(dimension=2, data_dir=tmp_path)
+    vectors = np.random.default_rng(11).normal(size=(10100, 2)).astype(np.float32)
+    store.add(vectors, [str(i) for i in range(len(vectors))])
+    store.save()
+    normalized_shapes = []
+    normalize = vector_store_module.faiss.normalize_L2
+
+    def record_normalize(block):
+        normalized_shapes.append(block.shape)
+        normalize(block)
+
+    monkeypatch.setattr(vector_store_module.faiss, "normalize_L2", record_normalize)
+    result = store.get_vectors(["10099", "absent", "10099"])
+    assert list(result) == ["10099"]
+    assert result["10099"] == pytest.approx(vectors[-1] / np.linalg.norm(vectors[-1]), abs=0.001)
+    assert normalized_shapes == [(1, 2)]
+
+
+def test_v1_owners_are_resolved_once_only_during_migration(tmp_path: Path) -> None:
+    fingerprint = {"hash": "model"}
+    store = VectorStore(dimension=2, data_dir=tmp_path)
+    store.add(_vector(), ["active"])
+    store.save(embedding_fingerprint=fingerprint)
+    calls = []
+
+    def resolve() -> List[str]:
+        calls.append("loaded")
+        return ["active"]
+
+    def reload_store() -> None:
+        VectorStore(dimension=2, data_dir=tmp_path).load(
+            expected_embedding_fingerprint=fingerprint,
+            v1_valid_hashes=resolve,
+            v1_evidence_root=tmp_path / "evidence",
+        )
+
+    reload_store()
+    assert calls == []
+    path = tmp_path / "vectors_metadata.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    meta["schema_version"] = 1
+    meta.pop("binary_commit")
+    path.write_text(json.dumps(meta), encoding="utf-8")
+    reload_store()
+    reload_store()
+    assert calls == ["loaded"]
+    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 2
+
 
 def test_v1_id_mismatch_exposes_structured_integrity_error_and_trusted_view(tmp_path: Path) -> None:
     data_dir = tmp_path / "vectors"
@@ -221,16 +469,16 @@ def test_v1_reconciliation_pair_switch_failure_restores_source_and_can_retry(
             data_dir / "vectors_metadata.json",
         )
     }
-    original_replace = vector_store_module.os.replace
+    original_replace = vector_store_module.replace_file
 
     def fail_id_pair_switch(source: str | Path, target: str | Path) -> None:
         source_path = Path(source)
         target_path = Path(target)
         if source_path == data_dir / "vectors_ids.bin.tmp" and target_path == data_dir / "vectors_ids.bin":
             raise OSError("injected V1 pair switch failure")
-        original_replace(source, target)
+        original_replace(Path(source), Path(target))
 
-    monkeypatch.setattr(vector_store_module.os, "replace", fail_id_pair_switch)
+    monkeypatch.setattr(vector_store_module, "replace_file", fail_id_pair_switch)
     interrupted = VectorStore(dimension=2, data_dir=data_dir)
     with pytest.raises(OSError, match="injected V1 pair switch failure"):
         interrupted.load(
@@ -249,7 +497,7 @@ def test_v1_reconciliation_pair_switch_failure_restores_source_and_can_retry(
     assert first_report["status"] == "prepared"
     assert (first_evidence_dir / "excluded_vectors.npz").exists()
 
-    monkeypatch.setattr(vector_store_module.os, "replace", original_replace)
+    monkeypatch.setattr(vector_store_module, "replace_file", original_replace)
     retried = VectorStore(dimension=2, data_dir=data_dir)
     retried.load(
         expected_embedding_fingerprint=fingerprint,
@@ -309,6 +557,54 @@ def test_trusted_v1_view_rejects_invalid_deleted_ids(
     assert exc_info.value.error_code == "legacy_view_metadata_invalid"
 
 
+def test_trusted_v1_batches_preserve_index_bytes_and_tie_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vectors = np.array([[1, 0], [0, 0], [1, 0], [0, 1], [1, 0], [1, -1], [2, 1]], dtype=np.float16)
+    names = [f"key-{i}" for i in range(len(vectors))]
+    ids = np.asarray([VectorStore._generate_id(name) for name in names], dtype=np.int64)
+    order = [4, 3, 0, 5, 2, 1, 6]
+    fingerprint = {"hash": "batch-test"}
+    meta = {
+        "schema_version": 1,
+        "dimension": 2,
+        "known_hashes": [names[i] for i in order],
+        "embedding_fingerprint": fingerprint,
+    }
+    (tmp_path / "vectors_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    vectors.tofile(tmp_path / "vectors.bin")
+    ids.astype(">i8").tofile(tmp_path / "vectors_ids.bin")
+
+    faiss = vector_store_module.faiss
+    reference = faiss.IndexIDMap2(faiss.IndexFlatIP(2))
+    rows = vectors[order].astype(np.float32)
+    faiss.normalize_L2(rows)
+    reference.add_with_ids(rows, ids[order])
+    normalize = faiss.normalize_L2
+    batch_sizes = []
+
+    def record_batch(block: np.ndarray) -> None:
+        batch_sizes.append(len(block))
+        normalize(block)
+
+    monkeypatch.setattr(VectorStore, "REPLAY_BUFFER_BYTES", 32)
+    monkeypatch.setattr(faiss, "normalize_L2", record_batch)
+    view = ReadOnlyVectorStoreView.open_trusted_v1(
+        data_dir=tmp_path,
+        dimension=2,
+        expected_embedding_fingerprint=fingerprint,
+    )
+    assert batch_sizes == [2, 2, 2, 1]
+    np.testing.assert_array_equal(faiss.serialize_index(view._index), faiss.serialize_index(reference))
+    query = np.asarray([[1, 0]], dtype=np.float32)
+    expected_scores, expected_ids = reference.search(query, 3)
+    owners = dict(zip(ids, names, strict=True))
+    result_names, scores = view.search(query, k=3)
+    assert result_names == [owners[i] for i in expected_ids[0]]
+    np.testing.assert_array_equal(scores, expected_scores[0])
+
+
 def test_trusted_v1_view_uses_only_unique_intersection_for_missing_and_duplicate_ids(
     tmp_path: Path,
 ) -> None:
@@ -352,9 +648,7 @@ def test_trusted_v1_view_uses_only_unique_intersection_for_missing_and_duplicate
     assert view.report.coverage == pytest.approx(0.25)
     assert view.report.missing_count == 2
     assert view.report.unexpected_count == 2
-    assert set(view.get_vectors(["known-a", "known-b", "known-c", "known-d", "orphan"])) == {
-        "known-a"
-    }
+    assert set(view.get_vectors(["known-a", "known-b", "known-c", "known-d", "orphan"])) == {"known-a"}
 
 
 def test_v2_dimension_and_fingerprint_mismatch_are_structured_and_non_mutating(
@@ -367,9 +661,7 @@ def test_v2_dimension_and_fingerprint_mismatch_are_structured_and_non_mutating(
     dimension_before = {path.name: path.read_bytes() for path in dimension_dir.iterdir() if path.is_file()}
 
     with pytest.raises(VectorStoreIntegrityError) as dimension_error:
-        VectorStore(dimension=2, data_dir=dimension_dir).load(
-            expected_embedding_fingerprint={"hash": "current"}
-        )
+        VectorStore(dimension=2, data_dir=dimension_dir).load(expected_embedding_fingerprint={"hash": "current"})
     assert dimension_error.value.error_code == "v2_dimension_mismatch"
     assert dimension_error.value.dimension_status == "mismatched"
     assert {path.name: path.read_bytes() for path in dimension_dir.iterdir() if path.is_file()} == dimension_before
@@ -381,9 +673,7 @@ def test_v2_dimension_and_fingerprint_mismatch_are_structured_and_non_mutating(
     fingerprint_before = {path.name: path.read_bytes() for path in fingerprint_dir.iterdir() if path.is_file()}
 
     with pytest.raises(VectorStoreIntegrityError) as fingerprint_error:
-        VectorStore(dimension=2, data_dir=fingerprint_dir).load(
-            expected_embedding_fingerprint={"hash": "current"}
-        )
+        VectorStore(dimension=2, data_dir=fingerprint_dir).load(expected_embedding_fingerprint={"hash": "current"})
     assert fingerprint_error.value.error_code == "v2_fingerprint_mismatch"
     assert fingerprint_error.value.fingerprint_status == "mismatched"
     assert {path.name: path.read_bytes() for path in fingerprint_dir.iterdir() if path.is_file()} == fingerprint_before
@@ -443,16 +733,32 @@ def test_vector_compaction_journal_restores_consistent_backup(tmp_path: Path) ->
     assert not store._compaction_journal_path.exists()
 
 
+def test_recovery_pair_replacement_keeps_independent_readers_on_old_files(tmp_path: Path) -> None:
+    store = VectorStore(dimension=2, data_dir=tmp_path)
+    store._bin_path.write_bytes(b"old-vectors")
+    store._ids_bin_path.write_bytes(b"old-ids")
+    store._bin_recovery_tmp_path.write_bytes(b"new-vectors")
+    store._ids_recovery_tmp_path.write_bytes(b"new-ids")
+    with (
+        open(store._bin_path, "rb", opener=open_shared_reader) as vectors,
+        open(store._ids_bin_path, "rb", opener=open_shared_reader) as ids,
+    ):
+        assert not store._pinned_readers
+        store._replace_compaction_recovery_pair_unlocked()
+        assert (vectors.read(), ids.read()) == (b"old-vectors", b"old-ids")
+        assert (store._bin_path.read_bytes(), store._ids_bin_path.read_bytes()) == (b"new-vectors", b"new-ids")
+
+
 def test_untrained_search_flushes_each_vector_to_fallback_once(tmp_path: Path) -> None:
     store = VectorStore(dimension=4, data_dir=tmp_path / "vectors")
     ids = ["vector-1", "vector-2", "vector-3", "vector-4"]
 
     assert store.add(_orthogonal_vectors(), ids) == 4
-    assert store._fallback_index.ntotal == 0
+    assert _require_fallback_index(store).ntotal == 0
 
     _assert_unique_search_results(store, expected_count=4)
 
-    assert store._fallback_index.ntotal == 4
+    assert _require_fallback_index(store).ntotal == 4
     assert store._bin_count == 4
 
 
@@ -462,13 +768,13 @@ def test_untrained_save_and_repeated_search_do_not_grow_fallback(tmp_path: Path)
     store.add(_orthogonal_vectors(), ids)
 
     store.save()
-    assert store._fallback_index.ntotal == 4
+    assert _require_fallback_index(store).ntotal == 4
     assert store._bin_count == 4
 
     store.save()
     _assert_unique_search_results(store, expected_count=4)
 
-    assert store._fallback_index.ntotal == 4
+    assert _require_fallback_index(store).ntotal == 4
     assert store._bin_count == 4
 
 
@@ -476,12 +782,12 @@ def test_buffer_threshold_and_search_do_not_duplicate_untrained_vector(tmp_path:
     store = VectorStore(dimension=2, data_dir=tmp_path / "vectors", buffer_size=1)
 
     assert store.add(_vector(), ["vector-1"]) == 1
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
 
     ids, _scores = store.search(_vector()[0], k=1)
 
     assert ids == ["vector-1"]
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
     assert store._bin_count == 1
 
 
@@ -498,7 +804,107 @@ def test_training_transition_keeps_one_index_entry_per_vector(tmp_path: Path) ->
     assert summary["index_ntotal"] == 4
     assert summary["fallback_ntotal"] == 0
     _assert_unique_search_results(store, expected_count=4)
-    assert store._index.ntotal == 4
+    assert _require_primary_index(store).ntotal == 4
+
+
+@pytest.mark.parametrize("failure", ["interrupted", "wrong_id"])
+def test_failed_sq8_replay_preserves_flat_and_can_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    store = VectorStore(dimension=4, data_dir=tmp_path)
+    store.min_train_threshold = 1
+    keys = ["a", "b", "c", "deleted"]
+    vectors = _orthogonal_vectors()
+    store.add(vectors, keys)
+    store.save()
+    store.delete(["deleted"])
+    original_flat = store._fallback_index
+    before = store.search(vectors[2], k=4)
+    replay = store._replay_vectors_to_index
+
+    def broken_replay(candidate) -> None:
+        replay(candidate)
+        candidate.remove_ids(np.array([store._generate_id("c")], dtype=np.int64))
+        if failure == "interrupted":
+            raise OSError("interrupted replay")
+        candidate.add_with_ids(vectors[2:3], np.array([store._generate_id("wrong")], dtype=np.int64))
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "_replay_vectors_to_index", broken_replay)
+        failed = store.warmup_index(force_train=True)
+
+    assert not failed["ok"] and not failed["trained"] and failed["error"]
+    assert store._fallback_index is original_flat
+    assert store.search(vectors[2], k=4) == before
+    assert store.search(vectors[2], k=1, allowed_ids={"c"})[0] == ["c"]
+    store.save()
+    assert not (tmp_path / "vectors.index").exists()
+    assert store.needs_training(1)
+
+    success = store.warmup_index(force_train=True)
+    assert success["ok"] and success["trained"]
+    assert success["index_ntotal"] == 3 and success["fallback_ntotal"] == 0
+    assert store._fallback_index is not original_flat
+    assert set(store.search(vectors[2], k=4)[0]) == {"a", "b", "c"}
+    assert store.restore(["deleted"]) == 1
+    store.save()
+    reloaded = VectorStore(dimension=4, data_dir=tmp_path)
+    reloaded.load()
+    assert reloaded.search(vectors[3], k=4) == store.search(vectors[3], k=4)
+
+
+def test_auto_train_failure_keeps_buffered_add_searchable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = VectorStore(dimension=2, data_dir=tmp_path, buffer_size=1024)
+    ids = [str(i) for i in range(10000)]
+    rows = np.random.default_rng(29).normal(size=(len(ids), 2)).astype(np.float32)
+    store.add(rows[:9950], ids[:9950])
+    flat = store._fallback_index
+
+    def fail(candidate) -> None:
+        raise OSError("training replay interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "_replay_vectors_to_index", fail)
+        assert store.add(rows[9950:], ids[9950:]) == 50
+    assert store._fallback_index is flat and not store._is_trained
+    for pos in (0, 9949, 9950, 9999):
+        assert store.search(rows[pos], k=1, allowed_ids={ids[pos]})[0] == [ids[pos]]
+    assert store.warmup_index()["index_ntotal"] == len(ids)
+
+
+def test_compaction_replay_failure_keeps_committed_pair_and_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = VectorStore(dimension=4, data_dir=tmp_path)
+    store.min_train_threshold = 1
+    store.add(_orthogonal_vectors(), ["a", "b", "c", "d"])
+    assert store.warmup_index()["trained"]
+    store.delete(["d"])
+    store.save()
+    paths = [store._bin_path, store._ids_bin_path, tmp_path / "vectors.index"]
+    before = [p.read_bytes() for p in paths]
+    hits = store.search(_orthogonal_vectors()[1], k=4)
+
+    def fail(candidate) -> None:
+        raise OSError("compaction replay interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "_replay_vectors_to_index", fail)
+        with pytest.raises(OSError, match="compaction replay interrupted"):
+            store.rebuild_index()
+    assert [p.read_bytes() for p in paths] == before
+    metadata = json.loads((tmp_path / "vectors_metadata.json").read_text("utf-8"))
+    assert metadata["deleted_ids"] == [store._generate_id("d")]
+    assert store.search(_orthogonal_vectors()[1], k=4) == hits
+    assert store.is_tombstoned("d") and not store._compaction_journal_path.exists()
+    store.rebuild_index()
+    assert store.num_vectors == 3 and not store.is_tombstoned("d")
 
 
 def test_runtime_training_threshold_respects_store_minimum(tmp_path: Path) -> None:
@@ -533,7 +939,7 @@ def test_add_rejects_tombstoned_id_without_mutating_store(tmp_path: Path) -> Non
     assert store._deleted_ids == deleted_before
     assert store._known_hashes == known_before
     assert store._bin_count == 1
-    assert store._fallback_index.ntotal == 0
+    assert _require_fallback_index(store).ntotal == 0
     assert "relation-1" not in store
 
 
@@ -550,7 +956,7 @@ def test_restore_reuses_persisted_vector_without_duplicate_or_disk_growth(tmp_pa
     assert store._bin_count == 1
     assert store._bin_path.stat().st_size == bin_size_before
     assert store._ids_bin_path.stat().st_size == ids_size_before
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
     ids, _scores = store.search(_vector()[0], k=2)
     assert ids == ["relation-1"]
     np.testing.assert_allclose(store.get_vectors(["relation-1"])["relation-1"], _vector()[0])
@@ -558,7 +964,7 @@ def test_restore_reuses_persisted_vector_without_duplicate_or_disk_growth(tmp_pa
     # 已恢复 ID 再次执行 restore 是无副作用的幂等操作。
     assert store.restore(["relation-1", "relation-1"]) == 0
     assert store._bin_count == 1
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
 
 
 def test_restored_vector_survives_save_and_reload_without_duplicate(tmp_path: Path) -> None:
@@ -617,7 +1023,10 @@ def test_restore_index_failure_keeps_tombstone_and_removes_partial_entry(tmp_pat
     store = VectorStore(dimension=2, data_dir=tmp_path / "vectors", buffer_size=1)
     store.add(_vector(), ["relation-1"])
     store.delete(["relation-1"])
-    store._fallback_index = FailAfterWriteIndex(store._fallback_index)
+    fallback_index = store._fallback_index
+    if fallback_index is None:
+        raise AssertionError("fallback index 未初始化")
+    store._fallback_index = cast(Any, FailAfterWriteIndex(fallback_index))
 
     with pytest.raises(RuntimeError, match="injected restore failure"):
         store.restore(["relation-1"])
@@ -625,7 +1034,7 @@ def test_restore_index_failure_keeps_tombstone_and_removes_partial_entry(tmp_pat
     assert "relation-1" not in store
     assert store.num_vectors == 0
     assert store._generate_id("relation-1") in store._deleted_ids
-    assert store._fallback_index.ntotal == 0
+    assert _require_fallback_index(store).ntotal == 0
     assert store._bin_count == 1
 
 
@@ -803,7 +1212,7 @@ def test_consecutive_flushes_share_transaction_and_second_failure_keeps_first_ba
     assert after_failure["target_vector_bytes"] == first_journal["target_vector_bytes"]
     assert after_failure["target_id_bytes"] == first_journal["target_id_bytes"]
     assert store._vector_pair_matches(store._bin_path, store._ids_bin_path, expected_count=1)
-    assert store._fallback_index.ntotal == 1
+    assert _require_fallback_index(store).ntotal == 1
     assert store._write_buffer_ids == [store._generate_id("vector-2")]
 
     monkeypatch.setattr(store, "_sync_append", original_sync_append)
@@ -811,7 +1220,7 @@ def test_consecutive_flushes_share_transaction_and_second_failure_keeps_first_ba
 
     assert not store._append_journal_path.exists()
     assert store._vector_pair_matches(store._bin_path, store._ids_bin_path, expected_count=2)
-    assert store._fallback_index.ntotal == 2
+    assert _require_fallback_index(store).ntotal == 2
     reloaded = VectorStore(dimension=2, data_dir=data_dir, buffer_size=1)
     reloaded.load()
     reloaded.warmup_index(force_train=False)
@@ -1068,11 +1477,7 @@ def test_compaction_metadata_oserror_allows_same_instance_retry(
 
     def fail_first_canonical_metadata(path: Path, payload: dict[str, Any]) -> None:
         nonlocal failure_count
-        if (
-            path.name == "vectors_metadata.json"
-            and store._compaction_journal_path.exists()
-            and failure_count == 0
-        ):
+        if path.name == "vectors_metadata.json" and store._compaction_journal_path.exists() and failure_count == 0:
             failure_count += 1
             raise OSError("injected canonical metadata failure")
         original_write_json(path, payload)
@@ -1311,14 +1716,14 @@ def test_clear_pair_switch_failure_restores_committed_state(
     store = VectorStore(dimension=2, data_dir=data_dir, buffer_size=1)
     store.add(_vector(), ["vector-1"])
     store.save()
-    original_replace = vector_store_module.os.replace
+    original_replace = vector_store_module.replace_file
 
     def fail_id_pair_switch(source: str | Path, target: str | Path) -> None:
         if Path(source).name == "vectors_ids.bin.tmp":
             raise OSError("injected clear pair switch failure")
-        original_replace(source, target)
+        original_replace(Path(source), Path(target))
 
-    monkeypatch.setattr(vector_store_module.os, "replace", fail_id_pair_switch)
+    monkeypatch.setattr(vector_store_module, "replace_file", fail_id_pair_switch)
 
     with pytest.raises(OSError, match="injected clear pair switch failure"):
         store.clear()
@@ -1375,6 +1780,7 @@ def test_clear_accepts_committed_pair_from_previous_dimension(tmp_path: Path) ->
     reloaded = VectorStore(dimension=4, data_dir=data_dir, buffer_size=1)
     reloaded.load()
     assert reloaded.num_vectors == 0
+
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_unverified_index_is_rebuilt_before_native_load(

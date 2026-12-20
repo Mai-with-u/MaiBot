@@ -1,10 +1,13 @@
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import Awaitable, Callable, Dict, List, Literal, Optional, Set, Tuple
+
+from openai import APITimeoutError
 
 import asyncio
 import hashlib
+import httpx
 import inspect
 import json
 import random
@@ -13,16 +16,13 @@ import time
 import traceback
 import uuid
 
-from openai import APITimeoutError
-from rich.traceback import install
-
-from src.common.logger import get_logger
-from src.common.exceptions import OperationAbortedError
 from src.common.data_models.llm_service_data_models import (
     LLMAudioTranscriptionResult,
     LLMEmbeddingResult,
     LLMResponseResult,
 )
+from src.common.exceptions import OperationAbortedError
+from src.common.logger import get_logger
 from src.config.config import config_manager
 from src.config.model_configs import APIProvider, ModelInfo, TaskConfig
 from src.llm_models.exceptions import (
@@ -34,8 +34,11 @@ from src.llm_models.exceptions import (
     RespNotOkException,
     RespParseException,
 )
+from src.llm_models.generation_diagnostics import format_upstream_error_detail, sanitize_diagnostic_url
+from src.llm_models.image_normalizer import normalize_context_images
 from src.llm_models.model_client.base_client import (
     APIResponse,
+    AttemptUsage,
     AudioTranscriptionRequest,
     BaseClient,
     ClientRequest,
@@ -46,18 +49,6 @@ from src.llm_models.model_client.base_client import (
     ResponseRequest,
     client_registry,
 )
-from src.llm_models.generation_diagnostics import sanitize_diagnostic_url
-from src.llm_models.image_normalizer import normalize_context_images
-from src.llm_models.request_snapshot import (
-    attach_request_snapshot,
-    format_request_snapshot_log_info,
-    has_request_snapshot,
-    mark_request_final_failure,
-    mark_request_succeeded,
-    save_failed_request_snapshot,
-    serialize_client_request_snapshot,
-    update_failed_request_attempt,
-)
 from src.llm_models.payload_content.context_item import ContextItem, ContextItemBuilder
 from src.llm_models.payload_content.resp_format import RespFormat
 from src.llm_models.payload_content.tool_option import (
@@ -65,12 +56,19 @@ from src.llm_models.payload_content.tool_option import (
     ToolOption,
     normalize_tool_options,
 )
+from src.llm_models.request_snapshot import (
+    attach_request_snapshot,
+    format_request_snapshot_log_info,
+    has_request_snapshot,
+    mark_request_succeeded,
+    save_failed_request_snapshot,
+    serialize_client_request_snapshot,
+    update_failed_request_attempt,
+)
 from src.llm_models.utils import compress_messages, llm_usage_recorder
 from src.services.model_task_usage_service import track_model_task_usage
 
 from .text_tool_call import normalize_text_tool_response
-
-install(extra_lines=3)
 
 logger = get_logger("llm_models")
 
@@ -79,13 +77,19 @@ DATA_URI_LIMIT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 DATA_URI_RETRY_MARGIN_BYTES = 128 * 1024
-MIN_COMPRESSED_IMAGE_TARGET_SIZE_BYTES = 512 * 1024
 EMPTY_TASK_FALLBACKS = {
     "fast_model": "utils",
     "learner": "utils",
 }
 EMBEDDING_TASK_NAMES = {"embedding", "image_embedding"}
 """嵌入类任务：向量空间必须保持一致，因此忽略配置里的选择策略，始终按配置顺序取第一个可用模型"""
+
+_REQUEST_OPERATIONS: Dict[type[ClientRequest], str] = {
+    ResponseRequest: "response",
+    EmbeddingRequest: "embedding",
+    ImageEmbeddingRequest: "image_embedding",
+    AudioTranscriptionRequest: "audio_transcription",
+}
 
 
 class RequestType(Enum):
@@ -103,7 +107,6 @@ class LLMExecutionResult:
 
     api_response: APIResponse
     model_info: ModelInfo
-    request_started_at: datetime
 
 
 class LLMOrchestrator:
@@ -199,19 +202,6 @@ class LLMOrchestrator:
         )
 
     @staticmethod
-    def _can_retry_with_compressed_images(
-        active_request: ClientRequest,
-        original_response_request: ResponseRequest | None,
-    ) -> bool:
-        """判断当前请求是否还可以通过压缩图片进行一次兜底重试。"""
-        return (
-            isinstance(active_request, ResponseRequest)
-            and bool(active_request.context_items)
-            and original_response_request is not None
-            and active_request.context_items == original_response_request.context_items
-        )
-
-    @staticmethod
     def _extract_data_uri_limit_bytes(error: RespNotOkException) -> int | None:
         """从兼容 OpenAI 的错误文本中提取 data URI 单项大小限制。"""
         candidate_messages = [error.message, str(error)]
@@ -236,10 +226,7 @@ class LLMOrchestrator:
     @staticmethod
     def _build_data_uri_retry_target_size(limit_bytes: int) -> int:
         """根据上游返回的 data URI 上限，计算压缩重试的安全目标值。"""
-        return max(
-            MIN_COMPRESSED_IMAGE_TARGET_SIZE_BYTES,
-            limit_bytes - DATA_URI_RETRY_MARGIN_BYTES,
-        )
+        return max(1, limit_bytes - min(DATA_URI_RETRY_MARGIN_BYTES, limit_bytes // 4))
 
     def _schedule_llm_retry_event(
         self,
@@ -357,7 +344,6 @@ class LLMOrchestrator:
             LLMResponseResult: 统一文本响应结果对象。
         """
         self._refresh_task_config()
-        start_time = time.time()
 
         def context_factory(client: BaseClient) -> List[ContextItem]:
             item_builder = ContextItemBuilder()
@@ -376,24 +362,9 @@ class LLMOrchestrator:
             interrupt_flag=interrupt_flag,
             session_id=session_id,
         )
-        response = execution_result.api_response
-        model_info = execution_result.model_info
-        time_cost = time.time() - start_time
-        if usage := response.usage:
-            await asyncio.to_thread(
-                llm_usage_recorder.record_usage_to_database,
-                request_started_at=execution_result.request_started_at,
-                model_info=model_info,
-                model_usage=usage,
-                user_id="system",
-                request_type=self.request_type,
-                task_name=self.task_name,
-                session_id=self._resolve_effective_session_id(session_id),
-                time_cost=time_cost,
-            )
         return self._build_generation_result(
-            response,
-            model_info.name,
+            execution_result.api_response,
+            execution_result.model_info.name,
         )
 
     async def generate_response_for_voice(
@@ -426,7 +397,6 @@ class LLMOrchestrator:
         model_name: Optional[str] = None,
         tools: List[ToolDefinitionInput] | None = None,
         response_format: RespFormat | None = None,
-        raise_when_empty: bool = True,
         interrupt_flag: asyncio.Event | None = None,
         session_id: str = "",
         force_stream_mode: bool = False,
@@ -439,14 +409,12 @@ class LLMOrchestrator:
             max_tokens: 显式指定的最大输出 token 数。
             tools: 原始工具定义列表。
             response_format: 响应格式约束。
-            raise_when_empty: 保留字段，当前版本暂未单独使用。
             interrupt_flag: 外部中断标记；被设置时会尽快终止请求。
             force_stream_mode: 仅为当前请求强制流式，不修改共享模型配置。
 
         Returns:
             LLMResponseResult: 统一文本响应结果对象。
         """
-        del raise_when_empty
         self._refresh_task_config()
         start_time = time.time()
 
@@ -469,26 +437,10 @@ class LLMOrchestrator:
             force_stream_mode=force_stream_mode,
             session_id=session_id,
         )
-        response = execution_result.api_response
-        model_info = execution_result.model_info
-
         logger.debug(f"LLM请求总耗时: {time.time() - start_time}")
-
-        if usage := response.usage:
-            await asyncio.to_thread(
-                llm_usage_recorder.record_usage_to_database,
-                request_started_at=execution_result.request_started_at,
-                model_info=model_info,
-                model_usage=usage,
-                user_id="system",
-                request_type=self.request_type,
-                task_name=self.task_name,
-                session_id=self._resolve_effective_session_id(session_id),
-                time_cost=time.time() - start_time,
-            )
         return self._build_generation_result(
-            response,
-            model_info.name,
+            execution_result.api_response,
+            execution_result.model_info.name,
         )
 
     async def generate_response_with_context_async(
@@ -499,7 +451,6 @@ class LLMOrchestrator:
         model_name: Optional[str] = None,
         tools: List[ToolDefinitionInput] | None = None,
         response_format: RespFormat | None = None,
-        raise_when_empty: bool = True,
         interrupt_flag: asyncio.Event | None = None,
         session_id: str = "",
         force_stream_mode: bool = False,
@@ -512,14 +463,12 @@ class LLMOrchestrator:
             max_tokens: 显式指定的最大输出 token 数。
             tools: 原始工具定义列表。
             response_format: 响应格式约束。
-            raise_when_empty: 保留字段，当前版本暂未单独使用。
             interrupt_flag: 外部中断标记；被设置时会尽快终止请求。
             force_stream_mode: 仅为当前请求强制流式，不修改共享模型配置。
 
         Returns:
             LLMResponseResult: 统一文本响应结果对象。
         """
-        del raise_when_empty
         self._refresh_task_config()
         start_time = time.time()
 
@@ -537,27 +486,10 @@ class LLMOrchestrator:
             force_stream_mode=force_stream_mode,
             session_id=session_id,
         )
-        response = execution_result.api_response
-        model_info = execution_result.model_info
-
-        time_cost = time.time() - start_time
-        logger.debug(f"LLM请求总耗时: {time_cost}")
-
-        if usage := response.usage:
-            await asyncio.to_thread(
-                llm_usage_recorder.record_usage_to_database,
-                request_started_at=execution_result.request_started_at,
-                model_info=model_info,
-                model_usage=usage,
-                user_id="system",
-                request_type=self.request_type,
-                task_name=self.task_name,
-                session_id=self._resolve_effective_session_id(session_id),
-                time_cost=time_cost,
-            )
+        logger.debug(f"LLM请求总耗时: {time.time() - start_time}")
         return self._build_generation_result(
-            response,
-            model_info.name,
+            execution_result.api_response,
+            execution_result.model_info.name,
         )
 
     async def generate_response_from_snapshot_async(self, snapshot: ResponseRequest) -> LLMResponseResult:
@@ -571,16 +503,7 @@ class LLMOrchestrator:
         model_info = request.model_info
         api_provider = TempMethodsLLMUtils.get_provider_by_name(model_info.api_provider)
         client = await client_registry.get_client_class_instance_async(api_provider)
-        started = time.time()
         response = await self._attempt_request_on_model_with_timeout(api_provider, client, request, model_info.name)
-        if response.usage is not None:
-            await asyncio.to_thread(
-                llm_usage_recorder.record_usage_to_database,
-                request_started_at=datetime.fromtimestamp(request.trace_context.current_attempt_started_at),
-                model_info=model_info, model_usage=response.usage, user_id="system",
-                request_type=self.request_type, task_name=self.task_name, session_id=self.session_id,
-                time_cost=time.time() - started,
-            )
         return self._build_generation_result(response, model_info.name)
 
     async def get_embedding(self, embedding_input: str, *, session_id: str = "") -> LLMEmbeddingResult:
@@ -593,7 +516,6 @@ class LLMOrchestrator:
             LLMEmbeddingResult: 向量生成结果对象。
         """
         self._refresh_task_config()
-        start_time = time.time()
         execution_result = await self._execute_request(
             request_type=RequestType.EMBEDDING,
             embedding_input=embedding_input,
@@ -602,18 +524,6 @@ class LLMOrchestrator:
         response = execution_result.api_response
         model_info = execution_result.model_info
         embedding = response.embedding
-        if usage := response.usage:
-            await asyncio.to_thread(
-                llm_usage_recorder.record_usage_to_database,
-                request_started_at=execution_result.request_started_at,
-                model_info=model_info,
-                model_usage=usage,
-                user_id="system",
-                request_type=self.request_type,
-                task_name=self.task_name,
-                session_id=self._resolve_effective_session_id(session_id),
-                time_cost=max(0.0, time.time() - start_time - response.rate_limit_wait_seconds),
-            )
         if not embedding:
             raise RuntimeError("获取embedding失败")
         return LLMEmbeddingResult(
@@ -634,7 +544,6 @@ class LLMOrchestrator:
         """通过专用图片协议生成嵌入向量。"""
 
         self._refresh_task_config()
-        start_time = time.time()
         execution_result = await self._execute_request(
             request_type=RequestType.IMAGE_EMBEDDING,
             image_bytes=bytes(image_bytes),
@@ -646,18 +555,6 @@ class LLMOrchestrator:
         model_info = execution_result.model_info
         if not response.embedding:
             raise RuntimeError("图片嵌入模型没有返回向量")
-        if usage := response.usage:
-            await asyncio.to_thread(
-                llm_usage_recorder.record_usage_to_database,
-                request_started_at=execution_result.request_started_at,
-                model_info=model_info,
-                model_usage=usage,
-                user_id="system",
-                request_type=self.request_type,
-                task_name=self.task_name,
-                session_id=self._resolve_effective_session_id(session_id),
-                time_cost=time.time() - start_time,
-            )
         # 原生图片嵌入协议分支由客户端提供精确指纹；其余场景沿用默认算法，
         # 避免旧模板/插件路径的既有图片索引失效
         protocol_hash = response.request_protocol_hash
@@ -735,8 +632,6 @@ class LLMOrchestrator:
         context_items: List[ContextItem],
         tool_options: List[ToolOption] | None,
         response_format: RespFormat | None,
-        stream_response_handler: Optional[Callable[..., Any]],
-        async_response_parser: Optional[Callable[..., Any]],
         interrupt_flag: asyncio.Event | None,
         temperature: Optional[float],
         max_tokens: Optional[int],
@@ -749,8 +644,6 @@ class LLMOrchestrator:
             context_items: 请求 Context Items。
             tool_options: 工具定义列表。
             response_format: 输出格式定义。
-            stream_response_handler: 流式响应处理函数。
-            async_response_parser: 非流式响应解析函数。
             interrupt_flag: 外部中断标记。
             temperature: 调用方显式传入的温度。
             max_tokens: 调用方显式传入的最大 token 数。
@@ -765,8 +658,6 @@ class LLMOrchestrator:
             max_tokens=self._resolve_effective_max_tokens(model_info, max_tokens),
             temperature=self._resolve_effective_temperature(model_info, temperature),
             response_format=response_format,
-            stream_response_handler=stream_response_handler,
-            async_response_parser=async_response_parser,
             interrupt_flag=interrupt_flag,
             extra_params=dict(model_info.extra_params),
             trace_context=trace_context,
@@ -845,8 +736,6 @@ class LLMOrchestrator:
         context_items: List[ContextItem],
         tool_options: List[ToolOption] | None,
         response_format: RespFormat | None,
-        stream_response_handler: Optional[Callable[..., Any]],
-        async_response_parser: Optional[Callable[..., Any]],
         interrupt_flag: asyncio.Event | None,
         temperature: Optional[float],
         max_tokens: Optional[int],
@@ -865,8 +754,6 @@ class LLMOrchestrator:
             context_items: 请求 Context Items。
             tool_options: 工具定义列表。
             response_format: 响应格式定义。
-            stream_response_handler: 流式响应处理函数。
-            async_response_parser: 非流式响应解析函数。
             interrupt_flag: 外部中断标记。
             temperature: 调用方显式传入的温度。
             max_tokens: 调用方显式传入的最大 token 数。
@@ -885,8 +772,6 @@ class LLMOrchestrator:
                 context_items=context_items,
                 tool_options=tool_options,
                 response_format=response_format,
-                stream_response_handler=stream_response_handler,
-                async_response_parser=async_response_parser,
                 interrupt_flag=interrupt_flag,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -1011,12 +896,7 @@ class LLMOrchestrator:
         if trace_context is None:
             return
         started_timestamp = trace_context.current_attempt_started_at or time.time()
-        operation = {
-            ResponseRequest: "response",
-            EmbeddingRequest: "embedding",
-            ImageEmbeddingRequest: "image_embedding",
-            AudioTranscriptionRequest: "audio_transcription",
-        }[type(request)]
+        operation = _REQUEST_OPERATIONS[type(request)]
         attempt_number = trace_context.attempt or len(trace_context.generation_attempts) + 1
         attempt = GenerationAttempt(
             attempt_id=f"{trace_context.request_id}:{attempt_number}",
@@ -1036,6 +916,28 @@ class LLMOrchestrator:
         )
         trace_context.generation_attempts.append(attempt)
         response.generation_attempts = tuple(trace_context.generation_attempts)
+
+    @classmethod
+    def _classify_retry_action(
+        cls,
+        exc: EmptyResponseException | NetworkConnectionError | RespNotOkException | RespParseException,
+        *,
+        compressed: bool,
+        can_compress: bool,
+    ) -> Tuple[Literal["retry", "compress_retry", "fail"], str, int | None]:
+        """对已知请求异常分类：返回 `(动作, 原因文案, data_uri 字节上限)`。"""
+        if isinstance(exc, EmptyResponseException):
+            return "retry", "模型返回空回复", None
+        if isinstance(exc, NetworkConnectionError):
+            return "retry", "网络错误", None
+        if isinstance(exc, RespParseException):
+            return "retry", "响应解析失败", None
+        if exc.status_code == 429 or exc.status_code >= 500:
+            return "retry", f"HTTP {exc.status_code}", None
+        data_uri_limit_bytes = cls._extract_data_uri_limit_bytes(exc)
+        if (exc.status_code == 413 or data_uri_limit_bytes is not None) and not compressed and can_compress:
+            return "compress_retry", f"HTTP {exc.status_code}，已压缩图片", data_uri_limit_bytes
+        return "fail", f"HTTP {exc.status_code}", None
 
     async def _attempt_request_on_model(
         self,
@@ -1062,14 +964,13 @@ class LLMOrchestrator:
         retry_remain = max(1, retry_remain)
         max_attempts = retry_remain
         model_info = request.model_info
-        original_response_request = request if isinstance(request, ResponseRequest) else None
+        compression_attempted = False
         active_request: ClientRequest = request
         if isinstance(active_request, EmbeddingRequest):
             active_request.retry_handled_externally = True
 
         async def ensure_attempt_snapshot(error: Exception) -> None:
-            """确保内置或插件 Provider 的每次失败都有统一快照记录。"""
-
+            """单点落盘所有客户端失败快照，避免各客户端重复拼装。"""
             if has_request_snapshot(error):
                 return
             snapshot_path = await asyncio.to_thread(
@@ -1079,205 +980,148 @@ class LLMOrchestrator:
                 error=error,
                 internal_request=serialize_client_request_snapshot(active_request),
                 model_info=model_info,
-                operation="client.request",
-                provider_request={},
+                operation=_REQUEST_OPERATIONS[type(active_request)],
                 trace_context=active_request.trace_context,
             )
             attach_request_snapshot(error, snapshot_path)
 
         while retry_remain > 0:
-            if active_request.trace_context is not None:
-                active_request.trace_context.attempt += 1
-                active_request.trace_context.model_attempt += 1
-                active_request.trace_context.current_attempt_started_at = time.time()
+            trace_context = active_request.trace_context
+            previous_wait = trace_context.rate_limit_wait_seconds if trace_context is not None else 0.0
+            if trace_context is not None:
+                trace_context.attempt += 1
+                trace_context.model_attempt += 1
+                trace_context.current_attempt_started_at = time.time()
             try:
                 async with track_model_task_usage(
                     self.task_name, model_info.name, model_info.model_identifier, api_provider.name,
                 ):
+                    usage = None
+                    try:
+                        if isinstance(active_request, ResponseRequest):
+                            response = await client.get_response(active_request)
+                        elif isinstance(active_request, EmbeddingRequest):
+                            response = await client.get_embedding(active_request)
+                        elif isinstance(active_request, ImageEmbeddingRequest):
+                            response = await client.get_image_embedding(active_request)
+                        else:
+                            response = await client.get_audio_transcriptions(active_request)
+                        usage = response.usage
+                    finally:
+                        if trace_context is not None:
+                            trace_context.finish_attempt_usage(
+                                model_info, usage, trace_context.rate_limit_wait_seconds - previous_wait,
+                            )
                     if isinstance(active_request, ResponseRequest):
-                        response = await client.get_response(active_request)
                         await asyncio.to_thread(normalize_text_tool_response, response, active_request)
-                    elif isinstance(active_request, EmbeddingRequest):
-                        response = await client.get_embedding(active_request)
-                    elif isinstance(active_request, ImageEmbeddingRequest):
-                        response = await client.get_image_embedding(active_request)
-                    else:
-                        response = await client.get_audio_transcriptions(active_request)
                 self._record_success_generation_attempt(
                     api_provider=api_provider,
                     request=active_request,
                     response=response,
                 )
-                await asyncio.to_thread(mark_request_succeeded, active_request, response)
+                if active_request.trace_context is not None and active_request.trace_context.snapshot_path:
+                    await asyncio.to_thread(mark_request_succeeded, active_request, response)
                 if isinstance(active_request, ResponseRequest) and self.request_type in {
                     "maisaka.planner", "maisaka.context_compaction",
                 }:
                     # 包括图片重试后的实际输入；禁止用初始请求冒充最终成功请求。
                     response.request_snapshot = await asyncio.to_thread(active_request.detached_snapshot)
                 return response
-            except EmptyResponseException as e:
-                await ensure_attempt_snapshot(e)
-                # 空回复：通常为临时问题，单独记录并重试
-                original_error_info = self._get_original_error_info(e)
-                retry_remain -= 1
+            except (EmptyResponseException, NetworkConnectionError, RespNotOkException, RespParseException) as exc:
+                await ensure_attempt_snapshot(exc)
+                original_error_info = self._get_original_error_info(exc)
                 task_display = self.request_type or "未知任务"
-                if retry_remain <= 0:
-                    logger.error(
-                        f"任务 '{task_display}' 的模型 '{model_info.name}' 在多次出现空回复后仍然失败。{original_error_info}"
-                    )
-                    raise ModelAttemptFailed(f"模型 '{model_info.name}' 重试耗尽", original_exception=e) from e
-
-                logger.warning(
-                    f"任务 '{task_display}' 的模型 '{model_info.name}' 返回空回复(可重试){original_error_info}。剩余重试次数: {retry_remain}"
+                action, reason, data_uri_limit_bytes = self._classify_retry_action(
+                    exc,
+                    compressed=compression_attempted,
+                    can_compress=retry_remain > 1 and isinstance(active_request, ResponseRequest),
                 )
-                self._schedule_llm_retry_event(
-                    model_name=model_info.name,
-                    attempt=max_attempts - retry_remain + 1,
-                    max_attempts=max_attempts,
-                    reason="模型返回空回复",
-                    retry_interval=api_provider.retry_interval,
-                )
-                await asyncio.to_thread(update_failed_request_attempt, e, status="retrying", retry_interval=api_provider.retry_interval)
-                await asyncio.sleep(api_provider.retry_interval)
-
-            except NetworkConnectionError as e:
-                await ensure_attempt_snapshot(e)
-                # 网络错误：单独记录并重试
-                # 尝试从链式异常中获取原始错误信息以诊断具体原因
-                original_error_info = self._get_original_error_info(e)
-
-                retry_remain -= 1
-                task_display = self.request_type or "未知任务"
-                if isinstance(e.__cause__, APITimeoutError):
-                    replay_command = getattr(e, "request_snapshot_replay_command", "")
-                    timeout_log = (
-                        f"任务 '{task_display}' 的模型 '{model_info.name}' 遇到错误: 网络连接超时\n"
-                        f"  底层异常: {type(e.__cause__).__name__} | {e.__cause__} | "
-                        f"最大超时时间：{api_provider.timeout}s | 重试次数: {max_attempts - retry_remain - 1} | "
-                        f"剩余重试次数: {retry_remain}"
-                    )
-                    if replay_command:
-                        timeout_log += f"\n  调用完整信息: {replay_command}"
-                    timeout_log += (
-                        "\n  如此类型错误过多，请尝试调整模型配置中对应 API Provider 的 timeout 值"
-                        "\n  其他可能原因: 网络波动、DNS 故障、连接超时、防火墙限制或代理问题"
-                    )
-                    if retry_remain <= 0:
-                        logger.error(timeout_log)
-                        raise ModelAttemptFailed(f"模型 '{model_info.name}' 重试耗尽", original_exception=e) from e
-                    logger.warning(timeout_log)
-                else:
-                    if retry_remain <= 0:
-                        logger.error(
-                            f"任务 '{task_display}' 的模型 '{model_info.name}' 在网络错误重试用尽后仍然失败。{original_error_info}"
+                if action == "compress_retry":
+                    assert isinstance(active_request, ResponseRequest)
+                    assert isinstance(exc, RespNotOkException)
+                    compression_attempted = True
+                    if data_uri_limit_bytes is None:
+                        compressed_messages = await asyncio.to_thread(compress_messages, active_request.context_items)
+                    else:
+                        compressed_messages = await asyncio.to_thread(
+                            compress_messages,
+                            active_request.context_items,
+                            self._build_data_uri_retry_target_size(data_uri_limit_bytes),
                         )
-                        raise ModelAttemptFailed(f"模型 '{model_info.name}' 重试耗尽", original_exception=e) from e
-
+                    if compressed_messages != active_request.context_items:
+                        retry_remain -= 1
+                        active_request = active_request.copy_with(context_items=compressed_messages)
+                        logger.warning(
+                            f"任务 '{task_display}' 的模型 '{model_info.name}' 请求体超限 (HTTP {exc.status_code})，"
+                            f"已压缩图片，剩余尝试次数: {retry_remain}"
+                        )
+                        self._schedule_llm_retry_event(
+                            model_name=model_info.name,
+                            attempt=max_attempts - retry_remain + 1,
+                            max_attempts=max_attempts,
+                            reason=reason,
+                            retry_interval=0,
+                        )
+                        await asyncio.to_thread(update_failed_request_attempt, exc, status="retrying", retry_interval=0)
+                        continue
                     logger.warning(
-                        f"任务 '{task_display}' 的模型 '{model_info.name}' 遇到网络错误(可重试): {str(e)}{original_error_info}\n"
-                        f"  常见原因: 如请求的API正常但APITimeoutError类型错误过多，请尝试调整模型配置中对应API Provider的timeout值\n"
-                        f"  其它可能原因: 网络波动、DNS 故障、连接超时、防火墙限制或代理问题\n"
-                        f"  剩余重试次数: {retry_remain}"
+                        f"任务 '{task_display}' 的模型 '{model_info.name}' 请求体超限，图片压缩未缩小请求体"
                     )
-                self._schedule_llm_retry_event(
-                    model_name=model_info.name,
-                    attempt=max_attempts - retry_remain + 1,
-                    max_attempts=max_attempts,
-                    reason="网络错误",
-                    retry_interval=api_provider.retry_interval,
-                )
-                await asyncio.to_thread(update_failed_request_attempt, e, status="retrying", retry_interval=api_provider.retry_interval)
-                await asyncio.sleep(api_provider.retry_interval)
+                    action = "fail"
 
-            except RespNotOkException as e:
-                await ensure_attempt_snapshot(e)
-                original_error_info = self._get_original_error_info(e)
-                task_display = self.request_type or "未知任务"
-
-                # 可重试的HTTP错误
-                can_retry_with_compression = self._can_retry_with_compressed_images(
-                    active_request,
-                    original_response_request,
-                )
-
-                if e.status_code == 429 or e.status_code >= 500:
+                if action == "retry":
                     retry_remain -= 1
-                    if retry_remain <= 0:
-                        logger.error(
-                            f"任务 '{task_display}' 的模型 '{model_info.name}' 在遇到 {e.status_code} 错误并用尽重试次数后仍然失败。{original_error_info}"
-                        )
-                        raise ModelAttemptFailed(f"模型 '{model_info.name}' 重试耗尽", original_exception=e) from e
-
-                    logger.warning(
-                        f"任务 '{task_display}' 的模型 '{model_info.name}' 遇到可重试的HTTP错误: {str(e)}{original_error_info}。剩余重试次数: {retry_remain}"
+                    is_timeout = isinstance(exc, NetworkConnectionError) and isinstance(
+                        exc.__cause__, (APITimeoutError, httpx.TimeoutException)
                     )
+                    if is_timeout:
+                        replay_command = getattr(exc, "request_snapshot_replay_command", "")
+                        timeout_log = (
+                            f"任务 '{task_display}' 的模型 '{model_info.name}' 遇到错误: 网络连接超时\n"
+                            f"  底层异常: {type(exc.__cause__).__name__} | {exc.__cause__} | "
+                            f"最大超时时间：{api_provider.timeout}s | 重试次数: {max_attempts - retry_remain - 1} | "
+                            f"剩余重试次数: {retry_remain}"
+                        )
+                        if replay_command:
+                            timeout_log += f"\n  调用完整信息: {replay_command}"
+                        timeout_log += (
+                            "\n  如此类型错误过多，请尝试调整模型配置中对应 API Provider 的 timeout 值"
+                            "\n  其他可能原因: 网络波动、DNS 故障、连接超时、防火墙限制或代理问题"
+                        )
+                        if retry_remain <= 0:
+                            logger.error(timeout_log)
+                            raise ModelAttemptFailed(f"模型 '{model_info.name}' 重试耗尽", original_exception=exc) from exc
+                        logger.warning(timeout_log)
+                    else:
+                        if retry_remain <= 0:
+                            logger.error(
+                                f"任务 '{task_display}' 的模型 '{model_info.name}' 在多次失败（{reason}）后仍然失败。{original_error_info}"
+                            )
+                            raise ModelAttemptFailed(f"模型 '{model_info.name}' 重试耗尽", original_exception=exc) from exc
+                        logger.warning(
+                            f"任务 '{task_display}' 的模型 '{model_info.name}' 遇到可重试错误({reason}): {exc}{original_error_info}。"
+                            f"剩余重试次数: {retry_remain}"
+                        )
                     self._schedule_llm_retry_event(
                         model_name=model_info.name,
                         attempt=max_attempts - retry_remain + 1,
                         max_attempts=max_attempts,
-                        reason=f"HTTP {e.status_code}",
+                        reason=reason,
                         retry_interval=api_provider.retry_interval,
                     )
-                    await asyncio.to_thread(update_failed_request_attempt, e, status="retrying", retry_interval=api_provider.retry_interval)
+                    await asyncio.to_thread(
+                        update_failed_request_attempt,
+                        exc,
+                        status="retrying",
+                        retry_interval=api_provider.retry_interval,
+                    )
                     await asyncio.sleep(api_provider.retry_interval)
                     continue
 
-                # 特殊处理413，尝试压缩
-                data_uri_limit_bytes = self._extract_data_uri_limit_bytes(e)
-                if data_uri_limit_bytes is not None and can_retry_with_compression:
-                    target_size = self._build_data_uri_retry_target_size(data_uri_limit_bytes)
-                    logger.warning(
-                        f"任务 '{task_display}' 的模型 '{model_info.name}' 返回 data URI 图片过大错误，"
-                        f"检测到单项上限 {data_uri_limit_bytes} 字节，尝试压缩图片后重试..."
-                    )
-                    compressed_messages = compress_messages(
-                        active_request.context_items,
-                        img_target_size=target_size,
-                    )
-                    active_request = active_request.copy_with(context_items=compressed_messages)
-                    await asyncio.to_thread(update_failed_request_attempt, e, status="retrying")
-                    continue
-
-                if e.status_code == 413 and can_retry_with_compression:
-                    logger.warning(
-                        f"任务 '{task_display}' 的模型 '{model_info.name}' 返回413请求体过大，尝试压缩后重试..."
-                    )
-                    # 压缩消息本身不消耗重试次数
-                    compressed_messages = compress_messages(active_request.context_items)
-                    active_request = active_request.copy_with(context_items=compressed_messages)
-                    await asyncio.to_thread(update_failed_request_attempt, e, status="retrying")
-                    continue
-
-                # 不可重试的HTTP错误
                 logger.warning(
-                    f"任务 '{task_display}' 的模型 '{model_info.name}' 遇到不可重试的HTTP错误: {str(e)}{original_error_info}"
+                    f"任务 '{task_display}' 的模型 '{model_info.name}' 遇到不可重试错误({reason}): {exc}{original_error_info}"
                 )
-                raise ModelAttemptFailed(f"模型 '{model_info.name}' 遇到硬错误", original_exception=e) from e
-
-            except RespParseException as e:
-                await ensure_attempt_snapshot(e)
-                original_error_info = self._get_original_error_info(e)
-                retry_remain -= 1
-                task_display = self.request_type or "未知任务"
-                if retry_remain <= 0:
-                    logger.error(
-                        f"任务 '{task_display}' 的模型 '{model_info.name}' 在响应解析多次失败后仍然失败。{original_error_info}"
-                    )
-                    raise ModelAttemptFailed(f"模型 '{model_info.name}' 重试耗尽", original_exception=e) from e
-
-                logger.warning(
-                    f"任务 '{task_display}' 的模型 '{model_info.name}' 返回内容解析失败(可重试): {str(e)}{original_error_info}。"
-                    f"剩余重试次数: {retry_remain}"
-                )
-                self._schedule_llm_retry_event(
-                    model_name=model_info.name,
-                    attempt=max_attempts - retry_remain + 1,
-                    max_attempts=max_attempts,
-                    reason="响应解析失败",
-                    retry_interval=api_provider.retry_interval,
-                )
-                await asyncio.to_thread(update_failed_request_attempt, e, status="retrying", retry_interval=api_provider.retry_interval)
-                await asyncio.sleep(api_provider.retry_interval)
+                raise ModelAttemptFailed(f"模型 '{model_info.name}' 遇到硬错误", original_exception=exc) from exc
 
             except ReqAbortException:
                 raise
@@ -1297,6 +1141,23 @@ class LLMOrchestrator:
         raise ModelAttemptFailed(
             f"任务 '{self.request_type or '未知任务'}' 的模型 '{model_info.name}' 未被尝试，因为重试次数已配置为0或更少。"
         )
+
+    def _record_model_usage(self, model_info: ModelInfo, session_id: str, attempts: List[AttemptUsage]) -> int:
+        """逐次保存 Provider 上报的用量，包括输出校验失败后重试的请求。"""
+        total_tokens = 0
+        for attempt in attempts:
+            total_tokens += attempt.usage.total_tokens
+            llm_usage_recorder.record_usage_to_database(
+                request_started_at=datetime.fromtimestamp(attempt.started_at),
+                model_info=model_info,
+                model_usage=attempt.usage,
+                user_id="system",
+                request_type=self.request_type,
+                task_name=self.task_name,
+                session_id=session_id,
+                time_cost=attempt.time_cost,
+            )
+        return total_tokens
 
     async def _attempt_request_on_model_with_timeout(
         self,
@@ -1333,11 +1194,21 @@ class LLMOrchestrator:
                 internal_request=serialize_client_request_snapshot(request),
                 model_info=request.model_info,
                 operation="task.hard_timeout",
-                provider_request={"hard_timeout": timeout_s},
                 trace_context=request.trace_context,
             )
             attach_request_snapshot(timeout_error, snapshot_path)
             raise timeout_error from e
+        finally:
+            # 计费写入置于模型超时范围外，数据库等待不能触发模型重发。
+            trace_context = request.trace_context
+            if trace_context is not None and trace_context.pending_usage:
+                attempts, trace_context.pending_usage = trace_context.pending_usage, []
+                total_tokens = await asyncio.to_thread(
+                    self._record_model_usage, request.model_info, trace_context.session_id, attempts,
+                )
+                # 独立快照可以指定当前任务列表以外的模型，无需参与负载均衡。
+                if model_name in self.model_usage or model_name in self._explicit_model_usage:
+                    self._adjust_model_usage(model_name, tokens_delta=total_tokens)
 
     async def _execute_request(
         self,
@@ -1345,8 +1216,6 @@ class LLMOrchestrator:
         context_factory: Optional[Callable[..., List[ContextItem] | Awaitable[List[ContextItem]]]] = None,
         tool_options: List[ToolOption] | None = None,
         response_format: RespFormat | None = None,
-        stream_response_handler: Optional[Callable[..., Any]] = None,
-        async_response_parser: Optional[Callable[..., Any]] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         model_name: Optional[str] = None,
@@ -1366,8 +1235,6 @@ class LLMOrchestrator:
             context_factory: Context Item 工厂，仅在响应请求中使用。
             tool_options: 工具定义列表。
             response_format: 响应格式定义。
-            stream_response_handler: 流式响应处理函数。
-            async_response_parser: 非流式响应解析函数。
             temperature: 显式指定的温度参数。
             max_tokens: 显式指定的最大输出 token 数。
             embedding_input: 嵌入输入文本。
@@ -1399,6 +1266,7 @@ class LLMOrchestrator:
             last_model_name = model_info.name
             trace_context.model_attempt = 0
             context_items: List[ContextItem] = []
+            request: ClientRequest | None = None
             try:
                 if context_factory:
                     parameter_count = len(inspect.signature(context_factory).parameters)
@@ -1425,8 +1293,6 @@ class LLMOrchestrator:
                     context_items=context_items,
                     tool_options=tool_options,
                     response_format=response_format,
-                    stream_response_handler=stream_response_handler,
-                    async_response_parser=async_response_parser,
                     interrupt_flag=interrupt_flag,
                     temperature=temperature,
                     max_tokens=max_tokens,
@@ -1450,13 +1316,8 @@ class LLMOrchestrator:
                 )
                 if self.request_type.startswith("maisaka."):
                     logger.debug(f"LLMOrchestrator[{self.request_type}] 模型 model={model_info.name} 已返回 API 响应")
-                response_tokens = response.usage.total_tokens if response.usage else 0
-                self._adjust_model_usage(model_info.name, tokens_delta=response_tokens, usage_penalty_delta=-1)
-                return LLMExecutionResult(
-                    api_response=response,
-                    model_info=model_info,
-                    request_started_at=datetime.fromtimestamp(trace_context.current_attempt_started_at),
-                )
+                self._adjust_model_usage(model_info.name, usage_penalty_delta=-1)
+                return LLMExecutionResult(api_response=response, model_info=model_info)
 
             except (OperationAbortedError, asyncio.CancelledError) as e:
                 self._adjust_model_usage(model_info.name, usage_penalty_delta=-1)
@@ -1468,32 +1329,15 @@ class LLMOrchestrator:
 
             except ModelAttemptFailed as e:
                 last_exception = e.original_exception or e
-                if not has_request_snapshot(last_exception):
-                    snapshot_path = await asyncio.to_thread(
-                        save_failed_request_snapshot,
-                        api_provider=api_provider,
-                        client_type=api_provider.client_type,
-                        error=last_exception,
-                        internal_request=serialize_client_request_snapshot(request),
-                        model_info=model_info,
-                        operation="client.request",
-                        provider_request={},
-                        trace_context=trace_context,
-                    )
-                    attach_request_snapshot(last_exception, snapshot_path)
                 logger.warning(f"模型 '{model_info.name}' 尝试失败，切换到下一个模型。原因: {e}")
                 self._adjust_model_usage(model_info.name, penalty_delta=1, usage_penalty_delta=-1)
                 failed_models_this_request.add(model_info.name)
                 if model_index < max_attempts - 1:
                     await asyncio.to_thread(update_failed_request_attempt, last_exception, status="switching_model")
 
-                if isinstance(last_exception, RespNotOkException) and last_exception.status_code == 400:
-                    logger.warning("收到客户端错误 (400)，跳过当前模型并继续尝试其他模型。")
-                    continue
-
         logger.error(f"所有 {max_attempts} 个模型均尝试失败。")
         if last_exception:
-            await asyncio.to_thread(mark_request_final_failure, last_exception)
+            await asyncio.to_thread(update_failed_request_attempt, last_exception, status="final_failed")
             self._schedule_llm_error_event(
                 model_name=last_model_name,
                 message=str(last_exception),
@@ -1517,21 +1361,6 @@ class LLMOrchestrator:
         return normalize_tool_options(tools)
 
     @staticmethod
-    def _extract_reasoning(content: str) -> Tuple[str, str]:
-        """提取 `<think>` 思维链内容。
-
-        Args:
-            content: 原始模型输出文本。
-
-        Returns:
-            Tuple[str, str]: `(正文内容, 推理内容)`。
-        """
-        match = re.search(r"(?:<think>)?(.*?)</think>", content, re.DOTALL)
-        content = re.sub(r"(?:<think>)?.*?</think>", "", content, flags=re.DOTALL, count=1).strip()
-        reasoning = match[1].strip() if match else ""
-        return content, reasoning
-
-    @staticmethod
     def _get_original_error_info(e: Exception) -> str:
         """提取底层异常信息。
 
@@ -1544,6 +1373,11 @@ class LLMOrchestrator:
         detail_lines: List[str] = []
         if e.__cause__:
             detail_lines.append(f"底层异常: {type(e.__cause__).__name__} | {e.__cause__}")
+        if isinstance(e, RespNotOkException):
+            upstream_detail = format_upstream_error_detail(e.message, max_chars=1000)
+            cause_text = str(e.__cause__) if e.__cause__ is not None else ""
+            if upstream_detail and upstream_detail != str(e) and (not cause_text or upstream_detail not in cause_text):
+                detail_lines.append(f"上游响应: {upstream_detail}")
 
         snapshot_info = format_request_snapshot_log_info(e, include_snapshot_path=False)
         if detail_lines or snapshot_info:
@@ -1589,65 +1423,3 @@ class TempMethodsLLMUtils:
             if provider.name == provider_name:
                 return provider
         raise ValueError(f"未找到名为 '{provider_name}' 的API提供商")
-
-
-class LLMRequest(LLMOrchestrator):
-    """兼容旧调用方的 LLM 请求入口。
-
-    新代码应优先使用 ``LLMOrchestrator`` 或服务层 ``LLMServiceClient``；
-    该类保留旧版 ``model_set=TaskConfig`` 的构造方式，并在运行时解析
-    对应的最新任务配置名称。
-    """
-
-    def __init__(self, model_set: TaskConfig, request_type: str = "") -> None:
-        """初始化旧版 LLM 请求对象。
-
-        Args:
-            model_set: 旧调用方传入的任务配置对象。
-            request_type: 当前请求的业务类型标识。
-        """
-        self._task_config_name = self._resolve_task_config_name(model_set)
-        super().__init__(task_name=self._task_config_name, request_type=request_type)
-
-    @staticmethod
-    def _build_task_config_signature(task_config: TaskConfig) -> Tuple[Any, ...]:
-        """构造任务配置签名。
-
-        Args:
-            task_config: 任务配置对象。
-
-        Returns:
-            Tuple[Any, ...]: 可用于匹配热重载前后任务配置的签名。
-        """
-        return (
-            tuple(task_config.model_list),
-            task_config.max_tokens,
-            task_config.temperature,
-            task_config.selection_strategy,
-            task_config.hard_timeout,
-        )
-
-    @classmethod
-    def _resolve_task_config_name(cls, model_set: TaskConfig) -> str:
-        """根据旧版 TaskConfig 对象解析任务配置名称。
-
-        Args:
-            model_set: 旧调用方传入的任务配置对象。
-
-        Returns:
-            str: 对应 ``model_task_config`` 下的字段名。
-
-        Raises:
-            ValueError: 未能找到匹配任务配置时抛出。
-        """
-        target_signature = cls._build_task_config_signature(model_set)
-        model_task_config = config_manager.get_model_config().model_task_config
-        for attr_name in dir(model_task_config):
-            if attr_name.startswith("_"):
-                continue
-            attr_value = getattr(model_task_config, attr_name)
-            if not isinstance(attr_value, TaskConfig):
-                continue
-            if attr_value is model_set or cls._build_task_config_signature(attr_value) == target_signature:
-                return attr_name
-        raise ValueError("无法根据旧版 model_set 解析任务配置名称")

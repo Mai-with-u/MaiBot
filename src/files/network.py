@@ -31,7 +31,7 @@ def validate_url(url: str, trusted_origins: List[str]) -> bool:
 
 
 class PublicResolver(ThreadedResolver):
-    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET):
+    async def resolve(self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET):
         results = await super().resolve(host, port, family)
         if any(not public_address(item["host"]) for item in results):
             raise PermissionError("附件地址解析到非公网 IP")

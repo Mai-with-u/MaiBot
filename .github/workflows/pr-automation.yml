@@ -1,0 +1,373 @@
+name: PR Automation
+
+# 统一承载全部 pull_request_target 元数据治理（绝不检出或执行 PR head 不可信代码）：
+# 1. PR Guard：外部准入、AI 使用披露与第二层受保护路径/启发式核验；
+# 2. Conventional PR Title：Squash 合并标题规范校验；
+# 3. Auto Label & Conflict Check：模块标签、改动规模标签与合并冲突标签同步；
+# 4. Approval Policy Integrity：受保护审批门禁文件防篡改校验。
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] -- metadata only, scripts checked out at the trusted base SHA
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+concurrency:
+  group: pr-automation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  pr-guard:
+    name: PR Guard
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Checkout trusted guard script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/pr_guard.cjs
+          sparse-checkout-cone-mode: false
+
+      - name: Evaluate PR rules and report status
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {
+              COMMENT_MARKER,
+              NEEDS_VERIFICATION_LABEL,
+              isTrustedAutomatedPr,
+              evaluatePullRequest,
+            } = require('./.github/scripts/pr_guard.cjs');
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+            const headSha = pr.head.sha;
+
+            const authorLogin = pr.user?.login || '';
+            const authorAssociation = pr.author_association || 'NONE';
+            const isBot = pr.user?.type === 'Bot';
+            const isPrivileged = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(authorAssociation);
+
+            const baseInput = {
+              baseRef: pr.base?.ref || '',
+              headRef: pr.head?.ref || '',
+              headRepoFullName: pr.head?.repo?.full_name || '',
+              repoFullName: `${owner}/${repo}`,
+              title: pr.title || '',
+              body: pr.body || '',
+              isDraft: Boolean(pr.draft),
+              authorAssociation,
+              authorLogin,
+              isBot,
+            };
+            const isTrusted = isTrustedAutomatedPr(baseInput);
+
+            let openPrCountByAuthor = 1;
+            if (!isTrusted && ['FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'NONE'].includes(authorAssociation)) {
+              const openPulls = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+              openPrCountByAuthor = openPulls.filter((item) => item.user?.login === authorLogin).length;
+            }
+
+            let files = [];
+            if (!isTrusted && !isPrivileged) {
+              const rawFiles = await github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              files = rawFiles.map((file) => ({
+                filename: file.filename,
+                previous_filename: file.previous_filename || '',
+                additions: file.additions,
+                deletions: file.deletions,
+              }));
+            }
+
+            const result = evaluatePullRequest({
+              ...baseInput,
+              openPrCountByAuthor,
+              files,
+            });
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const existingComment = comments.find(
+              (comment) =>
+                comment.user?.type === 'Bot' &&
+                typeof comment.body === 'string' &&
+                comment.body.includes(COMMENT_MARKER),
+            );
+            const hadBotAdvisory = Boolean(
+              existingComment && existingComment.body.includes('人工核验'),
+            );
+
+            const existingLabels = new Set((pr.labels || []).map((label) => label.name));
+            const labelsToAdd = (result.addLabels || []).filter((label) => !existingLabels.has(label));
+            if (labelsToAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: pr.number,
+                labels: labelsToAdd,
+              });
+            }
+            for (const label of result.removeLabels || []) {
+              if (!existingLabels.has(label)) continue;
+              // 仅移除由守卫自身触发过人工核验标记的标签，避免误删维护者手工贴上的标签
+              if (label === NEEDS_VERIFICATION_LABEL && !hadBotAdvisory) continue;
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  name: label,
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+
+            if (result.shouldComment) {
+              if (existingComment) {
+                if (existingComment.body !== result.commentBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existingComment.id,
+                    body: result.commentBody,
+                  });
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  body: result.commentBody,
+                });
+              }
+            } else if (existingComment && existingComment.body !== result.resolvedCommentBody) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existingComment.id,
+                body: result.resolvedCommentBody,
+              });
+            }
+
+            if (result.action === 'close' && pr.state === 'open') {
+              await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number: pr.number,
+                state: 'closed',
+              });
+            }
+
+            const description =
+              result.status === 'success'
+                ? 'PR 规范与 AI 使用程度披露校验通过'
+                : result.action === 'close'
+                  ? '触发仓库准入规则，PR 已自动关闭'
+                  : `缺少必填项或 AI 披露（共 ${result.reasons.length} 项）`;
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: headSha,
+              state: result.status,
+              context: 'PR Guard',
+              description: description.slice(0, 140),
+              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+            });
+
+            if (result.status !== 'success') {
+              core.setFailed(result.reasons.join(' | '));
+            }
+
+  semantic-title:
+    name: Conventional PR Title
+    if: >-
+      contains(fromJSON('["opened","edited","synchronize","reopened"]'), github.event.action) &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !startsWith(github.event.pull_request.head.ref, 'l10n_')
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            perf
+            refactor
+            docs
+            style
+            test
+            chore
+            ci
+            build
+            revert
+          requireScope: false
+          subjectPattern: ^.+
+
+  triage-labels:
+    name: Auto Label & Conflict Check
+    if: contains(fromJSON('["opened","synchronize","reopened"]'), github.event.action)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Apply area labels from path rules
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        with:
+          configuration-path: .github/labeler.yml
+          sync-labels: false
+
+      - name: Sync PR size label and merge conflict label
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = context.payload.pull_request.number;
+            const conflictLabel = '🚫冲突需处理';
+            const sizeLabels = ['size/S', 'size/M', 'size/L', 'size/XL'];
+
+            let pr = null;
+            for (let attempt = 0; attempt < 6; attempt += 1) {
+              ({ data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: prNumber,
+              }));
+              if (pr.mergeable !== null) {
+                break;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 3000));
+            }
+
+            const currentLabels = new Set((pr.labels || []).map((l) => l.name));
+            const toAdd = [];
+            const toRemove = [];
+
+            // 1. 改动规模标签
+            const totalChanges = (pr.additions || 0) + (pr.deletions || 0);
+            let targetSize = 'size/S';
+            if (totalChanges > 1500) {
+              targetSize = 'size/XL';
+            } else if (totalChanges > 500) {
+              targetSize = 'size/L';
+            } else if (totalChanges > 100) {
+              targetSize = 'size/M';
+            }
+            for (const label of sizeLabels) {
+              if (label !== targetSize && currentLabels.has(label)) {
+                toRemove.push(label);
+              }
+            }
+            if (!currentLabels.has(targetSize)) {
+              toAdd.push(targetSize);
+            }
+
+            // 2. 合并冲突标签
+            if (pr.mergeable !== null) {
+              const hasConflict = pr.mergeable === false || pr.mergeable_state === 'dirty';
+              if (hasConflict && !currentLabels.has(conflictLabel)) {
+                toAdd.push(conflictLabel);
+              } else if (!hasConflict && currentLabels.has(conflictLabel)) {
+                toRemove.push(conflictLabel);
+              }
+            } else {
+              core.info(`PR #${prNumber} mergeability still computing; skipping conflict label update.`);
+            }
+
+            for (const label of toRemove) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  name: label,
+                });
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: prNumber,
+                labels: toAdd,
+              });
+            }
+            core.info(`PR #${prNumber}: ${totalChanges} lines -> ${targetSize}, added=[${toAdd}], removed=[${toRemove}]`);
+
+  approval-policy-integrity:
+    name: Approval Policy Integrity
+    if: >-
+      github.event.pull_request.base.ref == 'dev' &&
+      contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Checkout trusted approval script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/maintainer_approval.cjs
+          sparse-checkout-cone-mode: false
+
+      - name: Check protected approval files
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { evaluateApprovalPolicyIntegrity } = require('./.github/scripts/maintainer_approval.cjs');
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            const result = evaluateApprovalPolicyIntegrity(files);
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: pr.head.sha,
+              state: result.passed ? 'success' : 'failure',
+              context: 'Approval Policy Integrity',
+              description: result.description.slice(0, 140),
+              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+            });
+
+            if (!result.passed) {
+              core.setFailed(result.description);
+            }

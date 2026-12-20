@@ -49,9 +49,10 @@ function importTaskRequiresContentCategory(taskKind: MemoryImportTaskKind): bool
   )
 }
 
-function getImportContentCategoryPayload(
-  category: ImportContentCategory,
-): { strategy_override: string; chat_log: boolean } {
+function getImportContentCategoryPayload(category: ImportContentCategory): {
+  strategy_override: string
+  chat_log: boolean
+} {
   switch (category) {
     case 'narrative':
       return { strategy_override: 'narrative', chat_log: false }
@@ -169,7 +170,8 @@ export function useImportForm({ active, onCreated }: UseImportFormOptions): UseI
   const [importCommonNarrativeOverlap, setImportCommonNarrativeOverlap] = useState('400')
   const [importCommonFactualTargetSize, setImportCommonFactualTargetSize] = useState('1200')
   const [importCommonLlmEnabled, setImportCommonLlmEnabled] = useState(true)
-  const [importContentCategory, setImportContentCategory] = useState<ImportContentCategory>('narrative')
+  const [importContentCategory, setImportContentCategory] =
+    useState<ImportContentCategory>('narrative')
   const [importCommonDedupePolicy, setImportCommonDedupePolicy] = useState('content_hash')
   const [importCommonChatId, setImportCommonChatId] = useState('')
   const [importCommonChatReferenceTime, setImportCommonChatReferenceTime] = useState('')
@@ -210,7 +212,10 @@ export function useImportForm({ active, onCreated }: UseImportFormOptions): UseI
     enabled: active,
   })
 
-  const importSettings: MemoryImportSettings = settingsQuery.data?.settings ?? {}
+  const importSettings: MemoryImportSettings = useMemo(
+    () => settingsQuery.data?.settings ?? {},
+    [settingsQuery.data?.settings]
+  )
   const importChatTargets = useMemo(
     () => chatTargetsQuery.data?.data ?? [],
     [chatTargetsQuery.data?.data]
@@ -461,13 +466,7 @@ export function useImportForm({ active, onCreated }: UseImportFormOptions): UseI
     } finally {
       setCreatingImport(false)
     }
-  }, [
-    buildCommonImportPayload,
-    onCreated,
-    openieIncludeAllJson,
-    openieRelativePath,
-    toast,
-  ])
+  }, [buildCommonImportPayload, onCreated, openieIncludeAllJson, openieRelativePath, toast])
 
   const submitConvertImport = useCallback(async () => {
     try {
@@ -568,76 +567,116 @@ export function useImportForm({ active, onCreated }: UseImportFormOptions): UseI
         return `解析失败：${error instanceof Error ? error.message : '路径解析失败'}`
       }
     },
-    [],
+    []
   )
 
   // importErrorText 由各 submit 在写失败时写入；保留引用以便后续扩展（当前由 toast 主要呈现）
 
-  return {
-    importCreateMode,
-    setImportCreateMode,
-    unifiedImportMode,
-    setUnifiedImportMode,
-    importSettings,
-    importChatTargets,
-    importCommonFileConcurrency,
-    setImportCommonFileConcurrency,
-    importCommonChunkConcurrency,
-    setImportCommonChunkConcurrency,
-    importCommonNarrativeWindowSize,
-    setImportCommonNarrativeWindowSize,
-    importCommonNarrativeOverlap,
-    setImportCommonNarrativeOverlap,
-    importCommonFactualTargetSize,
-    setImportCommonFactualTargetSize,
-    importCommonLlmEnabled,
-    setImportCommonLlmEnabled,
-    importContentCategory,
-    setImportContentCategory,
-    importContentCategoryMissing,
-    importCommonDedupePolicy,
-    setImportCommonDedupePolicy,
-    importCommonChatId,
-    setImportCommonChatId,
-    importCommonChatReferenceTime,
-    setImportCommonChatReferenceTime,
-    importCommonForce,
-    setImportCommonForce,
-    importCommonClearManifest,
-    setImportCommonClearManifest,
-    uploadInputMode,
-    setUploadInputMode,
-    uploadFiles,
-    setUploadFiles,
-    pasteName,
-    setPasteName,
-    pasteMode,
-    setPasteMode,
-    pasteContent,
-    setPasteContent,
-    rawInputMode,
-    setRawInputMode,
-    rawRelativePath,
-    setRawRelativePath,
-    rawGlob,
-    setRawGlob,
-    rawRecursive,
-    setRawRecursive,
-    openieRelativePath,
-    setOpenieRelativePath,
-    openieIncludeAllJson,
-    setOpenieIncludeAllJson,
-    convertRelativePath,
-    setConvertRelativePath,
-    convertTargetRelativePath,
-    setConvertTargetRelativePath,
-    convertDimension,
-    setConvertDimension,
-    convertBatchSize,
-    setConvertBatchSize,
-    submitImportByMode,
-    creatingImport,
-    buildCommonImportPayload,
-    checkImportPath,
-  }
+  return useMemo(
+    () => ({
+      importCreateMode,
+      setImportCreateMode,
+      unifiedImportMode,
+      setUnifiedImportMode,
+      importSettings,
+      importChatTargets,
+      importCommonFileConcurrency,
+      setImportCommonFileConcurrency,
+      importCommonChunkConcurrency,
+      setImportCommonChunkConcurrency,
+      importCommonNarrativeWindowSize,
+      setImportCommonNarrativeWindowSize,
+      importCommonNarrativeOverlap,
+      setImportCommonNarrativeOverlap,
+      importCommonFactualTargetSize,
+      setImportCommonFactualTargetSize,
+      importCommonLlmEnabled,
+      setImportCommonLlmEnabled,
+      importContentCategory,
+      setImportContentCategory,
+      importContentCategoryMissing,
+      importCommonDedupePolicy,
+      setImportCommonDedupePolicy,
+      importCommonChatId,
+      setImportCommonChatId,
+      importCommonChatReferenceTime,
+      setImportCommonChatReferenceTime,
+      importCommonForce,
+      setImportCommonForce,
+      importCommonClearManifest,
+      setImportCommonClearManifest,
+      uploadInputMode,
+      setUploadInputMode,
+      uploadFiles,
+      setUploadFiles,
+      pasteName,
+      setPasteName,
+      pasteMode,
+      setPasteMode,
+      pasteContent,
+      setPasteContent,
+      rawInputMode,
+      setRawInputMode,
+      rawRelativePath,
+      setRawRelativePath,
+      rawGlob,
+      setRawGlob,
+      rawRecursive,
+      setRawRecursive,
+      openieRelativePath,
+      setOpenieRelativePath,
+      openieIncludeAllJson,
+      setOpenieIncludeAllJson,
+      convertRelativePath,
+      setConvertRelativePath,
+      convertTargetRelativePath,
+      setConvertTargetRelativePath,
+      convertDimension,
+      setConvertDimension,
+      convertBatchSize,
+      setConvertBatchSize,
+      submitImportByMode,
+      creatingImport,
+      buildCommonImportPayload,
+      checkImportPath,
+    }),
+    [
+      buildCommonImportPayload,
+      checkImportPath,
+      convertBatchSize,
+      convertDimension,
+      convertRelativePath,
+      convertTargetRelativePath,
+      creatingImport,
+      importChatTargets,
+      importCommonChatId,
+      importCommonChatReferenceTime,
+      importCommonChunkConcurrency,
+      importCommonClearManifest,
+      importCommonDedupePolicy,
+      importCommonFactualTargetSize,
+      importCommonFileConcurrency,
+      importCommonForce,
+      importCommonLlmEnabled,
+      importCommonNarrativeOverlap,
+      importCommonNarrativeWindowSize,
+      importContentCategory,
+      importContentCategoryMissing,
+      importCreateMode,
+      importSettings,
+      openieIncludeAllJson,
+      openieRelativePath,
+      pasteContent,
+      pasteMode,
+      pasteName,
+      rawGlob,
+      rawInputMode,
+      rawRecursive,
+      rawRelativePath,
+      submitImportByMode,
+      unifiedImportMode,
+      uploadFiles,
+      uploadInputMode,
+    ]
+  )
 }

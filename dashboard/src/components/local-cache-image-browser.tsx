@@ -87,8 +87,8 @@ function CacheImagePreview({
 
   if (preview.key === previewKey && preview.hasError) {
     return (
-      <div className="flex h-full w-full items-center justify-center bg-muted">
-        <ImageOff className="h-7 w-7 text-muted-foreground" />
+      <div className="bg-muted flex h-full w-full items-center justify-center">
+        <ImageOff className="text-muted-foreground h-7 w-7" />
       </div>
     )
   }
@@ -98,11 +98,7 @@ function CacheImagePreview({
   }
 
   return (
-    <img
-      src={preview.objectUrl}
-      alt={item.file_name}
-      className="h-full w-full object-contain"
-    />
+    <img src={preview.objectUrl} alt={item.file_name} className="h-full w-full object-contain" />
   )
 }
 
@@ -153,18 +149,30 @@ export function CacheImageListPanel({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h4 className="text-sm font-semibold">{targetLabel}列表</h4>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {hasDateFilter ? '当前日期范围内' : '当前列表'}共 {total} 个文件，占用 {formatLocalCacheBytes(list?.total_size ?? 0)}
+          <p className="text-muted-foreground mt-1 text-xs">
+            {hasDateFilter ? '当前日期范围内' : '当前列表'}共 {total} 个文件，占用{' '}
+            {formatLocalCacheBytes(list?.total_size ?? 0)}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => onRefresh(target)} disabled={isLoading} className="gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => onRefresh(target)}
+            disabled={isLoading}
+            className="gap-2"
+          >
             <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
             刷新列表
           </Button>
           <AlertDialog>
             <AlertDialogTrigger asChild>
-              <Button variant="outline" size="sm" className="gap-2" disabled={cleanupDisabled || total === 0}>
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-2"
+                disabled={cleanupDisabled || total === 0}
+              >
                 <Trash2 className="h-4 w-4" />
                 全部删除
               </Button>
@@ -189,35 +197,55 @@ export function CacheImageListPanel({
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
           <div className="grid gap-3 sm:grid-cols-2 lg:min-w-[360px]">
             <label className="space-y-1.5" htmlFor={`${target}-cache-start-date`}>
-              <span className="text-xs text-muted-foreground">开始日期</span>
+              <span className="text-muted-foreground text-xs">开始日期</span>
               <Input
                 id={`${target}-cache-start-date`}
                 type="date"
                 value={filters.startDate}
-                onChange={(event) => onFilterChange(target, { ...filters, startDate: event.target.value })}
+                onChange={(event) =>
+                  onFilterChange(target, { ...filters, startDate: event.target.value })
+                }
               />
             </label>
             <label className="space-y-1.5" htmlFor={`${target}-cache-end-date`}>
-              <span className="text-xs text-muted-foreground">结束日期</span>
+              <span className="text-muted-foreground text-xs">结束日期</span>
               <Input
                 id={`${target}-cache-end-date`}
                 type="date"
                 value={filters.endDate}
-                onChange={(event) => onFilterChange(target, { ...filters, endDate: event.target.value })}
+                onChange={(event) =>
+                  onFilterChange(target, { ...filters, endDate: event.target.value })
+                }
               />
             </label>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" className="gap-2" onClick={() => onFilterSubmit(target)} disabled={isLoading}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-2"
+              onClick={() => onFilterSubmit(target)}
+              disabled={isLoading}
+            >
               <CalendarDays className="h-4 w-4" />
               按日期浏览
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => onFilterClear(target)} disabled={isLoading || !hasDateFilter}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => onFilterClear(target)}
+              disabled={isLoading || !hasDateFilter}
+            >
               清空日期
             </Button>
             <AlertDialog>
               <AlertDialogTrigger asChild>
-                <Button variant="outline" size="sm" className="gap-2" disabled={cleanupDisabled || !hasDateFilter}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="gap-2"
+                  disabled={cleanupDisabled || !hasDateFilter}
+                >
                   <Trash2 className="h-4 w-4" />
                   删除区间
                 </Button>
@@ -226,12 +254,15 @@ export function CacheImageListPanel({
                 <AlertDialogHeader>
                   <AlertDialogTitle>确认删除当前日期区间内的{targetLabel}？</AlertDialogTitle>
                   <AlertDialogDescription>
-                    这会删除 {filters.startDate || '最早'} 到 {filters.endDate || '最晚'} 之间的缓存文件，并移除对应数据库记录。操作不可撤销。
+                    这会删除 {filters.startDate || '最早'} 到 {filters.endDate || '最晚'}{' '}
+                    之间的缓存文件，并移除对应数据库记录。操作不可撤销。
                   </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => onDeleteDateRange(target)}>确认删除</AlertDialogAction>
+                  <AlertDialogAction onClick={() => onDeleteDateRange(target)}>
+                    确认删除
+                  </AlertDialogAction>
                 </AlertDialogFooter>
               </AlertDialogContent>
             </AlertDialog>
@@ -242,7 +273,11 @@ export function CacheImageListPanel({
           {dateGroups.slice(0, 30).map((group) => (
             <Button
               key={group.date}
-              variant={filters.startDate === group.date && filters.endDate === group.date ? 'default' : 'outline'}
+              variant={
+                filters.startDate === group.date && filters.endDate === group.date
+                  ? 'default'
+                  : 'outline'
+              }
               size="sm"
               className="h-auto gap-2 py-1.5"
               onClick={() => {
@@ -252,11 +287,13 @@ export function CacheImageListPanel({
               }}
             >
               <span>{group.date}</span>
-              <span className="text-xs opacity-70">{group.file_count} 个 / {formatLocalCacheBytes(group.total_size)}</span>
+              <span className="text-xs opacity-70">
+                {group.file_count} 个 / {formatLocalCacheBytes(group.total_size)}
+              </span>
             </Button>
           ))}
           {dateGroups.length === 0 && (
-            <span className="text-sm text-muted-foreground">暂无可按日期浏览的缓存文件</span>
+            <span className="text-muted-foreground text-sm">暂无可按日期浏览的缓存文件</span>
           )}
         </div>
 
@@ -272,12 +309,15 @@ export function CacheImageListPanel({
                 <AlertDialogHeader>
                   <AlertDialogTitle>确认清理旧{targetLabel}？</AlertDialogTitle>
                   <AlertDialogDescription>
-                    这会保留最近 {days} 天内的缓存，删除更早的文件，并移除对应数据库记录。操作不可撤销。
+                    这会保留最近 {days}{' '}
+                    天内的缓存，删除更早的文件，并移除对应数据库记录。操作不可撤销。
                   </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => onDeleteOlderThanRecentDays(target, days as 1 | 7 | 30)}>
+                  <AlertDialogAction
+                    onClick={() => onDeleteOlderThanRecentDays(target, days as 1 | 7 | 30)}
+                  >
                     确认删除
                   </AlertDialogAction>
                 </AlertDialogFooter>
@@ -300,7 +340,7 @@ export function CacheImageListPanel({
             </div>
           ))
         ) : items.length === 0 ? (
-          <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
+          <div className="text-muted-foreground rounded-md border border-dashed p-8 text-center text-sm">
             暂无图片缓存
           </div>
         ) : (
@@ -308,14 +348,19 @@ export function CacheImageListPanel({
             const itemKey = `${target}:${item.relative_path}`
             const deleting = deletingKey === itemKey
             return (
-              <div key={item.relative_path} className="flex flex-col gap-3 rounded-md border p-3 sm:flex-row sm:items-center">
-                <div className="h-20 w-20 shrink-0 overflow-hidden rounded-md border bg-muted">
+              <div
+                key={item.relative_path}
+                className="flex flex-col gap-3 rounded-md border p-3 sm:flex-row sm:items-center"
+              >
+                <div className="bg-muted h-20 w-20 shrink-0 overflow-hidden rounded-md border">
                   <CacheImagePreview item={item} target={target} />
                 </div>
 
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="max-w-full truncate text-sm font-medium">{item.file_name}</span>
+                    <span className="max-w-full truncate text-sm font-medium">
+                      {item.file_name}
+                    </span>
                     <Badge variant="outline">{item.format.toUpperCase()}</Badge>
                     {item.db_id !== null ? (
                       <Badge variant="secondary">数据库记录</Badge>
@@ -329,14 +374,16 @@ export function CacheImageListPanel({
                     )}
                     {item.is_banned && <Badge variant="destructive">已禁用</Badge>}
                   </div>
-                  <p className="break-all text-xs text-muted-foreground">{item.relative_path}</p>
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                  <p className="text-muted-foreground text-xs break-all">{item.relative_path}</p>
+                  <div className="text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 text-xs">
                     <span>{formatLocalCacheBytes(item.size)}</span>
                     <span>{formatLocalCacheModifiedTime(item.modified_time)}</span>
-                    {item.image_hash && <span className="max-w-full truncate font-mono">hash: {item.image_hash}</span>}
+                    {item.image_hash && (
+                      <span className="max-w-full truncate font-mono">hash: {item.image_hash}</span>
+                    )}
                   </div>
                   {item.description && (
-                    <p className="line-clamp-2 text-xs text-muted-foreground">{item.description}</p>
+                    <p className="text-muted-foreground line-clamp-2 text-xs">{item.description}</p>
                   )}
                 </div>
 
@@ -345,24 +392,30 @@ export function CacheImageListPanel({
                     <Button
                       variant="ghost"
                       size="icon"
-                      className="self-end text-destructive hover:text-destructive sm:self-center"
+                      className="text-destructive hover:text-destructive self-end sm:self-center"
                       disabled={cleanupDisabled || deleting}
                       title="删除"
                     >
-                      {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                      {deleting ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-4 w-4" />
+                      )}
                     </Button>
                   </AlertDialogTrigger>
                   <AlertDialogContent>
                     <AlertDialogHeader>
                       <AlertDialogTitle>确认删除这张图片？</AlertDialogTitle>
                       <AlertDialogDescription className="break-words">
-                        将删除 <span className="break-all font-mono">{item.file_name}</span>
+                        将删除 <span className="font-mono break-all">{item.file_name}</span>
                         ，并移除对应数据库记录。操作不可撤销。
                       </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
                       <AlertDialogCancel>取消</AlertDialogCancel>
-                      <AlertDialogAction onClick={() => onDelete(target, item)}>确认删除</AlertDialogAction>
+                      <AlertDialogAction onClick={() => onDelete(target, item)}>
+                        确认删除
+                      </AlertDialogAction>
                     </AlertDialogFooter>
                   </AlertDialogContent>
                 </AlertDialog>
@@ -374,8 +427,9 @@ export function CacheImageListPanel({
 
       {total > 0 && (
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="text-xs text-muted-foreground">
-            显示 {(currentPage - 1) * pageSize + 1} 到 {Math.min(currentPage * pageSize, total)}，共 {total} 个
+          <div className="text-muted-foreground text-xs">
+            显示 {(currentPage - 1) * pageSize + 1} 到 {Math.min(currentPage * pageSize, total)}，共{' '}
+            {total} 个
           </div>
           <div className="flex items-center gap-2">
             <Button
@@ -387,7 +441,7 @@ export function CacheImageListPanel({
               <ChevronLeft className="h-4 w-4" />
               上一页
             </Button>
-            <span className="text-xs text-muted-foreground">
+            <span className="text-muted-foreground text-xs">
               {currentPage} / {totalPages}
             </span>
             <Button

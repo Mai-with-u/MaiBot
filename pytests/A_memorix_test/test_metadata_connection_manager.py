@@ -8,6 +8,22 @@ import pytest
 from src.A_memorix.core.storage.metadata_store import MetadataStore
 
 
+@pytest.mark.parametrize("cache_kib", [64000, 8192])
+def test_sqlite_page_cache_applies_to_all_worker_connections(tmp_path: Path, cache_kib: int) -> None:
+    store = MetadataStore(data_dir=tmp_path, cache_kib=cache_kib)
+    store.connect()
+    try:
+
+        def read_budget() -> int:
+            return store.get_connection().execute("PRAGMA cache_size").fetchone()[0]
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert executor.submit(read_budget).result() == -cache_kib
+        assert read_budget() == -cache_kib
+    finally:
+        store.close()
+
+
 def test_metadata_store_uses_distinct_connections_per_thread(tmp_path: Path) -> None:
     store = MetadataStore(data_dir=tmp_path)
     store.connect()
@@ -103,11 +119,14 @@ def test_metadata_store_transaction_rolls_back_public_write_methods(tmp_path: Pa
     store = MetadataStore(data_dir=tmp_path)
     store.connect()
     try:
+        paragraph_hash: str | None = None
         with pytest.raises(RuntimeError, match="触发公开写方法回滚"):
             with store.transaction(immediate=True):
                 paragraph_hash = store.add_paragraph("事务中的公开写方法")
                 raise RuntimeError("触发公开写方法回滚")
 
+        if paragraph_hash is None:
+            raise AssertionError("paragraph_hash 未写入")
         assert store.get_paragraph(paragraph_hash) is None
     finally:
         store.close()
@@ -123,11 +142,14 @@ def test_metadata_store_nested_transaction_rolls_back_inner_scope(tmp_path: Path
             ("outer-hash", "外层事务数据", "mixed"),
         )
 
+        paragraph_hash: str | None = None
         with pytest.raises(RuntimeError, match="触发嵌套回滚"):
             with store.transaction(immediate=True):
                 paragraph_hash = store.add_paragraph("嵌套事务数据")
                 raise RuntimeError("触发嵌套回滚")
 
+        if paragraph_hash is None:
+            raise AssertionError("paragraph_hash 未写入")
         rows = connection.execute(
             "SELECT hash FROM paragraphs WHERE hash IN (?, ?)",
             ("outer-hash", paragraph_hash),
@@ -226,6 +248,9 @@ def test_fts_paragraph_write_preserves_unmanaged_outer_transaction(
 
         assert connection.in_transaction is True
         connection.rollback()
-        assert store.get_paragraph(paragraph_hash)["content"] == "FTS 外部事务测试"
+        paragraph = store.get_paragraph(paragraph_hash)
+        if paragraph is None:
+            raise AssertionError(f"paragraph 不存在: {paragraph_hash}")
+        assert paragraph["content"] == "FTS 外部事务测试"
     finally:
         store.close()

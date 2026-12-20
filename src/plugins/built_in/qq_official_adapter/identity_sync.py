@@ -12,6 +12,8 @@ import math
 import time
 import unicodedata
 
+from .atomic_io import atomic_write_text
+
 
 OBSERVATION_TTL = 120.0
 SETTLE_SECONDS = 5.0
@@ -273,7 +275,4 @@ class SilentIdentitySync:
 
 def save_profiles(path: Path, payload: List[Dict[str, Any]]) -> None:
     """由后台任务在线程中原子写入，避免占住事件循环或留下半份 JSON。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False))

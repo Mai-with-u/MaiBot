@@ -16,9 +16,6 @@ vi.mock('@/lib/person-api', () => ({ getPersonList: vi.fn() }))
 vi.mock('@/lib/plugin-webui', () => ({ invokePluginWebUI: vi.fn() }))
 beforeEach(() => {
   vi.clearAllMocks()
-  Element.prototype.hasPointerCapture = () => false
-  Element.prototype.setPointerCapture = () => {}
-  Element.prototype.releasePointerCapture = () => {}
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(getPersonList).mockResolvedValue({
     data: [{ person_id: 'person', user_id: 'openid-123', nickname: '测试用户' } as PersonInfo],
@@ -58,13 +55,16 @@ it('非映射模式仍可检索用户并复制 ID，不展示映射或灌注标�
   expect(await navigator.clipboard.readText()).toBe('openid-123')
   await user.type(screen.getByRole('textbox', { name: '搜索用户' }), '测试')
   await waitFor(() =>
-    expect(getPersonList).toHaveBeenLastCalledWith({
-      platform: 'qq',
-      search: '测试',
-      page: 1,
-      page_size: 30,
-      exclude_numeric_user_ids: true,
-    })
+    expect(getPersonList).toHaveBeenLastCalledWith(
+      {
+        platform: 'qq',
+        search: '测试',
+        page: 1,
+        page_size: 30,
+        exclude_numeric_user_ids: true,
+      },
+      expect.any(AbortSignal)
+    )
   )
 })
 it('已登录时只展示状态，扫码操作在登录设置中', async () => {

@@ -16,10 +16,7 @@ const dashboardTabBarClassName = (variant: DashboardTabBarVariant) =>
   )
 
 const dashboardTabTriggerClassName = (className?: string) =>
-  cn(
-    'shrink-0 px-2 py-1.5 text-sm sm:px-3 sm:py-2 data-[state=active]:shadow-sm',
-    className
-  )
+  cn('shrink-0 px-2 py-1.5 text-sm sm:px-3 sm:py-2 data-[state=active]:shadow-sm', className)
 
 interface DashboardTabBarProps extends ComponentPropsWithoutRef<typeof TabsList> {
   variant?: DashboardTabBarVariant
@@ -34,10 +31,7 @@ function DashboardTabBar({
   ...props
 }: DashboardTabBarProps) {
   const list = (
-    <TabsList
-      className={cn(dashboardTabBarClassName(variant), className)}
-      {...props}
-    >
+    <TabsList className={cn(dashboardTabBarClassName(variant), className)} {...props}>
       {children}
     </TabsList>
   )
@@ -63,12 +57,7 @@ function DashboardTabTrigger({
   className,
   ...props
 }: ComponentPropsWithoutRef<typeof TabsTrigger>) {
-  return (
-    <TabsTrigger
-      className={dashboardTabTriggerClassName(className)}
-      {...props}
-    />
-  )
+  return <TabsTrigger className={dashboardTabTriggerClassName(className)} {...props} />
 }
 
 interface DashboardFolderTabBarProps extends ComponentPropsWithoutRef<typeof TabsList> {
@@ -79,7 +68,11 @@ interface DashboardFolderTabBarProps extends ComponentPropsWithoutRef<typeof Tab
 }
 
 /** 子页切换的文件夹标签，放在 DashboardFolderPanel 正上方。 */
-function DashboardFolderTabBar({ trailing, size = 'default', ...props }: DashboardFolderTabBarProps) {
+function DashboardFolderTabBar({
+  trailing,
+  size = 'default',
+  ...props
+}: DashboardFolderTabBarProps) {
   return (
     <div data-dashboard-folder-tabs="true" data-size={size}>
       <TabsList {...props} />
@@ -97,7 +90,11 @@ interface DashboardFolderTabProps extends ComponentPropsWithoutRef<typeof TabsTr
 function DashboardFolderTab({ icon, description, children, ...props }: DashboardFolderTabProps) {
   return (
     <TabsTrigger data-dashboard-folder-tab="true" {...props}>
-      {icon && <span data-dashboard-folder-tab-icon="true" aria-hidden="true">{icon}</span>}
+      {icon && (
+        <span data-dashboard-folder-tab-icon="true" aria-hidden="true">
+          {icon}
+        </span>
+      )}
       <span data-dashboard-folder-tab-label="true">{children}</span>
       {description && <span data-dashboard-folder-tab-description="true">{description}</span>}
     </TabsTrigger>
@@ -105,7 +102,17 @@ function DashboardFolderTab({ icon, description, children, ...props }: Dashboard
 }
 
 function DashboardFolderPanel({ children, ...props }: ComponentPropsWithoutRef<typeof Card>) {
-  return <Card data-dashboard-folder-panel="true" {...props}>{children}</Card>
+  return (
+    <Card data-dashboard-folder-panel="true" {...props}>
+      {children}
+    </Card>
+  )
 }
 
-export { DashboardFolderPanel, DashboardFolderTab, DashboardFolderTabBar, DashboardTabBar, DashboardTabTrigger }
+export {
+  DashboardFolderPanel,
+  DashboardFolderTab,
+  DashboardFolderTabBar,
+  DashboardTabBar,
+  DashboardTabTrigger,
+}

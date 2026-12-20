@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { EmojiDetailDialog, EmojiEditDialog, EmojiUploadDialog } from '../EmojiDialogs'
 import { ApiError } from '@/lib/http/errors'
@@ -38,8 +38,6 @@ afterEach(() => {
   cleanup()
   vi.clearAllMocks()
 })
-
-
 
 function makeEmoji(overrides: Partial<Emoji> = {}): Emoji {
   return {
@@ -183,12 +181,7 @@ describe('EmojiEditDialog', () => {
     const onSuccess = vi.fn()
     hoisted.updateEmojiMock.mockRejectedValue(new Error('保存崩了'))
     render(
-      <EmojiEditDialog
-        emoji={makeEmoji()}
-        open
-        onOpenChange={onOpenChange}
-        onSuccess={onSuccess}
-      />
+      <EmojiEditDialog emoji={makeEmoji()} open onOpenChange={onOpenChange} onSuccess={onSuccess} />
     )
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
     await waitFor(() =>
@@ -213,19 +206,6 @@ describe('EmojiEditDialog', () => {
   })
 })
 
-// jsdom 未实现 Pointer Capture，Radix Select 打开下拉时会调用
-function stubPointerCapture() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-}
-
 describe('EmojiDetailDialog 覆盖补全', () => {
   it('discarded 状态展示丢弃徽章', () => {
     render(
@@ -247,9 +227,7 @@ describe('EmojiDetailDialog 覆盖补全', () => {
   })
 
   it('描述为空时预览 alt 回退为“表情包”', () => {
-    render(
-      <EmojiDetailDialog emoji={makeEmoji({ description: '' })} open onOpenChange={vi.fn()} />
-    )
+    render(<EmojiDetailDialog emoji={makeEmoji({ description: '' })} open onOpenChange={vi.fn()} />)
     expect(screen.getByAltText('表情包')).toBeInTheDocument()
   })
 
@@ -272,10 +250,6 @@ describe('EmojiDetailDialog 覆盖补全', () => {
 })
 
 describe('EmojiEditDialog 覆盖补全', () => {
-  beforeEach(() => {
-    stubPointerCapture()
-  })
-
   it('emotion 为 null 时输入框预填空字符串', () => {
     render(
       <EmojiEditDialog
@@ -359,9 +333,7 @@ describe('EmojiEditDialog 覆盖补全', () => {
 
   it('保存抛出非 Error 时 toast 描述为“保存失败”', async () => {
     hoisted.updateEmojiMock.mockRejectedValue('boom')
-    render(
-      <EmojiEditDialog emoji={makeEmoji()} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />
-    )
+    render(<EmojiEditDialog emoji={makeEmoji()} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
     await waitFor(() =>
       expect(hoisted.toastMock).toHaveBeenCalledWith(
@@ -373,7 +345,8 @@ describe('EmojiEditDialog 覆盖补全', () => {
 
 describe('EmojiUploadDialog', () => {
   const image = (name: string) => new File(['image'], name, { type: 'image/png' })
-  const choose = (...files: File[]) => fireEvent.change(screen.getByLabelText('选择表情包文件'), { target: { files } })
+  const choose = (...files: File[]) =>
+    fireEvent.change(screen.getByLabelText('选择表情包文件'), { target: { files } })
   const submit = () => screen.getByRole('button', { name: /确认上传/ })
 
   it('手动只填内容即可上传，并保留确认的标签', async () => {
@@ -385,7 +358,8 @@ describe('EmojiUploadDialog', () => {
     fireEvent.click(submit())
     await waitFor(() => expect(hoisted.postMock).toHaveBeenCalledOnce())
     expect(JSON.parse(String(hoisted.postMock.mock.calls[0][1].body.get('tags_json')))).toEqual({
-      emotion_tags: [], content_tags: ['橙猫', '举爪'],
+      emotion_tags: [],
+      content_tags: ['橙猫', '举爪'],
     })
     expect(hoisted.recognize).not.toHaveBeenCalled()
   })
@@ -407,7 +381,9 @@ describe('EmojiUploadDialog', () => {
   })
 
   it.each([true, false])('重复图片仅在确认后覆盖：%s', async (overwrite) => {
-    hoisted.postMock.mockRejectedValueOnce(new ApiError('重复图片', { status: 409 })).mockResolvedValue({})
+    hoisted.postMock
+      .mockRejectedValueOnce(new ApiError('重复图片', { status: 409 }))
+      .mockResolvedValue({})
     const onSuccess = vi.fn()
     render(<EmojiUploadDialog open onOpenChange={vi.fn()} onSuccess={onSuccess} />)
     choose(image('cat.png'))
@@ -472,9 +448,12 @@ describe('EmojiUploadDialog', () => {
 
   it('只锁定正在识别的图片，排队时手改的字段优先于模型结果', async () => {
     let finish!: () => void
-    hoisted.recognize.mockImplementation(() => new Promise((resolve) => {
-      finish = () => resolve({ emotion_tags: ['开心'], content_tags: ['猫'] })
-    }))
+    hoisted.recognize.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ emotion_tags: ['开心'], content_tags: ['猫'] })
+        })
+    )
     render(<EmojiUploadDialog open onOpenChange={vi.fn()} onSuccess={vi.fn()} />)
     choose(image('one.png'), image('two.png'))
     fireEvent.click(screen.getByRole('button', { name: '识别全部' }))
@@ -506,12 +485,21 @@ describe('EmojiUploadDialog', () => {
     await screen.findByDisplayValue('猫')
     fireEvent.click(screen.getByRole('button', { name: '识别全部' }))
     await waitFor(() => expect(hoisted.recognize).toHaveBeenCalledTimes(3))
-    expect(hoisted.recognize.mock.calls.map(([, , model]) => model)).toEqual(['视觉 B', '视觉 B', '视觉 B'])
+    expect(hoisted.recognize.mock.calls.map(([, , model]) => model)).toEqual([
+      '视觉 B',
+      '视觉 B',
+      '视觉 B',
+    ])
   })
 
   it('索引请求完成后推进进度，整批结束刷新表情列表', async () => {
     let finish!: () => void
-    hoisted.postMock.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve }))
+    hoisted.postMock.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve
+        })
+    )
     const refresh = vi.fn()
     render(<EmojiUploadDialog open onOpenChange={vi.fn()} onSuccess={refresh} />)
     choose(image('one.png'), image('two.png'))
@@ -521,7 +509,9 @@ describe('EmojiUploadDialog', () => {
     fireEvent.click(submit())
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '0')
     finish()
-    await waitFor(() => expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1'))
+    await waitFor(() =>
+      expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1')
+    )
     expect(refresh).not.toHaveBeenCalled()
     finish()
     await waitFor(() => expect(refresh).toHaveBeenCalledOnce())
@@ -529,7 +519,10 @@ describe('EmojiUploadDialog', () => {
   })
 
   it('同批文件独立编辑，重试只提交失败文件', async () => {
-    hoisted.postMock.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('上传失败')).mockResolvedValueOnce({})
+    hoisted.postMock
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error('上传失败'))
+      .mockResolvedValueOnce({})
     render(<EmojiUploadDialog open onOpenChange={vi.fn()} onSuccess={vi.fn()} />)
     choose(image('one.png'), image('two.png'))
     fireEvent.change(screen.getByLabelText('情绪标签'), { target: { value: '开心' } })

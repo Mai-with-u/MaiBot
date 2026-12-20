@@ -88,7 +88,9 @@ describe('useMemoryTuning', () => {
       profile: { shared: 1 },
     })
     const fallback = renderTuning()
-    await waitFor(() => expect(fallback.result.current.tuningProfile.runtime).toEqual({ shared: 1 }))
+    await waitFor(() =>
+      expect(fallback.result.current.tuningProfile.runtime).toEqual({ shared: 1 })
+    )
     expect(fallback.result.current.tuningProfile.persistable).toEqual({ shared: 1 })
     expect(fallback.result.current.tuningProfileToml).toBe('')
     fallback.unmount()
@@ -116,9 +118,7 @@ describe('useMemoryTuning', () => {
     vi.mocked(memoryApi.getMemoryTuningProfile).mockRejectedValue('bad')
     vi.mocked(memoryApi.getMemoryTuningTasks).mockResolvedValue({ success: true, items: [] })
     const fallback = renderTuning()
-    await waitFor(() =>
-      expect(fallback.result.current.tuningErrorText).toBe('加载调优数据失败'),
-    )
+    await waitFor(() => expect(fallback.result.current.tuningErrorText).toBe('加载调优数据失败'))
   })
 
   it('使用当前参数创建调优任务并刷新列表', async () => {
@@ -152,7 +152,7 @@ describe('useMemoryTuning', () => {
       expect.objectContaining({
         title: '调优任务已创建',
         description: '新的检索调优任务已经进入队列',
-      }),
+      })
     )
   })
 
@@ -172,7 +172,7 @@ describe('useMemoryTuning', () => {
         title: '创建调优任务失败',
         description: '创建被拒绝',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -183,9 +183,7 @@ describe('useMemoryTuning', () => {
     await act(async () => {
       await result.current.submitTuningTask()
     })
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ description: '队列已满' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ description: '队列已满' }))
 
     toastMock.mockClear()
     vi.mocked(memoryApi.createMemoryTuningTask).mockResolvedValue({ success: false })
@@ -193,7 +191,7 @@ describe('useMemoryTuning', () => {
       await result.current.submitTuningTask()
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ description: '服务端未能创建调优任务' }),
+      expect.objectContaining({ description: '服务端未能创建调优任务' })
     )
   })
 
@@ -210,7 +208,7 @@ describe('useMemoryTuning', () => {
         title: '创建调优任务失败',
         description: '创建超时',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -223,7 +221,7 @@ describe('useMemoryTuning', () => {
         title: '创建调优任务失败',
         description: '未知错误',
         variant: 'destructive',
-      }),
+      })
     )
     expect(result.current.creatingTuning).toBe(false)
   })
@@ -245,7 +243,7 @@ describe('useMemoryTuning', () => {
       expect.objectContaining({
         title: '最佳参数已应用',
         description: '任务 task-1 的最佳轮次已经写入运行时',
-      }),
+      })
     )
 
     act(() => result.current.setPersistBestProfile(true))
@@ -264,7 +262,7 @@ describe('useMemoryTuning', () => {
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
         description: '任务 task-9 的最佳轮次已经写入运行时和配置文件',
-      }),
+      })
     )
   })
 
@@ -284,7 +282,7 @@ describe('useMemoryTuning', () => {
         title: '应用最佳参数失败',
         description: '校验未通过',
         variant: 'destructive',
-      }),
+      })
     )
 
     toastMock.mockClear()
@@ -295,9 +293,7 @@ describe('useMemoryTuning', () => {
     await act(async () => {
       await result.current.applyBestTask('task-1')
     })
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ description: '没有最佳轮次' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ description: '没有最佳轮次' }))
 
     toastMock.mockClear()
     vi.mocked(memoryApi.applyBestMemoryTuningProfile).mockResolvedValue({ success: false })
@@ -305,7 +301,7 @@ describe('useMemoryTuning', () => {
       await result.current.applyBestTask('task-1')
     })
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ description: '服务端未能应用最佳参数' }),
+      expect.objectContaining({ description: '服务端未能应用最佳参数' })
     )
 
     toastMock.mockClear()
@@ -313,9 +309,7 @@ describe('useMemoryTuning', () => {
     await act(async () => {
       await result.current.applyBestTask('task-1')
     })
-    expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ description: '应用超时' }),
-    )
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ description: '应用超时' }))
 
     toastMock.mockClear()
     vi.mocked(memoryApi.applyBestMemoryTuningProfile).mockRejectedValue('x')
@@ -327,7 +321,7 @@ describe('useMemoryTuning', () => {
         title: '应用最佳参数失败',
         description: '未知错误',
         variant: 'destructive',
-      }),
+      })
     )
   })
 })

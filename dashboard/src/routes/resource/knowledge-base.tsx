@@ -57,14 +57,12 @@ import {
   type MemoryTimelineJumpTargetPayload,
 } from '@/lib/memory-api'
 
-import { useImportForm } from './knowledge-base/hooks/useImportForm'
-import { useImportQueue } from './knowledge-base/hooks/useImportQueue'
 import { useMemoryCorrection } from './knowledge-base/hooks/useMemoryCorrection'
 import { useMemoryDelete } from './knowledge-base/hooks/useMemoryDelete'
 import { useMemoryFeedback } from './knowledge-base/hooks/useMemoryFeedback'
 import { useMemoryProfileConsole } from './knowledge-base/hooks/useMemoryProfileConsole'
+import { useMemoryTours } from './knowledge-base/hooks/useMemoryTours'
 import { useMemoryRuntimeConfig } from './knowledge-base/hooks/useMemoryRuntimeConfig'
-import { useMemoryTuning } from './knowledge-base/hooks/useMemoryTuning'
 import { CorrectionTab } from './knowledge-base/tabs/CorrectionTab'
 import { DeleteTab } from './knowledge-base/tabs/DeleteTab'
 import { FeedbackTab } from './knowledge-base/tabs/FeedbackTab'
@@ -87,10 +85,7 @@ type MemoryConsoleTab =
   | 'inspection'
   | 'delete'
   | 'feedback'
-type LoadableMemoryTab = Extract<
-  MemoryConsoleTab,
-  'timeline' | 'import' | 'delete' | 'feedback'
->
+type LoadableMemoryTab = Extract<MemoryConsoleTab, 'timeline' | 'import' | 'delete' | 'feedback'>
 
 const MEMORY_CONSOLE_TABS: MemoryConsoleTab[] = [
   'records',
@@ -213,7 +208,10 @@ function readJumpNumber(target: MemoryTimelineJumpTargetPayload, key: string): n
   return Number.isFinite(value) ? value : undefined
 }
 
-function normalizeVectorPoolMode(value: unknown, fallback: 'single' | 'dual' = 'single'): 'single' | 'dual' {
+function normalizeVectorPoolMode(
+  value: unknown,
+  fallback: 'single' | 'dual' = 'single'
+): 'single' | 'dual' {
   const mode = typeof value === 'string' ? value.trim().toLowerCase() : ''
   return mode === 'dual' || mode === 'single' ? mode : fallback
 }
@@ -223,7 +221,10 @@ function formatVectorCount(value?: number): string {
   return Number.isFinite(count) ? String(Math.max(0, count)) : '0'
 }
 
-function readProgressNumber(progress: Record<string, unknown> | undefined, key: string): number | undefined {
+function readProgressNumber(
+  progress: Record<string, unknown> | undefined,
+  key: string
+): number | undefined {
   const raw = progress?.[key]
   if (raw === undefined || raw === null || raw === '') {
     return undefined
@@ -232,10 +233,13 @@ function readProgressNumber(progress: Record<string, unknown> | undefined, key: 
   return Number.isFinite(value) ? value : undefined
 }
 
-function readProgressRecord(progress: Record<string, unknown> | undefined, key: string): Record<string, unknown> | undefined {
+function readProgressRecord(
+  progress: Record<string, unknown> | undefined,
+  key: string
+): Record<string, unknown> | undefined {
   const value = progress?.[key]
   return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
+    ? (value as Record<string, unknown>)
     : undefined
 }
 
@@ -287,8 +291,14 @@ function formatMigrationProgress(progress: Record<string, unknown> | undefined):
   const entityFailed = readProgressNumber(progress, 'entity_failed')
   const relationDone = readProgressNumber(progress, 'relation_done')
   const relationFailed = readProgressNumber(progress, 'relation_failed')
-  const paragraphCopied = readProgressNumber(readProgressRecord(progress, 'paragraph_migration'), 'copied')
-  const entityEncoded = readProgressNumber(readProgressRecord(progress, 'entity_migration'), 'encoded')
+  const paragraphCopied = readProgressNumber(
+    readProgressRecord(progress, 'paragraph_migration'),
+    'copied'
+  )
+  const entityEncoded = readProgressNumber(
+    readProgressRecord(progress, 'entity_migration'),
+    'encoded'
+  )
 
   if (paragraphDone !== undefined) {
     parts.push(`段落 ${paragraphDone}${paragraphFailed ? `/${paragraphFailed} 失败` : ''}`)
@@ -366,7 +376,9 @@ function resolveRuntimeBadge(runtimeConfig: MemoryRuntimeConfigPayload) {
   const memoryEnabled = runtimeConfig.memory_enabled !== false
   const coreReady = Boolean(runtimeConfig.runtime_ready)
   const retrievalUnavailable = runtimeConfig.retrieval_ready === false
-  const degraded = Boolean(runtimeConfig.degraded || runtimeConfig.embedding_degraded || retrievalUnavailable)
+  const degraded = Boolean(
+    runtimeConfig.degraded || runtimeConfig.embedding_degraded || retrievalUnavailable
+  )
   const availableChannels = formatChannelList(runtimeConfig.available_channels)
 
   if (!memoryEnabled) {
@@ -390,7 +402,9 @@ function resolveRuntimeBadge(runtimeConfig: MemoryRuntimeConfigPayload) {
   if (degraded) {
     return {
       value: '降级就绪',
-      description: availableChannels ? `可用通道：${availableChannels}` : '核心可用，检索通道暂不可用',
+      description: availableChannels
+        ? `可用通道：${availableChannels}`
+        : '核心可用，检索通道暂不可用',
       icon: CircleAlert,
       className: 'border-amber-500/25',
       iconClassName: 'text-amber-500',
@@ -407,13 +421,16 @@ function resolveRuntimeBadge(runtimeConfig: MemoryRuntimeConfigPayload) {
 
 function resolveVectorPoolsBadge(runtimeConfig: MemoryRuntimeConfigPayload): VectorPoolsBadge {
   const vectorHealth = runtimeConfig.vector_health
-  const vectorState = String(vectorHealth?.state ?? '').trim().toLowerCase()
+  const vectorState = String(vectorHealth?.state ?? '')
+    .trim()
+    .toLowerCase()
   const copyProgress = vectorHealth?.copy_progress
   const copyProcessed = readProgressNumber(copyProgress, 'processed')
   const copyTotal = readProgressNumber(copyProgress, 'total')
-  const copyPercent = copyProcessed !== undefined && copyTotal !== undefined && copyTotal > 0
-    ? clampMigrationPercent((copyProcessed / copyTotal) * 100)
-    : undefined
+  const copyPercent =
+    copyProcessed !== undefined && copyTotal !== undefined && copyTotal > 0
+      ? clampMigrationPercent((copyProcessed / copyTotal) * 100)
+      : undefined
   if (vectorState === 'unavailable' || vectorState === 'degraded') {
     return {
       value: vectorState === 'unavailable' ? '向量不可用' : '向量降级',
@@ -425,9 +442,10 @@ function resolveVectorPoolsBadge(runtimeConfig: MemoryRuntimeConfigPayload): Vec
   if (vectorState === 'recovering') {
     return {
       value: '向量恢复中',
-      description: copyProcessed !== undefined && copyTotal !== undefined
-        ? `可信旧向量复制 ${Math.floor(copyProcessed)}/${Math.floor(copyTotal)}`
-        : '新向量世代已就绪，正在复制可信旧向量',
+      description:
+        copyProcessed !== undefined && copyTotal !== undefined
+          ? `可信旧向量复制 ${Math.floor(copyProcessed)}/${Math.floor(copyTotal)}`
+          : '新向量世代已就绪，正在复制可信旧向量',
       progressValue: copyPercent,
       progressLabel: copyPercent === undefined ? undefined : `${copyPercent.toFixed(1)}%`,
       className: 'border-amber-500/25',
@@ -448,7 +466,9 @@ function resolveVectorPoolsBadge(runtimeConfig: MemoryRuntimeConfigPayload): Vec
   const migrationRunning = Boolean(autoMigration?.running)
   const migrationStage = formatMigrationStage(autoMigration?.stage)
   const migrationSummary = formatMigrationSummary(autoMigration?.progress)
-  const migrationPercent = clampMigrationPercent(readProgressNumber(autoMigration?.progress, 'percent'))
+  const migrationPercent = clampMigrationPercent(
+    readProgressNumber(autoMigration?.progress, 'percent')
+  )
 
   if (effectiveMode === 'dual' && ready) {
     return {
@@ -465,7 +485,8 @@ function resolveVectorPoolsBadge(runtimeConfig: MemoryRuntimeConfigPayload): Vec
         value: '双池迁移中',
         description: `${migrationStage} · ${migrationSummary}`,
         progressValue: migrationPercent,
-        progressLabel: migrationPercent === undefined ? undefined : `${migrationPercent.toFixed(1)}%`,
+        progressLabel:
+          migrationPercent === undefined ? undefined : `${migrationPercent.toFixed(1)}%`,
         className: 'border-amber-500/25',
         iconClassName: 'text-amber-500',
       }
@@ -515,9 +536,7 @@ export function KnowledgeBasePage() {
     deepLinkRef.current.personId ?? ''
   )
   // 每次外部跳转自增：hook 常驻页面，需要靠序号区分「重复定位同一个人」
-  const [profileLocateToken, setProfileLocateToken] = useState(
-    deepLinkRef.current.personId ? 1 : 0
-  )
+  const [profileLocateToken, setProfileLocateToken] = useState(deepLinkRef.current.personId ? 1 : 0)
   const [maintenanceInitialTarget, setMaintenanceInitialTarget] = useState(
     deepLinkRef.current.maintenanceTarget ?? ''
   )
@@ -527,17 +546,8 @@ export function KnowledgeBasePage() {
     deepLinkRef.current.inspectionMode ?? 'correction'
   )
 
-  // 聊天流列表供审计时间线面板使用（导入面板的聊天流由 useImportForm 自管）
+  // 聊天流列表供审计时间线面板使用（导入面板的聊天流由 ImportTab 内部 useImportForm 自管）
   const [importChatTargets, setImportChatTargets] = useState<MemoryImportChatTargetPayload[]>([])
-  const importQueue = useImportQueue({
-    active: activeTab === 'import',
-    // 重试沿用表单当前公共参数作 overrides（拆分前 retry 直接读这些 state）
-    buildRetryOverrides: () => importForm.buildCommonImportPayload(),
-  })
-  const importForm = useImportForm({
-    active: activeTab === 'import',
-    onCreated: (taskId) => importQueue.afterCreated(taskId),
-  })
 
   // 运行时配置：服务于概览区/图谱，默认即拉取（非懒加载）；自检与向量重建一并下沉
   const memoryRuntime = useMemoryRuntimeConfig(runtimeStatusDialogOpen)
@@ -547,7 +557,8 @@ export function KnowledgeBasePage() {
   const memoryDelete = useMemoryDelete({
     active: activeTab === 'delete',
     initialSourceSearch: deepLinkRef.current.paragraphHash ?? deepLinkRef.current.source ?? '',
-    initialOperationSearch: deepLinkRef.current.operationId ?? deepLinkRef.current.paragraphHash ?? '',
+    initialOperationSearch:
+      deepLinkRef.current.operationId ?? deepLinkRef.current.paragraphHash ?? '',
     initialOperationId: deepLinkRef.current.operationId ?? '',
     initialItemSearch: deepLinkRef.current.paragraphHash ?? '',
   })
@@ -558,8 +569,8 @@ export function KnowledgeBasePage() {
     active: activeTab === 'inspection' && inspectionMode === 'feedback',
     initialSearch: deepLinkRef.current.taskId ? String(deepLinkRef.current.taskId) : '',
     initialTaskId: deepLinkRef.current.taskId ?? 0,
-    onRuntimeChanged: () => memoryRuntime.refreshRuntimeConfig(),
-    onSourcesChanged: () => memoryDelete.refreshSources(),
+    onRuntimeChanged: memoryRuntime.refreshRuntimeConfig,
+    onSourcesChanged: memoryDelete.refreshSources,
   })
 
   const memoryCorrection = useMemoryCorrection({
@@ -568,22 +579,15 @@ export function KnowledgeBasePage() {
     initialPlanId: deepLinkRef.current.correctionPlanId ?? '',
     initialPersonId: deepLinkRef.current.personId ?? '',
     initialChatId: deepLinkRef.current.chatId ?? '',
-    onRuntimeChanged: () => memoryRuntime.refreshRuntimeConfig(),
-    onSourcesChanged: () => memoryDelete.refreshSources(),
-  })
-
-  // 调优领域：调优配置/任务列表懒加载、调优参数、创建任务、应用最佳；应用后刷新运行时配置
-  const memoryTuning = useMemoryTuning({
-    active: activeTab === 'inspection' && inspectionMode === 'tuning',
-    onRuntimeChanged: () => memoryRuntime.refreshRuntimeConfig(),
+    onRuntimeChanged: memoryRuntime.refreshRuntimeConfig,
+    onSourcesChanged: memoryDelete.refreshSources,
   })
 
   // 人物画像领域：查询侧在顶层「人物画像」，维护侧在「记忆检修 → 画像维护」，
   // 两侧共享同一份状态，因此在这里实例化一次后分别传入两个面板
   const memoryProfile = useMemoryProfileConsole({
     active:
-      activeTab === 'profiles' ||
-      (activeTab === 'inspection' && inspectionMode === 'profiles'),
+      activeTab === 'profiles' || (activeTab === 'inspection' && inspectionMode === 'profiles'),
     initialPersonId: profileInitialPersonId,
     locateToken: profileLocateToken,
   })
@@ -642,6 +646,16 @@ export function KnowledgeBasePage() {
     },
     []
   )
+
+  const { startOverviewTour } = useMemoryTours({
+    switchMemoryTab,
+    setInspectionMode,
+    closeTransientUi: () => {
+      setRuntimeStatusDialogOpen(false)
+      memoryProfile.setDetailOpen(false)
+      memoryFeedback.setFeedbackRollbackDialogOpen(false)
+    },
+  })
 
   // 记录详情与审计时间线都通过它定位人物；自增序号保证「重复定位同一人」也能生效
   const locateProfile = useCallback((personId: string) => {
@@ -718,7 +732,12 @@ export function KnowledgeBasePage() {
         return
       }
 
-      if (action === 'status' || action === 'reinforce' || action === 'freeze' || action === 'protect') {
+      if (
+        action === 'status' ||
+        action === 'reinforce' ||
+        action === 'freeze' ||
+        action === 'protect'
+      ) {
         setMaintenanceInitialTarget(record.id)
         setMaintenanceInitialAction(action === 'status' ? 'reinforce' : action)
         setInspectionMode('maintenance')
@@ -803,6 +822,23 @@ export function KnowledgeBasePage() {
         return
       }
 
+      // 纠错历史已并入记忆检修；后端跳转目标仍是 tab=feedback，须在主 tab 白名单校验前转译为检修子模式
+      if (rawTab === 'feedback') {
+        const taskId = Math.floor(readJumpNumber(target, 'task_id') ?? 0)
+        if (taskId > 0) {
+          memoryFeedback.setSelectedFeedbackTaskId(taskId)
+          memoryFeedback.setFeedbackSearch(String(taskId))
+          memoryFeedback.setFeedbackActionLogPage(1)
+        }
+        setInspectionMode('feedback')
+        switchMemoryTab('inspection', {
+          mode: 'feedback',
+          task_id: taskId > 0 ? taskId : undefined,
+        })
+        // 纠错数据由 useMemoryFeedback 自管加载（enabled:active），切到该子模式即触发拉取
+        return
+      }
+
       const tab = rawTab as MemoryConsoleTab
       if (!MEMORY_CONSOLE_TABS.includes(tab)) {
         return
@@ -816,19 +852,6 @@ export function KnowledgeBasePage() {
           return
         }
         switchMemoryTab('graph')
-        return
-      }
-
-      // 纠错历史已并入记忆检修；后端跳转目标仍是 tab=feedback，这里转译为检修子模式
-      if (rawTab === 'feedback') {
-        const taskId = Math.floor(readJumpNumber(target, 'task_id') ?? 0)
-        if (taskId > 0) {
-          memoryFeedback.setSelectedFeedbackTaskId(taskId)
-          memoryFeedback.setFeedbackSearch(String(taskId))
-          memoryFeedback.setFeedbackActionLogPage(1)
-        }
-        switchMemoryTab('inspection', { mode: 'feedback', task_id: taskId > 0 ? taskId : undefined })
-        // 纠错数据由 useMemoryFeedback 自管加载（enabled:active），切到该子模式即触发拉取
         return
       }
 
@@ -856,14 +879,62 @@ export function KnowledgeBasePage() {
 
       switchMemoryTab(tab)
     },
+    [locateProfile, memoryCorrection, memoryDelete, memoryFeedback, switchMemoryTab]
+  )
+
+  const searchModeTabsNode = useMemo(() => <MemorySearchModeTabs />, [])
+
+  const { setDetailOpen: setProfileDetailOpen } = memoryProfile
+  const handleSearchRecordsTabValueChange = useCallback(
+    (value: string) => {
+      setProfileDetailOpen(false)
+      switchMemoryTab(value as MemoryConsoleTab)
+    },
+    [setProfileDetailOpen, switchMemoryTab]
+  )
+
+  const {
+    setRequestText: setCorrectionRequestText,
+    setScope: setCorrectionScope,
+    setPersonId: setCorrectionPersonId,
+    setPersonKeyword: setCorrectionPersonKeyword,
+    setChatId: setCorrectionChatId,
+    setSelectedPlanId: setCorrectionSelectedPlanId,
+    setPlanSearch: setCorrectionPlanSearch,
+  } = memoryCorrection
+  const handleCorrectionPlan = useCallback(
+    (planId: string, requestText: string) => {
+      setCorrectionRequestText(requestText)
+      setCorrectionScope('memory')
+      setCorrectionPersonId('')
+      setCorrectionPersonKeyword('')
+      setCorrectionChatId('')
+      setCorrectionSelectedPlanId(planId)
+      setCorrectionPlanSearch(planId)
+      setInspectionMode('correction')
+      switchMemoryTab('inspection', { mode: 'correction', plan_id: planId })
+    },
     [
-      locateProfile,
-      memoryCorrection,
-      memoryDelete,
-      memoryFeedback,
+      setCorrectionChatId,
+      setCorrectionPersonId,
+      setCorrectionPersonKeyword,
+      setCorrectionPlanSearch,
+      setCorrectionRequestText,
+      setCorrectionScope,
+      setCorrectionSelectedPlanId,
       switchMemoryTab,
     ]
   )
+
+  const handleOpenImportTab = useCallback(() => {
+    switchMemoryTab('import')
+  }, [switchMemoryTab])
+
+  const handleInspectionModeChange = useCallback((value: string) => {
+    const nextMode = value as InspectionMode
+    setInspectionMode(nextMode)
+    updateKnowledgeBaseDeepLink('inspection', { mode: nextMode })
+  }, [])
 
   const loadPage = useCallback(async () => {
     try {
@@ -943,7 +1014,10 @@ export function KnowledgeBasePage() {
   const shouldRenderMemoryTab = (tab: MemoryConsoleTab) =>
     activeTab === tab || visitedMemoryTabs.has(tab)
   const isFixedMemoryPage =
-    activeTab === 'timeline' || activeTab === 'images' || activeTab === 'records' || activeTab === 'profiles'
+    activeTab === 'timeline' ||
+    activeTab === 'images' ||
+    activeTab === 'records' ||
+    activeTab === 'profiles'
   const shouldShowPanelFallback = (tab: LoadableMemoryTab) => !loadedPanelDataRef.current.has(tab)
   const renderPanelFallback = (tab: LoadableMemoryTab) => (
     <TabsContent value={tab} className="space-y-4">
@@ -960,7 +1034,11 @@ export function KnowledgeBasePage() {
   }
 
   return (
-    <div data-memory-console-page="true" data-memory-fixed-page={isFixedMemoryPage ? 'true' : undefined} className="bg-background flex h-full min-h-0 min-w-0 flex-col">
+    <div
+      data-memory-console-page="true"
+      data-memory-fixed-page={isFixedMemoryPage ? 'true' : undefined}
+      className="bg-background flex h-full min-h-0 min-w-0 flex-col"
+    >
       {/* 手机页头右上角：记忆状态（含运行自检） */}
       <MobileHeaderActions>
         <button
@@ -972,17 +1050,19 @@ export function KnowledgeBasePage() {
           记忆状态
         </button>
       </MobileHeaderActions>
-      <div className={cn('min-h-0 min-w-0 flex-1 overflow-y-auto', isFixedMemoryPage && 'lg:flex lg:flex-col lg:overflow-hidden')}>
-        <div className={cn(
-          'memory-console-density mx-auto flex w-full max-w-[1800px] flex-col gap-4 px-4 py-2 xl:px-5',
-          isFixedMemoryPage && 'lg:min-h-0 lg:flex-1 lg:overflow-hidden pb-2'
-        )}>
-          <div className="hidden">
-            <Button variant="outline" size="sm" onClick={() => void loadPage()}>
-              <RefreshCw className="mr-2 h-4 w-4" />
-              刷新数据
-            </Button>
-          </div>
+      <div
+        className={cn(
+          'min-h-0 min-w-0 flex-1 overflow-y-auto',
+          isFixedMemoryPage && 'lg:flex lg:flex-col lg:overflow-hidden'
+        )}
+      >
+        <div
+          data-tour="memory-console"
+          className={cn(
+            'memory-console-density mx-auto flex w-full max-w-[1800px] flex-col gap-4 px-4 py-2 xl:px-5',
+            isFixedMemoryPage && 'pb-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden'
+          )}
+        >
           <Dialog open={runtimeStatusDialogOpen} onOpenChange={setRuntimeStatusDialogOpen}>
             <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-4xl">
               <DialogHeader>
@@ -1001,10 +1081,7 @@ export function KnowledgeBasePage() {
                   disabled={memoryRuntime.refreshingCheck}
                 >
                   <RefreshCw
-                    className={cn(
-                      'mr-2 h-4 w-4',
-                      memoryRuntime.refreshingCheck && 'animate-spin'
-                    )}
+                    className={cn('mr-2 h-4 w-4', memoryRuntime.refreshingCheck && 'animate-spin')}
                   />
                   自检
                 </Button>
@@ -1085,19 +1162,36 @@ export function KnowledgeBasePage() {
                         {memoryRuntime.vectorSpaces.map((space) => (
                           <tr key={space.space_id} className="border-b last:border-0">
                             <td className="max-w-64 py-2">
-                              <div className="truncate" title={space.embedding_fingerprint.model_identifier}>
-                                {space.embedding_fingerprint.model_identifier || space.embedding_fingerprint.model || '未知模型'}
+                              <div
+                                className="truncate"
+                                title={space.embedding_fingerprint.model_identifier}
+                              >
+                                {space.embedding_fingerprint.model_identifier ||
+                                  space.embedding_fingerprint.model ||
+                                  '未知模型'}
                               </div>
                               <div className="text-muted-foreground truncate">
                                 {space.embedding_fingerprint.provider || '未知服务商'}
-                                {space.last_used_at ? ` · ${new Date(space.last_used_at * 1000).toLocaleString()}` : ''}
+                                {space.last_used_at
+                                  ? ` · ${new Date(space.last_used_at * 1000).toLocaleString()}`
+                                  : ''}
                               </div>
                             </td>
-                            <td className="px-2 tabular-nums">{space.embedding_fingerprint.dimension ?? '-'}</td>
-                            <td className="px-2 tabular-nums">{space.vector_count.toLocaleString()}</td>
-                            <td className="px-2 whitespace-nowrap tabular-nums">{(space.size_bytes / 1024 / 1024).toFixed(1)} MB</td>
+                            <td className="px-2 tabular-nums">
+                              {space.embedding_fingerprint.dimension ?? '-'}
+                            </td>
+                            <td className="px-2 tabular-nums">
+                              {space.vector_count.toLocaleString()}
+                            </td>
+                            <td className="px-2 whitespace-nowrap tabular-nums">
+                              {(space.size_bytes / 1024 / 1024).toFixed(1)} MB
+                            </td>
                             <td className="px-2 whitespace-nowrap">
-                              {space.state === 'active' ? '使用中' : space.state === 'syncing' ? '同步中' : '未使用'}
+                              {space.state === 'active'
+                                ? '使用中'
+                                : space.state === 'syncing'
+                                  ? '同步中'
+                                  : '未使用'}
                             </td>
                             <td className="text-right">
                               {space.can_delete ? (
@@ -1106,11 +1200,17 @@ export function KnowledgeBasePage() {
                                   size="sm"
                                   className="text-destructive"
                                   disabled={memoryRuntime.deletingSpaceId !== null}
-                                  onClick={() => void memoryRuntime.deleteVectorSpace(space.space_id)}
+                                  onClick={() =>
+                                    void memoryRuntime.deleteVectorSpace(space.space_id)
+                                  }
                                 >
-                                  {memoryRuntime.deletingSpaceId === space.space_id ? '删除中…' : '删除'}
+                                  {memoryRuntime.deletingSpaceId === space.space_id
+                                    ? '删除中…'
+                                    : '删除'}
                                 </Button>
-                              ) : <span className="text-muted-foreground">—</span>}
+                              ) : (
+                                <span className="text-muted-foreground">—</span>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -1179,7 +1279,11 @@ export function KnowledgeBasePage() {
           <Tabs
             value={activeTab === 'profiles' ? 'records' : activeTab}
             onValueChange={(value) => switchMemoryTab(value as MemoryConsoleTab)}
-            className={isFixedMemoryPage ? 'flex min-w-0 flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'min-w-0 space-y-3'}
+            className={
+              isFixedMemoryPage
+                ? 'flex min-w-0 flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden'
+                : 'min-w-0 space-y-3'
+            }
           >
             <div
               data-memory-console-tab-row="true"
@@ -1187,7 +1291,7 @@ export function KnowledgeBasePage() {
             >
               <DashboardTabBar
                 variant="grid"
-                className="w-full max-w-full self-stretch grid-cols-2 py-0 sm:w-fit sm:auto-cols-max sm:grid-flow-col sm:grid-cols-none"
+                className="w-full max-w-full grid-cols-2 self-stretch py-0 sm:w-fit sm:auto-cols-max sm:grid-flow-col sm:grid-cols-none"
               >
                 {[
                   {
@@ -1211,7 +1315,7 @@ export function KnowledgeBasePage() {
               </DashboardTabBar>
               <DashboardTabBar
                 variant="grid"
-                className="w-full max-w-full self-stretch grid-cols-3 py-0 sm:w-fit sm:auto-cols-max sm:grid-flow-col sm:grid-cols-none"
+                className="w-full max-w-full grid-cols-3 self-stretch py-0 sm:w-fit sm:auto-cols-max sm:grid-flow-col sm:grid-cols-none"
               >
                 {[
                   {
@@ -1219,7 +1323,11 @@ export function KnowledgeBasePage() {
                     label: '导入导出',
                     description: '导入资料并管理可分享记忆包',
                   },
-                  { value: 'inspection', label: '记忆检修', description: '维护记忆状态并修正记忆内容' },
+                  {
+                    value: 'inspection',
+                    label: '记忆检修',
+                    description: '维护记忆状态并修正记忆内容',
+                  },
                   { value: 'delete', label: '记忆抹除', description: '批量抹除记忆与历史回溯' },
                 ].map((item) => (
                   <DashboardTabTrigger
@@ -1249,10 +1357,7 @@ export function KnowledgeBasePage() {
                   disabled={memoryRuntime.vectorRebuilding}
                 >
                   <RotateCcw
-                    className={cn(
-                      'mr-2 h-4 w-4',
-                      memoryRuntime.vectorRebuilding && 'animate-spin'
-                    )}
+                    className={cn('mr-2 h-4 w-4', memoryRuntime.vectorRebuilding && 'animate-spin')}
                   />
                   重建向量
                 </Button>
@@ -1267,6 +1372,7 @@ export function KnowledgeBasePage() {
                       'h-8 w-8',
                       activeTab !== 'images' && !runtimeConfig?.vector_rebuild_required && 'ml-auto'
                     )}
+                    data-tour="memory-runtime-status"
                     aria-label="更多操作"
                     title="更多操作"
                   >
@@ -1288,6 +1394,9 @@ export function KnowledgeBasePage() {
                     <Database className="h-4 w-4" />
                     打开图谱
                   </DropdownMenuItem>
+                  <DropdownMenuItem className="cursor-pointer" onSelect={startOverviewTour}>
+                    记忆功能引导
+                  </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
@@ -1300,32 +1409,26 @@ export function KnowledgeBasePage() {
             >
               <Tabs
                 value={activeTab}
-                onValueChange={(value) => {
-                  memoryProfile.setDetailOpen(false)
-                  switchMemoryTab(value as MemoryConsoleTab)
-                }}
+                onValueChange={handleSearchRecordsTabValueChange}
                 className="flex min-h-0 flex-1 flex-col overflow-hidden"
               >
                 {shouldRenderMemoryTab('records') && (
                   <MemoryRecordsTab
-                    searchModeTabs={<MemorySearchModeTabs />}
+                    searchModeTabs={searchModeTabsNode}
                     onAction={handleMemoryRecordAction}
-                    onCorrectionPlan={(planId, requestText) => {
-                      memoryCorrection.setRequestText(requestText)
-                      memoryCorrection.setScope('memory')
-                      memoryCorrection.setPersonId('')
-                      memoryCorrection.setPersonKeyword('')
-                      memoryCorrection.setChatId('')
-                      memoryCorrection.setSelectedPlanId(planId)
-                      memoryCorrection.setPlanSearch(planId)
-                      setInspectionMode('correction')
-                      switchMemoryTab('inspection', { mode: 'correction', plan_id: planId })
-                    }}
+                    onCorrectionPlan={handleCorrectionPlan}
                   />
                 )}
                 {shouldRenderMemoryTab('profiles') && (
-                  <TabsContent value="profiles" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
-                    <ProfileSearchPanel profile={memoryProfile} searchModeTabs={<MemorySearchModeTabs />} />
+                  <TabsContent
+                    value="profiles"
+                    data-tour="memory-tab-profiles"
+                    className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+                  >
+                    <ProfileSearchPanel
+                      profile={memoryProfile}
+                      searchModeTabs={searchModeTabsNode}
+                    />
                   </TabsContent>
                 )}
               </Tabs>
@@ -1338,12 +1441,13 @@ export function KnowledgeBasePage() {
             {shouldRenderMemoryTab('graph') && (
               <TabsContent
                 value="graph"
+                data-tour="memory-tab-graph"
                 className="border-border/60 bg-background h-[calc(100vh-132px)] min-h-[820px] overflow-hidden rounded-2xl border shadow-sm"
               >
                 <KnowledgeGraphPage
                   embedded
                   initialParagraphHash={graphInitialParagraphHash}
-                  onOpenConsole={() => switchMemoryTab('import')}
+                  onOpenConsole={handleOpenImportTab}
                 />
               </TabsContent>
             )}
@@ -1352,7 +1456,10 @@ export function KnowledgeBasePage() {
               (shouldShowPanelFallback('timeline') ? (
                 renderPanelFallback('timeline')
               ) : (
-                <TabsContent value="timeline" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+                <TabsContent
+                  value="timeline"
+                  className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+                >
                   <MemoryTimelineManager
                     chatTargets={importChatTargets}
                     initialChatId={timelineInitialChatId}
@@ -1363,28 +1470,23 @@ export function KnowledgeBasePage() {
                 </TabsContent>
               ))}
 
-            {/* 导入导出面板的数据由 useImportQueue/useImportForm 自管加载（useQuery enabled:active），
-                不再走 loadedPanelDataRef 懒加载门控；表单即时可交互，任务列表异步填充 */}
-            {shouldRenderMemoryTab('import') && <ImportTab queue={importQueue} form={importForm} />}
+            {/* 导入导出面板的数据由 ImportTab 内部自管加载，切离时挂起查询，不占主页面重渲染 */}
+            {shouldRenderMemoryTab('import') && <ImportTab active={activeTab === 'import'} />}
 
             <TabsContent value="inspection" className="space-y-4">
               {shouldRenderMemoryTab('inspection') ? (
                 <Tabs
                   value={inspectionMode}
-                  onValueChange={(value) => {
-                    const nextMode = value as InspectionMode
-                    setInspectionMode(nextMode)
-                    updateKnowledgeBaseDeepLink('inspection', { mode: nextMode })
-                  }}
+                  onValueChange={handleInspectionModeChange}
                   className="space-y-4"
                 >
-                  <TabsList className="grid h-auto w-full grid-cols-3 gap-2 lg:grid-cols-6">
+                  <TabsList data-tour="memory-inspection-modes" className="grid h-auto w-full grid-cols-3 gap-2 lg:grid-cols-6">
                     <TabsTrigger value="correction">内容修正</TabsTrigger>
                     <TabsTrigger value="maintenance">状态维护</TabsTrigger>
                     <TabsTrigger value="tuning">检索调优</TabsTrigger>
-                    <TabsTrigger value="episodes">情景记忆</TabsTrigger>
+                    <TabsTrigger data-tour="memory-tab-episodes" value="episodes">情景记忆</TabsTrigger>
                     <TabsTrigger value="profiles">画像维护</TabsTrigger>
-                    <TabsTrigger value="feedback">纠错历史</TabsTrigger>
+                    <TabsTrigger data-tour="memory-tab-feedback" value="feedback">纠错历史</TabsTrigger>
                   </TabsList>
                   <CorrectionTab correction={memoryCorrection} />
                   <TabsContent value="maintenance" className="space-y-4">
@@ -1406,7 +1508,10 @@ export function KnowledgeBasePage() {
                     <ProfileMaintenancePanel profile={memoryProfile} />
                   </TabsContent>
                   <FeedbackTab feedback={memoryFeedback} />
-                  <TuningTab tuning={memoryTuning} />
+                  <TuningTab
+                    active={activeTab === 'inspection' && inspectionMode === 'tuning'}
+                    onRuntimeChanged={memoryRuntime.refreshRuntimeConfig}
+                  />
                 </Tabs>
               ) : null}
             </TabsContent>

@@ -1,17 +1,20 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import text
+from sqlalchemy.sql.dml import UpdateBase
 from sqlmodel import col, select
 
 import hashlib
 
-from src.services.bot_account_service import get_all_bot_account_pairs
 from src.common.database.database import get_db_session
 from src.common.database.database_model import OnlineTime
 from src.config.config import config_manager
 from src.config.model_configs import TaskConfig
+
+from .bot_account_service import get_all_bot_account_pairs
+from .statistics_usage_rules import sum_merged_interval_seconds
 
 FREQUENCY_BUCKETS = (
     "0",
@@ -72,7 +75,6 @@ def _build_upload_id(client_uuid: str, period_start: datetime, period_end: datet
 def _collect_runtime_stats(period_start: datetime, period_end: datetime, period_seconds: int) -> dict[str, Any]:
     period_start_db = _to_db_datetime(period_start)
     period_end_db = _to_db_datetime(period_end)
-    intervals: list[tuple[datetime, datetime]] = []
 
     with get_db_session(auto_commit=False) as session:
         records = session.exec(
@@ -82,37 +84,19 @@ def _collect_runtime_stats(period_start: datetime, period_end: datetime, period_
             )
         ).all()
 
-    for record in records:
-        overlap_start = max(record.start_timestamp, period_start_db)
-        overlap_end = min(record.end_timestamp, period_end_db)
-        if overlap_end > overlap_start:
-            intervals.append((overlap_start, overlap_end))
-
-    online_seconds = _sum_merged_interval_seconds(intervals)
+    online_seconds = int(
+        sum_merged_interval_seconds(
+            ((record.start_timestamp, record.end_timestamp) for record in records),
+            start_time=period_start_db,
+            end_time=period_end_db,
+        )
+    )
     coverage_ratio = round(online_seconds / period_seconds, 4) if period_seconds > 0 else 0.0
     return {
         "online_seconds": online_seconds,
         "coverage_ratio": min(coverage_ratio, 1.0),
         "precision": "minute_heartbeat",
     }
-
-
-def _sum_merged_interval_seconds(intervals: list[tuple[datetime, datetime]]) -> int:
-    if not intervals:
-        return 0
-
-    intervals.sort(key=lambda interval: interval[0])
-    merged_intervals: list[tuple[datetime, datetime]] = []
-    current_start, current_end = intervals[0]
-    for interval_start, interval_end in intervals[1:]:
-        if interval_start <= current_end:
-            current_end = max(current_end, interval_end)
-            continue
-        merged_intervals.append((current_start, current_end))
-        current_start, current_end = interval_start, interval_end
-
-    merged_intervals.append((current_start, current_end))
-    return int(sum((interval_end - interval_start).total_seconds() for interval_start, interval_end in merged_intervals))
 
 
 def _collect_message_stats(period_start: datetime, period_end: datetime) -> dict[str, Any]:
@@ -126,14 +110,14 @@ def _collect_message_stats(period_start: datetime, period_end: datetime) -> dict
 
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(
-            text(
+            cast(UpdateBase, text(
                 """
                 SELECT platform, user_id, group_id, reply_frequency
                 FROM mai_messages
                 WHERE COALESCE(received_at, timestamp) >= :period_start
                   AND COALESCE(received_at, timestamp) < :period_end
                 """
-            ),
+            )),
             params={
                 "period_start": _to_db_datetime(period_start),
                 "period_end": _to_db_datetime(period_end),
@@ -224,7 +208,7 @@ def _collect_llm_usage(period_start: datetime, period_end: datetime) -> dict[str
 
     with get_db_session(auto_commit=False) as session:
         rows = session.exec(
-            text(
+            cast(UpdateBase, text(
                 """
                 SELECT
                     COALESCE(NULLIF(task_name, ''), request_type, 'unknown') AS task_name,
@@ -238,7 +222,7 @@ def _collect_llm_usage(period_start: datetime, period_end: datetime) -> dict[str
                   AND timestamp < :period_end
                 GROUP BY task_name, model_name
                 """
-            ),
+            )),
             params={
                 "period_start": _to_db_datetime(period_start),
                 "period_end": _to_db_datetime(period_end),

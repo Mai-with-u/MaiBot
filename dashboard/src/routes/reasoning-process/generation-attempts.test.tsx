@@ -1,6 +1,5 @@
-import type { ReactNode } from 'react'
-
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -13,13 +12,8 @@ import {
   GenerationAttemptTimeline,
   GenerationTraceCard,
   ProviderResponseTimeline,
+  getRequestItemDiff,
 } from './generation-attempts'
-
-vi.mock('@/components/ui/collapsible', () => ({
-  Collapsible: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  CollapsibleContent: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  CollapsibleTrigger: ({ children }: { children: ReactNode }) => <>{children}</>,
-}))
 
 vi.mock('./context-items', () => ({
   ContextItemTimeline: ({
@@ -54,9 +48,7 @@ function createItem(itemId: string, text: string): ContextItemSnapshot {
   }
 }
 
-function createTrace(
-  overrides: Partial<GenerationTraceSnapshot> = {}
-): GenerationTraceSnapshot {
+function createTrace(overrides: Partial<GenerationTraceSnapshot> = {}): GenerationTraceSnapshot {
   return {
     provider: 'openai',
     endpoint: 'https://api.openai.com/v1/responses',
@@ -111,9 +103,7 @@ describe('GenerationTraceCard', () => {
     expect(screen.getByText('resp-123')).toBeInTheDocument()
     expect(screen.getByText('Provider：openai')).toBeInTheDocument()
     expect(screen.getByText('模型：gpt-4.1')).toBeInTheDocument()
-    expect(
-      screen.getByText('Endpoint：https://api.openai.com/v1/responses')
-    ).toBeInTheDocument()
+    expect(screen.getByText('Endpoint：https://api.openai.com/v1/responses')).toBeInTheDocument()
     expect(screen.getByText('Token：10 + 20 = 30')).toBeInTheDocument()
     expect(screen.getByText('缓存：命中 4 / 未命中 6')).toBeInTheDocument()
     expect(screen.getByText('output_item_ids: out-1, out-2')).toBeInTheDocument()
@@ -232,7 +222,8 @@ describe('ProviderResponseTimeline', () => {
     expect(screen.getByText('完整 Responses JSON')).toBeInTheDocument()
   })
 
-  it('兼容非对象 Item，并只展示存在的 usage 字段', () => {
+  it('兼容非对象 Item，并只展示存在的 usage 字段（完整 JSON 惰性挂载）', async () => {
+    const user = userEvent.setup()
     render(
       <ProviderResponseTimeline
         response={{
@@ -246,7 +237,17 @@ describe('ProviderResponseTimeline', () => {
     expect(screen.queryByText(/^输出 /)).not.toBeInTheDocument()
     expect(screen.queryByText(/^总计 /)).not.toBeInTheDocument()
     expect(screen.getAllByText('未知 Item').length).toBeGreaterThan(0)
-    expect(screen.getAllByText(/裸字符串/).length).toBeGreaterThan(0)
+    expect(screen.queryByText(/裸字符串/)).not.toBeInTheDocument()
+
+    await user.click(screen.getAllByRole('button', { name: '完整 Item JSON' })[0])
+    expect(await screen.findByText(/裸字符串/)).toBeInTheDocument()
+  })
+})
+
+describe('getRequestItemDiff', () => {
+  it('引用相等时直接短路返回空差异', () => {
+    const items = [createItem('same-1', '原文')]
+    expect(getRequestItemDiff(items, items)).toEqual({ changedOrAdded: [], removed: [] })
   })
 })
 
@@ -271,7 +272,8 @@ describe('GenerationAttemptTimeline', () => {
     expect(screen.getByText(label).className).toContain(styleToken)
   })
 
-  it('成功调用展示秒级耗时、工具定义、trace 与 wire response', () => {
+  it('成功调用展示秒级耗时、工具定义、trace 与 wire response（折叠体惰性渲染）', async () => {
+    const user = userEvent.setup()
     render(
       <GenerationAttemptTimeline
         attempts={[
@@ -292,18 +294,25 @@ describe('GenerationAttemptTimeline', () => {
     expect(screen.getByText('工作流 1')).toBeInTheDocument()
     expect(screen.getByText('Provider 2 / 模型内 3')).toBeInTheDocument()
     expect(screen.getByText('2.50 s')).toBeInTheDocument()
+    expect(screen.queryByText('用途：reply')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /调用 #1/ }))
     expect(screen.getByText('用途：reply')).toBeInTheDocument()
     expect(screen.getByText('Provider：openai / openai')).toBeInTheDocument()
     expect(screen.getByText('操作：generate / responses')).toBeInTheDocument()
     expect(screen.getByTestId('tool-definitions')).toHaveTextContent('工具定义 1')
     expect(screen.getByText('请求参数与 Wire Request')).toBeInTheDocument()
     expect(screen.getByText('Wire Response / 可用失败响应')).toBeInTheDocument()
+    expect(screen.queryByText(/"ok": true/)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('Wire Response / 可用失败响应'))
     expect(screen.getByText(/"ok": true/)).toBeInTheDocument()
     expect(screen.getByText('Provider 原始输出 Items：out-1')).toBeInTheDocument()
     expect(screen.getByText('Generation Trace')).toBeInTheDocument()
   })
 
-  it('失败调用展示错误、毫秒耗时与回退文案', () => {
+  it('失败调用展示错误、毫秒耗时与回退文案', async () => {
+    const user = userEvent.setup()
     render(
       <GenerationAttemptTimeline
         attempts={[
@@ -342,15 +351,19 @@ describe('GenerationAttemptTimeline', () => {
     expect(screen.getAllByText('本次失败').length).toBeGreaterThan(0)
     expect(screen.getByText('12.3 ms')).toBeInTheDocument()
     expect(screen.getByText('100 ms')).toBeInTheDocument()
+    expect(screen.getByText('未知模型')).toBeInTheDocument()
+    expect(screen.getByText('mystery')).toBeInTheDocument()
+
+    for (const trigger of screen.getAllByRole('button', { name: /调用 #/ })) {
+      await user.click(trigger)
+    }
     expect(screen.getByText('用途：未知')).toBeInTheDocument()
     expect(screen.getByText('Provider：未知 / 未知客户端')).toBeInTheDocument()
     expect(screen.getByText('操作：未知 / 未知协议')).toBeInTheDocument()
     expect(screen.getByText('Endpoint：未知')).toBeInTheDocument()
-    expect(screen.getByText('未知模型')).toBeInTheDocument()
     expect(screen.getByText('RateLimitError')).toBeInTheDocument()
     expect(screen.getByText('HTTP 429')).toBeInTheDocument()
     expect(screen.getByText('请求过多')).toBeInTheDocument()
-    expect(screen.getByText('mystery')).toBeInTheDocument()
     expect(screen.getByText('HTTP 0')).toBeInTheDocument()
     expect(screen.getByText('zero-code')).toBeInTheDocument()
     expect(screen.queryByTestId('tool-definitions')).not.toBeInTheDocument()
@@ -386,7 +399,8 @@ describe('GenerationAttemptTimeline', () => {
     expect(screen.getByText('状态未知')).toBeInTheDocument()
   })
 
-  it('高亮新增、变更和移除的请求 Items', () => {
+  it('高亮新增、变更和移除的请求 Items', async () => {
+    const user = userEvent.setup()
     const unchangedItem = createItem('item-1', '保持不变')
     const changedItem = createItem('item-2', '修改后')
     const addedItem = createItem('item-4', '新增')
@@ -403,13 +417,16 @@ describe('GenerationAttemptTimeline', () => {
       />
     )
 
+    await user.click(screen.getByRole('button', { name: /调用 #1/ }))
     expect(screen.getByText('实际请求差异')).toBeInTheDocument()
     expect(screen.getByText('3 Items')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /实际请求差异/ }))
     expect(screen.getByText('新增或变更 Items：item-2,item-4')).toBeInTheDocument()
     expect(screen.getByText('未进入实际请求的 Items：item-3')).toBeInTheDocument()
   })
 
-  it('仅新增或仅移除时只渲染对应差异列表', () => {
+  it('仅新增或仅移除时只渲染对应差异列表', async () => {
+    const user = userEvent.setup()
     const kept = createItem('keep', 'same')
     const added = createItem('added', 'new')
     const removed = createItem('removed', 'gone')
@@ -420,6 +437,8 @@ describe('GenerationAttemptTimeline', () => {
         referenceRequestItems={[kept]}
       />
     )
+    await user.click(screen.getByRole('button', { name: /调用 #1/ }))
+    await user.click(screen.getByRole('button', { name: /实际请求差异/ }))
     expect(screen.getByText('新增或变更 Items：added')).toBeInTheDocument()
     expect(screen.queryByText(/未进入实际请求的 Items/)).not.toBeInTheDocument()
 
@@ -433,11 +452,13 @@ describe('GenerationAttemptTimeline', () => {
     expect(screen.getByText('未进入实际请求的 Items：removed')).toBeInTheDocument()
   })
 
-  it('无参考 Items 或内容一致时不展示差异', () => {
+  it('无参考 Items 或内容一致时不展示差异', async () => {
+    const user = userEvent.setup()
     const items = [createItem('item-1', '相同内容')]
     const { rerender } = render(
       <GenerationAttemptTimeline attempts={[createAttempt({ request_items: items })]} />
     )
+    await user.click(screen.getByRole('button', { name: /调用 #1/ }))
     expect(screen.queryByText('实际请求差异')).not.toBeInTheDocument()
 
     rerender(
@@ -447,5 +468,84 @@ describe('GenerationAttemptTimeline', () => {
       />
     )
     expect(screen.queryByText('实际请求差异')).not.toBeInTheDocument()
+  })
+
+  it('历史多轮快照缺失时展示提示并隐藏实际请求差异', async () => {
+    const user = userEvent.setup()
+    const refItem = createItem('ref-1', '参考内容')
+    const diffItem = createItem('att-item-1', '看起来有差异')
+
+    render(
+      <GenerationAttemptTimeline
+        attempts={[
+          createAttempt({
+            attempt_id: 'att-legacy-1',
+            content_missing: true,
+            request_items: [diffItem],
+          }),
+          createAttempt({
+            attempt_id: 'att-legacy-2',
+            provider_attempt: 2,
+            content_missing: true,
+            request_items: [diffItem],
+          }),
+        ]}
+        referenceRequestItems={[refItem]}
+      />
+    )
+
+    for (const trigger of screen.getAllByRole('button', { name: /调用 #/ })) {
+      await user.click(trigger)
+    }
+    expect(
+      screen.getAllByText(
+        '历史多轮调用记录未保存当轮独立的请求与输出快照，以下对比基准已回退为最终结果。'
+      )
+    ).toHaveLength(2)
+    expect(screen.queryByText('实际请求差异')).not.toBeInTheDocument()
+  })
+
+  it('多轮调用保留各自独立输出与 Trace 并展示实际请求差异', async () => {
+    const user = userEvent.setup()
+    const shared = createItem('shared-1', '共同上下文')
+    const round1Extra = createItem('round-1-extra', '第一轮请求')
+    const round2Extra = createItem('round-2-extra', '第二轮重生成约束')
+
+    render(
+      <GenerationAttemptTimeline
+        attempts={[
+          createAttempt({
+            attempt_id: 'att-round-1',
+            provider_attempt: 1,
+            request_items: [shared, round1Extra],
+            output_items: [createItem('out-1', '第一轮输出')],
+            trace: createTrace({ response_id: 'resp-round-1' }),
+          }),
+          createAttempt({
+            attempt_id: 'att-round-2',
+            provider_attempt: 2,
+            request_items: [shared, round2Extra],
+            output_items: [createItem('out-2', '第二轮输出')],
+            trace: createTrace({ response_id: 'resp-round-2' }),
+          }),
+        ]}
+        referenceRequestItems={[shared, round2Extra]}
+      />
+    )
+
+    for (const trigger of screen.getAllByRole('button', { name: /调用 #/ })) {
+      await user.click(trigger)
+    }
+    expect(
+      screen.queryByText(
+        '历史多轮调用记录未保存当轮独立的请求与输出快照，以下对比基准已回退为最终结果。'
+      )
+    ).not.toBeInTheDocument()
+    expect(screen.getByText('resp-round-1')).toBeInTheDocument()
+    expect(screen.getByText('resp-round-2')).toBeInTheDocument()
+    expect(screen.getByText('实际请求差异')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /实际请求差异/ }))
+    expect(screen.getByText('新增或变更 Items：round-1-extra')).toBeInTheDocument()
+    expect(screen.getByText('未进入实际请求的 Items：round-2-extra')).toBeInTheDocument()
   })
 })

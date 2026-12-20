@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 
 import { formatApiError } from '../api-error'
@@ -85,9 +86,9 @@ describe('formatApiError', () => {
   })
 
   it('非数组 loc 转成字符串路径；null/undefined 视为无路径', () => {
-    expect(
-      formatApiError({ detail: { loc: 'body.items', msg: 'too short' } }, '默认错误')
-    ).toBe('body.items: too short')
+    expect(formatApiError({ detail: { loc: 'body.items', msg: 'too short' } }, '默认错误')).toBe(
+      'body.items: too short'
+    )
     expect(formatApiError({ detail: { loc: 0, msg: 'invalid' } }, '默认错误')).toBe('0: invalid')
     expect(formatApiError({ detail: { loc: null, msg: 'missing' } }, '默认错误')).toBe('missing')
     expect(formatApiError({ detail: { loc: undefined, msg: 'missing' } }, '默认错误')).toBe(

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 from uuid import uuid4
 
 import json
@@ -15,7 +15,7 @@ import tomllib
 
 from src.common.logger import get_logger
 from src.common.paths import INSTANCE_DIRECTORY_ENV, PACKAGED_INSTALL, SOURCE_ROOT
-from src.common.process_lease import ProcessLease
+from src.common.process_lease import ProcessLease, instance_lock_path
 from src.common.runtime_context import RUNTIME_CONTEXT_ENV
 from src.config.shared_models import SHARED_MODELS_ENV
 from src.config.legacy_upgrade_confirmation import LEGACY_UPGRADE_CONFIRM_ENV
@@ -31,6 +31,20 @@ _BOT_CONFIG = Path("config") / "bot_config.toml"
 logger = get_logger("host.layout")
 
 
+def import_journal_path(bot: BotRecord) -> Path:
+    return bot.directory / "temp" / "data-import" / "transaction.json"
+
+
+def pending_import_error(bot: BotRecord) -> Optional[str]:
+    """只有事务记录已移除才允许重新使用实例，读取失败须报告给调用方。"""
+    journal = import_journal_path(bot)
+    try:
+        journal.stat()
+    except FileNotFoundError:
+        return None
+    return f"{bot.name} 存在未完成的数据导入，请重试导入或重启宿主恢复：{journal}"
+
+
 @dataclass(frozen=True)
 class Workspace:
     root: Path
@@ -41,6 +55,18 @@ class Workspace:
     @property
     def host_directory(self) -> Path:
         return self.root / "host"
+
+    def archive_pending(self, bot_id: str) -> bool:
+        """仍在登记表中的 Bot 出现归档记录时，只能继续完成归档。"""
+        return (self.host_directory / "archives" / bot_id / "record.json").is_file()
+
+    def operation_blocker(self, bot: BotRecord, *, retry: Optional[Literal["archive", "import"]] = None) -> Optional[str]:
+        """只允许对应的恢复操作继续处理尚未完成的文件事务。"""
+        if self.archive_pending(bot.bot_id):
+            return None if retry == "archive" else "Bot 存在未完成的归档，请先重试归档"
+        if retry != "import":
+            return pending_import_error(bot)
+        return None
 
 
 def moved_target(directory: Path) -> str:
@@ -66,12 +92,17 @@ def open_workspace(root: Path) -> Workspace:
                 _create_fresh(root, registry)
         from .bot_operations import recover_archives
 
-        recover_archives(Workspace(root=root, registry=registry, config=load_host_config(root)))
+        workspace = Workspace(root=root, registry=registry, config=load_host_config(root))
+        recover_archives(workspace)
         from .transfer_storage import recover_import
 
         webui_migration_error = ""
-        for bot in registry.list_bots():
-            recover_import(bot, root / "host")
+        # 已开始归档的目录可能只剩部分文件，保留登记供重试，启动迁移只处理其余实例。
+        bots = [bot for bot in registry.list_bots() if not workspace.archive_pending(bot.bot_id)]
+        for bot in bots:
+            if pending_import_error(bot):
+                with ProcessLease(instance_lock_path(bot.directory)), ProcessLease(workspace.host_directory / "model-config.lock"):
+                    recover_import(bot, workspace.host_directory)
             credentials = root / "host" / "webui.json" if bot.directory == root else None
             try:
                 migrate_legacy_webui_data(bot.directory, credentials)
@@ -82,7 +113,7 @@ def open_workspace(root: Path) -> Workspace:
                     webui_migration_error = f"旧版 WebUI 凭据未能迁移，请检查宿主日志：{legacy}"
         from .workspace_migration import migrate_workspace_config
 
-        migrate_workspace_config(root, registry.list_bots())
+        migrate_workspace_config(root, bots)
         return Workspace(
             root=root, registry=registry, config=load_host_config(root), webui_migration_error=webui_migration_error,
         )

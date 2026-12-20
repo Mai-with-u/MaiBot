@@ -99,7 +99,9 @@ export function MemoryFactEditorDialog({
               onValueChange={(value) => setValue('scope_type', value as 'person' | 'chat')}
               disabled={Boolean(record)}
             >
-              <SelectTrigger id="fact-scope-type"><SelectValue /></SelectTrigger>
+              <SelectTrigger id="fact-scope-type">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value="person">人物</SelectItem>
                 <SelectItem value="chat">聊天流</SelectItem>
@@ -117,7 +119,11 @@ export function MemoryFactEditorDialog({
           </div>
           <div className="space-y-2 sm:col-span-2">
             <Label htmlFor="fact-key">事实键</Label>
-            <Input id="fact-key" value={form.fact_key} onChange={(event) => setValue('fact_key', event.target.value)} />
+            <Input
+              id="fact-key"
+              value={form.fact_key}
+              onChange={(event) => setValue('fact_key', event.target.value)}
+            />
           </div>
           <div className="space-y-2 sm:col-span-2">
             <Label htmlFor="fact-value">事实内容</Label>
@@ -130,10 +136,19 @@ export function MemoryFactEditorDialog({
           </div>
           <div className="space-y-2">
             <Label htmlFor="fact-profile-section">画像分类</Label>
-            <Select value={form.profile_section} onValueChange={(value) => setValue('profile_section', value)}>
-              <SelectTrigger id="fact-profile-section"><SelectValue /></SelectTrigger>
+            <Select
+              value={form.profile_section}
+              onValueChange={(value) => setValue('profile_section', value)}
+            >
+              <SelectTrigger id="fact-profile-section">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
-                {PROFILE_SECTIONS.map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
+                {PROFILE_SECTIONS.map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
@@ -141,9 +156,13 @@ export function MemoryFactEditorDialog({
             <Label htmlFor="fact-stability">稳定性</Label>
             <Select
               value={form.stability}
-              onValueChange={(value) => setValue('stability', value as MemoryFactWritePayload['stability'])}
+              onValueChange={(value) =>
+                setValue('stability', value as MemoryFactWritePayload['stability'])
+              }
             >
-              <SelectTrigger id="fact-stability"><SelectValue /></SelectTrigger>
+              <SelectTrigger id="fact-stability">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value="stable">稳定</SelectItem>
                 <SelectItem value="temporal">时效性</SelectItem>
@@ -155,9 +174,13 @@ export function MemoryFactEditorDialog({
             <Label htmlFor="fact-cardinality">取值方式</Label>
             <Select
               value={form.cardinality}
-              onValueChange={(value) => setValue('cardinality', value as MemoryFactWritePayload['cardinality'])}
+              onValueChange={(value) =>
+                setValue('cardinality', value as MemoryFactWritePayload['cardinality'])
+              }
             >
-              <SelectTrigger id="fact-cardinality"><SelectValue /></SelectTrigger>
+              <SelectTrigger id="fact-cardinality">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value="single">单值</SelectItem>
                 <SelectItem value="set">多值集合</SelectItem>
@@ -168,9 +191,13 @@ export function MemoryFactEditorDialog({
             <Label htmlFor="fact-polarity">极性</Label>
             <Select
               value={form.polarity}
-              onValueChange={(value) => setValue('polarity', value as MemoryFactWritePayload['polarity'])}
+              onValueChange={(value) =>
+                setValue('polarity', value as MemoryFactWritePayload['polarity'])
+              }
             >
-              <SelectTrigger id="fact-polarity"><SelectValue /></SelectTrigger>
+              <SelectTrigger id="fact-polarity">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value="positive">肯定</SelectItem>
                 <SelectItem value="negative">否定</SelectItem>
@@ -181,9 +208,13 @@ export function MemoryFactEditorDialog({
             <Label htmlFor="fact-authority">信息来源级别</Label>
             <Select
               value={form.authority}
-              onValueChange={(value) => setValue('authority', value as MemoryFactWritePayload['authority'])}
+              onValueChange={(value) =>
+                setValue('authority', value as MemoryFactWritePayload['authority'])
+              }
             >
-              <SelectTrigger id="fact-authority"><SelectValue /></SelectTrigger>
+              <SelectTrigger id="fact-authority">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value="manual">人工维护</SelectItem>
                 <SelectItem value="direct_user">用户直接陈述</SelectItem>
@@ -206,14 +237,29 @@ export function MemoryFactEditorDialog({
           </div>
           <div className="space-y-2 sm:col-span-2">
             <Label htmlFor="fact-reason">修改原因</Label>
-            <Input id="fact-reason" value={form.reason} onChange={(event) => setValue('reason', event.target.value)} />
+            <Input
+              id="fact-reason"
+              value={form.reason}
+              onChange={(event) => setValue('reason', event.target.value)}
+            />
           </div>
         </div>
 
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>取消</Button>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={saving}
+          >
+            取消
+          </Button>
           <Button type="button" onClick={() => onSubmit(form)} disabled={!canSubmit || saving}>
-            {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+            {saving ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="mr-2 h-4 w-4" />
+            )}
             保存事实
           </Button>
         </DialogFooter>

@@ -32,7 +32,10 @@ export function SetupWizardLayout({
   const { t } = useTranslation()
   const { enabled } = useMotion()
   const step = steps[currentStep]
-  const groups = new Map<string, { id: string; label: string; substeps?: { id: string; label: string }[] }>()
+  const groups = new Map<
+    string,
+    { id: string; label: string; substeps?: { id: string; label: string }[] }
+  >()
   for (const item of steps) {
     const group = item.group
     if (group) {
@@ -61,7 +64,11 @@ export function SetupWizardLayout({
         <PageFrame className="p-5 sm:p-7">
           <header className={!hideTitle || headerActions || step.description ? 'mb-4' : undefined}>
             <div className="flex flex-wrap items-center justify-between gap-4">
-              <h1 className={hideTitle ? 'sr-only' : 'text-2xl font-medium sm:text-[32px] sm:leading-tight'}>
+              <h1
+                className={
+                  hideTitle ? 'sr-only' : 'text-2xl font-medium sm:text-[32px] sm:leading-tight'
+                }
+              >
                 {step.title}
               </h1>
               {headerActions && <div className="ml-auto">{headerActions}</div>}
@@ -70,9 +77,15 @@ export function SetupWizardLayout({
               <p className="mt-3 text-sm leading-relaxed sm:text-base">{step.description}</p>
             )}
           </header>
-          {animateContentHeight && enabled ? <AnimatedContentHeight>{children}</AnimatedContentHeight> : children}
+          {animateContentHeight && enabled ? (
+            <AnimatedContentHeight>{children}</AnimatedContentHeight>
+          ) : (
+            children
+          )}
         </PageFrame>
-        <footer className="mt-5 flex flex-wrap items-center justify-between gap-3">{actions}</footer>
+        <footer className="mt-5 flex flex-wrap items-center justify-between gap-3">
+          {actions}
+        </footer>
       </SetupFlip>
     </main>
   )

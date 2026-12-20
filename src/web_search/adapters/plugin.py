@@ -2,7 +2,7 @@ from math import ceil
 from typing import Any, Dict
 
 from src.config.model_configs import APIProvider
-from src.llm_models.exceptions import RespParseException
+from src.llm_models.exceptions import LLMRequestError
 from src.llm_models.model_client.base_client import ClientProviderRegistration, client_registry
 from src.llm_models.model_client.plugin_client import PluginLLMClient
 from src.web_search.config import WebSearchConfigError, WebServiceConfig
@@ -36,7 +36,7 @@ class PluginWebAdapter:
             raise WebSearchConfigError(f"联网插件未声明操作 {operation}")
         try:
             return await self.client.invoke_web(operation, args)
-        except RespParseException as exc:
+        except LLMRequestError as exc:
             raise WebSearchError(f"联网插件调用 {operation} 失败，请查看插件日志") from exc
 
     async def search(self, query: str, count: int) -> SearchResult:

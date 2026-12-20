@@ -4,7 +4,8 @@ from pathlib import Path
 from typing import Dict
 
 import json
-import os
+
+from .atomic_io import atomic_write_text
 
 
 FILES = {"id_map.json", "auto_user_profiles.json", "union_user_ids.json"}
@@ -12,12 +13,7 @@ JOURNAL = "binding_delete_pending.json"
 
 
 def _write(path: Path, content: str) -> None:
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    atomic_write_text(path, content)
 
 
 def recover_binding_delete(directory: Path) -> None:

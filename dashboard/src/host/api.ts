@@ -1,7 +1,14 @@
 import { createApiClient } from '@/lib/http/client'
 import { getControlApiBaseUrl } from '@/lib/api-base'
 
-import { getHostRuntime, setHostRuntime, updateHostBots } from './state'
+import {
+  finishBotAction,
+  getHostRuntime,
+  reportHostListError,
+  setHostRuntime,
+  tryStartBotAction,
+  updateHostBots,
+} from './state'
 import type { HostMode } from './state'
 
 export interface HostBot {
@@ -15,7 +22,15 @@ export interface HostBot {
   initialization_error: string | null
   desired_state: 'running' | 'stopped'
   restart_policy: 'on-failure' | 'never'
-  status: 'starting' | 'migrating' | 'running' | 'stopping' | 'stopped' | 'exited' | 'failed' | 'crash_loop'
+  status:
+    | 'starting'
+    | 'migrating'
+    | 'running'
+    | 'stopping'
+    | 'stopped'
+    | 'exited'
+    | 'failed'
+    | 'crash_loop'
   /** Worker 上报的阶段说明，例如数据迁移进度。 */
   detail: string
   pid: number | null
@@ -50,36 +65,79 @@ export interface CommonSettings {
   revision: string
   webui: Record<string, string | number | boolean | string[]>
 }
-export const saveWebUIStyle = (webui_style: number) => hostApi.patch<CommonSettings>('/api/host/settings/appearance', { body: { webui_style }, headers: mutationHeaders })
-export const getCommonSettings = () => hostApi.get<CommonSettings>('/api/host/settings', { cache: 'no-store' })
-export const saveCommonSettings = (body: CommonSettings) => hostApi.put<CommonSettings>('/api/host/settings', { body, headers: mutationHeaders })
+export const saveWebUIStyle = (webui_style: number) =>
+  hostApi.patch<CommonSettings>('/api/host/settings/appearance', {
+    body: { webui_style },
+    headers: mutationHeaders,
+  })
+export const getCommonSettings = () =>
+  hostApi.get<CommonSettings>('/api/host/settings', { cache: 'no-store' })
+export const saveCommonSettings = (body: CommonSettings) =>
+  hostApi.put<CommonSettings>('/api/host/settings', { body, headers: mutationHeaders })
 
-export const renameHostBot = (id: string, name: string) => hostApi.patch(`/api/host/bots/${id}`, { body: { name }, headers: mutationHeaders })
-export const cloneHostBot = (id: string, name: string) => hostApi.post(`/api/host/bots/${id}/clone`, { body: { name }, headers: mutationHeaders, signal: AbortSignal.timeout(1_800_000) })
-export const archiveHostBot = (id: string) => hostApi.delete<{ directory: string }>(`/api/host/bots/${id}`, { headers: mutationHeaders, signal: AbortSignal.timeout(180_000) })
+export const renameHostBot = (id: string, name: string) =>
+  hostApi.patch(`/api/host/bots/${id}`, { body: { name }, headers: mutationHeaders })
+export const cloneHostBot = (id: string, name: string) =>
+  hostApi.post(`/api/host/bots/${id}/clone`, {
+    body: { name },
+    headers: mutationHeaders,
+    signal: AbortSignal.timeout(1_800_000),
+  })
+export const archiveHostBot = (id: string) =>
+  hostApi.delete<{ directory: string }>(`/api/host/bots/${id}`, {
+    headers: mutationHeaders,
+    signal: AbortSignal.timeout(180_000),
+  })
 export interface HostUpdateCheck {
-  local: { version: string; commit?: string; blocker?: string }
-  latest_commit?: string
-  latest_version?: string
+  local: {
+    version: string
+    commit?: string | null
+    blocker?: string | null
+    deployment_type?: string
+  }
+  latest_commit?: string | null
+  latest_version?: string | null
+  behind?: number
+  update_available?: boolean
   can_apply: boolean
   blocker_messages: string[]
 }
 export interface HostUpdateStatus {
   busy: boolean
-  local: { version: string }
-  last_result: { success: boolean; error: string; rollback_error: string; started_at: number; finished_at: number; to_version: string } | null
+  local: { version: string; commit?: string | null }
+  last_result: {
+    success: boolean
+    error: string
+    rollback_error: string
+    started_at: number
+    finished_at: number
+    to_version: string
+    to_commit?: string
+  } | null
 }
-export const getHostUpdate = () => hostApi.get<HostUpdateStatus>('/api/host/maintenance/update', { cache: 'no-store', signal: AbortSignal.timeout(10_000) })
+export const getHostUpdate = () =>
+  hostApi.get<HostUpdateStatus>('/api/host/maintenance/update', {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(10_000),
+  })
 export const HOST_UPDATE_CHECK_EVENT = 'maibot-host-update-check'
 export async function checkHostUpdate(): Promise<HostUpdateCheck> {
-  const result = await hostApi.post<HostUpdateCheck>('/api/host/maintenance/update/check', { headers: mutationHeaders, signal: AbortSignal.timeout(120_000) })
+  const result = await hostApi.post<HostUpdateCheck>('/api/host/maintenance/update/check', {
+    headers: mutationHeaders,
+    signal: AbortSignal.timeout(120_000),
+  })
   window.dispatchEvent(new CustomEvent(HOST_UPDATE_CHECK_EVENT, { detail: result }))
   return result
 }
-export const applyHostUpdate = (target: string) => hostApi.post('/api/host/maintenance/update', { body: { target }, headers: mutationHeaders, signal: AbortSignal.timeout(600_000) })
+export const applyHostUpdate = (target: string) =>
+  hostApi.post('/api/host/maintenance/update', {
+    body: { target },
+    headers: mutationHeaders,
+    signal: AbortSignal.timeout(600_000),
+  })
 
 let selectionStorageKey = 'maibot-selected-bot'
-let listRequest: Promise<HostBotList> | null = null
+let listRequest: Promise<void> | null = null
 
 export async function bootstrapHostRuntime(): Promise<void> {
   const origin = await getControlApiBaseUrl()
@@ -115,20 +173,22 @@ export async function bootstrapHostRuntime(): Promise<void> {
   if (getHostRuntime().authenticated) await listHostBots()
 }
 
-export function listHostBots(): Promise<HostBotList> {
+export function listHostBots(): Promise<void> {
   listRequest ??= hostApi
     .get<HostBotList>('/api/host/bots', {
       cache: 'no-store',
       signal: AbortSignal.timeout(15_000),
     })
-    .then((result) => {
-      updateHostBots(result.bots)
-      return result
-    })
+    .then(updateHostBots)
     .finally(() => {
       listRequest = null
     })
   return listRequest
+}
+
+/** 轮询与操作后的刷新共用管理页的读取错误，不改变操作本身的结果。 */
+export function refreshHostBots(): Promise<void> {
+  return listHostBots().catch(reportHostListError)
 }
 
 export async function selectHostBot(botId: string | null): Promise<void> {
@@ -155,6 +215,27 @@ export function controlHostBot(botId: string, action: BotAction): Promise<HostBo
     headers: mutationHeaders,
     signal: AbortSignal.timeout(action === 'stop' ? 100_000 : 1_800_000),
   })
+}
+
+/** 串行保护单个 Bot 的启停/重启操作，并在结束后统一刷新宿主 Bot 列表。 */
+export async function runBotAction(
+  botId: string,
+  action: BotAction,
+  options?: { onRefreshError?: (reason: unknown) => void }
+): Promise<HostBot | null> {
+  if (!tryStartBotAction(botId, action)) return null
+  try {
+    return await controlHostBot(botId, action)
+  } finally {
+    try {
+      await listHostBots()
+    } catch (reason) {
+      reportHostListError(reason)
+      options?.onRefreshError?.(reason)
+    } finally {
+      finishBotAction(botId)
+    }
+  }
 }
 
 export interface PluginRequirement {

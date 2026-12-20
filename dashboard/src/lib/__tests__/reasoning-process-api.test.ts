@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { resolveApiPath } from '@/lib/api-base'
@@ -186,6 +187,14 @@ describe('getReasoningPromptFile', () => {
     getMock.mockRejectedValue(new ApiError('读取推理过程文件失败', { status: 404 }))
 
     await expect(getReasoningPromptFile('/data/missing.txt')).rejects.toMatchObject({ status: 404 })
+  })
+
+  it('请求主记录时可以一并读取关联步骤', async () => {
+    await getReasoningPromptFile('planner/chat/100.json', true)
+    expect(getMock).toHaveBeenCalledWith(
+      '/api/webui/reasoning-process/file',
+      expect.objectContaining({ query: { path: 'planner/chat/100.json', include_related: true } })
+    )
   })
 })
 

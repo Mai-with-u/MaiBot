@@ -22,7 +22,10 @@ export interface UseAutoSaveReturn {
   /** 立即保存 */
   saveNow: (sectionName: string, sectionData: unknown) => Promise<void>
   /** 在已开始的自动保存之后执行整份配置写入，并阻塞后来触发的分区写入 */
-  runWithAutoSaveBarrier: <T>(operation: () => Promise<T>) => Promise<T>
+  runWithAutoSaveBarrier: <T>(
+    operation: () => Promise<T>,
+    options?: { sections?: readonly string[] }
+  ) => Promise<T>
   /** 取消尚未执行的自动保存，并等待已开始的保存结束 */
   cancelPendingAutoSave: () => Promise<void>
   /** 将当前修订标记为已同步（用于重新加载配置后丢弃旧状态） */
@@ -46,7 +49,12 @@ export function useAutoSave(
   setHasUnsavedChanges: (hasChanges: boolean) => void,
   options: UseAutoSaveOptions = {}
 ): UseAutoSaveReturn {
-  const { debounceMs = 2000, onSaveSuccess, onSaveError, saveSection = updateBotConfigSection } = options
+  const {
+    debounceMs = 2000,
+    onSaveSuccess,
+    onSaveError,
+    saveSection = updateBotConfigSection,
+  } = options
   const sectionStatesRef = useRef(new Map<string, SectionSaveState>())
   const activeSaveCountRef = useRef(0)
   const isMountedRef = useRef(true)
@@ -160,7 +168,19 @@ export function useAutoSave(
   )
 
   const runWithAutoSaveBarrier = useCallback(
-    async <T>(operation: () => Promise<T>): Promise<T> => {
+    async <T>(
+      operation: () => Promise<T>,
+      barrierOptions?: { sections?: readonly string[] }
+    ): Promise<T> => {
+      const affectedSections = barrierOptions?.sections
+      if (affectedSections?.length) {
+        for (const sectionName of affectedSections) {
+          const sectionState = getSectionState(sectionName)
+          sectionState.revision += 1
+        }
+        updateUnsavedState()
+      }
+
       const revisionsAtStart = new Map<string, number>()
       const activeSaveChains: Promise<void>[] = []
       for (const [sectionName, sectionState] of sectionStatesRef.current) {
@@ -206,7 +226,7 @@ export function useAutoSave(
       )
       return await operationPromise
     },
-    [setAutoSaving, updateUnsavedState]
+    [getSectionState, setAutoSaving, updateUnsavedState]
   )
 
   // 等待已入队请求后再让手动保存继续，避免较旧的分区请求覆盖整份配置。

@@ -24,7 +24,7 @@ vi.mock('@/components/markdown-renderer', () => ({
 }))
 
 vi.mock('@/hooks/use-toast', () => ({
-  useToast: () => toastState,
+  useToasts: () => toastState,
 }))
 
 vi.mock('@/hooks/use-media-query', () => ({

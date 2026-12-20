@@ -1,5 +1,6 @@
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
+import heapq
 import random
 
 
@@ -52,24 +53,13 @@ def weighted_sample(population: List[Dict], k: int) -> List[Dict]:
     if len(population) <= k:
         return population.copy()
 
-    selected: List[Dict] = []
-    population_copy = population.copy()
-
-    for _ in range(min(k, len(population_copy))):
-        weights = _compute_weights(population_copy)
-        total_weight = sum(weights)
-        if total_weight <= 0:
-            # 回退到均匀随机
-            idx = random.randint(0, len(population_copy) - 1)
-            selected.append(population_copy.pop(idx))
-            continue
-
-        threshold = random.uniform(0, total_weight)
-        cumulative = 0.0
-        for idx, weight in enumerate(weights):
-            cumulative += weight
-            if threshold <= cumulative:
-                selected.append(population_copy.pop(idx))
-                break
-
-    return selected
+    weights = _compute_weights(population)
+    # Efraimidis–Spirakis：键越大越优先，heapq 只保留 Top-K。
+    keyed: List[Tuple[float, Dict]] = []
+    for item, weight in zip(population, weights, strict=True):
+        if weight <= 0:
+            key = random.random()
+        else:
+            key = random.random() ** (1.0 / weight)
+        keyed.append((key, item))
+    return [item for _key, item in heapq.nlargest(k, keyed, key=lambda pair: pair[0])]

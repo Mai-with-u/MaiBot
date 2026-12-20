@@ -20,7 +20,9 @@ export function PluginFeedback({ pluginId }: { pluginId: string }) {
   return (
     <section className="space-y-3" aria-label="评论与开发者回复">
       <div className="flex items-center justify-between gap-2">
-        <h4 data-plugin-stats-heading="true" className="text-sm font-semibold">最近评论</h4>
+        <h4 data-plugin-stats-heading="true" className="text-sm font-semibold">
+          最近评论
+        </h4>
         <Button
           type="button"
           variant="ghost"
@@ -31,22 +33,47 @@ export function PluginFeedback({ pluginId }: { pluginId: string }) {
           disabled={feedback.isFetching}
           onClick={() => void feedback.refetch()}
         >
-          <RefreshCw aria-hidden="true" className={`h-4 w-4 ${feedback.isFetching ? 'motion-safe:animate-spin' : ''}`} />
+          <RefreshCw
+            aria-hidden="true"
+            className={`h-4 w-4 ${feedback.isFetching ? 'motion-safe:animate-spin' : ''}`}
+          />
         </Button>
       </div>
-      {feedback.isPending && <p className="text-sm text-muted-foreground">正在读取评论…</p>}
-      {feedback.isError && <p role="alert" className="text-sm text-destructive">{feedback.error.message}，可点击刷新重试。</p>}
+      {feedback.isPending && <p className="text-muted-foreground text-sm">正在读取评论…</p>}
+      {feedback.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {feedback.error.message}，可点击刷新重试。
+        </p>
+      )}
       {!feedback.isError && feedback.data && (
         <>
-          {feedback.data.items.length === 0 && <p className="text-sm text-muted-foreground">暂无评论。</p>}
-          {feedback.data.items.map((item) => <PluginReviewItem key={item.id} item={item} />)}
+          {feedback.data.items.length === 0 && (
+            <p className="text-muted-foreground text-sm">暂无评论。</p>
+          )}
+          {feedback.data.items.map((item) => (
+            <PluginReviewItem key={item.id} item={item} />
+          ))}
           <div className="flex items-center gap-2">
-            {offset > 0 && <Button variant="outline" size="sm" onClick={() => setOffset(Math.max(0, offset - 20))}>上一页</Button>}
+            {offset > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setOffset(Math.max(0, offset - 20))}
+              >
+                上一页
+              </Button>
+            )}
             {feedback.data.next_offset !== null && (
-              <Button variant="outline" size="sm" onClick={() => {
-                const next = feedback.data?.next_offset
-                if (next != null) setOffset(next)
-              }}>下一页</Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const next = feedback.data?.next_offset
+                  if (next != null) setOffset(next)
+                }}
+              >
+                下一页
+              </Button>
             )}
           </div>
         </>

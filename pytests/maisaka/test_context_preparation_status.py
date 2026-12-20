@@ -1,6 +1,7 @@
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
 
@@ -9,11 +10,13 @@ import pytest
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import MessageSequence
 from src.maisaka import reasoning_engine
-from src.maisaka.context.messages import SessionBackedMessage
+from src.maisaka.context.messages import ReferenceMessage, SessionBackedMessage
+from src.maisaka.runtime import MaisakaHeartFlowChatting
 
 
+@pytest.mark.parametrize("receive_late", [False, True])
 @pytest.mark.asyncio
-async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.MonkeyPatch, receive_late: bool) -> None:
     statuses = []
     logs = []
     started = asyncio.Event()
@@ -41,33 +44,43 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     monkeypatch.setattr(reasoning_engine, "resolve_enable_visual_planner", lambda: True)
     monkeypatch.setattr(reasoning_engine.logger, "info", logs.append)
     engine = object.__new__(reasoning_engine.MaisakaReasoningEngine)
-    engine._runtime = SimpleNamespace(
+    engine._force_reply_without_tools = False
+    history = []
+    select_history = Mock(side_effect=lambda messages, **kwargs: (list(messages) if messages else history, "test"))
+    engine._runtime = cast(MaisakaHeartFlowChatting, SimpleNamespace(
         session_id="session",
         log_prefix="[测试]",
         _chat_history=[],
+        _max_context_size=100,
+        chat_stream=SimpleNamespace(is_group_session=False),
+        _chat_loop_service=SimpleNamespace(select_llm_context_messages=select_history),
         _cycle_counter=1,
         _consecutive_wait_count=0,
         _update_stage_status=lambda *args, **kwargs: statuses.append(args),
-    )
+    ))
     engine._build_action_tool_definitions = AsyncMock(return_value=([], "工具目录"))
-    engine._refresh_jargon_reference_message = AsyncMock(return_value=None)
+    reference = ReferenceMessage("final", datetime(2026, 1, 3))
+    engine._refresh_jargon_reference_message = AsyncMock(
+        side_effect=[ReferenceMessage("stale", datetime(2026, 1, 2)), reference] if receive_late else [None]
+    )
     engine._emit_flow_step = AsyncMock()
     engine._run_interruptible_planner = AsyncMock()
     late = SessionMessage("late", datetime(2026, 1, 1), "test")
     late.session_id = "session"
     sent = SessionMessage("sent", datetime(2026, 1, 2), "test")
     sent.session_id = "session"
-    engine._runtime._chat_history.append(
-        SessionBackedMessage.from_session_message(
-            sent, raw_message=MessageSequence(components=[]), visible_text="sent", source_kind="guided_reply"
+    if receive_late:
+        engine._runtime._chat_history.append(
+            SessionBackedMessage.from_session_message(
+                sent, raw_message=MessageSequence(components=[]), visible_text="sent", source_kind="guided_reply"
+            )
         )
-    )
-    pending = []
+    pending: list[SessionMessage] = []
     engine._runtime._has_pending_messages = lambda: bool(pending)
     engine._runtime._wait_for_message_quiet_period = AsyncMock()
     engine._runtime._mark_message_turn_unscheduled = lambda: None
     engine._runtime._collect_pending_messages = lambda: [pending.pop()]
-    engine._build_history_message = AsyncMock(
+    engine._build_history_message = Mock(
         return_value=SessionBackedMessage.from_session_message(
             late, raw_message=MessageSequence(components=[]), visible_text="late"
         )
@@ -76,7 +89,7 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
 
     task = asyncio.create_task(
         engine._run_planner_request(
-            trigger_message=None,
+            trigger_message=SessionMessage("first", datetime(2025, 12, 31), "test"),
             source_messages=[],
             round_index=0,
             round_text="第 1 轮",
@@ -87,15 +100,29 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     await asyncio.sleep(0)
     assert statuses[-1] == ("组织上下文", "正在等待：人物画像")
     assert not any("上下文准备" in entry for entry in logs)
-    pending.append(late)
+    if receive_late:
+        pending.append(late)
     release_profile.set()
     await task
     assert not pending
-    assert state.reply_target_message is late
-    assert state.preparation_messages == [late]
-    assert engine._runtime._chat_history[0].message_id == "late"
-    assert profile_inputs[-1] == [late]
-    assert image_inputs[-1] == [late]
+    planner_history, reason = engine._run_interruptible_planner.call_args.kwargs["preselected_history"]
+    if receive_late:
+        assert state.reply_target_message is late
+        assert state.preparation_messages == [late]
+        assert [message.message_id for message in planner_history[:-1]] == ["late", "sent"]
+        assert planner_history[-1] is reference
+        assert engine._runtime._chat_history == planner_history
+        assert select_history.call_count == 2
+        assert profile_inputs[-1] == [late]
+        assert image_inputs[-1] == [late]
+    else:
+        select_history.assert_called_once_with([], request_kind="planner", max_context_size=100, is_group_chat=False)
+        assert planner_history is history
+    shared_history = engine._build_action_tool_definitions.call_args.kwargs["selected_history"]
+    assert engine._refresh_jargon_reference_message.call_args.kwargs["selected_history"] is shared_history
+    assert all(not call.kwargs["persist"] for call in engine._refresh_jargon_reference_message.await_args_list)
+    assert shared_history == (planner_history[:-1] if receive_late else planner_history)
+    assert reason == "test"
     assert engine._run_interruptible_planner.call_args.kwargs["injected_user_messages"] == ["记忆", "画像", "图片"]
     assert engine._run_interruptible_planner.call_args.kwargs["deferred_tools_reminder"] == "工具目录"
     (summary,) = [entry for entry in logs if "上下文准备" in entry]

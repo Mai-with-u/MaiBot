@@ -1,20 +1,8 @@
 import { useState } from 'react'
-import {
-  ArrowRight,
-  Bot,
-  CheckCircle2,
-  Loader2,
-  XCircle,
-} from 'lucide-react'
+import { ArrowRight, Bot, CheckCircle2, Loader2, XCircle } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
@@ -124,31 +112,27 @@ export function BackendSetupWizard({ open }: BackendSetupWizardProps) {
     } catch (err) {
       setIsSubmitting(false)
       setTestStatus('error')
-      setTestError(
-        err instanceof Error ? err.message : '保存配置失败，请重试'
-      )
+      setTestError(err instanceof Error ? err.message : '保存配置失败，请重试')
     }
   }
 
   const isFormValid = name.trim() !== '' && /^https?:\/\/.+/.test(url) && !url.endsWith('/')
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background">
+    <div className="bg-background fixed inset-0 z-50 flex items-center justify-center">
       {/* Background decoration */}
-      <div className="absolute inset-0 overflow-hidden pointer-events-none">
-        <div className="absolute left-1/4 top-1/4 h-64 w-64 md:h-96 md:w-96 rounded-full bg-primary/5 blur-3xl" />
-        <div className="absolute right-1/4 bottom-1/4 h-64 w-64 md:h-96 md:w-96 rounded-full bg-secondary/5 blur-3xl" />
+      <div className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div className="bg-primary/5 absolute top-1/4 left-1/4 h-64 w-64 rounded-full blur-3xl md:h-96 md:w-96" />
+        <div className="bg-secondary/5 absolute right-1/4 bottom-1/4 h-64 w-64 rounded-full blur-3xl md:h-96 md:w-96" />
       </div>
 
-      <Card className="relative z-10 max-w-md w-full mx-4 shadow-lg">
+      <Card className="relative z-10 mx-4 w-full max-w-md shadow-lg">
         <CardHeader className="text-center">
-          <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/10">
-            <Bot className="h-6 w-6 text-primary" />
+          <div className="bg-primary/10 mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-2xl">
+            <Bot className="text-primary h-6 w-6" />
           </div>
           <CardTitle className="text-2xl">欢迎使用 MaiBot</CardTitle>
-          <CardDescription>
-            配置您的第一个后端连接以开始使用
-          </CardDescription>
+          <CardDescription>配置您的第一个后端连接以开始使用</CardDescription>
         </CardHeader>
 
         <CardContent className="space-y-6">
@@ -167,9 +151,7 @@ export function BackendSetupWizard({ open }: BackendSetupWizardProps) {
               }}
               onBlur={() => validateName(name)}
             />
-            {nameError && (
-              <p className="text-sm text-destructive">{nameError}</p>
-            )}
+            {nameError && <p className="text-destructive text-sm">{nameError}</p>}
           </div>
 
           {/* Backend URL field */}
@@ -192,9 +174,7 @@ export function BackendSetupWizard({ open }: BackendSetupWizardProps) {
               }}
               onBlur={() => validateUrl(url)}
             />
-            {urlError && (
-              <p className="text-sm text-destructive">{urlError}</p>
-            )}
+            {urlError && <p className="text-destructive text-sm">{urlError}</p>}
           </div>
 
           {/* Test connection */}
@@ -224,19 +204,15 @@ export function BackendSetupWizard({ open }: BackendSetupWizardProps) {
             )}
 
             {testStatus === 'error' && (
-              <div className="flex items-start gap-2 text-sm text-destructive">
-                <XCircle className="h-4 w-4 mt-0.5 shrink-0" />
+              <div className="text-destructive flex items-start gap-2 text-sm">
+                <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>{testError || '无法连接'}</span>
               </div>
             )}
           </div>
 
           {/* Submit button */}
-          <Button
-            onClick={handleFinish}
-            disabled={!isFormValid || isSubmitting}
-            className="w-full"
-          >
+          <Button onClick={handleFinish} disabled={!isFormValid || isSubmitting} className="w-full">
             {isSubmitting ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />

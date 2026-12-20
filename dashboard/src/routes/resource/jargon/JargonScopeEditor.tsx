@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -59,12 +59,17 @@ export function JargonScopeEditor({
   const [inherit, setInherit] = useState<number>()
   const history = Boolean(jargon.archived)
   const key = ['jargon', 'versions', jargon.content, history]
-  const versions = useQuery({ queryKey: key, queryFn: () => getJargonVersions(jargon.content, history) })
+  const versions = useQuery({
+    queryKey: key,
+    queryFn: () => getJargonVersions(jargon.content, history),
+  })
   const [editVersions, setEditVersions] = useState<Jargon[]>()
-  useEffect(() => {
-    if (versions.data && (!dirty || !editVersions)) setEditVersions(versions.data)
-  }, [dirty, versions.data, editVersions])
-  const revisions = Object.fromEntries((editVersions ?? []).filter(row => !row.archived).map(row => [row.id, row.revision ?? 0]))
+  if (versions.data && (!dirty || !editVersions) && editVersions !== versions.data) {
+    setEditVersions(versions.data)
+  }
+  const revisions = Object.fromEntries(
+    (editVersions ?? []).filter((row) => !row.archived).map((row) => [row.id, row.revision ?? 0])
+  )
   const evidence = useQuery({
     queryKey: ['jargon', 'evidence', jargon.id, page],
     queryFn: () => getJargonEvidence(jargon.id, page * 20),
@@ -102,11 +107,16 @@ export function JargonScopeEditor({
   const allShared = groups.some((group) => group.is_global)
   const groupedChats = new Set(groups.flatMap((group) => group.session_ids))
   const destinations = [
-    ...groups.map((g) => ({ label: `共享组 · ${g.name}${g.is_global ? '（所有聊天）' : ''}`, value: JSON.stringify(['group', g.id]) })),
-    ...chats.filter((c) => !allShared && !groupedChats.has(c.session_id)).map((c) => ({
-      label: formatChatDisplayName(c.chat_name, c.account_id),
-      value: JSON.stringify(['chat', c.session_id]),
+    ...groups.map((g) => ({
+      label: `共享组 · ${g.name}${g.is_global ? '（所有聊天）' : ''}`,
+      value: JSON.stringify(['group', g.id]),
     })),
+    ...chats
+      .filter((c) => !allShared && !groupedChats.has(c.session_id))
+      .map((c) => ({
+        label: formatChatDisplayName(c.chat_name, c.account_id),
+        value: JSON.stringify(['chat', c.session_id]),
+      })),
   ]
   const change = useMutation({
     onMutate: () => onChangingScope(true),
@@ -160,26 +170,34 @@ export function JargonScopeEditor({
           {evidence.data?.map((e) => (
             <details key={e.id} className="rounded border px-3 py-2">
               <summary className="cursor-pointer text-sm">
-                {e.source_name} · {e.recorded_at ? new Date(e.recorded_at).toLocaleString() : '历史线索'}
+                {e.source_name} ·{' '}
+                {e.recorded_at ? new Date(e.recorded_at).toLocaleString() : '历史线索'}
               </summary>
               <div className="mt-2 space-y-3 text-sm">
-                {e.excerpt && <p className="whitespace-pre-wrap break-words">{e.excerpt}</p>}
+                {e.excerpt && <p className="break-words whitespace-pre-wrap">{e.excerpt}</p>}
                 {e.passages?.map((passage, index) => (
                   <ul key={index} className="space-y-2">
                     {passage.map((message, i) => (
                       <li key={i}>
-                        <div className="text-xs text-muted-foreground">
-                          {message.sender} · <time dateTime={message.time}>{new Date(message.time).toLocaleString()}</time>
+                        <div className="text-muted-foreground text-xs">
+                          {message.sender} ·{' '}
+                          <time dateTime={message.time}>
+                            {new Date(message.time).toLocaleString()}
+                          </time>
                         </div>
-                        <p className="whitespace-pre-wrap break-words">{message.text}</p>
+                        <p className="break-words whitespace-pre-wrap">{message.text}</p>
                       </li>
                     ))}
                   </ul>
                 ))}
-                {!!e.unavailable && <p className="text-muted-foreground">{e.unavailable} 条消息无法还原原文</p>}
+                {!!e.unavailable && (
+                  <p className="text-muted-foreground">{e.unavailable} 条消息无法还原原文</p>
+                )}
                 {!e.excerpt && !e.passages?.length && !e.unavailable && (
                   <p className="text-muted-foreground">
-                    {e.passages === undefined && e.evidence ? '这条线索只返回了消息引用，尚未取得聊天原文' : '这条线索没有可读的原文'}
+                    {e.passages === undefined && e.evidence
+                      ? '这条线索只返回了消息引用，尚未取得聊天原文'
+                      : '这条线索没有可读的原文'}
                   </p>
                 )}
               </div>
@@ -254,10 +272,17 @@ export function JargonScopeEditor({
               </SelectContent>
             </Select>
           </div>
-          {promoting && <p className="text-muted-foreground text-xs">转换后无法转回普通词条。各聊天优先使用通用释义，默认允许用新线索更新。</p>}
-          {action === 'move' && !promoting &&
+          {promoting && (
+            <p className="text-muted-foreground text-xs">
+              转换后无法转回普通词条。各聊天优先使用通用释义，默认允许用新线索更新。
+            </p>
+          )}
+          {action === 'move' &&
+            !promoting &&
             active
-              .filter((r) => r.scope_kind !== 'global' && r.id !== current.id && r.id !== target?.id)
+              .filter(
+                (r) => r.scope_kind !== 'global' && r.id !== current.id && r.id !== target?.id
+              )
               .map((r) => (
                 <Label key={r.id} className="flex items-center gap-1 text-xs">
                   <Checkbox
@@ -336,7 +361,11 @@ export function JargonScopeEditor({
         panelTab={tab}
         disableSelection={dirty || busy || versions.isPending}
       />
-      {versions.isPending && <p role="status" className="text-muted-foreground text-xs">正在读取作用域…</p>}
+      {versions.isPending && (
+        <p role="status" className="text-muted-foreground text-xs">
+          正在读取作用域…
+        </p>
+      )}
       {versions.error && <p role="alert">{versions.error.message}</p>}
     </>
   )

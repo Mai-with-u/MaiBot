@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * AppearanceTab 特征化测试
  *
@@ -14,7 +15,8 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AppearanceTab } from '../AppearanceTab'
-import type { AnimationSettings } from '@/lib/animation-context'
+import type { AnimationSettings } from '@/hooks/use-animation'
+import { deleteAsset } from '@/lib/asset-store'
 import type { ThemeProviderState } from '@/lib/theme-context'
 import { DEFAULT_ACCENT_COLOR_HEX, DEFAULT_ACCENT_COLOR_HSL, hexToHSL } from '@/lib/theme/palette'
 import { applyThemePipeline } from '@/lib/theme/pipeline'
@@ -26,17 +28,6 @@ import {
   defaultLightTokens,
 } from '@/lib/theme/tokens'
 import type { BackgroundEffects, ThemeTokens, UserThemeConfig } from '@/lib/theme/tokens'
-
-// Radix Select / Slider 在 jsdom 里会读 pointer capture；setup 未补，用普通函数避免 restoreMocks 清空
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
 
 const toastMock = vi.fn()
 
@@ -65,6 +56,11 @@ vi.mock('@/lib/theme/pipeline', async (importOriginal) => {
 vi.mock('@/lib/theme/storage', () => ({
   exportThemeJSON: vi.fn(),
   importThemeJSON: vi.fn(),
+}))
+
+vi.mock('@/lib/asset-store', () => ({
+  deleteAsset: vi.fn(),
+  getAsset: vi.fn(),
 }))
 
 // CodeMirror 编辑器桩：暴露受控 textarea 以驱动 onChange
@@ -193,6 +189,7 @@ beforeEach(() => {
   animationState = { enableAnimations: true, setEnableAnimations: vi.fn() }
   vi.mocked(exportThemeJSON).mockReturnValue('{"mock":"theme"}')
   vi.mocked(importThemeJSON).mockReturnValue({ success: true, errors: [] })
+  vi.mocked(deleteAsset).mockResolvedValue(undefined)
 })
 
 afterEach(() => {
@@ -224,12 +221,15 @@ describe('AppearanceTab 主题模式与界面风格', () => {
     const user = userEvent.setup()
     render(<AppearanceTab />)
 
-    expect(screen.getByRole('button', { name: /settings\.appearance\.dashboardStyles\.modern\.label/ })).toHaveAttribute(
-      'aria-pressed',
-      'true'
-    )
+    expect(
+      screen.getByRole('button', { name: /settings\.appearance\.dashboardStyles\.modern\.label/ })
+    ).toHaveAttribute('aria-pressed', 'true')
 
-    await user.click(screen.getByRole('button', { name: /settings\.appearance\.dashboardStyles\.future-retro\.label/ }))
+    await user.click(
+      screen.getByRole('button', {
+        name: /settings\.appearance\.dashboardStyles\.future-retro\.label/,
+      })
+    )
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({ dashboardStyle: 'future-retro' })
   })
 
@@ -270,9 +270,7 @@ describe('AppearanceTab 主题模式与界面风格', () => {
     expect(
       screen.getByRole('button', { name: 'settings.appearance.retroTextureCoarse' })
     ).toHaveAttribute('aria-pressed', 'true')
-    await user.click(
-      screen.getByRole('button', { name: 'settings.appearance.retroTextureDots' })
-    )
+    await user.click(screen.getByRole('button', { name: 'settings.appearance.retroTextureDots' }))
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleConfig: {
         futureRetro: {
@@ -325,9 +323,30 @@ describe('AppearanceTab 主题色', () => {
     await new Promise((resolve) => setTimeout(resolve, 260))
     expect(themeState.updateThemeConfig).not.toHaveBeenCalled()
 
-    // 预览仍是默认主题色
-    const lastCall = vi.mocked(applyThemePipeline).mock.calls.at(-1)
-    expect(lastCall?.[0].accentColor).toBe(DEFAULT_ACCENT_COLOR_HSL)
+    // 相等短路：未形成有效新预览时不额外重跑样式管线
+    expect(applyThemePipeline).not.toHaveBeenCalled()
+  })
+
+  it('卸载时取消未落盘的强调色防抖并回滚预览样式', async () => {
+    const user = userEvent.setup()
+    const { unmount } = render(<AppearanceTab />)
+
+    const input = screen.getByRole('textbox', { name: 'settings.appearance.accentPrimary' })
+    await user.clear(input)
+    await user.type(input, '#ff0000')
+    await waitFor(() => {
+      expect(vi.mocked(applyThemePipeline).mock.calls.at(-1)?.[0].accentColor).toBe(
+        hexToHSL('#FF0000')
+      )
+    })
+
+    vi.mocked(applyThemePipeline).mockClear()
+    vi.mocked(themeState.updateThemeConfig).mockClear()
+    unmount()
+
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(themeState.updateThemeConfig).not.toHaveBeenCalled()
+    expect(vi.mocked(applyThemePipeline).mock.calls.at(-1)?.[0].accentColor).toBe('')
   })
 
   it('重置主题色按钮立即回写默认 accentColor 并还原输入框', async () => {
@@ -396,6 +415,22 @@ describe('AppearanceTab 自定义 CSS', () => {
 })
 
 describe('AppearanceTab 主题导入/导出与重置', () => {
+  it('主题配置损坏时显示导出错误并停止下载', async () => {
+    const user = userEvent.setup()
+    const createUrlSpy = vi.spyOn(URL, 'createObjectURL')
+    vi.mocked(exportThemeJSON).mockImplementationOnce(() => {
+      throw new Error('无法解析本地主题配置 maibot-theme-style-custom-css')
+    })
+    render(<AppearanceTab />)
+    await user.click(screen.getByRole('button', { name: 'settings.appearance.exportTheme' }))
+    expect(createUrlSpy).not.toHaveBeenCalled()
+    expect(toastMock).toHaveBeenCalledWith({
+      title: 'settings.other.exportFailed',
+      description: '无法解析本地主题配置 maibot-theme-style-custom-css',
+      variant: 'destructive',
+    })
+  })
+
   it('导出主题：生成 JSON Blob 触发下载并释放对象 URL', async () => {
     const user = userEvent.setup()
     const createUrlSpy = vi.spyOn(URL, 'createObjectURL')
@@ -440,6 +475,28 @@ describe('AppearanceTab 主题导入/导出与重置', () => {
       })
     } finally {
       vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
+  it('导入主题成功后立即卸载组件，1 秒后仍能触发 location.reload', () => {
+    vi.useFakeTimers()
+    const reloadSpy = vi.fn()
+    vi.stubGlobal('location', { ...window.location, reload: reloadSpy })
+    try {
+      vi.stubGlobal('FileReader', MockFileReader)
+      mockFileText = '{"version":1}'
+      vi.mocked(importThemeJSON).mockReturnValue({ success: true, errors: [] })
+
+      const { container, unmount } = render(<AppearanceTab />)
+      uploadThemeFile(container)
+      unmount()
+
+      expect(reloadSpy).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1000)
+      expect(reloadSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
       vi.useRealTimers()
     }
   })
@@ -523,6 +580,22 @@ describe('AppearanceTab 样式微调与背景设置', () => {
         },
       })
     )
+  })
+
+  it('背景设置：替换不再被引用的旧 assetId 后立即回收 Blob URL 并删库', async () => {
+    const user = userEvent.setup()
+    themeState = makeThemeState({
+      styleBackgroundConfig: {
+        modern: { page: { ...defaultBackgroundConfig, assetId: 'asset-old', type: 'image' } },
+      },
+    })
+    render(<AppearanceTab />)
+
+    await user.click(screen.getByRole('button', { name: 'settings.appearance.backgroundGroup' }))
+    const panel = await screen.findByRole('tabpanel')
+    await user.click(within(panel).getByRole('button', { name: 'mock-select-asset' }))
+
+    await waitFor(() => expect(deleteAsset).toHaveBeenCalledWith('asset-old'))
   })
 
   it('背景设置：效果与组件 CSS 修改在草稿上累积后持久化', async () => {
@@ -698,6 +771,7 @@ describe('AppearanceTab 样式微调 token 写入', () => {
         },
       },
     })
+    expect(applyThemePipeline).not.toHaveBeenCalled()
   })
 
   it('字体排版：字族与行高 Select 分别写入对应 token', async () => {
@@ -710,7 +784,9 @@ describe('AppearanceTab 样式微调 token 写入', () => {
     expect(comboboxes[0]).toHaveTextContent('settings.appearance.fontFamilySans')
 
     await user.click(comboboxes[0])
-    await user.click(await screen.findByRole('option', { name: 'settings.appearance.fontFamilySerif' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'settings.appearance.fontFamilySerif' })
+    )
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleTokenOverrides: {
         modern: {
@@ -722,7 +798,9 @@ describe('AppearanceTab 样式微调 token 写入', () => {
     })
 
     await user.click(comboboxes[0])
-    await user.click(await screen.findByRole('option', { name: 'settings.appearance.fontFamilyMono' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'settings.appearance.fontFamilyMono' })
+    )
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleTokenOverrides: {
         modern: {
@@ -888,9 +966,7 @@ describe('AppearanceTab 样式微调 token 写入', () => {
     })
     const { rerender } = render(<AppearanceTab />)
     const region = await openStyleGroup(user, 'settings.appearance.visualGroup')
-    expect(within(region).getByRole('combobox')).toHaveTextContent(
-      'settings.appearance.shadowNone'
-    )
+    expect(within(region).getByRole('combobox')).toHaveTextContent('settings.appearance.shadowNone')
     const blurSwitch = within(region).getByRole('switch', {
       name: 'settings.appearance.blurLabel',
     })
@@ -976,7 +1052,9 @@ describe('AppearanceTab 样式微调 token 写入', () => {
 
     const typography = await openStyleGroup(user, 'settings.appearance.typographyGroup')
     await user.click(within(typography).getAllByRole('combobox')[0])
-    await user.click(await screen.findByRole('option', { name: 'settings.appearance.fontFamilySans' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'settings.appearance.fontFamilySans' })
+    )
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleTokenOverrides: {
         modern: {
@@ -1058,7 +1136,9 @@ describe('AppearanceTab 样式微调 token 写入', () => {
     expect(speedSelect).toHaveTextContent('settings.appearance.animationNormal')
 
     await user.click(speedSelect)
-    await user.click(await screen.findByRole('option', { name: 'settings.appearance.animationOff' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'settings.appearance.animationOff' })
+    )
     expect(animationState.setEnableAnimations).toHaveBeenCalledWith(false)
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleTokenOverrides: {
@@ -1067,7 +1147,9 @@ describe('AppearanceTab 样式微调 token 写入', () => {
     })
 
     await user.click(speedSelect)
-    await user.click(await screen.findByRole('option', { name: 'settings.appearance.animationFast' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'settings.appearance.animationFast' })
+    )
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleTokenOverrides: {
         modern: { animation: { 'anim-duration-normal': '100ms' } },
@@ -1075,7 +1157,9 @@ describe('AppearanceTab 样式微调 token 写入', () => {
     })
 
     await user.click(speedSelect)
-    await user.click(await screen.findByRole('option', { name: 'settings.appearance.animationSlow' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'settings.appearance.animationSlow' })
+    )
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleTokenOverrides: {
         modern: { animation: { 'anim-duration-normal': '500ms' } },
@@ -1100,7 +1184,9 @@ describe('AppearanceTab 样式微调 token 写入', () => {
     )
 
     await user.click(within(region).getByRole('combobox'))
-    await user.click(await screen.findByRole('option', { name: 'settings.appearance.animationFast' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'settings.appearance.animationFast' })
+    )
     expect(animationState.setEnableAnimations).toHaveBeenCalledWith(true)
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleTokenOverrides: {
@@ -1132,7 +1218,9 @@ describe('AppearanceTab 样式微调 token 写入', () => {
       'settings.appearance.animationSlow'
     )
 
-    await user.click(within(screen.getByRole('region')).getByRole('button', { name: /resetDefault/ }))
+    await user.click(
+      within(screen.getByRole('region')).getByRole('button', { name: /resetDefault/ })
+    )
     expect(themeState.updateThemeConfig).toHaveBeenCalledWith({
       styleTokenOverrides: { modern: {} },
     })
@@ -1200,7 +1288,9 @@ describe('AppearanceTab 未来复古 token 与滑块', () => {
     themeState = makeThemeState({
       dashboardStyle: 'future-retro',
       styleTokenOverrides: {
-        'future-retro': { typography: { 'font-size-base': '1.125rem' } as ThemeTokens['typography'] },
+        'future-retro': {
+          typography: { 'font-size-base': '1.125rem' } as ThemeTokens['typography'],
+        },
       },
       styleConfig: {
         futureRetro: { ...DEFAULT_FUTURE_RETRO_STYLE_CONFIG, textureStyle: 'none' },

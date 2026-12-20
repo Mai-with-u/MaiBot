@@ -4,8 +4,6 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import asyncio
-import json
-import traceback
 
 from src.chat.message_receive.message import SessionMessage
 from src.chat.replyer.replyer_manager import replyer_manager
@@ -13,7 +11,6 @@ from src.chat.utils.utils import get_bot_account, is_bot_self
 from src.cli.maisaka_cli_sender import CLI_PLATFORM_NAME, render_cli_message
 from src.common.data_models.message_component_data_model import TextComponent, VoiceComponent
 from src.common.data_models.reply_generation_data_models import ReplyGenerationResult, build_reply_monitor_detail
-from src.common.llm_json import parse_llm_json
 from src.common.logger import get_logger
 from src.config import config as config_module
 from src.core.tooling import (
@@ -51,33 +48,6 @@ _DUPLICATE_TARGET_REPLY_REMINDER_TEMPLATE = (
     "你刚刚已经回复过这条消息，你刚刚的发言是：“{previous_reply}”\n"
     "你现在想再次回复这条消息，进行补充，注意请不要和之前你的发言重复。"
 )
-
-
-def _normalize_reply_arguments(raw_arguments: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """兼容模型把 reply 参数重复包裹在 arguments 字段中的情况。"""
-
-    if set(raw_arguments) != {"arguments"}:
-        return raw_arguments, ""
-
-    wrapped_arguments = raw_arguments["arguments"]
-    if not isinstance(wrapped_arguments, str):
-        return raw_arguments, (
-            "reply 工具参数结构错误：顶层 `arguments` 应为包含 reply 参数的 JSON 字符串，"
-            f"实际类型为 {type(wrapped_arguments).__name__}。"
-        )
-
-    try:
-        parsed_arguments = parse_llm_json(wrapped_arguments)
-    except json.JSONDecodeError as exc:
-        return raw_arguments, f"reply 工具参数结构错误：顶层 `arguments` 不是有效的 JSON 对象：{exc.msg}。"
-
-    if not isinstance(parsed_arguments, dict):
-        return raw_arguments, (
-            "reply 工具参数结构错误：顶层 `arguments` 必须解析为 JSON 对象，"
-            f"实际解析结果为 {type(parsed_arguments).__name__}。"
-        )
-
-    return parsed_arguments, ""
 
 
 def _use_expression_intent() -> bool:
@@ -163,6 +133,10 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
                 "不要原文引用，不评价回复价值、不写回复原因、不构想或指导如何回复。"
             ),
         },
+        "reply_intent": {
+            "type": "string",
+            "description": "可选。Planner 给出的本轮回复意图或要表达的核心内容方向；与 chat_anlyze（客观对话局面与关键事实）区分开。",
+        },
         "reply_style": {
             "type": "string",
             "description": "控制本次回复的篇幅和表达方式，当其他人回复都偏短时使用正常回复或者简短表达。当需要解释说明复杂问题时使用长回复，其他情况视情况决定。",
@@ -208,8 +182,8 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
     properties["attach_pic"] = {
         "type": "array",
         "description": (
-            "可选。随本次回复附加一张或多张上下文图片。每项使用 msg_id + index，"
-            "或使用 media_index=tool_result:<call_id>:<item_index> 指向工具返回媒体。"
+            "可选。随本次回复附加一张或多张上下文图片；仅在需要实际发图（如工具产出的图或明确需转发的图）时填写，省略表示不发图。"
+            "每项二选一：使用 msg_id（及可选的 0-based index）指向聊天图片，或使用 media_index=tool_result:<call_id>:<item_index> 指向工具返回媒体；不要填入 URL 或文件路径。"
         ),
         "items": {
             "type": "object",
@@ -234,7 +208,11 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
         "default": [],
     }
     properties["attach_emoji"] = {
-        "description": "可选。在文字后发送一张表情包。可引用上下文表情，或按情绪、画面内容匹配。省略表示不发送表情包。",
+        "description": (
+            "可选。在文字后发送一张表情包。优先使用结构化对象，例如 {\"emotion\": \"害羞\", \"content\": \"捂脸偷看\"} "
+            "或 {\"msg_id\": \"...\", \"index\": 0}。包含画面要求时必须用对象拆开 emotion 与 content，不要把对象序列化成字符串。"
+            "可引用上下文表情，或按情绪、画面内容匹配。省略表示不发送表情包。"
+        ),
         "anyOf": [
             {
                 "type": "object",
@@ -246,7 +224,7 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
                 "minProperties": 1,
                 "additionalProperties": False,
             },
-            {"type": "string", "minLength": 1, "description": "想表达的情绪或意图，例如轻松地自嘲。"},
+            {"type": "string", "minLength": 1, "description": "纯文本情绪或意图，例如轻松地自嘲。不要把对象序列化成字符串。"},
             {
                 "type": "object",
                 "properties": {
@@ -298,8 +276,9 @@ def _build_monitor_metadata(reply_result: ReplyGenerationResult, reply_id: str =
     supplement_detail = reply_result.metrics.extra.get("reply_supplement")
     if isinstance(supplement_detail, dict):
         metadata["reply_supplement"] = supplement_detail
-        monitor_detail = dict(monitor_detail)
-        monitor_detail["reply_supplement"] = supplement_detail
+        detail_copy = dict(monitor_detail) if isinstance(monitor_detail, dict) else {}
+        detail_copy["reply_supplement"] = supplement_detail
+        monitor_detail = detail_copy
     if isinstance(monitor_detail, dict):
         metadata["monitor_detail"] = monitor_detail
     return metadata
@@ -333,23 +312,27 @@ def _build_send_result(
     set_quote: bool,
     success: bool,
     message_id: str = "",
+    post_delivery_errors: Tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """构建分段回复的轻量发送结果。"""
 
-    return {
+    result: Dict[str, Any] = {
         "index": index,
         "segment": segment,
         "set_quote": set_quote,
         "success": success,
         "message_id": message_id,
     }
+    if post_delivery_errors:
+        result["post_delivery_errors"] = list(post_delivery_errors)
+    return result
 
 
 def _resolve_segment_reply_context(
     *,
     index: int,
     quote_previous: bool,
-    effective_set_quote: bool,
+    set_quote: bool,
     target_message: Any,
     previous_sent_message: Any,
     first_reply_index: int = 0,
@@ -357,7 +340,7 @@ def _resolve_segment_reply_context(
     """确定当前分段是否引用，以及引用所使用的真实消息对象。"""
 
     if index == first_reply_index:
-        return effective_set_quote, target_message
+        return set_quote, target_message
     if quote_previous and previous_sent_message is not None:
         return True, previous_sent_message
     return False, target_message
@@ -441,20 +424,11 @@ async def handle_tool(
 ) -> ToolExecutionResult:
     """执行 reply 内置工具。"""
 
-    raw_invocation_arguments = dict(invocation.arguments or {})
-    invocation_arguments, argument_structure_error = _normalize_reply_arguments(raw_invocation_arguments)
-    if argument_structure_error:
-        return tool_ctx.build_failure_result(invocation.tool_name, argument_structure_error)
-    if invocation_arguments != raw_invocation_arguments:
-        logger.warning(
-            f"{tool_ctx.runtime.log_prefix} 检测到 reply 工具参数被重复包裹，已自动解包: "
-            f"调用编号={invocation.call_id}"
-        )
+    del context
+    invocation_arguments = dict(invocation.arguments)
     after_reply = invocation_arguments.get("after_reply", "wait")
     if after_reply not in ("continue", "wait"):
         return tool_ctx.build_failure_result("reply", "after_reply 必须为 continue 或 wait。")
-    if "wait_until" in invocation_arguments:
-        return tool_ctx.build_failure_result("reply", "不支持 wait_until，请使用 wait_seconds 指定等待秒数。")
     try:
         wait_seconds = resolve_wait_seconds(invocation_arguments, seconds_key="wait_seconds")
     except ValueError as exc:
@@ -484,10 +458,19 @@ async def execute_reply(
     bot_user_id = await asyncio.to_thread(get_bot_account, stream.platform, stream.account_id)
     if not bot_user_id:
         return tool_ctx.build_failure_result("reply", "无法确定 Bot 发送账号，请为聊天流明确指定 account_id。")
-    task = asyncio.create_task(supplement_runner()) if supplement_runner is not None else None
+    supplement_awaitable = supplement_runner() if supplement_runner is not None else None
+
+    async def _await_supplement() -> "ReplySupplement":
+        if supplement_awaitable is None:
+            raise RuntimeError("补充回复任务缺失")
+        return await supplement_awaitable
+
+    task = asyncio.create_task(_await_supplement()) if supplement_awaitable is not None else None
     attachment_task: Optional[asyncio.Task[ResolvedReplyAttachments]] = None
 
     async def resolve_supplement() -> "ReplySupplement":
+        if task is None:
+            raise RuntimeError("补充回复任务缺失")
         return await asyncio.shield(task)
 
     def start_attachment_resolution(attachments: Dict[str, Any]) -> asyncio.Task[ResolvedReplyAttachments]:
@@ -535,13 +518,24 @@ async def _execute_reply(
     invocation_arguments = deepcopy(arguments)
     if type(invocation_arguments.get("attach_emoji")) is int and invocation_arguments["attach_emoji"] == 0:
         invocation_arguments.pop("attach_emoji")
-    chat_anlyze = invocation_arguments.get("chat_anlyze")
-    if not isinstance(chat_anlyze, str) or not chat_anlyze.strip():
+    chat_anlyze_value = invocation_arguments.get("chat_anlyze")
+    reply_intent_value = invocation_arguments.get("reply_intent")
+    chat_anlyze = chat_anlyze_value.strip() if isinstance(chat_anlyze_value, str) else ""
+    reply_intent = reply_intent_value.strip() if isinstance(reply_intent_value, str) else ""
+    if not chat_anlyze and not reply_intent:
         return tool_ctx.build_failure_result(
             "reply",
-            "reply 工具必须提供非空字符串 `chat_anlyze`，请精炼转述当前对话局面与查证到的关键事实后重新调用。",
+            "reply 工具必须提供非空字符串 `chat_anlyze` 或 `reply_intent`，"
+            "请精炼转述当前对话局面与查证到的关键事实，或给出本轮回复意图后重新调用。",
         )
-    invocation_arguments["chat_anlyze"] = chat_anlyze.strip()
+    if chat_anlyze:
+        invocation_arguments["chat_anlyze"] = chat_anlyze
+    else:
+        invocation_arguments.pop("chat_anlyze", None)
+    if reply_intent:
+        invocation_arguments["reply_intent"] = reply_intent
+    else:
+        invocation_arguments.pop("reply_intent", None)
     target_message_id = str(invocation_arguments.get("msg_id") or "").strip()
     if invocation_arguments.get("attach_at") and not config_module.global_config.chat.enable_reply_at:
         return tool_ctx.build_failure_result("reply", "回复时 @ 用户已关闭，不能使用 attach_at。")
@@ -576,7 +570,8 @@ async def _execute_reply(
         session_id=tool_ctx.runtime.session_id, stream_id=tool_ctx.runtime.session_id,
         platform=tool_ctx.runtime.chat_stream.platform,
         is_group_chat=tool_ctx.runtime.chat_stream.is_group_session,
-        group_id=tool_ctx.runtime.chat_stream.group_id, user_id=tool_ctx.runtime.chat_stream.user_id,
+        group_id=tool_ctx.runtime.chat_stream.group_id or "",
+        user_id=tool_ctx.runtime.chat_stream.user_id or "",
     )
     available_extensions = get_reply_extensions(context)
     dependencies: List[str] = []
@@ -592,12 +587,20 @@ async def _execute_reply(
 
     async def collect_supplement() -> Optional[SessionMessage]:
         nonlocal supplement, target_message, target_message_id
-        if supplement_runner is not None and supplement is None:
+        if supplement_runner is not None and "reply_supplement" not in preparation_metadata:
             try:
                 supplement = await supplement_runner()
             except Exception as exc:
-                preparation_metadata["reply_supplement"] = {"status": "failed", "error": str(exc)}
-                raise
+                logger.warning(
+                    "%s 回复补充器执行失败，跳过补充附件并保留已生成回复正文: %s",
+                    tool_ctx.runtime.log_prefix,
+                    exc,
+                    exc_info=True,
+                )
+                preparation_metadata["reply_supplement"] = {
+                    "status": "failed", "error": str(exc), "failed_items": ["补充编排"],
+                }
+                return target_message
             if supplement.target_message is not None:
                 target_message = supplement.target_message
                 target_message_id = target_message.message_id
@@ -608,6 +611,13 @@ async def _execute_reply(
             preparation_metadata["reply_supplement"] = {**supplement.metadata, "status": "completed"}
             extension_execution.reply_message_id = target_message_id
         return supplement.target_message if supplement is not None else target_message
+
+    def record_attachment_failures(items: List[str]) -> None:
+        if "reply_supplement" not in preparation_metadata:
+            return
+        detail = preparation_metadata["reply_supplement"]
+        detail["status"] = "partial"
+        detail.setdefault("failed_items", []).extend(items)
 
     async def resolve_reply_target() -> Optional[SessionMessage]:
         if "replyer:reply_target" not in dependencies:
@@ -629,7 +639,6 @@ async def _execute_reply(
         )
     except Exception:
         logger.exception(f"{tool_ctx.runtime.log_prefix} 获取回复生成器时发生异常: 目标消息编号={target_message_id}")
-        logger.info(traceback.format_exc())
         return tool_ctx.build_failure_result(
             "reply",
             "获取 Maisaka 回复生成器时发生异常。",
@@ -681,7 +690,6 @@ async def _execute_reply(
                 tool_ctx,
                 system_prompt,
             ),
-            log_reply=False,
         )
         success, reply_result = await generation
         if supplement_runner is not None:
@@ -690,8 +698,7 @@ async def _execute_reply(
             if extension_execution.extra_prompt:
                 raise ValueError("平行补充器模式下请通过 generation_prompt 声明正文要求，prepare 不能在正文生成后追加要求")
             reply_result.metrics.extra["reply_schedule"] = schedule
-        if supplement is not None:
-            reply_result.metrics.extra["reply_supplement"] = {**supplement.metadata, "status": "completed"}
+            reply_result.metrics.extra["reply_supplement"] = preparation_metadata["reply_supplement"]
     except Exception as exc:
         logger.exception(
             f"{tool_ctx.runtime.log_prefix} 回复生成器执行异常: 目标消息编号={target_message_id} 异常={exc}"
@@ -734,13 +741,6 @@ async def _execute_reply(
             "reply", exc.to_dict(), structured_content={"msg_id": target_message_id},
             metadata=_build_monitor_metadata(reply_result, extension_execution.reply_id),
         )
-    except Exception as exc:
-        logger.warning(f"{tool_ctx.runtime.log_prefix} 回复文本后处理前 Hook 调用失败，将使用默认策略: {exc}")
-        post_process_options = {
-            "skip_post_process": False,
-            "enable_splitter": True,
-            "enable_chinese_typo": True,
-        }
 
     if not reply_text:
         reply_result.completion.response_text = ""
@@ -754,10 +754,14 @@ async def _execute_reply(
         reply_items = await tool_ctx.post_process_reply_message_items_async(
             reply_text,
             resolved_attachments=resolved_attachments,
-            **post_process_options,
+            skip_post_process=post_process_options["skip_post_process"],
+            enable_splitter=post_process_options["enable_splitter"],
+            enable_chinese_typo=post_process_options["enable_chinese_typo"],
         )
         if supplement is not None:
             reply_items = await supplement.compose(reply_items)
+            if supplement.attachment_failures:
+                record_attachment_failures(supplement.attachment_failures)
     except Exception as exc:
         reply_result.completion.response_text = reply_text
         reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
@@ -806,10 +810,12 @@ async def _execute_reply(
             reply_items = await attach_reply_voice(reply_items, reply_text, voice_mode)
         except Exception as exc:
             logger.exception(f"{tool_ctx.runtime.log_prefix} 生成语音附件失败: {exc}")
-            return tool_ctx.build_failure_result(
-                "reply", f"生成语音附件失败：{exc}",
-                metadata=_build_monitor_metadata(reply_result, extension_execution.reply_id),
-            )
+            if supplement is None:
+                return tool_ctx.build_failure_result(
+                    "reply", f"生成语音附件失败：{exc}",
+                    metadata=_build_monitor_metadata(reply_result, extension_execution.reply_id),
+                )
+            record_attachment_failures(["语音附件"])
     reply_sequences = [item.sequence for item in reply_items]
     reply_segments = [build_visible_text_from_sequence(sequence) for sequence in reply_sequences]
     combined_reply_text = "".join(reply_segments)
@@ -830,31 +836,31 @@ async def _execute_reply(
             first_reply_index, first_text = index, body
             break
     set_quote, quote_probability = await _resolve_reply_quote(tool_ctx, first_text, target_message, bot_user_id)
-    if supplement is not None:
-        reply_metadata["reply_supplement"] = {**supplement.metadata, "status": "completed"}
-    # 补充器选中的引用同样遵守群聊/私聊的三档频率与 CLI 平台限制。
-    effective_set_quote = set_quote
     if quote_probability is not None:
         reply_metadata["quote_probability"] = quote_probability
     sent_message_ids: list[str] = []
     send_results: list[dict[str, Any]] = []
+    index = 0
+    segment = ""
+    segment_set_quote = False
     # 逐段更新回执，后续发送抛错时也保留已经送达的消息，避免误判为完全未发送。
     reply_metadata["sent_message_ids"] = sent_message_ids
     reply_metadata["send_results"] = send_results
     try:
-        sent = False
+        primary_sent = False
         if tool_ctx.runtime.chat_stream.platform == CLI_PLATFORM_NAME:
             for index, segment in enumerate(reply_segments):
                 render_cli_message(segment)
+                segment_set_quote = set_quote if index == first_reply_index else False
                 send_results.append(
                     _build_send_result(
                         index=index,
                         segment=segment,
-                        set_quote=effective_set_quote if index == first_reply_index else False,
+                        set_quote=segment_set_quote,
                         success=True,
                     )
                 )
-            sent = True
+            primary_sent = True
         else:
             previous_sent_message = None
             for index, reply_item in enumerate(reply_items):
@@ -865,10 +871,15 @@ async def _execute_reply(
                     quote_previous=reply_item.quote_previous and (
                         get_scene(tool_ctx.runtime.chat_stream.is_group_session).quote_frequency != "never"
                     ),
-                    effective_set_quote=effective_set_quote,
+                    set_quote=set_quote,
                     target_message=target_message,
                     previous_sent_message=previous_sent_message,
                     first_reply_index=first_reply_index,
+                )
+                attachment_only = supplement is not None and not any(
+                    isinstance(part, TextComponent) and part.text.strip()
+                    or isinstance(part, VoiceComponent) and voice_mode != "with_text"
+                    for part in reply_sequence.components
                 )
                 sent_message = await send_service._send_to_target_with_message(
                     message_sequence=reply_sequence,
@@ -882,10 +893,9 @@ async def _execute_reply(
                     typing=index > 0,
                     sync_to_maisaka_history=True,
                     maisaka_source_kind="guided_reply",
-                    raise_on_hook_abort=True,
+                    raise_on_hook_abort=not attachment_only,
                 )
-                sent = sent_message is not None
-                if not sent:
+                if sent_message is None:
                     send_results.append(
                         _build_send_result(
                             index=index,
@@ -894,7 +904,17 @@ async def _execute_reply(
                             success=False,
                         )
                     )
+                    if attachment_only:
+                        logger.warning(f"{tool_ctx.runtime.log_prefix} 回复附件发送失败: index={index}")
+                        attachment_types = {"image": "图片", "emoji": "表情包", "voice": "语音附件", "at": "@"}
+                        record_attachment_failures([
+                            attachment_types[part.format_name] for part in reply_sequence.components
+                            if part.format_name in attachment_types
+                        ] or ["附件"])
+                        continue
                     break
+                if not attachment_only:
+                    primary_sent = True
                 sent_message_id = sent_message.message_id.strip()
                 if sent_message_id:
                     sent_message_ids.append(sent_message_id)
@@ -905,6 +925,7 @@ async def _execute_reply(
                         set_quote=segment_set_quote,
                         success=True,
                         message_id=sent_message_id,
+                        post_delivery_errors=sent_message.post_delivery_errors,
                     )
                 )
                 previous_sent_message = sent_message
@@ -923,19 +944,27 @@ async def _execute_reply(
             metadata=reply_metadata,
         )
 
-    if not sent:
+    if not primary_sent:
         return tool_ctx.build_failure_result(
             "reply",
             "可见回复生成成功，但发送失败。",
             structured_content={
                 "msg_id": target_message_id,
                 "set_quote": set_quote,
-                "effective_set_quote": effective_set_quote,
                 "reply_segments": reply_segments,
                 "send_results": send_results,
             },
             metadata=reply_metadata,
         )
+
+    delivered_segments = [receipt["segment"] for receipt in send_results if receipt["success"]]
+    if delivered_segments != reply_segments:
+        reply_segments = delivered_segments
+        combined_reply_text = "".join(reply_segments)
+        reply_result.completion.response_text = combined_reply_text
+        reply_result.text_fragments = reply_segments
+        reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
+        reply_metadata.update(_build_monitor_metadata(reply_result, extension_execution.reply_id))
 
     bot_name = config_module.global_config.bot.nickname.strip() or "MaiSaka"
     if target_message is None or is_bot_self(
@@ -949,16 +978,18 @@ async def _execute_reply(
         target_user_name = target_user_info.user_cardname or target_user_info.user_nickname or target_user_info.user_id
         reply_receipt = f'"{bot_name}"已生成并向"{target_user_name}"发送了回复"{combined_reply_text}"'
 
+    failed_items = preparation_metadata.get("reply_supplement", {}).get("failed_items", [])
+    if failed_items:
+        reply_receipt += f"。未发送的补充内容：{'、'.join(dict.fromkeys(failed_items))}。"
+
     if tool_ctx.runtime.chat_stream.platform == CLI_PLATFORM_NAME:
         tool_ctx.append_guided_reply_to_chat_history(combined_reply_text)
-    tool_ctx.runtime.record_planner_reply()
     return tool_ctx.build_success_result(
         "reply",
         reply_receipt,
         structured_content={
             "msg_id": target_message_id,
             "set_quote": set_quote,
-            "effective_set_quote": effective_set_quote,
             "reply_text": combined_reply_text,
             "reply_segments": reply_segments,
             "send_results": send_results,

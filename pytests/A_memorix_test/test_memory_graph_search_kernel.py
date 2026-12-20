@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -50,7 +50,7 @@ class _ScopedSearchMetadataStore:
         return True
 
     @staticmethod
-    def project_fact_paragraph(paragraph):
+    def project_fact_paragraph(paragraph: dict[str, Any], person_id: str = "") -> dict[str, Any]:
         return paragraph
 
     def __init__(self) -> None:
@@ -90,7 +90,7 @@ class _ScopedSearchMetadataStore:
         sql_token = " ".join(str(sql or "").lower().split())
         if "from paragraphs" in sql_token:
             return [dict(paragraph) for paragraph in self.paragraphs.values()]
-        if "from relations" in sql_token:
+        if "join relations r" in sql_token:
             return [
                 {
                     "hash": relation_hash,
@@ -100,7 +100,7 @@ class _ScopedSearchMetadataStore:
                 for relation_hash, paragraphs in self.relation_paragraphs.items()
                 for paragraph in paragraphs
             ]
-        if "from paragraph_entities" in sql_token or "from episode_paragraphs" in sql_token:
+        if "join paragraph_entities pe" in sql_token or "from episode_paragraphs" in sql_token:
             return []
         raise AssertionError(f"unexpected query: {sql_token}")
 
@@ -292,7 +292,7 @@ def _build_kernel(*, entities: list[dict[str, Any]], relations: list[dict[str, A
         return None
 
     kernel.initialize = _fake_initialize  # type: ignore[method-assign]
-    kernel.metadata_store = _DummyMetadataStore(entities=entities, relations=relations)
+    kernel.metadata_store = cast(MetadataStore, _DummyMetadataStore(entities=entities, relations=relations))
     kernel.graph_store = object()  # type: ignore[assignment]
     return kernel
 
@@ -319,7 +319,7 @@ def _build_scoped_search_kernel(tmp_path) -> tuple[SDKMemoryKernel, _ScopedSearc
     kernel.metadata_store = _ScopedSearchMetadataStore()  # type: ignore[assignment]
     kernel.graph_store = object()  # type: ignore[assignment]
     kernel.vector_store = object()  # type: ignore[assignment]
-    kernel.embedding_manager = object()
+    kernel.embedding_manager = cast(Any, object())
     kernel.retriever = retriever  # type: ignore[assignment]
     kernel.episode_retriever = object()  # type: ignore[assignment]
     kernel.aggregate_query_service = object()  # type: ignore[assignment]
@@ -344,7 +344,7 @@ def _build_retrieval_filter_search_kernel(tmp_path, config: dict[str, Any]) -> S
     kernel.metadata_store = _RetrievalTypeFilterMetadataStore()  # type: ignore[assignment]
     kernel.graph_store = object()  # type: ignore[assignment]
     kernel.vector_store = object()  # type: ignore[assignment]
-    kernel.embedding_manager = object()
+    kernel.embedding_manager = cast(Any, object())
     kernel.retriever = _RetrievalTypeFilterSearchRetriever()  # type: ignore[assignment]
     kernel.episode_retriever = object()  # type: ignore[assignment]
     kernel.aggregate_query_service = object()  # type: ignore[assignment]
@@ -536,15 +536,18 @@ def test_retrieval_scope_filters_real_store_associations_in_sql(
         other_entity = metadata_store.add_entity("其他范围实体", source_paragraph=other_paragraph)
         current_relation = metadata_store.add_relation("当前", "属于", "范围", source_paragraph=current_paragraph)
         other_relation = metadata_store.add_relation("其他", "属于", "范围", source_paragraph=other_paragraph)
-        metadata_store._conn.execute(
+        connection = metadata_store._conn
+        if connection is None:
+            raise AssertionError("metadata store 未连接")
+        connection.execute(
             "UPDATE entities SET is_deleted = NULL WHERE hash IN (?, ?)",
             (current_entity, other_entity),
         )
-        metadata_store._conn.execute(
+        connection.execute(
             "UPDATE relations SET is_inactive = NULL WHERE hash IN (?, ?)",
             (current_relation, other_relation),
         )
-        metadata_store._conn.commit()
+        connection.commit()
         kernel.metadata_store = metadata_store
         statements: list[str] = []
         association_rows: dict[str, list[dict[str, Any]]] = {}
@@ -553,14 +556,14 @@ def test_retrieval_scope_filters_real_store_associations_in_sql(
         def recording_query(sql: str, params: tuple[Any, ...] | None = None) -> list[dict[str, Any]]:
             rows = original_query(sql, params)
             normalized_sql = " ".join(sql.split())
-            if "FROM relations r" in normalized_sql:
+            if "JOIN relations r" in normalized_sql:
                 association_rows["relations"] = rows
-            elif "FROM paragraph_entities pe" in normalized_sql:
+            elif "JOIN paragraph_entities pe" in normalized_sql:
                 association_rows["entities"] = rows
             return rows
 
         monkeypatch.setattr(metadata_store, "query", recording_query)
-        metadata_store._conn.set_trace_callback(statements.append)
+        connection.set_trace_callback(statements.append)
 
         service = kernel._get_search_hit_service()
         scope = type(service)._resolve_retrieval_scope(service, "session-current")
@@ -576,7 +579,7 @@ def test_retrieval_scope_filters_real_store_associations_in_sql(
         association_queries = [
             statement
             for statement in statements
-            if any(table in statement for table in ("FROM relations", "FROM paragraph_entities", "FROM episode_paragraphs"))
+            if any(table in statement for table in ("JOIN relations r", "JOIN paragraph_entities pe", "FROM episode_paragraphs"))
         ]
         assert len(association_queries) == 3
         assert all("json_each" in statement for statement in association_queries)
@@ -617,6 +620,8 @@ def test_retrieval_type_filter_is_disabled_by_default() -> None:
 
 def test_chat_scope_filter_accepts_chat_ids_metadata() -> None:
     kernel = _build_retrieval_filter_kernel(config={})
+    metadata_store = kernel.metadata_store
+    assert isinstance(metadata_store, _RetrievalTypeFilterMetadataStore)
     hits = [
         {
             "type": "paragraph",
@@ -631,20 +636,20 @@ def test_chat_scope_filter_accepts_chat_ids_metadata() -> None:
             "metadata": {},
         },
     ]
-    kernel.metadata_store.paragraphs["para-rebound"] = {
+    metadata_store.paragraphs["para-rebound"] = {
         "hash": "para-rebound",
         "content": "重复导入后绑定到当前聊天流的段落。",
         "source": "web_import:demo.txt",
         "metadata": {"chat_ids": ["session-current"]},
     }
-    kernel.metadata_store.paragraphs["para-rebound-relation"] = {
+    metadata_store.paragraphs["para-rebound-relation"] = {
         "hash": "para-rebound-relation",
         "content": "重复导入后绑定到当前聊天流的关系支撑段落。",
         "source": "web_import:demo.txt",
         "metadata": {"chat_ids": ["session-current"]},
     }
-    kernel.metadata_store.relation_paragraphs["rel-rebound"] = [
-        kernel.metadata_store.paragraphs["para-rebound-relation"]
+    metadata_store.relation_paragraphs["rel-rebound"] = [
+        metadata_store.paragraphs["para-rebound-relation"]
     ]
 
     filtered = kernel._filter_hits_by_chat_scope(hits, chat_id="session-current")
@@ -654,6 +659,8 @@ def test_chat_scope_filter_accepts_chat_ids_metadata() -> None:
 
 def test_chat_scope_filter_defers_stale_metadata_to_store_for_rebound_records() -> None:
     kernel = _build_retrieval_filter_kernel(config={})
+    metadata_store = kernel.metadata_store
+    assert isinstance(metadata_store, _RetrievalTypeFilterMetadataStore)
     hits = [
         {
             "type": "paragraph",
@@ -674,20 +681,20 @@ def test_chat_scope_filter_defers_stale_metadata_to_store_for_rebound_records() 
             "metadata": {"chat_ids": ["session-other"]},
         },
     ]
-    kernel.metadata_store.paragraphs["para-rebound"] = {
+    metadata_store.paragraphs["para-rebound"] = {
         "hash": "para-rebound",
         "content": "重复导入后绑定到当前聊天流的段落。",
         "source": "web_import:demo.txt",
         "metadata": {"chat_ids": ["session-current"]},
     }
-    kernel.metadata_store.paragraphs["para-rebound-relation"] = {
+    metadata_store.paragraphs["para-rebound-relation"] = {
         "hash": "para-rebound-relation",
         "content": "重复导入后绑定到当前聊天流的关系支撑段落。",
         "source": "web_import:demo.txt",
         "metadata": {"chat_ids": ["session-current"]},
     }
-    kernel.metadata_store.relation_paragraphs["rel-rebound"] = [
-        kernel.metadata_store.paragraphs["para-rebound-relation"]
+    metadata_store.relation_paragraphs["rel-rebound"] = [
+        metadata_store.paragraphs["para-rebound-relation"]
     ]
 
     filtered = kernel._filter_hits_by_chat_scope(hits, chat_id="session-current")

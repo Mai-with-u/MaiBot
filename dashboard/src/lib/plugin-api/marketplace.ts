@@ -1,7 +1,6 @@
 import type { PluginInfo, PluginReleaseCatalog } from '@/types/plugin'
 
-import { ApiError, backendApi } from '@/lib/http'
-import { pluginProgressClient } from '@/lib/plugin-progress-client'
+import { backendApi } from '@/lib/http'
 
 import type { GitStatus, MaimaiVersion } from './types'
 
@@ -125,7 +124,9 @@ function readPluginListStorageCache(compatibleOnly: boolean): PluginListStorageC
   }
 
   try {
-    const rawCache = localStorage.getItem(compatibleOnly ? `${PLUGIN_LIST_STORAGE_KEY}-compatible` : PLUGIN_LIST_STORAGE_KEY)
+    const rawCache = localStorage.getItem(
+      compatibleOnly ? `${PLUGIN_LIST_STORAGE_KEY}-compatible` : PLUGIN_LIST_STORAGE_KEY
+    )
     if (!rawCache) {
       return null
     }
@@ -174,19 +175,26 @@ export function getCachedPluginList(compatibleOnly = false): PluginInfo[] | null
     return null
   }
 
-  pluginListCaches.set(compatibleOnly, { timestamp: storedCache.timestamp, result: storedCache.data })
+  pluginListCaches.set(compatibleOnly, {
+    timestamp: storedCache.timestamp,
+    result: storedCache.data,
+  })
   return storedCache.data
 }
 
 /**
  * 从远程获取插件列表(通过后端代理避免 CORS)
  */
-async function fetchPluginListUncached(compatibleOnly: boolean, forceRefresh: boolean): Promise<PluginInfo[]> {
+async function fetchPluginListUncached(
+  compatibleOnly: boolean,
+  forceRefresh: boolean
+): Promise<PluginInfo[]> {
   const market = await backendApi.get<{
     source: 'cnb' | 'github'
     plugins: PluginApiResponse[]
   }>('/api/webui/plugins/marketplace', {
-    query: { compatible_only: compatibleOnly, force_refresh: forceRefresh }, errorMessage: '获取插件市场数据失败',
+    query: { compatible_only: compatibleOnly, force_refresh: forceRefresh },
+    errorMessage: '获取插件市场数据失败',
   })
   // 选源、清单与发布版本合并均由公共市场服务完成；这里只转换展示模型。
   return market.plugins.map((item, index) => ({
@@ -226,7 +234,10 @@ export async function fetchPluginList(
   if (!options.forceRefresh && !pluginListCache) {
     const storedCache = readPluginListStorageCache(compatibleOnly)
     if (storedCache && Date.now() - storedCache.timestamp < PLUGIN_LIST_CACHE_TTL) {
-      pluginListCaches.set(compatibleOnly, { timestamp: storedCache.timestamp, result: storedCache.data })
+      pluginListCaches.set(compatibleOnly, {
+        timestamp: storedCache.timestamp,
+        result: storedCache.data,
+      })
       return storedCache.data
     }
   }
@@ -235,7 +246,10 @@ export async function fetchPluginList(
   if (!pluginListRequest || options.forceRefresh) {
     const generation = cacheGeneration
     // 仅在成功（fetchPluginListUncached 未抛错）时写入内存/本地缓存
-    const request: Promise<PluginInfo[]> = fetchPluginListUncached(compatibleOnly, Boolean(options.forceRefresh))
+    const request: Promise<PluginInfo[]> = fetchPluginListUncached(
+      compatibleOnly,
+      Boolean(options.forceRefresh)
+    )
       .then((result) => {
         if (generation === cacheGeneration && pluginListRequests.get(compatibleOnly) === request) {
           pluginListCaches.set(compatibleOnly, { timestamp: Date.now(), result })
@@ -244,7 +258,8 @@ export async function fetchPluginList(
         return result
       })
       .finally(() => {
-        if (pluginListRequests.get(compatibleOnly) === request) pluginListRequests.delete(compatibleOnly)
+        if (pluginListRequests.get(compatibleOnly) === request)
+          pluginListRequests.delete(compatibleOnly)
       })
     pluginListRequest = request
     pluginListRequests.set(compatibleOnly, request)
@@ -275,13 +290,17 @@ export async function fetchPluginDetail(plugin: PluginInfo): Promise<PluginInfo>
 
 /** 读取插件文档；本地路径、仓库、分支及信息源均由公共市场服务解析。 */
 export async function fetchPluginDocument(
-  pluginId: string, kind: 'readme' | 'changelog',
+  pluginId: string,
+  kind: 'readme' | 'changelog',
   options: { preferLocal?: boolean; branch?: string; signal?: AbortSignal } = {}
 ): Promise<string> {
   const result = await backendApi.get<{ content: string }>(
     `/api/webui/plugins/marketplace/${encodeURIComponent(pluginId)}/${kind}`,
-    { query: { prefer_local: options.preferLocal ?? true, branch: options.branch ?? 'main' },
-      signal: options.signal, errorMessage: '获取插件文档失败' }
+    {
+      query: { prefer_local: options.preferLocal ?? true, branch: options.branch ?? 'main' },
+      signal: options.signal,
+      errorMessage: '获取插件文档失败',
+    }
   )
   return result.content
 }
@@ -290,58 +309,40 @@ export async function fetchPluginDocument(
  * 检查本机 Git 安装状态
  */
 export async function checkGitStatus(): Promise<GitStatus> {
-  try {
-    return await backendApi.get<GitStatus>('/api/webui/plugins/git-status', {
-      errorMessage: '无法检测 Git 安装状态',
-    })
-  } catch (error) {
-    // 保持原有行为：HTTP 错误 / 响应解析失败时按“无法检测”处理；网络层失败与认证失效（401）仍向上抛出
-    if (error instanceof ApiError && error.status !== undefined && error.status !== 401) {
-      return {
-        installed: false,
-        error: '无法检测 Git 安装状态',
-      }
-    }
-    throw error
-  }
+  return backendApi.get<GitStatus>('/api/webui/plugins/git-status', {
+    errorMessage: '无法检测 Git 安装状态',
+  })
 }
 
 /**
  * 获取麦麦版本信息
  */
 export async function getMaimaiVersion(): Promise<MaimaiVersion> {
-  try {
-    return await backendApi.get<MaimaiVersion>('/api/webui/plugins/version', {
-      errorMessage: '获取麦麦版本信息失败',
-    })
-  } catch (error) {
-    // 保持原有行为：HTTP 错误 / 响应解析失败时回退为 0.0.0；网络层失败与认证失效（401）仍向上抛出
-    if (error instanceof ApiError && error.status !== undefined && error.status !== 401) {
-      return {
-        version: '0.0.0',
-        version_major: 0,
-        version_minor: 0,
-        version_patch: 0,
-      }
-    }
-    throw error
-  }
+  return backendApi.get<MaimaiVersion>('/api/webui/plugins/version', {
+    errorMessage: '获取麦麦版本信息失败',
+  })
 }
 
 type VersionTuple = [number, number, number]
 
-function parseVersionTuple(version: string | undefined): VersionTuple {
+function parseVersionParts(version: string | undefined): number[] {
   if (!version) {
     return [0, 0, 0]
   }
 
-  const normalizedVersion = version.trim().replace(/-snapshot\.\d+$/, '')
-  const parts = normalizedVersion.split('.').map((part) => Number.parseInt(part, 10))
-  return [
-    Number.isFinite(parts[0]) ? parts[0] : 0,
-    Number.isFinite(parts[1]) ? parts[1] : 0,
-    Number.isFinite(parts[2]) ? parts[2] : 0,
-  ]
+  const normalizedVersion = version
+    .trim()
+    .replace(/^v/i, '')
+    .replace(/-snapshot\.\d+$/, '')
+  return normalizedVersion.split('.').map((part) => {
+    const parsed = Number.parseInt(part, 10)
+    return Number.isFinite(parsed) ? parsed : 0
+  })
+}
+
+function parseVersionTuple(version: string | undefined): VersionTuple {
+  const parts = parseVersionParts(version)
+  return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0]
 }
 
 function compareVersionTuple(left: VersionTuple, right: VersionTuple): number {
@@ -351,6 +352,34 @@ function compareVersionTuple(left: VersionTuple, right: VersionTuple): number {
   }
 
   return 0
+}
+
+/** 比较两个插件版本号：left < right 返回 -1，left > right 返回 1，相等返回 0。 */
+export function comparePluginVersions(
+  left: string | undefined,
+  right: string | undefined
+): number {
+  const leftParts = parseVersionParts(left)
+  const rightParts = parseVersionParts(right)
+  const maxLength = Math.max(leftParts.length, rightParts.length)
+
+  for (let index = 0; index < maxLength; index += 1) {
+    const leftPart = leftParts[index] ?? 0
+    const rightPart = rightParts[index] ?? 0
+    if (leftPart < rightPart) return -1
+    if (leftPart > rightPart) return 1
+  }
+
+  return 0
+}
+
+/** 判断候选版本是否严格新于当前版本。 */
+export function isVersionNewer(
+  candidate: string | undefined,
+  current: string | undefined
+): boolean {
+  if (!candidate || !current) return false
+  return comparePluginVersions(candidate, current) > 0
 }
 
 /**
@@ -404,26 +433,75 @@ export function isPluginCompatibilityMode(
   if (!pluginMaxVersion || !isPluginCompatible(pluginMinVersion, pluginMaxVersion, maimaiVersion)) {
     return false
   }
-  return compareVersionTuple(
-    [maimaiVersion.version_major, maimaiVersion.version_minor, maimaiVersion.version_patch],
-    parseVersionTuple(pluginMaxVersion)
-  ) > 0
+  return (
+    compareVersionTuple(
+      [maimaiVersion.version_major, maimaiVersion.version_minor, maimaiVersion.version_patch],
+      parseVersionTuple(pluginMaxVersion)
+    ) > 0
+  )
+}
+
+export interface PluginCompatibilityManifest {
+  manifest_version?: number
+  host_application?: {
+    min_version: string
+    max_version?: string
+  }
+}
+
+/** 基于 manifest 与当前麦麦版本的离线兼容性判定。 */
+export function isPluginManifestCompatible(
+  manifest: PluginCompatibilityManifest | undefined,
+  maimaiVersion: MaimaiVersion | null,
+  options: { requireManifestV2?: boolean } = {}
+): boolean {
+  if (!maimaiVersion) return false
+
+  const manifestVersion = Number(manifest?.manifest_version ?? 1)
+  if (options.requireManifestV2) {
+    if (manifestVersion !== 2 || !manifest?.host_application) {
+      return false
+    }
+  } else if (manifestVersion <= 1 && maimaiVersion.version_major >= 1) {
+    return false
+  }
+
+  if (!manifest?.host_application) {
+    return true
+  }
+
+  return isPluginCompatible(
+    manifest.host_application.min_version,
+    manifest.host_application.max_version,
+    maimaiVersion
+  )
 }
 
 /**
- * 连接插件加载进度 WebSocket
- *
- * 使用临时 token 进行认证,异步获取 token 后连接
+ * 统一的插件兼容性判定：存在后端 release 结论时直接采信，否则回退到离线 manifest 校验。
  */
-export async function connectPluginProgressWebSocket(
-  onProgress: (progress: import('./types').PluginLoadProgress) => void,
-  onError?: (error: Error) => void
-): Promise<() => Promise<void>> {
-  try {
-    return await pluginProgressClient.subscribe(onProgress)
-  } catch (error) {
-    const normalizedError = error instanceof Error ? error : new Error('插件进度订阅失败')
-    onError?.(normalizedError)
-    return async () => {}
+export function isMarketPluginCompatible(
+  plugin: Pick<PluginInfo, 'builtin' | 'manifest' | 'releases'>,
+  maimaiVersion: MaimaiVersion | null,
+  options: {
+    isBuiltin?: boolean
+    selectedRelease?: { compatible?: boolean }
+    requireManifestV2?: boolean
+  } = {}
+): boolean {
+  if (options.isBuiltin ?? plugin.builtin) return true
+  if (plugin.releases?.sync_error) return false
+  if (plugin.releases?.mode === 'releases') {
+    if ('selectedRelease' in options) {
+      return options.selectedRelease?.compatible ?? false
+    }
+    return Boolean(plugin.releases.recommended_version)
   }
+  if (plugin.releases?.branch_compatible !== undefined) {
+    return plugin.releases.branch_compatible
+  }
+
+  return isPluginManifestCompatible(plugin.manifest, maimaiVersion, {
+    requireManifestV2: options.requireManifestV2,
+  })
 }

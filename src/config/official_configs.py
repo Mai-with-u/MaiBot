@@ -1,52 +1,53 @@
+from pydantic.config import JsonDict
 from typing import Any, Dict, List, Literal, Optional
 
 import re
 
 from .config_base import ConfigBase, Field
 
-RULE_TYPE_OPTION_DESCRIPTIONS = {
+RULE_TYPE_OPTION_DESCRIPTIONS: JsonDict = {
     "group": "群聊聊天流，item_id 填群号或群聊 ID",
     "private": "私聊聊天流，item_id 填用户 ID",
 }
 
-OVERSIZED_IMAGE_HANDLE_METHOD_DESCRIPTIONS = {
+OVERSIZED_IMAGE_HANDLE_METHOD_DESCRIPTIONS: JsonDict = {
     "compress": "压缩图片并继续处理",
     "discard": "丢弃超过最大大小的图片组件",
 }
 
-ATTENTION_DRIFT_LEVEL_OPTION_LABELS = {
+ATTENTION_DRIFT_LEVEL_OPTION_LABELS: JsonDict = {
     "subtle": "轻微漂移",
     "active": "活跃联想",
     "scattered": "明显发散",
     "wild": "强烈跳跃",
 }
 
-ATTENTION_DRIFT_LEVEL_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_LEVEL_OPTION_DESCRIPTIONS: JsonDict = {
     "subtle": "只在很自然的触发点上轻轻联想一句，整体仍跟随当前话题。",
     "active": "允许更主动地抓有趣支线，但回复仍应保持清楚、短促、可追溯。",
     "scattered": "会更明显地抓支线和突然联想，回复里可以出现可理解的拐弯。",
     "wild": "强实验档位；可以有更强的跳跃、插话和突然联想，但必须能从最近消息找到触发点。",
 }
 
-ATTENTION_DRIFT_ANCHOR_OPTION_LABELS = {
+ATTENTION_DRIFT_ANCHOR_OPTION_LABELS: JsonDict = {
     "strict": "严格回钩",
     "balanced": "自然回钩",
     "loose": "宽松关联",
 }
 
-ATTENTION_DRIFT_ANCHOR_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_ANCHOR_OPTION_DESCRIPTIONS: JsonDict = {
     "strict": "每次联想后都要快速拉回当前话题，适合技术群或严肃场景。",
     "balanced": "可以短暂支线联想，但通常要让回复和最近消息保持明显关系。",
     "loose": "允许更自由的相关联想，但仍必须能从最近消息找到触发点。",
 }
 
-ATTENTION_DRIFT_REACTION_OPTION_LABELS = {
+ATTENTION_DRIFT_REACTION_OPTION_LABELS: JsonDict = {
     "reserved": "少量短反应",
     "natural": "自然短反应",
     "lively": "活泼短反应",
 }
 
-ATTENTION_DRIFT_REACTION_OPTION_DESCRIPTIONS = {
+ATTENTION_DRIFT_REACTION_OPTION_DESCRIPTIONS: JsonDict = {
     "reserved": "短反应很少出现，只在特别好接的话题上使用。",
     "natural": "偶尔先用短句、吐槽或语气词接住话题，再继续回复。",
     "lively": "更容易先用短促反应开头，但不能把回复拆得太碎。",
@@ -446,7 +447,7 @@ def is_global_talk_rule_target(platform: str, item_id: str) -> bool:
 
 
 class TalkRulesItem(ConfigBase):
-    def model_post_init(self, context: Any) -> None:
+    def model_post_init(self, context: Any = None) -> None:
         super().model_post_init(context)
         if self.rule_type == "group" and is_global_talk_rule_target(self.platform, self.item_id):
             raise ValueError("动态查看频率规则必须指定平台或群聊 ID；所有群的默认频率请使用总体查看频率")
@@ -561,7 +562,7 @@ class TalkRuleGroup(ConfigBase):
 
 
 class TalkRuleGroups(ConfigBase):
-    def model_post_init(self, context: Any) -> None:
+    def model_post_init(self, context: Any = None) -> None:
         super().model_post_init(context)
         names = [group.name for group in self.groups]
         if any(not name.strip() or name != name.strip() for name in names) or len(names) != len(set(names)):
@@ -649,7 +650,7 @@ class ChatReplyTimingConfig(ConfigBase):
             "x-widget": "switch",
         },
     )
-    """仅群聊生效：强制 Planner 使用流式请求，思考或输出期间收到新消息立即打断并带上新消息重新请求。私聊及 wait 等待唤醒不受此开关控制。"""
+    """仅群聊生效：强制 Planner 使用流式请求。思考或输出期间收到新消息时，带上新消息重新请求，每轮思考最多打断 3 次。达到上限后，后续消息留待处理。私聊及 wait 等待唤醒不受此开关控制。"""
 
     talk_value: float = Field(
         default=1,
@@ -1054,6 +1055,34 @@ class CapabilitiesConfig(ConfigBase):
         },
     )
     """每轮向 Planner 加载所有已注册且当前会话可用的工具。可能略微增加输入消耗、加快反应速度，也可能略微影响工具调用准确性。"""
+
+    tool_search_inject_top_level: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "搜索后注入工具",
+                "en_US": "Inject tools after search",
+                "ja_JP": "検索後にツールを追加",
+            },
+            "x-widget": "switch",
+            "advanced": True,
+        },
+    )
+    """搜索后立刻将工具强制注入tool列表，会破坏缓存"""
+
+    strip_assistant_messages: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "移除历史纯文本分析",
+                "en_US": "Strip assistant text messages",
+                "ja_JP": "履歴のテキスト分析を除外",
+            },
+            "x-widget": "switch",
+            "advanced": True,
+        },
+    )
+    """仅在非被动回复的 Planner 中生效：发送请求前过滤历史中的纯文本助手分析消息（保留工具调用链），缓解部分模型受历史纯文本分析影响而不调用工具的问题。"""
 
     tool_result_condense: bool = Field(
         default=False,
@@ -1873,6 +1902,18 @@ class AMemorixStorageConfig(ConfigBase):
     )
     """数据目录"""
 
+    graph_snapshot_retention: int = Field(
+        default=2, ge=1,
+        json_schema_extra={"label": {"zh_CN": "图快照保留数", "en_US": "Graph snapshots to retain", "ja_JP": "グラフの保存世代数"}},
+    )
+    """包含当前快照在内的正式图快照总数，重启生效。"""
+
+    graph_snapshot_tmp_max_age_hours: int = Field(
+        default=24, ge=1,
+        json_schema_extra={"label": {"zh_CN": "临时图快照过期小时数", "en_US": "Temporary snapshot age in hours", "ja_JP": "一時スナップショットの有効時間"}},
+    )
+    """旧版临时图快照连续未更新达到该小时数后，在启动或保存时回收。"""
+
 
 class AMemorixImageMemoryConfig(ConfigBase):
     """A_Memorix 图片资产、向量任务和相似召回配置。"""
@@ -2023,6 +2064,18 @@ class AMemorixParagraphVectorBackfillConfig(ConfigBase):
     )
     """是否启用回填任务"""
 
+    adaptive_scheduling: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "繁忙时延后自动回填",
+                "en_US": "Defer automatic backfill under load",
+                "ja_JP": "高負荷時に自動バックフィルを遅延",
+            },
+        },
+    )
+    """事件循环延迟或向量检索等锁时，每轮最多额外等待 5 秒再领取任务"""
+
     interval_seconds: int = Field(
         default=60,
         ge=5,
@@ -2090,6 +2143,32 @@ class AMemorixEmbeddingConfig(ConfigBase):
         },
     )
     """记忆向量的维度，需要与向量化模型保持一致"""
+
+    paragraph_index_cache_mib: int = Field(
+        default=0,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "段落索引缓存预算（MiB）",
+                "en_US": "Paragraph index cache budget (MiB)",
+                "ja_JP": "段落インデックスのキャッシュ容量（MiB）",
+            },
+        },
+    )
+    """双池模式下，0 表示段落索引全量常驻。正值按检索范围缓存 SQ8 编码，超出预算时分块读取，慢盘上的全局检索会变慢。重启生效。"""
+
+    graph_index_cache_mib: int = Field(
+        default=0,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "图向量索引缓存预算（MiB）",
+                "en_US": "Graph vector index cache budget (MiB)",
+                "ja_JP": "グラフベクトルインデックスのキャッシュ容量（MiB）",
+            },
+        },
+    )
+    """双池模式下，0 表示实体和关系的 SQ8 索引全量常驻。正值限制编码缓存，未缓存部分需要读盘，慢盘上群聊召回会变慢。重启生效。"""
 
     dimension_request_mode: Literal["explicit", "always", "never"] = Field(
         default="explicit",
@@ -2744,6 +2823,30 @@ class AMemorixRetrievalConfig(ConfigBase):
     )
     """是否启用并行检索"""
 
+    topic_index_snapshot: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "复用群聊话题索引快照",
+                "en_US": "Reuse group chat topic index snapshots",
+                "ja_JP": "グループチャットのトピック索引スナップショットを再利用",
+            },
+        },
+    )
+    """完整构建后保存数值结果。重启后首次群聊召回顺序校验向量和元数据，输入一致时跳过重新聚类。"""
+
+    topic_build_scratch_dir: str = Field(
+        default="",
+        json_schema_extra={
+            "label": {
+                "zh_CN": "群聊话题构建临时目录",
+                "en_US": "Group chat topic build scratch directory",
+                "ja_JP": "グループチャットのトピック構築用一時ディレクトリ",
+            },
+        },
+    )
+    """留空时使用内存。指定已有目录后，全量构建将向量矩阵映射到临时文件。相对路径基于记忆数据目录，建议使用高速本地盘。"""
+
     search: AMemorixRetrievalSearchConfig = Field(
         default_factory=AMemorixRetrievalSearchConfig,
         json_schema_extra={
@@ -3163,6 +3266,9 @@ class AMemorixEpisodeConfig(ConfigBase):
 
 class AMemorixPersonProfileConfig(ConfigBase):
     """人物画像配置"""
+
+    attribution_verification_enabled: bool = True
+    """后台按小批次核验历史事实的人物归属；关闭后仍执行读取时的身份约束。"""
 
     enabled: bool = Field(
         default=True,
@@ -4422,6 +4528,7 @@ class EmojiConfig(ConfigBase):
 
     check_interval: int = Field(
         default=10,
+        ge=1,
         json_schema_extra={
             "label": {
                 "zh_CN": "检查间隔",
@@ -5847,7 +5954,9 @@ class PluginRuntimeConfig(ConfigBase):
     """等待插件 Runner 启动完成的最长时间。"""
 
     hook_blocking_timeout_sec: float = Field(
-        default=60,
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
         json_schema_extra={
             "label": {
                 "zh_CN": "阻塞 Hook 超时秒数",
@@ -5857,7 +5966,7 @@ class PluginRuntimeConfig(ConfigBase):
             "x-widget": "number",
         },
     )
-    """单个阻塞 Hook 最多允许运行多久。"""
+    """单个阻塞 Hook 的超时秒数，须为有限正数，调度精度为 1 毫秒。"""
 
     ipc_socket_path: str = Field(
         default="",

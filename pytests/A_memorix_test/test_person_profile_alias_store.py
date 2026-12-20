@@ -1,8 +1,11 @@
 from pathlib import Path
+from threading import get_ident
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
+from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.profile_admin_service import MemoryProfileAdminService
 from src.A_memorix.core.storage.metadata_store import MetadataStore
 
@@ -41,7 +44,9 @@ def test_person_profile_alias_override_and_refresh_are_committed_together(tmp_pa
             )
 
         assert store.get_person_profile_alias_override("person-1") is None
-        assert store.get_person_profile_refresh_request("person-1")["reason"] == "person_aliases_override_deleted"
+        deleted_refresh = store.get_person_profile_refresh_request("person-1")
+        assert deleted_refresh is not None
+        assert deleted_refresh["reason"] == "person_aliases_override_deleted"
 
         store.set_person_profile_alias_override(person_id="person-1", aliases=["再次写入"])
         store.clear_all()
@@ -68,7 +73,10 @@ async def test_profile_admin_alias_actions_write_override_and_enqueue_refresh(tm
     async def initialize() -> None:
         return None
 
+    loop_thread = get_ident()
+
     def alias_details(person_id: str):
+        assert get_ident() != loop_thread
         override = store.get_person_profile_alias_override(person_id)
         derived_aliases = ["自动别名"]
         return {
@@ -87,7 +95,7 @@ async def test_profile_admin_alias_actions_write_override_and_enqueue_refresh(tm
         initialize=initialize,
         _cfg=lambda key, default=None: True,
     )
-    service = MemoryProfileAdminService(kernel)
+    service = MemoryProfileAdminService(cast(SDKMemoryKernel, kernel))
     try:
         saved = await service.memory_profile_admin(
             action="set_aliases",
@@ -98,6 +106,9 @@ async def test_profile_admin_alias_actions_write_override_and_enqueue_refresh(tm
         assert saved["success"] is True
         assert saved["effective_aliases"] == ["新别名"]
         assert saved["refresh_queued"] is True
+
+        details = await service.memory_profile_admin(action="get_aliases", person_id="person-1")
+        assert details["effective_aliases"] == ["新别名"]
 
         restored = await service.memory_profile_admin(action="delete_aliases", person_id="person-1")
         assert restored["success"] is True

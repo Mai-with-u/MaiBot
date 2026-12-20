@@ -17,7 +17,6 @@ from src.chat.replyer.expression_vector_index import expression_vector_index
 from src.chat.utils.utils import is_bot_self
 from src.common.data_models.mai_message_data_model import GroupInfo, MessageInfo, UserInfo
 from src.common.data_models.message_component_data_model import (
-    ForwardNodeComponent,
     ImageComponent,
     MessageSequence,
     TextComponent,
@@ -32,17 +31,22 @@ from src.files.provider import FileToolProvider
 from src.desktop_pet.chat_tools import ChatSessionToolProvider
 from src.desktop_pet.exploration_tools import ExplorationToolProvider
 from src.desktop_pet.screen_tools import DesktopScreenToolProvider
-from src.core.tooling import ToolRegistry, ToolSpec
+from src.core.tooling import ToolAvailabilityContext, ToolRegistry, ToolSpec
 from src.learners.expression_learner import ExpressionLearner
 from src.learners.jargon_learner import JargonLearner
 from src.learners.jargon_miner import JargonMiner
 from src.maisaka.quote import ReplyQuoteContext, ReplyQuoteCounter
 from src.llm_models.payload_content.resp_format import RespFormat
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
+from src.maisaka.builtin_tool import get_blocked_builtin_tools
 from src.maisaka.builtin_tool.provider import MaisakaBuiltinToolProvider
 from src.maisaka.context.clear_context import select_messages_after_latest_clear_marker
-from src.maisaka.context.history import drop_leading_orphan_tool_results
+from src.maisaka.context.history import (
+    build_prefixed_message_sequence,
+    build_session_message_visible_text,
+)
 from src.maisaka.context.message_id_alias import build_alias_map, expand_message_id_aliases, to_display_message_id
+from src.maisaka.context.planner_messages import build_planner_user_prefix_from_session_message
 from src.maisaka.context.messages import (
     ContentContextMessage,
     InternalContextMessage,
@@ -72,6 +76,11 @@ from src.maisaka.scenes.base import ChatScene
 from src.maisaka.scenes.factory import get_scene
 from src.maisaka.turn_trigger.gates import TurnTrigger, WaitTimeoutTrigger
 from src.maisaka.turn_trigger.scheduler import MAX_INTERNAL_ROUNDS
+from src.maisaka.visual.chat_history_refresher import (
+    collect_image_components,
+    register_monitor_image_placeholder_refresh,
+    schedule_background_image_recognition,
+)
 from src.mcp_module.provider import MCPToolProvider
 from src.mcp_module.service import get_mcp_service
 from src.web_search.provider import WebSearchToolProvider
@@ -103,30 +112,34 @@ class PlannerInterruptController:
 
     def __init__(self) -> None:
         self._flag: Optional[asyncio.Event] = None
-        self._requested = False
+        self._remaining_interrupts: Optional[int] = None
+
+    def start_turn(self, *, is_group: bool) -> None:
+        """同一轮群聊思考最多被打断三次，私聊不限次数。"""
+        self._remaining_interrupts = 3 if is_group else None
 
     def bind(self, interrupt_flag: asyncio.Event) -> None:
         """绑定当前可打断请求使用的中断标记。"""
 
         self._flag = interrupt_flag
-        self._requested = False
 
     def unbind(self, interrupt_flag: asyncio.Event) -> None:
         """解绑当前可打断请求的中断标记。"""
 
         if self._flag is interrupt_flag:
             self._flag = None
-        self._requested = False
 
-    def request(self) -> Literal["request", "duplicate", "idle"]:
-        """尝试发起打断，返回 request/duplicate/idle。"""
+    def request(self) -> Literal["request", "duplicate", "idle", "limit"]:
+        """尝试打断当前请求，只在首次发起打断时消耗次数。"""
 
         if self._flag is None:
             return "idle"
-        if self._requested:
+        if self._flag.is_set():
             return "duplicate"
-
-        self._requested = True
+        if self._remaining_interrupts == 0:
+            return "limit"
+        if self._remaining_interrupts is not None:
+            self._remaining_interrupts -= 1
         self._flag.set()
         return "request"
 
@@ -135,6 +148,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     """会话级别的 Maisaka 运行时。"""
 
     _focus_group: Optional["FocusGroupRuntime"] = None
+    _running: bool = False
+    stop_pending: bool = False
 
     _STATE_RUNNING: Literal["running"] = "running"
     _STATE_WAIT: Literal["wait"] = "wait"
@@ -154,6 +169,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._chat_loop_service = MaisakaChatLoopService(
             session_id=session_id,
             is_group_chat=self.chat_stream.is_group_session,
+            platform=self.chat_stream.platform,
         )
         self._chat_history: list[LLMContextMessage] = []
         self._quote_counter = ReplyQuoteCounter(session_id)
@@ -163,7 +179,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._last_processed_index = 0
         self._internal_turn_queue: asyncio.Queue[TurnTrigger] = asyncio.Queue()
         self._proactive_trigger_message: Optional[SessionMessage] = None
-        self._proactive_logical_turn_id: Optional[str] = None
         self._desktop_screen_observations: list[InternalContextMessage] = []
         self._desktop_screen_wake_queued = False
         self._subagent_tasks = SubAgentTaskManager()
@@ -211,8 +226,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._planner_continuation_active = False
         self._planner_interrupt = PlannerInterruptController()
         self._monitor_session_start_task: Optional[asyncio.Task[None]] = None
-        self._monitor_visual_refresh_keys: set[tuple[str, str]] = set()
-        self._tool_registry = ToolRegistry()
+        self._tool_registry = ToolRegistry(
+            blocked_tools=lambda context: {
+                (MaisakaBuiltinToolProvider.provider_name, name) for name in get_blocked_builtin_tools(context)
+            }
+        )
         self._register_tool_providers()
         self._emit_monitor_session_start()
 
@@ -292,7 +310,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             return
 
         if global_config.mcp.enable:
-            await self._init_mcp()
+            await get_mcp_service().ensure_initialized(global_config.mcp)
 
         await self._restore_recent_context_from_db()
         self._running = True
@@ -321,7 +339,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         for message in recent_messages:
             if message.is_notify:
                 continue
-            history_message = await self._reasoning_engine._build_history_message(
+            history_message = self._reasoning_engine._build_history_message(
                 message,
                 source_kind=self._resolve_restored_message_source_kind(message),
             )
@@ -335,16 +353,12 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         if self._chat_history or self.message_cache:
             return
 
-        try:
-            recent_messages = await asyncio.to_thread(
-                find_messages,
-                session_id=self.session_id,
-                limit=self._get_context_restore_limit(),
-                limit_mode="latest",
-            )
-        except Exception as exc:
-            logger.warning(f"{self.log_prefix} 恢复最近上下文失败: {exc}", exc_info=True)
-            return
+        recent_messages = await asyncio.to_thread(
+            find_messages,
+            session_id=self.session_id,
+            limit=self._get_context_restore_limit(),
+            limit_mode="latest",
+        )
 
         recent_messages = select_messages_after_latest_clear_marker(recent_messages)
         restored_user_messages: list[SessionMessage] = []
@@ -356,7 +370,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             self._quote_counter.record(message)
 
             source_kind = self._resolve_restored_message_source_kind(message)
-            history_message = await self._reasoning_engine._build_history_message(
+            history_message = self._reasoning_engine._build_history_message(
                 message,
                 source_kind=source_kind,
             )
@@ -392,10 +406,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     async def restore_proactive_user_context(self) -> int:
         """主动回合前确保上下文含有可回复的真实用户消息。
 
-        主动任务触发于长期静默的聊天流，运行时历史中可能没有任何带
-        msg_id 的用户消息，回复执行链路会因缺少引用
-        目标而无法发言。此处复用启动恢复的取数与转换链路，从消息库
-        回填最近的用户消息作为可引用目标。返回本次回填的消息条数。
+        长期静默的聊天流可能缺少带消息 ID 的用户消息，导致回复时没有引用目标。
+        只按当前会话 ID 恢复历史，迁移后的消息归属以消息库为准。返回本次回填的条数。
         """
 
         if any(
@@ -404,27 +416,13 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         ):
             return 0
 
-        try:
-            recent_messages = await asyncio.to_thread(
-                find_messages,
-                session_id=self.session_id,
-                limit=self._get_context_restore_limit(),
-                limit_mode="latest",
-                filter_bot=True,
-            )
-            # 会话流发生分裂迁移时，历史消息仍挂在旧 session_id 下，
-            # 此时按平台目标（群号或用户号）回退查询，保证仍能取到历史。
-            if not recent_messages:
-                recent_messages = await asyncio.to_thread(
-                    find_messages,
-                    **self.scene.history_target(self.chat_stream),
-                    limit=self._get_context_restore_limit(),
-                    limit_mode="latest",
-                    filter_bot=True,
-                )
-        except Exception as exc:
-            logger.warning(f"{self.log_prefix} 主动回合回填用户消息失败: {exc}", exc_info=True)
-            return 0
+        recent_messages = await asyncio.to_thread(
+            find_messages,
+            session_id=self.session_id,
+            limit=self._get_context_restore_limit(),
+            limit_mode="latest",
+            filter_bot=True,
+        )
 
         recent_messages = select_messages_after_latest_clear_marker(recent_messages)
         existing_message_ids = {
@@ -436,7 +434,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         for message in recent_messages:
             if message.is_notify or message.message_id in existing_message_ids:
                 continue
-            history_message = await self._reasoning_engine._build_history_message(message, source_kind="user")
+            history_message = self._reasoning_engine._build_history_message(message, source_kind="user")
             if history_message is not None:
                 restored_history.append(history_message)
 
@@ -539,35 +537,49 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
     async def _stop_runtime(self) -> None:
         """在入站边界完成归属撤销，再停止会话自身的后台服务。"""
-        if not self._running:
+        from src.maisaka.memory.heuristic_injector import heuristic_memory_injector
+        from src.maisaka.visual.chat_history_refresher import unregister_monitor_image_refreshes
+
+        unregister_monitor_image_refreshes(self.session_id)
+        heuristic_memory_injector.evict(self.session_id)
+        if not self._running and not self.stop_pending:
             return
 
+        # 先关闭入站。清理失败或取消时，下次 stop 仍须完成未结束的工作。
+        self.stop_pending = True
         self._running = False
         self._message_turn_scheduler.close()
-        # 先向普通推理循环发出取消，再等待 Focus、学习器或子代理的清理。
-        # 否则后台服务退出期间仍可能继续规划和调用即将销毁的插件。
-        if self._internal_loop_task is not None:
-            self._internal_loop_task.cancel()
-        await focus_mode_manager.detach(self)
-        self._fixed_message_debouncer.consume()
-        self._mark_message_turn_unscheduled()
-        self._cancel_deferred_message_turn_task()
-        self._cancel_wait_timeout_task()
-        await self._cancel_trimmed_history_learning_task()
-        await self._stop_background_subagents()
-        while not self._internal_turn_queue.empty():
-            _ = self._internal_turn_queue.get_nowait()
+        # 先向普通推理循环发出取消并等待其收尾退出，再等待 Focus、学习器或子代理的清理。
+        # 否则后台服务退出期间仍可能继续规划和调用即将销毁的插件，或新建孤儿后台任务。
+        loop_error: Optional[Exception] = None
+        try:
+            if self._internal_loop_task is not None:
+                self._internal_loop_task.cancel()
+                try:
+                    await self._internal_loop_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    loop_error = exc
+                finally:
+                    self._internal_loop_task = None
+        finally:
+            await focus_mode_manager.detach(self)
+            self._fixed_message_debouncer.consume()
+            self._mark_message_turn_unscheduled()
+            self._cancel_deferred_message_turn_task()
+            self._cancel_wait_timeout_task()
+            await self._cancel_trimmed_history_learning_task()
+            await self._stop_background_subagents()
+            while not self._internal_turn_queue.empty():
+                _ = self._internal_turn_queue.get_nowait()
 
-        if self._internal_loop_task is not None:
-            try:
-                await self._internal_loop_task
-            except asyncio.CancelledError:
-                pass
-            finally:
-                self._internal_loop_task = None
+            await self._tool_registry.close()
+            remove_stage_status(self.session_id)
+            self.stop_pending = False
 
-        await self._tool_registry.close()
-        remove_stage_status(self.session_id)
+        if loop_error is not None:
+            raise loop_error
 
         logger.debug(f"{self.log_prefix} Maisaka 运行时已停止")
 
@@ -584,98 +596,38 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     ) -> bool:
         """将一条已发送成功的消息同步到 Maisaka 内部历史。"""
 
-        try:
-            from src.maisaka.context.history import build_prefixed_message_sequence, build_session_message_visible_text
-            from src.maisaka.context.messages import SessionBackedMessage
-            from src.maisaka.context.planner_messages import (
-                build_planner_prefix,
-                extract_quote_ids_from_message_sequence,
-            )
-
-            user_info = message.message_info.user_info
-            speaker_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
-            include_chat_id = self._is_focus_mode_active_for_current_chat()
-            planner_prefix = build_planner_prefix(
-                timestamp=message.timestamp,
-                user_name=speaker_name,
-                group_card=user_info.user_cardname or "",
-                message_id=message.message_id,
-                chat_id=message.session_id,
-                quote_ids=extract_quote_ids_from_message_sequence(message.raw_message),
-                include_message_id=not message.is_notify and bool(message.message_id),
-                include_chat_id=include_chat_id,
-                is_self_message=source_kind == "guided_reply",
-            )
-            history_message = SessionBackedMessage.from_session_message(
+        user_info = message.message_info.user_info
+        speaker_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
+        include_chat_id = self._is_focus_mode_active_for_current_chat()
+        planner_prefix = build_planner_user_prefix_from_session_message(
+            message,
+            include_chat_id=include_chat_id,
+            is_self_message=source_kind == "guided_reply",
+        )
+        history_message = SessionBackedMessage.from_session_message(
+            message,
+            raw_message=build_prefixed_message_sequence(message.raw_message, planner_prefix),
+            visible_text=build_session_message_visible_text(
                 message,
-                raw_message=build_prefixed_message_sequence(message.raw_message, planner_prefix),
-                visible_text=build_session_message_visible_text(
-                    message,
-                    include_reply_components=source_kind != "guided_reply",
-                ),
-                source_kind=source_kind,
-            )
-            self._chat_history.append(history_message)
-            if self._focus_group is not None:
-                self._focus_group.record_sent_message(self, history_message)
-            self._quote_counter.record(message)
-            self._schedule_sent_image_recognition(message)
-            self._emit_monitor_message_sent(
-                message=message,
-                speaker_name=speaker_name,
-                source_kind=source_kind,
-            )
-            return True
-        except Exception as exc:
-            logger.warning(
-                f"{self.log_prefix} 同步已发送消息到 Maisaka 历史失败: message_id={message.message_id} error={exc}"
-            )
-            return False
-
-    def _schedule_sent_image_recognition(self, message: SessionMessage) -> None:
-        """为已发送并同步进历史的图片消息调度后台识图。"""
-
-        images = self._collect_sent_image_components(message.raw_message.components)
-        readable_images = [image for image in images if image.binary_data]
-        if not readable_images:
-            return
-
-        try:
-            asyncio.get_running_loop().create_task(self._recognize_sent_images(readable_images, message.message_id))
-        except RuntimeError:
-            logger.debug(f"{self.log_prefix} 当前无运行中的事件循环，跳过已发送图片后台识图调度")
-
-    def _collect_sent_image_components(self, components: Sequence[object]) -> list[ImageComponent]:
-        """递归收集消息序列中的图片组件。"""
-
-        images: list[ImageComponent] = []
-        for component in components:
-            if isinstance(component, ImageComponent):
-                images.append(component)
-                continue
-            if not isinstance(component, ForwardNodeComponent):
-                continue
-            for forward_component in component.forward_components:
-                images.extend(self._collect_sent_image_components(forward_component.content))
-        return images
-
-    async def _recognize_sent_images(self, images: list[ImageComponent], message_id: str) -> None:
-        """后台触发已发送图片的描述构建，不阻塞发送链路。"""
-
-        from src.chat.image_system.image_manager import image_manager
-
-        for image in images:
-            try:
-                await image_manager.get_image_description(
-                    image_hash=image.binary_hash,
-                    image_bytes=image.binary_data,
-                    wait_for_build=False,
-                )
-            except Exception as exc:
-                logger.debug(
-                    f"{self.log_prefix} 调度已发送图片识别失败: "
-                    f"message_id={message_id} image_hash={image.binary_hash} error={exc}"
-                )
+                include_reply_components=source_kind != "guided_reply",
+            ),
+            source_kind=source_kind,
+        )
+        self._chat_history.append(history_message)
+        if self._focus_group is not None:
+            self._focus_group.record_sent_message(self, history_message)
+        self._quote_counter.record(message)
+        schedule_background_image_recognition(
+            message.raw_message.components,
+            log_prefix=self.log_prefix,
+            source_label=f"message_id={message.message_id}",
+        )
+        self._emit_monitor_message_sent(
+            message=message,
+            speaker_name=speaker_name,
+            source_kind=source_kind,
+        )
+        return True
 
     async def enqueue_proactive_task(
         self,
@@ -874,8 +826,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     def _queue_proactive_turn(
         self,
         trigger_message: SessionMessage,
-        *,
-        logical_turn_id: str | None = None,
     ) -> None:
         """设置主动触发消息，并投递 proactive 内部循环。"""
         if self._focus_group is not None:
@@ -883,7 +833,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             return
 
         self._proactive_trigger_message = trigger_message
-        self._proactive_logical_turn_id = logical_turn_id
         self._resume_from_wait_for_proactive_trigger()
         self._internal_turn_queue.put_nowait("proactive")
 
@@ -893,13 +842,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         trigger_message = self._proactive_trigger_message
         self._proactive_trigger_message = None
         return trigger_message
-
-    def _consume_proactive_logical_turn_id(self) -> str | None:
-        """消费主动触发需要继承的逻辑工具轮次。"""
-
-        logical_turn_id = self._proactive_logical_turn_id
-        self._proactive_logical_turn_id = None
-        return logical_turn_id
 
     def _emit_monitor_message_sent(
         self,
@@ -911,7 +853,9 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         """异步广播 MaiSaka 自己发出的消息，供 WebUI 实时展示。"""
 
         try:
-            asyncio.create_task(
+            loop = asyncio.get_running_loop()
+            self._register_monitor_visual_placeholder_refresh(message)
+            loop.create_task(
                 emit_message_sent(
                     session_id=self.session_id,
                     speaker_name=speaker_name,
@@ -932,22 +876,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     def _build_monitor_message_content(self, message: SessionMessage) -> str:
         """生成监控面板使用的消息可见文本。"""
 
-        return build_monitor_message_content(
-            message,
-            refresh_visual_components=self._refresh_monitor_visual_components,
-            log_prefix=self.log_prefix,
-        )
-
-    def _refresh_monitor_visual_components(self, message: SessionMessage) -> None:
-        """刷新待识别图片描述，并登记识别完成后的监控面板更新。"""
-
-        try:
-            from src.maisaka.visual.chat_history_refresher import _refresh_pending_visual_components
-
-            _refresh_pending_visual_components(message.raw_message.components)
-            self._register_monitor_visual_placeholder_refresh(message)
-        except Exception as exc:
-            logger.debug(f"{self.log_prefix} 刷新监控消息媒体描述失败: message_id={message.message_id} error={exc}")
+        return build_monitor_message_content(message, log_prefix=self.log_prefix)
 
     def _build_monitor_message_media(self, message: SessionMessage) -> list[dict[str, Any]]:
         """构造监控面板可切换展示的原始图片或表情。"""
@@ -963,51 +892,39 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             build_source_content=self._build_monitor_message_content,
         )
 
+    def refresh_monitor_image_placeholder(self, message: SessionMessage, image_hash: str) -> None:
+        """图片识别完成后刷新监控面板里的对应消息。"""
+
+        asyncio.get_running_loop().create_task(self._emit_monitor_message_updated(message, image_hash))
+
     def _register_monitor_visual_placeholder_refresh(self, message: SessionMessage) -> None:
         """登记监控面板中待识别图片的后续刷新。"""
 
-        from src.maisaka.visual.chat_history_refresher import register_monitor_image_placeholder_refresh
-
-        for image in self._collect_sent_image_components(message.raw_message.components):
-            if not image.binary_hash:
-                continue
-            if image.content.strip() not in {"", "[图片，识别中.....]"}:
-                continue
-
-            refresh_key = (message.message_id, image.binary_hash)
-            if refresh_key in self._monitor_visual_refresh_keys:
-                continue
-
-            self._monitor_visual_refresh_keys.add(refresh_key)
+        hashes = [
+            image.binary_hash
+            for image in collect_image_components(message.raw_message.components)
+            if image.binary_hash and image.content.strip() in {"", "[图片，识别中.....]"}
+        ]
+        if hashes:
             register_monitor_image_placeholder_refresh(
-                image.binary_hash,
-                lambda _image_hash, tracked_message=message, key=refresh_key: (
-                    self._schedule_monitor_visual_placeholder_refresh(tracked_message, key)
-                ),
+                hashes,
+                self,
+                message.message_id,
+                session_id=self.session_id,
+                message=message,
             )
-
-    def _schedule_monitor_visual_placeholder_refresh(
-        self,
-        message: SessionMessage,
-        refresh_key: tuple[str, str],
-    ) -> None:
-        try:
-            asyncio.create_task(self._emit_monitor_message_updated(message, refresh_key))
-        except RuntimeError as exc:
-            self._monitor_visual_refresh_keys.discard(refresh_key)
-            logger.debug(f"{self.log_prefix} 调度监控消息图片刷新失败: {exc}")
 
     async def _emit_monitor_message_updated(
         self,
         message: SessionMessage,
-        refresh_key: tuple[str, str],
+        image_hash: str,
     ) -> None:
         """图片识别完成后，原地刷新监控面板中的消息内容。"""
 
         try:
-            from src.maisaka.visual.chat_history_refresher import _refresh_pending_visual_components
+            from src.maisaka.visual.chat_history_refresher import refresh_monitor_image_description
 
-            if not _refresh_pending_visual_components(message.raw_message.components):
+            if not await refresh_monitor_image_description(message.raw_message.components, image_hash):
                 return
 
             user_info = message.message_info.user_info
@@ -1026,17 +943,21 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 reply_to=self._build_monitor_reply_preview(message),
                 media=self._build_monitor_message_media(message),
             )
-        finally:
-            self._monitor_visual_refresh_keys.discard(refresh_key)
+        except Exception:
+            logger.exception(
+                f"{self.log_prefix} 刷新监控图片描述失败: message_id={message.message_id} image_hash={image_hash}"
+            )
 
     def _emit_monitor_message_ingested(self, message: SessionMessage) -> None:
         """异步广播收到的新消息，供 WebUI 实时展示。"""
 
         try:
+            loop = asyncio.get_running_loop()
+            self._register_monitor_visual_placeholder_refresh(message)
             user_info = message.message_info.user_info
             group_info = message.message_info.group_info
             speaker_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
-            asyncio.create_task(
+            loop.create_task(
                 emit_message_ingested(
                     session_id=self.session_id,
                     speaker_name=speaker_name,
@@ -1082,7 +1003,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._emit_monitor_message_ingested(message)
         self._prune_processed_message_cache()
         if self._focus_group is not None:
-            history_message = await self._reasoning_engine._build_history_message(message)
+            history_message = self._reasoning_engine._build_history_message(message)
             if history_message is not None:
                 self._chat_history.append(history_message)
             await self._focus_group.register_message(self, message, history_message)
@@ -1106,7 +1027,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             return
 
         request_result = self._planner_interrupt.request()
-        if request_result == "idle":
+        if request_result in ("idle", "limit"):
             return
         if request_result == "duplicate":
             logger.info(
@@ -1131,10 +1052,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         normalized_frequency = max(0.0, float(frequency))
         return f"{normalized_frequency:.3f}（{normalized_frequency * 100:.1f}%）"
 
-    def _get_base_reply_frequency(self) -> float:
-        """返回当前会话类型对应的基础查看频率。"""
-        return self.scene.base_reply_frequency(self.session_id)
-
     def _is_reply_frequency_silent(self) -> bool:
         """判断当前会话是否因群聊频率为 0 或私聊暂停而静默接收。"""
         return self._get_effective_reply_frequency() <= 0.0
@@ -1142,8 +1059,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
     def _get_pending_message_count(self) -> int:
         """统计当前尚未进入内部循环的新消息数量。"""
-        pending_messages = self.message_cache[self._last_processed_index :]
-        return len(pending_messages)
+        return len(self.message_cache) - self._last_processed_index
 
     def find_source_message_by_id(self, message_id: str) -> Optional[SessionMessage]:
         """从 Maisaka 历史中查找指定消息编号对应的原始消息。"""
@@ -1224,7 +1140,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         except asyncio.CancelledError:
             return
         finally:
-            self._deferred_message_turn_task = None
+            if self._deferred_message_turn_task is asyncio.current_task():
+                self._deferred_message_turn_task = None
 
     def _update_message_trigger_state(self, message: SessionMessage) -> None:
         """补齐消息中的 @/提及 标记，并在命中时启用强制触发。"""
@@ -1241,7 +1158,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
         trigger_reason = "@消息" if is_at else "提及消息" if is_mentioned else "触发消息"
         was_armed = self._arm_forced_turn_state(message_id=message.message_id, reason=trigger_reason)
-        self._message_turn_scheduler.reset_backoff()
 
         if was_armed:
             logger.info(
@@ -1370,7 +1286,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self,
         *,
         context_message_limit: int,
-        drop_head_context_count: int = 0,
         system_prompt: str,
         request_kind: str = "sub_agent",
         extra_messages: Optional[Sequence[LLMContextMessage]] = None,
@@ -1378,23 +1293,22 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         model_task_name: str = "planner",
         response_format: RespFormat | None = None,
         tool_definitions: Optional[Sequence[ToolDefinitionInput]] = None,
+        tool_provider_types: Optional[Sequence[str]] = None,
         include_parent_context: bool = True,
     ) -> ChatResponse:
         """运行一个可选继承父上下文的临时子代理，并在完成后立即销毁。"""
 
         sub_agent_history: list[LLMContextMessage] = []
+        selection_reason = ""
+        selected_parent_context = False
         if include_parent_context:
-            selected_history, _ = MaisakaChatLoopService.select_llm_context_messages(
+            sub_agent_history, selection_reason = MaisakaChatLoopService.select_llm_context_messages(
                 self._chat_history,
                 request_kind=request_kind,
                 max_context_size=context_message_limit,
                 is_group_chat=self.chat_stream.is_group_session,
             )
-            sub_agent_history = self._drop_head_context_messages(
-                selected_history,
-                drop_head_context_count,
-                trim_threshold_context_count=context_message_limit,
-            )
+            selected_parent_context = True
         if extra_messages:
             sub_agent_history.extend(list(extra_messages))
 
@@ -1403,46 +1317,19 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             session_id=self.session_id,
             is_group_chat=self.chat_stream.is_group_session,
             model_task_name=model_task_name,
+            platform=self.chat_stream.platform,
         )
+        sub_agent.set_tool_registry(self._tool_registry)
         sub_agent.set_interrupt_flag(interrupt_flag)
         return await sub_agent.chat_loop_step(
             sub_agent_history,
             request_kind=request_kind,
             response_format=response_format,
             tool_definitions=[] if tool_definitions is None else tool_definitions,
+            tool_provider_types=[] if tool_definitions is None else tool_provider_types,
             max_context_size=context_message_limit,
+            preselected_history=(sub_agent_history, selection_reason) if selected_parent_context else None,
         )
-
-    @staticmethod
-    def _drop_head_context_messages(
-        chat_history: Sequence[LLMContextMessage],
-        drop_context_count: int,
-        *,
-        trim_threshold_context_count: int | None = None,
-    ) -> list[LLMContextMessage]:
-        """从已选上下文头部丢弃指定数量的普通上下文消息。"""
-
-        if drop_context_count <= 0:
-            return list(chat_history)
-
-        context_message_count = sum(1 for message in chat_history if message.count_in_context)
-        if trim_threshold_context_count is not None and context_message_count <= trim_threshold_context_count:
-            return list(chat_history)
-
-        if context_message_count <= drop_context_count:
-            return list(chat_history)
-
-        first_kept_index = 0
-        dropped_context_count = 0
-        while first_kept_index < len(chat_history) and dropped_context_count < drop_context_count:
-            message = chat_history[first_kept_index]
-            if message.count_in_context:
-                dropped_context_count += 1
-            first_kept_index += 1
-
-        trimmed_history = list(chat_history[first_kept_index:])
-        trimmed_history, _ = drop_leading_orphan_tool_results(trimmed_history)
-        return trimmed_history
 
 
     def set_current_action_tool_names(self, tool_names: Sequence[str]) -> None:
@@ -1492,7 +1379,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             tool_call.call_id
             for message in selected_history
             if isinstance(message, ModelOutputContextMessage)
-            for tool_call in message.tool_calls
+            for tool_call in message.tool_call_refs
             if tool_call.func_name == "tool_search" and tool_call.call_id
         }
         discovered_tool_names: set[str] = set()
@@ -1503,35 +1390,29 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 continue
             if not message.success:
                 continue
-            discovered_tool_names.update(self._parse_tool_search_result_tool_names(message.content))
+            discovered_tool_names.update(self._extract_tool_search_matched_names(message))
         return discovered_tool_names
 
-    def _parse_tool_search_result_tool_names(self, content: str) -> set[str]:
-        """从 tool_search 的历史结果文本中解析有效 deferred tool 名称。"""
+    def _extract_tool_search_matched_names(self, message: ToolResultMessage) -> set[str]:
+        """从 tool_search 结果元数据或结构化 JSON 读取有效 deferred tool 名称。"""
 
-        discovered_tool_names: set[str] = set()
-        try:
-            structured_content = json.loads(content)
-        except (TypeError, ValueError):
-            structured_content = None
-
-        if isinstance(structured_content, dict):
+        raw_tool_names = message.metadata.get("matched_tool_names")
+        if not isinstance(raw_tool_names, list):
+            try:
+                structured_content = json.loads(message.content)
+            except (TypeError, ValueError):
+                return set()
+            if not isinstance(structured_content, dict):
+                return set()
             raw_tool_names = structured_content.get("matched_tool_names")
-            if isinstance(raw_tool_names, list):
-                for raw_tool_name in raw_tool_names:
-                    normalized_name = str(raw_tool_name).strip()
-                    if normalized_name in self.deferred_tool_specs_by_name:
-                        discovered_tool_names.add(normalized_name)
+            if not isinstance(raw_tool_names, list):
+                return set()
 
-        for raw_line in content.splitlines():
-            normalized_line = raw_line.strip()
-            if not normalized_line.startswith("- "):
-                continue
-            normalized_name = normalized_line[2:].split("（", 1)[0].strip()
-            if normalized_name in self.deferred_tool_specs_by_name:
-                discovered_tool_names.add(normalized_name)
-
-        return discovered_tool_names
+        return {
+            normalized_name
+            for raw_tool_name in raw_tool_names
+            if (normalized_name := str(raw_tool_name).strip()) in self.deferred_tool_specs_by_name
+        }
 
     def get_discovered_deferred_tool_specs(self) -> list[ToolSpec]:
         """返回当前会话中已发现、且仍然有效的 deferred tools。"""
@@ -1577,7 +1458,18 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     ) -> list[ToolSpec]:
         """按名称或简要描述搜索 deferred tools。"""
 
-        return search_tool_specs(list(self.deferred_tool_specs_by_name.values()), query, limit=limit)
+        scope = ToolAvailabilityContext(
+            session_id=self.session_id,
+            platform=self.chat_stream.platform,
+            is_group_chat=self.chat_stream.is_group_session,
+        )
+        blocked_tools = get_blocked_builtin_tools(scope)
+        search_specs = [
+            spec for spec in self.deferred_tool_specs_by_name.values()
+            if spec.provider_name != MaisakaBuiltinToolProvider.provider_name
+            or spec.metadata.get("registry_original_name", spec.name) not in blocked_tools
+        ]
+        return search_tool_specs(search_specs, query, limit=limit)
 
     def discover_deferred_tools(self, tool_names: Sequence[str]) -> list[str]:
         """将指定 deferred tools 标记为已发现，并返回本次新发现的工具名。"""
@@ -1593,17 +1485,12 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             newly_discovered_tool_names.append(normalized_name)
         return newly_discovered_tool_names
 
-    def record_planner_reply(self) -> None:
-        """记录 Planner 成功完成一次回复，一次回复拆成多条消息发送也只计一次。"""
-
-        self._message_turn_scheduler.record_reply()
-
     def _has_pending_messages(self) -> bool:
         return self._last_processed_index < len(self.message_cache)
 
     def _schedule_message_turn(self) -> None:
         """为当前待处理消息安排一次内部 turn。"""
-        if self._focus_group is not None:
+        if not self._running or self._focus_group is not None:
             return
         self._message_turn_scheduler.schedule_message_turn()
 
@@ -1616,6 +1503,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
         self._last_processed_index = len(self.message_cache)
         self._fixed_message_debouncer.consume()
+        self._prune_processed_message_cache()
+        self._message_turn_scheduler.discard_pending_window()
         # logger.info(
         # f"{self.log_prefix} 已从消息缓存区[{start_index}:{self._last_processed_index}] "
         # f"收集 {len(pending_messages)} 条新消息"
@@ -1841,6 +1730,9 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         if not context_messages:
             await report_skip("没有可用于学习的裁切消息")
             return
+        if not self._running:
+            await report_skip("运行时已停止")
+            return
         enable_expression_learning = self._enable_expression_learning
         enable_jargon_learning = self._enable_jargon_learning
         enable_high_frequency_learning = enable_expression_learning or enable_jargon_learning
@@ -2001,7 +1893,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 changed = False
             finally:
                 item["contents"] = contents
-                await publish("running")
+                if item["status"] != "cancelled":
+                    await publish("running")
             return changed
 
         await publish("running")
@@ -2068,17 +1961,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         finally:
             if self._trimmed_history_learning_task is task:
                 self._trimmed_history_learning_task = None
-
-    async def _init_mcp(self) -> None:
-        """初始化 MCP 工具并注册到统一工具层。"""
-        mcp_service = get_mcp_service()
-        await mcp_service.ensure_initialized(global_config.mcp)
-        mcp_tool_specs = await mcp_service.list_tools()
-        if not mcp_tool_specs:
-            logger.debug(f"{self.log_prefix} 当前没有可供使用的 MCP 工具")
-            return
-
-        logger.info(f"{self.log_prefix} 已挂载 {len(mcp_tool_specs)} 个共享 MCP 工具")
 
     def _build_runtime_user_info(self) -> UserInfo:
         if self.chat_stream.user_id:

@@ -152,23 +152,21 @@ export function ExpressionManagementPage({
   // 兄弟读：聊天流 / 共享组 / 统计 / 审核统计统一以 'expression' 前缀分层，
   // list.invalidate() 失效 ['expression'] 前缀时一并刷新（读失败局部呈现，不弹全局 toast）
 
+  // 表达共享组：用于侧栏选择，相通组过滤直接透传 group_id 给服务端解析成员。
+  const groupsQuery = useQuery({
+    queryKey: ['expression', 'groups', { include_legacy: true }],
+    queryFn: () => getExpressionGroups({ include_legacy: true }),
+  })
+  const groups: ExpressionGroupInfo[] = groupsQuery.data ?? []
+
   // 列表：分页/搜索/筛选/多选统一由 useDataList 承载，翻页/改参自动重置页码并清空选中
   const list = useDataList<Expression, ExpressionFilters, number>({
     domain: 'expression',
     getId: (expression) => expression.id,
     initialFilters: INITIAL_FILTERS,
-    searchDebounceMs: 0,
-    queryFn: async ({ page, pageSize, search, filters }) => {
-      // 按共享组浏览时取该组的 chat_ids（全局组传 undefined，让后端返回全部）
-      const selectedGroup =
-        filters.browseMode === 'group'
-          ? groups.find((group) => group.id === filters.selectedGroupIndex)
-          : undefined
-      // 已选中的非全局组但无任何聊天：直接返回空，避免无意义请求
-      if (
-        filters.browseMode === 'group' &&
-        (!selectedGroup || (!selectedGroup.is_global && selectedGroup.chat_ids.length === 0))
-      ) {
+    searchDebounceMs: 280,
+    queryFn: async ({ page, pageSize, search, filters, signal }) => {
+      if (filters.browseMode === 'group' && !filters.selectedGroupIndex) {
         return { items: [], total: 0 }
       }
       const response = await getExpressionList({
@@ -176,10 +174,12 @@ export function ExpressionManagementPage({
         page_size: pageSize,
         search: search || undefined,
         chat_id: filters.browseMode === 'chat' ? filters.selectedChatId || undefined : undefined,
-        chat_ids: selectedGroup && !selectedGroup.is_global ? selectedGroup.chat_ids : undefined,
+        group_id:
+          filters.browseMode === 'group' ? filters.selectedGroupIndex || undefined : undefined,
         include_legacy: true,
         review_filter: filters.reviewFilter,
         sort_by: filters.sortBy,
+        signal,
       })
       return { items: response.data, total: response.total }
     },
@@ -216,13 +216,6 @@ export function ExpressionManagementPage({
   const chatNameMap = new Map<string, string>()
   chatList.forEach((chat) => chatNameMap.set(chat.chat_id, chat.chat_name))
 
-  // 表达共享组与聊天列表保持相同的完整数据范围。
-  const groupsQuery = useQuery({
-    queryKey: ['expression', 'groups', { include_legacy: true }],
-    queryFn: () => getExpressionGroups({ include_legacy: true }),
-  })
-  const groups: ExpressionGroupInfo[] = groupsQuery.data ?? []
-
   // 按聊天浏览时若未选中或选中项已失效，自动选第一个聊天。
   // 用「渲染期版本标记」模式（React 官方推荐）替代 effect 内 setState，避免级联渲染告警。
   const needsAutoSelectChat =
@@ -245,7 +238,9 @@ export function ExpressionManagementPage({
   }
 
   // 审核（单条 / 批量）：写成功后 invalidate 重新拉取（服务端为准）
-  const { toggleReviewStatus, batchReviewStatus } = useExpressionReview({ onChanged: refreshAll })
+  const { toggleReviewStatus, batchReviewStatus, isBatchPending } = useExpressionReview({
+    onChanged: refreshAll,
+  })
 
   // 当前选中的具体聊天（用于导入清除与作用域指示）
   const currentChat =
@@ -699,6 +694,16 @@ export function ExpressionManagementPage({
             }
             expressions={list.items}
             loading={list.isPending}
+            loadError={
+              list.error && (
+                <div role="alert" className="flex flex-col items-center gap-2 py-8">
+                  <p className="text-destructive text-sm">{list.error.message}</p>
+                  <Button size="sm" variant="outline" onClick={() => list.refetch()}>
+                    重试
+                  </Button>
+                </div>
+              )
+            }
             total={list.total}
             page={list.page}
             pageSize={list.pageSize}
@@ -765,6 +770,7 @@ export function ExpressionManagementPage({
         <Button
           variant="outline"
           size="xs"
+          disabled={isBatchPending}
           onClick={() => batchReviewStatus(Array.from(list.selectedIds), true)}
         >
           <Star className="h-3 w-3" />
@@ -773,16 +779,13 @@ export function ExpressionManagementPage({
         <Button
           variant="outline"
           size="xs"
+          disabled={isBatchPending}
           onClick={() => batchReviewStatus(Array.from(list.selectedIds), false)}
         >
           <StarOff className="h-3 w-3" />
           取消精选
         </Button>
-        <Button
-          variant="destructive"
-          size="xs"
-          onClick={() => setIsBatchDeleteDialogOpen(true)}
-        >
+        <Button variant="destructive" size="xs" onClick={() => setIsBatchDeleteDialogOpen(true)}>
           <Trash2 className="h-3 w-3" />
           批量删除
         </Button>

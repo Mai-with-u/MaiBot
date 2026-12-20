@@ -12,6 +12,7 @@ const INSTALLED_PLUGINS_CACHE_TTL = 1500
 
 let installedPluginsCache: { timestamp: number; result: InstalledPlugin[] } | null = null
 let installedPluginsRequest: Promise<InstalledPlugin[]> | null = null
+let installedPluginsGeneration = 0
 
 /**
  * 获取已安装插件列表
@@ -47,14 +48,20 @@ export async function getInstalledPlugins(
   }
 
   if (!installedPluginsRequest || options.forceRefresh) {
-    installedPluginsRequest = fetchInstalledPluginsUncached()
+    const generation = ++installedPluginsGeneration
+    const request: Promise<InstalledPlugin[]> = fetchInstalledPluginsUncached()
       .then((result) => {
-        installedPluginsCache = { timestamp: Date.now(), result }
+        if (generation === installedPluginsGeneration && installedPluginsRequest === request) {
+          installedPluginsCache = { timestamp: Date.now(), result }
+        }
         return result
       })
       .finally(() => {
-        installedPluginsRequest = null
+        if (installedPluginsRequest === request) {
+          installedPluginsRequest = null
+        }
       })
+    installedPluginsRequest = request
   }
 
   return installedPluginsRequest
@@ -63,7 +70,8 @@ export async function getInstalledPlugins(
 /** 读取后端累计运行时长；此接口不重新扫描插件目录。 */
 export async function getPluginUsageSeconds(): Promise<Record<string, number>> {
   const data = await backendApi.get<{ usage_seconds: Record<string, number> }>(
-    '/api/webui/plugins/usage', { errorMessage: '获取插件运行时长失败' }
+    '/api/webui/plugins/usage',
+    { errorMessage: '获取插件运行时长失败' }
   )
   return data.usage_seconds
 }

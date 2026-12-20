@@ -127,17 +127,17 @@ export function UndoButton({
             exit={enabled ? { opacity: 0, scale: 0.94, filter: 'blur(3px)' } : undefined}
             transition={transitions.snappy}
             className={cn(
-              'inline-flex h-8 cursor-pointer items-center gap-2 rounded-full border border-primary/40 bg-primary/12 px-3 text-xs font-medium text-foreground shadow-xs transition-colors hover:bg-primary/18 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              'border-primary/40 bg-primary/12 text-foreground hover:bg-primary/18 focus-visible:ring-ring inline-flex h-8 cursor-pointer items-center gap-2 rounded-full border px-3 text-xs font-medium shadow-xs transition-colors focus-visible:ring-1 focus-visible:outline-none',
               className
             )}
           >
             <span className="text-muted-foreground">{doneLabel}</span>
-            <span aria-hidden="true" className="h-3 w-px bg-border/80" />
-            <span className="inline-flex items-center gap-1 text-primary">
+            <span aria-hidden="true" className="bg-border/80 h-3 w-px" />
+            <span className="text-primary inline-flex items-center gap-1">
               <RotateCcw className="size-3.5" aria-hidden="true" />
               <span>{undoLabel}</span>
             </span>
-            <span className="relative inline-flex size-4 items-center justify-center tabular-nums text-xs text-primary">
+            <span className="text-primary relative inline-flex size-4 items-center justify-center text-xs tabular-nums">
               <svg className="absolute inset-0 -rotate-90" viewBox="0 0 16 16" aria-hidden="true">
                 <circle
                   cx="8"
@@ -319,7 +319,7 @@ export function StatefulButton({
     ) : status === 'success' ? (
       (successIcon ?? <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />)
     ) : status === 'error' ? (
-      (errorIcon ?? <X className="size-3.5 text-destructive" />)
+      (errorIcon ?? <X className="text-destructive size-3.5" />)
     ) : (
       idleIcon
     )

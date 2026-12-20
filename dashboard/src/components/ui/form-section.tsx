@@ -45,19 +45,43 @@ interface FormRowProps extends Omit<ComponentPropsWithoutRef<'div'>, 'children'>
 }
 
 /** 名称固定一列，控件从同一条竖线开始；错误提示排在控件下方。 */
-function FormRow({ label, htmlFor, required, error, labelExtra, alignTop, children, className, ...props }: FormRowProps) {
+function FormRow({
+  label,
+  htmlFor,
+  required,
+  error,
+  labelExtra,
+  alignTop,
+  children,
+  className,
+  ...props
+}: FormRowProps) {
   return (
-    <div data-form-row="true" data-align-top={alignTop ? 'true' : undefined} className={className} {...props}>
+    <div
+      data-form-row="true"
+      data-align-top={alignTop ? 'true' : undefined}
+      className={className}
+      {...props}
+    >
       <div data-form-row-label="true">
         <Label htmlFor={htmlFor} className={cn(error && 'text-destructive')}>
           {label}
-          {required && <span aria-hidden="true" className="text-destructive"> *</span>}
+          {required && (
+            <span aria-hidden="true" className="text-destructive">
+              {' '}
+              *
+            </span>
+          )}
         </Label>
         {labelExtra}
       </div>
       <div data-form-row-control="true">
         {children}
-        {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+        {error && (
+          <p role="alert" className="text-destructive text-xs">
+            {error}
+          </p>
+        )}
       </div>
     </div>
   )
@@ -65,7 +89,13 @@ function FormRow({ label, htmlFor, required, error, labelExtra, alignTop, childr
 
 /** 输入框后面的单位，不占控件本身的宽度。 */
 function FormUnit({ className, ...props }: ComponentPropsWithoutRef<'span'>) {
-  return <span data-form-unit="true" className={cn('text-xs text-muted-foreground whitespace-nowrap', className)} {...props} />
+  return (
+    <span
+      data-form-unit="true"
+      className={cn('text-muted-foreground text-xs whitespace-nowrap', className)}
+      {...props}
+    />
+  )
 }
 
 interface FoldSectionProps extends Omit<ComponentPropsWithoutRef<'section'>, 'title'> {
@@ -75,7 +105,14 @@ interface FoldSectionProps extends Omit<ComponentPropsWithoutRef<'section'>, 'ti
 }
 
 /** 可折叠的一组设置：标题本身是开关键，内容展开和收起都有过渡。 */
-function FoldSection({ title, open, onOpenChange, children, className, ...props }: FoldSectionProps) {
+function FoldSection({
+  title,
+  open,
+  onOpenChange,
+  children,
+  className,
+  ...props
+}: FoldSectionProps) {
   return (
     <section data-form-section="true" className={className} {...props}>
       <button

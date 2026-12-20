@@ -2,21 +2,19 @@
 
 from typing import Optional, Union
 from urllib.parse import urlsplit
-import asyncio
 
+import asyncio
 import httpx
 
+from src.common.logger import get_logger
 from src.core.tooling import ToolExecutionContext, ToolInvocation
 
-from .adapters.anysearch import AnySearchAdapter
-from .adapters.deepseek import DeepSeekAdapter
-from .adapters.exa import ExaAdapter
-from .adapters.firecrawl import FirecrawlAdapter
-from .adapters.plugin import PluginWebAdapter
-from .adapters.stepsearch import MCPCaller, StepSearchAdapter
-from .adapters.tavily import TavilyAdapter
+from .adapters.registry import WebAdapterBuildContext, resolve_web_adapter_spec
+from .adapters.stepsearch import MCPCaller
 from .config import WebRuntimeConfig, require_web_service
 from .models import PageResult, SearchResult, WebSearchError
+
+logger = get_logger("web_search")
 
 
 def validate_url(url: str) -> str:
@@ -50,53 +48,69 @@ class WebSearchService:
         if not name:
             raise WebSearchError("当前操作未配置联网服务")
         settings = require_web_service(config, name)
-        if settings.adapter == "deepseek":
-            adapter = DeepSeekAdapter(settings, self.transport)
-        elif settings.adapter == "tavily":
-            adapter = TavilyAdapter(settings, self.transport)
-        elif settings.adapter == "anysearch":
-            adapter = AnySearchAdapter(settings, self.transport)
-        elif settings.adapter == "exa":
-            adapter = ExaAdapter(settings, self.transport)
-        elif settings.adapter == "firecrawl":
-            adapter = FirecrawlAdapter(settings, self.transport)
-        elif settings.adapter == "stepsearch_mcp":
-            adapter = StepSearchAdapter(settings, self.mcp, invocation, context)
-        else:
-            adapter = PluginWebAdapter(name, settings)
+        spec = resolve_web_adapter_spec(settings.adapter)
+        adapter = spec.factory(
+            WebAdapterBuildContext(
+                service_name=name,
+                config=settings,
+                transport=self.transport,
+                mcp=self.mcp,
+                invocation=invocation,
+                tool_context=context,
+            )
+        )
         arguments = invocation.arguments
+        if search:
+            options = {key: value for key, value in arguments.items() if key not in {"query", "max_results"}}
+            if options and not spec.supports_extra_search_options:
+                raise WebSearchError("web_search 仅支持 query 和 max_results")
+            query = arguments.get("query")
+            count = arguments.get("max_results", 5)
+            if not isinstance(query, str) or not query.strip() or len(query) > spec.max_query_chars:
+                raise WebSearchError(f"query 必须是非空字符串且不超过 {spec.max_query_chars} 个字符")
+            if type(count) is not int or not 1 <= count <= spec.max_results:
+                raise WebSearchError(f"max_results 必须是 1 到 {spec.max_results} 的整数")
+            normalized_query = query.strip()
+            try:
+                async with asyncio.timeout(settings.timeout):
+                    result = await adapter.search(normalized_query, count, **options)
+            except TimeoutError:
+                raise WebSearchError(f"联网服务调用超过 {settings.timeout:g} 秒") from None
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                # 协议错误必须报告，不能冒充零搜索结果，也不能回显含凭据的响应。
+                logger.warning(
+                    "联网搜索适配器协议解析或参数错误: adapter=%s, error=%s",
+                    settings.adapter,
+                    type(exc).__name__,
+                )
+                raise WebSearchError(f"{settings.adapter} 返回数据不符合接口协议，或请求参数格式错误") from None
+            for item in result.results:
+                validate_url(item.url)
+                if not all(isinstance(value, str) for value in (item.title, item.snippet, item.summary)):
+                    raise WebSearchError("搜索服务返回了无效文本字段")
+                if item.published_at is not None and not isinstance(item.published_at, str):
+                    raise WebSearchError("搜索服务返回了无效日期字段")
+            return result
+
+        options = {key: value for key, value in arguments.items() if key != "url"}
+        if "url" not in arguments and spec.supports_extra_fetch_options:
+            raise WebSearchError("web_fetch 缺少必填参数 url")
+        if "url" not in arguments or (options and not spec.supports_extra_fetch_options):
+            raise WebSearchError("web_fetch 仅支持必填参数 url")
+        target_url = validate_url(arguments["url"])
         try:
             async with asyncio.timeout(settings.timeout):
-                if search:
-                    options = {key: value for key, value in arguments.items() if key not in {"query", "max_results"}}
-                    if options and not isinstance(adapter, TavilyAdapter):
-                        raise WebSearchError("web_search 仅支持 query 和 max_results")
-                    query = arguments.get("query")
-                    count = arguments.get("max_results", 5)
-                    if not isinstance(query, str) or not query.strip() or len(query) > 1000:
-                        raise WebSearchError("query 必须是非空字符串且不超过 1000 个字符")
-                    if type(count) is not int or not 1 <= count <= 20:
-                        raise WebSearchError("max_results 必须是 1 到 20 的整数")
-                    result = await adapter.search(query.strip(), count, **options)
-                    for item in result.results:
-                        validate_url(item.url)
-                        if not all(isinstance(value, str) for value in (item.title, item.snippet, item.summary)):
-                            raise WebSearchError("搜索服务返回了无效文本字段")
-                        if item.published_at is not None and not isinstance(item.published_at, str):
-                            raise WebSearchError("搜索服务返回了无效日期字段")
-                    return result
-                options = {key: value for key, value in arguments.items() if key != "url"}
-                if "url" not in arguments and isinstance(adapter, TavilyAdapter):
-                    raise WebSearchError("web_fetch 缺少必填参数 url")
-                if "url" not in arguments or (options and not isinstance(adapter, TavilyAdapter)):
-                    raise WebSearchError("web_fetch 仅支持必填参数 url")
-                page = await adapter.fetch(validate_url(arguments["url"]), **options)
-                validate_url(page.url)
-                if not isinstance(page.title, str) or not isinstance(page.content, str) or not page.content.strip():
-                    raise WebSearchError("网页读取服务没有返回有效正文")
-                return page
+                page = await adapter.fetch(target_url, **options)
         except TimeoutError:
             raise WebSearchError(f"联网服务调用超过 {settings.timeout:g} 秒") from None
-        except (KeyError, TypeError, ValueError, AttributeError):
-            # 协议错误必须报告，不能冒充零搜索结果，也不能回显含凭据的响应。
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            logger.warning(
+                "联网抓取适配器协议解析或参数错误: adapter=%s, error=%s",
+                settings.adapter,
+                type(exc).__name__,
+            )
             raise WebSearchError(f"{settings.adapter} 返回数据不符合接口协议，或请求参数格式错误") from None
+        validate_url(page.url)
+        if not isinstance(page.title, str) or not isinstance(page.content, str) or not page.content.strip():
+            raise WebSearchError("网页读取服务没有返回有效正文")
+        return page

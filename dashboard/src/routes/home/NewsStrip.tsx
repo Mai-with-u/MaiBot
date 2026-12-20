@@ -9,7 +9,11 @@ import type { useNewsReadState } from './hooks/useNewsReadState'
 const ROLL_INTERVAL_MS = 4000
 
 /** 首页顶部资讯条：多条未读时轮流滚动并提供下一条按钮，只剩一条时才能关闭。 */
-export function NewsStrip({ news, readState, onOpen }: {
+export function NewsStrip({
+  news,
+  readState,
+  onOpen,
+}: {
   news: NewsItem[] | null | undefined
   readState: ReturnType<typeof useNewsReadState>
   onOpen: (item: NewsItem) => void
@@ -37,7 +41,7 @@ export function NewsStrip({ news, readState, onOpen }: {
   return (
     <div
       data-home-news-strip="true"
-      className="text-muted-foreground flex min-w-0 max-w-full flex-1 items-center gap-2 text-xs font-normal normal-case tracking-normal"
+      className="text-muted-foreground flex max-w-full min-w-0 flex-1 items-center gap-2 text-xs font-normal tracking-normal normal-case"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
       onFocus={() => setPaused(true)}
@@ -50,9 +54,15 @@ export function NewsStrip({ news, readState, onOpen }: {
         title={current.title}
         onClick={() => onOpen(current)}
       >
-        <span data-home-news-label="true" className="shrink-0">{t('home.news.title')}</span>
+        <span data-home-news-label="true" className="shrink-0">
+          {t('home.news.title')}
+        </span>
         <span className="min-w-0 flex-1 overflow-hidden" aria-live={rolling ? 'polite' : undefined}>
-          <span key={`${position}-${current.id || current.title}`} data-home-news-title="true" className="block truncate">
+          <span
+            key={`${position}-${current.id || current.title}`}
+            data-home-news-title="true"
+            className="block truncate"
+          >
             {current.title}
           </span>
         </span>

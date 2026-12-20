@@ -1,18 +1,18 @@
 """按真实聊天流分文件保存日程，并迁移旧桌宠待办。"""
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 import json
 import os
+import time
 
 from src.common.atomic_file import sync_directory
 from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 from src.core.internal_chat import INTERNAL_CHAT_PLATFORM, INTERNAL_CHAT_USER_ID
 
-from .commands import execute_todo
 from .store import TodoStore
 
 logger = get_logger("schedule")
@@ -114,17 +114,44 @@ class ScheduleRepository:
         logger.info("旧日程已按会话迁移到 %s，原文件备份为 %s", self.directory, backup)
 
     def list(self, include_completed: bool = False, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        stores = [self._session_store(session_id)] if session_id is not None else list(self._stores.values())
-        return [item for store in stores for item in store.list(include_completed)]
+        if session_id is not None:
+            store = self._stores.get(session_id)
+            if store is not None:
+                return store.list(include_completed)
+            path = schedule_path(self.directory, session_id)
+            if not path.exists():
+                return []
+            return read_schedule_items(self.directory, session_id=session_id, include_completed=include_completed)
+        return [item for store in self._stores.values() for item in store.list(include_completed)]
+
+    def store(self, session_id: str) -> TodoStore:
+        """投递只访问已加载的会话，按会话文件独立提交。"""
+        return self._stores[session_id]
+
+    def flush_receipts(self) -> None:
+        """停止调度前提交尚未写盘的投递结果。"""
+        for store in self._stores.values():
+            store.flush_receipts()
+
+    def due_sessions(self, kind: Optional[str]) -> Tuple[List[str], List[Exception]]:
+        """补写上轮回执并筛选到期事项，将扫描错误交给调度器一并报告。"""
+        now = time.time()
+        due: List[str] = []
+        failures: List[Exception] = []
+        for sid, store in self._stores.items():
+            try:
+                store.flush_receipts()
+                if store.has_due(now, kind):
+                    due.append(sid)
+            except Exception as exc:
+                exc.add_note(f"检查日程失败: session={sid}")
+                failures.append(exc)
+        return due, failures
 
     def execute(self, command: Dict[str, Any], session_id: Optional[str]) -> Dict[str, Any]:
         action = command["action"]
         if action == "list":
             return {"items": self.list(command.get("include_completed", False), session_id)}
-        if action == "claim_due":
-            if session_id is None:
-                raise ValueError("领取到期日程必须指定会话")
-            return {"items": self._session_store(session_id).claim_due(command.get("kind"))}
         if action == "image":
             # 所有会话附件按内容哈希去重；窗口仅通过主程序读取。
             return {"data_url": TodoStore.read_image(self.directory / "todo_images", command["image_id"])}
@@ -141,15 +168,30 @@ class ScheduleRepository:
                 if not name:
                     raise ValueError("无法获取真实聊天名称")
                 options["session_name"] = name
-            return execute_todo(self._session_store(target), {**command, "options": options})
+            return {"item": self._session_store(target).add(command["text"], **options)}
+        todo_id = command["todo_id"]
         options = command.get("options", {})
         for sid, store in self._stores.items():
             if session_id is not None and session_id != sid:
                 continue
-            if any(item["id"] == command["todo_id"] for item in store.list(True)):
-                if options.get("session_id", sid) != sid:
-                    raise ValueError("不能修改日程所属聊天")
-                return execute_todo(store, command)
+            if store.get(todo_id) is None:
+                continue
+            if options.get("session_id", sid) != sid:
+                raise ValueError("不能修改日程所属聊天")
+            if action == "update":
+                return {"item": store.update(todo_id, command.get("text"), **options)}
+            if action == "complete":
+                store.done(todo_id)
+                return {"completed": todo_id}
+            if action == "cancel":
+                store.cancel(todo_id)
+                return {"cancelled": todo_id}
+            if action == "delete":
+                store.delete(todo_id)
+                return {"deleted": todo_id}
+            if action == "claim_condition":
+                return {"item": store.claim_condition(todo_id, command["revision"], command["evidence"])}
+            raise ValueError("未知待办操作")
         raise ValueError("当前聊天中不存在此日程，请先查询真实 ID")
 
 

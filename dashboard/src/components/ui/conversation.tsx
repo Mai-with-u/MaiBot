@@ -18,7 +18,10 @@ export function ConversationTransition({
 }) {
   const direction = mode === 'observe' ? 1 : -1
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden" data-conversation-transition="true">
+    <div
+      className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+      data-conversation-transition="true"
+    >
       <AnimatePresence initial={false} mode="sync" custom={direction}>
         <ConversationTransitionPage key={mode} direction={direction}>
           {children}

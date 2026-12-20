@@ -14,6 +14,10 @@ import {
 
 import { useAnimation } from '@/hooks/use-animation'
 import { DashboardStylePicker } from '@/components/dashboard-style-picker'
+import {
+  cleanupUnusedBackgroundAssets,
+  collectBackgroundAssetIds,
+} from '@/components/asset-provider'
 import { useTheme } from '@/components/use-theme'
 import { useToast } from '@/hooks/use-toast'
 import { cn } from '@/lib/utils'
@@ -46,6 +50,7 @@ import type {
   FutureRetroTextureStyle,
   ThemeTokens,
   TypographyTokens,
+  UserThemeConfig,
 } from '@/lib/theme/tokens'
 import {
   Accordion,
@@ -264,7 +269,35 @@ export function AppearanceTab() {
   const accentDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cssDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const bgDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const candidateObsoleteAssetIdsRef = useRef(new Set<string>())
+  const unpersistedDraftAssetIdsRef = useRef(new Set<string>())
+  const dirtyPreviewRef = useRef(false)
+  const lastAppliedPreviewRef = useRef<{ config: UserThemeConfig; isDark: boolean } | null>(null)
+  const lastAppliedAccentColorRef = useRef(themeConfig.accentColor)
+  const latestThemeConfigRef = useRef(themeConfig)
+  const latestResolvedThemeRef = useRef(resolvedTheme)
+
+  useEffect(() => {
+    latestThemeConfigRef.current = themeConfig
+    latestResolvedThemeRef.current = resolvedTheme
+  }, [themeConfig, resolvedTheme])
+
+  const cancelPendingDebounces = useCallback(() => {
+    if (accentDebounceRef.current) {
+      clearTimeout(accentDebounceRef.current)
+      accentDebounceRef.current = null
+    }
+    if (cssDebounceRef.current) {
+      clearTimeout(cssDebounceRef.current)
+      cssDebounceRef.current = null
+    }
+    if (bgDebounceRef.current) {
+      clearTimeout(bgDebounceRef.current)
+      bgDebounceRef.current = null
+    }
+  }, [])
 
   const futureRetroConfig = useMemo<FutureRetroStyleConfig>(
     () => ({
@@ -371,6 +404,18 @@ export function AppearanceTab() {
     [dashboardStyle, themeConfig.styleCustomCSS, updateThemeConfig]
   )
 
+  const persistedHex = useMemo(
+    () =>
+      themeConfig.accentColor
+        ? hslToHex(themeConfig.accentColor)
+        : DEFAULT_ACCENT_COLOR_HEX,
+    [themeConfig.accentColor]
+  )
+
+  const hasPendingAccentPreview =
+    isValidHexColor(accentPreviewHex) &&
+    accentPreviewHex.toUpperCase() !== persistedHex.toUpperCase()
+
   const previewAccentHSL = useMemo(() => {
     if (isValidHexColor(accentPreviewHex)) {
       return hexToHSL(accentPreviewHex)
@@ -380,20 +425,17 @@ export function AppearanceTab() {
   }, [accentPreviewHex, isValidHexColor, themeConfig.accentColor])
 
   const previewThemeConfig = useMemo(() => {
+    if (!hasPendingAccentPreview) return themeConfig
     return {
       ...themeConfig,
       accentColor: previewAccentHSL,
     }
-  }, [previewAccentHSL, themeConfig])
+  }, [hasPendingAccentPreview, previewAccentHSL, themeConfig])
 
   useEffect(() => {
-    const persistedHex = themeConfig.accentColor
-      ? hslToHex(themeConfig.accentColor)
-      : DEFAULT_ACCENT_COLOR_HEX
-
     setAccentInputValue(persistedHex)
     setAccentPreviewHex(persistedHex)
-  }, [themeConfig.accentColor])
+  }, [persistedHex])
 
   useEffect(() => {
     setBgDraftConfig(activeBackgroundConfig)
@@ -405,16 +447,54 @@ export function AppearanceTab() {
   }, [activeCustomCSS])
 
   useEffect(() => {
-    applyThemePipeline(previewThemeConfig, resolvedTheme === 'dark')
-  }, [previewThemeConfig, resolvedTheme])
+    const isDark = resolvedTheme === 'dark'
+    if (!hasPendingAccentPreview) {
+      if (
+        dirtyPreviewRef.current &&
+        themeConfig.accentColor === lastAppliedAccentColorRef.current
+      ) {
+        applyThemePipeline(themeConfig, isDark)
+      }
+      dirtyPreviewRef.current = false
+      lastAppliedPreviewRef.current = null
+      lastAppliedAccentColorRef.current = themeConfig.accentColor
+      return
+    }
+    if (
+      lastAppliedPreviewRef.current?.config === previewThemeConfig &&
+      lastAppliedPreviewRef.current?.isDark === isDark
+    ) {
+      return
+    }
+    dirtyPreviewRef.current = true
+    lastAppliedPreviewRef.current = { config: previewThemeConfig, isDark }
+    lastAppliedAccentColorRef.current = themeConfig.accentColor
+    applyThemePipeline(previewThemeConfig, isDark)
+  }, [hasPendingAccentPreview, previewThemeConfig, resolvedTheme, themeConfig])
 
   useEffect(() => {
+    const unpersistedDraftIds = unpersistedDraftAssetIdsRef.current
+    const candidateObsoleteIds = candidateObsoleteAssetIdsRef.current
     return () => {
-      if (accentDebounceRef.current) clearTimeout(accentDebounceRef.current)
-      if (cssDebounceRef.current) clearTimeout(cssDebounceRef.current)
-      if (bgDebounceRef.current) clearTimeout(bgDebounceRef.current)
+      cancelPendingDebounces()
+      if (dirtyPreviewRef.current) {
+        applyThemePipeline(
+          latestThemeConfigRef.current,
+          latestResolvedThemeRef.current === 'dark'
+        )
+        dirtyPreviewRef.current = false
+      }
+      if (unpersistedDraftIds.size > 0) {
+        cleanupUnusedBackgroundAssets(
+          undefined,
+          latestThemeConfigRef.current.styleBackgroundConfig,
+          unpersistedDraftIds
+        )
+        unpersistedDraftIds.clear()
+      }
+      candidateObsoleteIds.clear()
     }
-  }, [])
+  }, [cancelPendingDebounces])
 
   const handleAccentColorChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const hex = e.target.value
@@ -436,15 +516,30 @@ export function AppearanceTab() {
   }
 
   const handleResetAccent = () => {
-    if (accentDebounceRef.current) clearTimeout(accentDebounceRef.current)
+    if (accentDebounceRef.current) {
+      clearTimeout(accentDebounceRef.current)
+      accentDebounceRef.current = null
+    }
 
     setAccentInputValue(DEFAULT_ACCENT_COLOR_HEX)
     setAccentPreviewHex(DEFAULT_ACCENT_COLOR_HEX)
-    updateThemeConfig({ accentColor: DEFAULT_ACCENT_COLOR_HSL })
+    if (themeConfig.accentColor !== DEFAULT_ACCENT_COLOR_HSL) {
+      updateThemeConfig({ accentColor: DEFAULT_ACCENT_COLOR_HSL })
+    }
   }
 
   const handleExport = () => {
-    const json = exportThemeJSON()
+    let json: string
+    try {
+      json = exportThemeJSON()
+    } catch (error) {
+      toast({
+        title: t('settings.other.exportFailed'),
+        description: error instanceof Error ? error.message : String(error),
+        variant: 'destructive',
+      })
+      return
+    }
     const blob = new Blob([json], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -462,12 +557,14 @@ export function AppearanceTab() {
       const json = ev.target?.result as string
       const result = importThemeJSON(json)
       if (result.success) {
+        cancelPendingDebounces()
         // 导入成功后需要刷新页面使配置生效（因为 ThemeProvider 需要重新读取 localStorage）
         toast({
           title: t('settings.appearance.importSuccess'),
           description: t('settings.appearance.importSuccessDesc'),
         })
-        setTimeout(() => window.location.reload(), 1000)
+        if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current)
+        reloadTimerRef.current = setTimeout(() => window.location.reload(), 1000)
       } else {
         toast({
           title: t('settings.appearance.importFailed'),
@@ -482,6 +579,13 @@ export function AppearanceTab() {
   }
 
   const handleResetTheme = () => {
+    cancelPendingDebounces()
+    dirtyPreviewRef.current = false
+    if (unpersistedDraftAssetIdsRef.current.size > 0) {
+      cleanupUnusedBackgroundAssets(undefined, undefined, unpersistedDraftAssetIdsRef.current)
+      unpersistedDraftAssetIdsRef.current.clear()
+    }
+    candidateObsoleteAssetIdsRef.current.clear()
     resetTheme()
     setLocalCSS('')
     setCssWarnings([])
@@ -512,19 +616,40 @@ export function AppearanceTab() {
     (nextConfig: BackgroundConfigMap) => {
       if (bgDebounceRef.current) clearTimeout(bgDebounceRef.current)
       bgDebounceRef.current = setTimeout(() => {
+        bgDebounceRef.current = null
+        const previousStyleBackgroundConfig = latestThemeConfigRef.current.styleBackgroundConfig
+        const nextStyleBackgroundConfig = {
+          ...previousStyleBackgroundConfig,
+          [dashboardStyle]: nextConfig,
+        }
         updateThemeConfig({
-          styleBackgroundConfig: {
-            ...themeConfig.styleBackgroundConfig,
-            [dashboardStyle]: nextConfig,
-          },
+          styleBackgroundConfig: nextStyleBackgroundConfig,
         })
+        const extraCandidates = Array.from(candidateObsoleteAssetIdsRef.current)
+        candidateObsoleteAssetIdsRef.current.clear()
+        cleanupUnusedBackgroundAssets(
+          previousStyleBackgroundConfig,
+          nextStyleBackgroundConfig,
+          extraCandidates
+        )
+        for (const retainedId of collectBackgroundAssetIds(nextStyleBackgroundConfig)) {
+          unpersistedDraftAssetIdsRef.current.delete(retainedId)
+        }
       }, 180)
     },
-    [dashboardStyle, themeConfig.styleBackgroundConfig, updateThemeConfig]
+    [dashboardStyle, updateThemeConfig]
   )
 
   const handleBgAssetChange = (layerId: keyof BackgroundConfigMap, assetId: string | undefined) => {
     const current = bgConfig[layerId] ?? defaultBackgroundConfig
+    const previousDraftAssetId = current.assetId
+    if (previousDraftAssetId && previousDraftAssetId !== assetId) {
+      candidateObsoleteAssetIdsRef.current.add(previousDraftAssetId)
+    }
+    if (assetId) {
+      candidateObsoleteAssetIdsRef.current.delete(assetId)
+      unpersistedDraftAssetIdsRef.current.add(assetId)
+    }
     const newMap: BackgroundConfigMap = {
       ...bgConfig,
       [layerId]: { ...current, assetId, type: assetId ? 'image' : 'none' },
@@ -575,7 +700,12 @@ export function AppearanceTab() {
             const Icon = option.icon
             return {
               value: option.value,
-              label: <span className="inline-flex items-center gap-2" title={t(option.descriptionKey)}><Icon />{t(option.labelKey)}</span>,
+              label: (
+                <span className="inline-flex items-center gap-2" title={t(option.descriptionKey)}>
+                  <Icon />
+                  {t(option.labelKey)}
+                </span>
+              ),
             }
           })}
         />
@@ -598,12 +728,16 @@ export function AppearanceTab() {
           <SwitchField
             label="使用多彩图标"
             checked={themeConfig.styleConfig?.millennium?.colorfulIcons === true}
-            onCheckedChange={(colorfulIcons) => updateThemeConfig({
-              styleConfig: { ...themeConfig.styleConfig, millennium: { colorfulIcons } },
-            })}
+            onCheckedChange={(colorfulIcons) =>
+              updateThemeConfig({
+                styleConfig: { ...themeConfig.styleConfig, millennium: { colorfulIcons } },
+              })
+            }
           />
           <div>
-            <h3 className="mb-3 text-base font-semibold sm:mb-4 sm:text-lg">像素字体（英文与数字）</h3>
+            <h3 className="mb-3 text-base font-semibold sm:mb-4 sm:text-lg">
+              像素字体（英文与数字）
+            </h3>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4">
               {millenniumFontOptions.map((option) => (
                 <MillenniumFontCard
@@ -1303,7 +1437,7 @@ export function AppearanceTab() {
                     data-retro-texture-option="true"
                     data-selected={selected ? 'true' : 'false'}
                     className={cn(
-                      'overflow-hidden rounded-md border text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                      'focus-visible:ring-ring overflow-hidden rounded-md border text-left transition-colors focus-visible:ring-2 focus-visible:outline-none',
                       selected
                         ? 'border-primary ring-primary/25 ring-2'
                         : 'border-border hover:border-primary/50'
@@ -1362,9 +1496,7 @@ export function AppearanceTab() {
                   {t('settings.appearance.retroPanelDepthDesc')}
                 </p>
               </div>
-              <span className="text-muted-foreground text-sm">
-                {futureRetroConfig.panelDepth}%
-              </span>
+              <span className="text-muted-foreground text-sm">{futureRetroConfig.panelDepth}%</span>
             </div>
             <Slider
               aria-label={t('settings.appearance.retroPanelDepth')}
@@ -1393,6 +1525,10 @@ export function AppearanceTab() {
               variant="outline"
               size="sm"
               onClick={() => {
+                if (cssDebounceRef.current) {
+                  clearTimeout(cssDebounceRef.current)
+                  cssDebounceRef.current = null
+                }
                 setLocalCSS('')
                 updateThemeConfig({
                   styleCustomCSS: {

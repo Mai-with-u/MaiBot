@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import text
+from sqlalchemy import select as select_columns, text
+from sqlalchemy.engine import CursorResult
 from sqlmodel import Session, col, select
 
 import json
@@ -66,12 +67,13 @@ def record_monitor_event(event_type: str, payload: dict[str, Any]) -> dict[str, 
             # 媒体处理完成可能很晚，账本按最初接收时刻索引；payload 的源时间仍原样保留。
             timestamp = _coerce_float(cleaned_payload.get("received_at"), default=timestamp)
         session_id = str(cleaned_payload.get("session_id") or "")
+        cleaned_payload["schema_version"] = MONITOR_EVENT_SCHEMA_VERSION
         record = MaisakaMonitorEventRecord(
             event_type=event_type,
             session_id=session_id,
             timestamp=timestamp,
             schema_version=MONITOR_EVENT_SCHEMA_VERSION,
-            payload_json="{}",
+            payload_json=json.dumps(cleaned_payload, ensure_ascii=False, separators=(",", ":")),
             created_at=datetime.now(),
         )
         session.add(record)
@@ -81,9 +83,6 @@ def record_monitor_event(event_type: str, payload: dict[str, Any]) -> dict[str, 
             raise RuntimeError("麦麦观察事件写入后未获得 event_id")
 
         cleaned_payload["event_id"] = record.event_id
-        cleaned_payload["schema_version"] = MONITOR_EVENT_SCHEMA_VERSION
-        record.payload_json = json.dumps(cleaned_payload, ensure_ascii=False, separators=(",", ":"))
-        session.add(record)
 
         if _should_cleanup_monitor_events():
             cleanup_monitor_events(session)
@@ -95,19 +94,20 @@ def replay_monitor_events(*, since_event_id: int = 0, limit: int = DEFAULT_REPLA
     """按 ``event_id`` 返回可重放的麦麦观察事件。"""
 
     normalized_limit = max(1, min(limit, MAX_REPLAY_LIMIT))
+    event_id = col(MaisakaMonitorEventRecord.event_id)
     with get_db_session(auto_commit=False) as session:
         if since_event_id > 0:
             statement = (
                 select(MaisakaMonitorEventRecord)
-                .where(MaisakaMonitorEventRecord.event_id > since_event_id)
-                .order_by(MaisakaMonitorEventRecord.event_id)
+                .where(event_id > since_event_id)
+                .order_by(event_id)
                 .limit(normalized_limit)
             )
             records = list(session.exec(statement).all())
         else:
             statement = (
                 select(MaisakaMonitorEventRecord)
-                .order_by(MaisakaMonitorEventRecord.event_id.desc())
+                .order_by(event_id.desc())
                 .limit(normalized_limit)
             )
             records = list(reversed(session.exec(statement).all()))
@@ -130,12 +130,13 @@ def load_session_event_page(
     """读取某个聊天流早于 ``before_event_id`` 的最近一页事件；为 0 时读取最新一页。"""
 
     normalized_limit = max(1, min(limit, MAX_HISTORY_PAGE_SIZE))
+    event_id = col(MaisakaMonitorEventRecord.event_id)
     with get_db_session(auto_commit=False) as session:
         statement = select(MaisakaMonitorEventRecord).where(MaisakaMonitorEventRecord.session_id == session_id)
         if before_event_id > 0:
-            statement = statement.where(MaisakaMonitorEventRecord.event_id < before_event_id)
+            statement = statement.where(event_id < before_event_id)
         # 多取一条用于判断是否还有更早的记录。
-        statement = statement.order_by(MaisakaMonitorEventRecord.event_id.desc()).limit(normalized_limit + 1)
+        statement = statement.order_by(event_id.desc()).limit(normalized_limit + 1)
         records = list(session.exec(statement).all())
 
         has_more = len(records) > normalized_limit
@@ -161,13 +162,14 @@ def load_session_subagent_events(
     这些事件数量很少，随首页一并补发，保证子代理面板完整。
     """
 
+    event_id = col(MaisakaMonitorEventRecord.event_id)
     with get_db_session(auto_commit=False) as session:
         statement = (
             select(MaisakaMonitorEventRecord)
             .where(MaisakaMonitorEventRecord.session_id == session_id)
             .where(col(MaisakaMonitorEventRecord.event_type).in_(SUBAGENT_HISTORY_EVENT_TYPES))
-            .where(MaisakaMonitorEventRecord.event_id < before_event_id)
-            .order_by(MaisakaMonitorEventRecord.event_id.desc())
+            .where(event_id < before_event_id)
+            .order_by(event_id.desc())
             .limit(max(1, limit))
         )
         records = list(reversed(session.exec(statement).all()))
@@ -240,28 +242,40 @@ def cleanup_monitor_events(session: Optional[Session] = None) -> int:
         text(
             """
             DELETE FROM maisaka_monitor_events
-            WHERE event_id NOT IN (
+            WHERE event_id <= (
                 SELECT event_id
                 FROM maisaka_monitor_events
                 ORDER BY event_id DESC
-                LIMIT :max_records
+                LIMIT 1 OFFSET :max_records
             )
             """
         ),
         {"max_records": MAX_MONITOR_EVENT_RECORDS},
     )
-    removed_count = int(age_result.rowcount or 0) + int(count_result.rowcount or 0)
+    removed_count = _deleted_rowcount(age_result) + _deleted_rowcount(count_result)
     if removed_count > 0:
         logger.debug(f"麦麦观察事件账本清理完成，删除记录数={removed_count}")
     return removed_count
 
 
+def _deleted_rowcount(result: object) -> int:
+    if not isinstance(result, CursorResult):
+        raise RuntimeError("清理事件未返回游标结果")
+    return int(result.rowcount or 0)
+
+
+_MediaItems = Dict[Tuple[ImageType, str], List[Dict[str, Any]]]
+
+
 def sanitize_monitor_payload(payload: dict[str, Any], *, session: Optional[Session] = None) -> dict[str, Any]:
     """清洗监控事件 payload，避免持久化大体积内联二进制。"""
 
-    cleaned = _sanitize_payload_value(payload, session=session)
+    media: _MediaItems = {}
+    cleaned = _sanitize_payload_value(payload, media)
     if not isinstance(cleaned, dict):
         raise TypeError("麦麦观察事件 payload 必须是字典")
+    if session is not None and media:
+        _resolve_monitor_media(session, media)
     return cleaned
 
 
@@ -285,51 +299,52 @@ def _record_to_replay_event(record: MaisakaMonitorEventRecord) -> dict[str, Any]
     }
 
 
-def _sanitize_payload_value(value: Any, *, session: Optional[Session]) -> Any:
+def _sanitize_payload_value(value: Any, media: _MediaItems) -> Any:
     if isinstance(value, dict):
-        return _sanitize_payload_dict(value, session=session)
-    if isinstance(value, list):
-        return [_sanitize_payload_value(item, session=session) for item in value]
-    if isinstance(value, tuple):
-        return [_sanitize_payload_value(item, session=session) for item in value]
+        return _sanitize_payload_dict(value, media)
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_payload_value(item, media) for item in value]
     return value
 
 
-def _sanitize_payload_dict(value: dict[Any, Any], *, session: Optional[Session]) -> dict[str, Any]:
+def _sanitize_payload_dict(value: dict[Any, Any], media: _MediaItems) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
     for raw_key, raw_item in value.items():
         key = str(raw_key)
         if key == "data_url":
             continue
-        cleaned[key] = _sanitize_payload_value(raw_item, session=session)
+        cleaned[key] = _sanitize_payload_value(raw_item, media)
 
-    if _looks_like_monitor_media(cleaned):
-        media_path = _resolve_monitor_media_path(
-            media_kind=str(cleaned.get("kind") or ""),
-            media_hash=str(cleaned.get("hash") or ""),
-            session=session,
-        )
-        if media_path:
-            cleaned["path"] = media_path
+    kind = str(cleaned.get("kind") or "")
+    if kind in {"image", "emoji"} and (image_hash := str(cleaned.get("hash") or "").strip()):
+        media.setdefault((ImageType(kind), image_hash), []).append(cleaned)
 
     return cleaned
 
 
-def _looks_like_monitor_media(value: dict[str, Any]) -> bool:
-    return str(value.get("kind") or "") in {"image", "emoji"} and bool(str(value.get("hash") or "").strip())
+def _resolve_monitor_media(session: Session, media: _MediaItems) -> None:
+    """在事件入库线程一次读取路径和识别结果，只改写待持久化的媒体副本。"""
 
-
-def _resolve_monitor_media_path(*, media_kind: str, media_hash: str, session: Optional[Session]) -> str:
-    normalized_hash = media_hash.strip()
-    if not normalized_hash or media_kind not in {"image", "emoji"} or session is None:
-        return ""
-
-    image_type = ImageType.IMAGE if media_kind == "image" else ImageType.EMOJI
-    statement = select(Images).filter_by(image_hash=normalized_hash, image_type=image_type).limit(1)
-    image_record = session.exec(statement).first()
-    if image_record is None or image_record.no_file_flag:
-        return ""
-    return image_record.full_path
+    hashes = list(dict.fromkeys(image_hash for _, image_hash in media))
+    for start in range(0, len(hashes), 500):
+        statement = select_columns(
+            col(Images.image_type), col(Images.image_hash), col(Images.full_path),
+            col(Images.description), col(Images.vlm_processed), col(Images.no_file_flag),
+        ).where(col(Images.image_hash).in_(hashes[start : start + 500]))
+        for kind, image_hash, path, description, processed, no_file in session.connection().execute(statement):
+            items = media.pop((kind, image_hash), None)
+            if not items or no_file:
+                continue
+            description = description.strip()
+            for item in items:
+                if path:
+                    item["path"] = path
+                if not description:
+                    continue
+                if kind == ImageType.IMAGE and processed and item.get("text") == "[图片，识别中.....]":
+                    item["text"] = f"[图片：{description}]"
+                elif kind == ImageType.EMOJI and item.get("text") == "[表情包]":
+                    item["text"] = f"[表情包: {description}]"
 
 
 def _coerce_float(value: Any, *, default: float) -> float:

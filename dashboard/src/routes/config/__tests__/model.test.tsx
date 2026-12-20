@@ -31,11 +31,7 @@ vi.mock('@tanstack/react-router', () => ({
     select: (state: { location: { searchStr: string } }) => string
   }) => select({ location: { searchStr: routeState.searchStr } }),
 }))
-vi.mock('@/lib/restart-context', () => ({
-  RestartProvider: ({ children }: { children: React.ReactNode }) => children,
-  useRestart: () => ({ isRestarting: false, triggerRestart: vi.fn() }),
-}))
-vi.mock('@/components/restart-overlay', () => ({ RestartOverlay: () => null }))
+vi.mock('../model/components/TaskUsageStats', () => ({ TaskUsageStats: () => null }))
 
 // 仅 stub useModelTour（页面只取 startTour/isRunning），保留 useModelAutoSave/useModelFetcher 真实
 vi.mock('../model/hooks', async (importActual) => {
@@ -56,7 +52,6 @@ vi.mock('@/lib/config-api', () => ({
   getModelConfigVersions: vi.fn(),
   switchModelConfigVersion: vi.fn(),
   updateModelConfig: vi.fn(),
-  updateModelConfigSection: vi.fn(),
   testProviderConnection: vi.fn(),
   testModelCapability: vi.fn(),
   previewSpeech: vi.fn(),
@@ -70,22 +65,64 @@ vi.mock('@/lib/memory-api', () => ({ getMemoryRuntimeConfig: vi.fn() }))
 vi.mock('../modelProvider/ProviderForm', async (importActual) => {
   const { ProviderForm } = await importActual<typeof import('../modelProvider/ProviderForm')>()
   return {
-    ProviderForm: (props: React.ComponentProps<typeof ProviderForm>) => props.fixedProtocol
-      ? <ProviderForm {...props} /> : props.open ? <div data-testid="provider-form">厂商表单</div> : null,
+    ProviderForm: (props: React.ComponentProps<typeof ProviderForm>) =>
+      props.fixedProtocol ? (
+        <ProviderForm {...props} />
+      ) : props.open ? (
+        <div data-testid="provider-form">厂商表单</div>
+      ) : null,
   }
 })
 
+function provider(
+  name: string,
+  extra: Partial<{ base_url: string; api_key: string; client_type: string }> = {}
+) {
+  return {
+    name,
+    base_url: 'https://api.openai.com/v1',
+    api_key: 'sk-x',
+    client_type: 'openai',
+    ...extra,
+  }
+}
+
+type ModelConfigFixture = ReturnType<typeof baseConfig> & { _warnings?: string[] }
+
+function makeMockModelConfig(
+  overrides: Partial<{
+    models: ModelConfigFixture['models']
+    api_providers: ModelConfigFixture['api_providers']
+    model_task_config: ModelConfigFixture['model_task_config']
+    _warnings: string[]
+  }> = {}
+): ModelConfigFixture {
+  const base = baseConfig()
+  return {
+    ...base,
+    ...overrides,
+    models: overrides.models ?? base.models,
+    api_providers: overrides.api_providers ?? base.api_providers,
+    model_task_config: overrides.model_task_config ?? base.model_task_config,
+  }
+}
+
+function useLoadedModelConfig(config: configApi.ModelConfigData, schema?: unknown) {
+  vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config)
+  vi.mocked(configApi.getModelConfig).mockResolvedValue(config)
+  if (schema !== undefined) {
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schema as never)
+  }
+}
+
 function baseConfig() {
   return {
-    models: [{ model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' }],
-    api_providers: [
-      {
-        name: 'openai',
-        base_url: 'https://api.openai.com/v1',
-        api_key: 'sk-x',
-        client_type: 'openai',
-      },
+    _shared_catalog: { revision: 'catalog-1' },
+    _task_revision: 'tasks-1',
+    models: [
+      { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
     ],
+    api_providers: [provider('openai')],
     model_task_config: {
       replyer: { model_list: ['gpt-4'] },
       embedding: { model_list: ['old-embed-model'] },
@@ -105,13 +142,34 @@ function baseSchema() {
   }
 }
 
+function ollamaAndOpenAiConfig() {
+  return makeMockModelConfig({
+    models: [
+      { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
+      {
+        model_type: 'llm',
+        name: 'local-model',
+        model_identifier: 'local-model',
+        api_provider: 'ollama',
+      },
+    ],
+    api_providers: [
+      ...baseConfig().api_providers,
+      provider('ollama', { base_url: 'http://127.0.0.1:11434/v1', api_key: 'local' }),
+    ],
+  })
+}
+
 function withEmbeddingModels(config = baseConfig()) {
   return {
     ...config,
     models: [
       ...config.models,
       ...['old-embed-model', 'new-embed-model', 'another-embed-model'].map((name) => ({
-        model_type: 'embedding', name, model_identifier: name, api_provider: 'openai',
+        model_type: 'embedding',
+        name,
+        model_identifier: name,
+        api_provider: 'openai',
       })),
     ],
   }
@@ -169,7 +227,9 @@ function getModelTable() {
 }
 
 function expectTableHasModel(name: string) {
-  expect(within(getModelTable()).getByRole('button', { name: `编辑模型 ${name}` })).toBeInTheDocument()
+  expect(
+    within(getModelTable()).getByRole('button', { name: `编辑模型 ${name}` })
+  ).toBeInTheDocument()
 }
 
 function expectTableNotHasModel(name: string) {
@@ -186,21 +246,15 @@ function setScrollMetrics(
   element: HTMLElement,
   metrics: { scrollHeight: number; scrollTop: number; clientHeight: number }
 ) {
-  Object.defineProperty(element, 'scrollHeight', { configurable: true, value: metrics.scrollHeight })
+  Object.defineProperty(element, 'scrollHeight', {
+    configurable: true,
+    value: metrics.scrollHeight,
+  })
   Object.defineProperty(element, 'scrollTop', { configurable: true, value: metrics.scrollTop })
-  Object.defineProperty(element, 'clientHeight', { configurable: true, value: metrics.clientHeight })
-}
-
-function installPointerCaptureStub() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => undefined
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => undefined
-  }
+  Object.defineProperty(element, 'clientHeight', {
+    configurable: true,
+    value: metrics.clientHeight,
+  })
 }
 
 function deferred<T>() {
@@ -215,15 +269,13 @@ function deferred<T>() {
 
 function clickLatestToastAction() {
   const payload = toastMock.mock.calls.at(-1)?.[0] as
-    | { action?: { props?: { onClick?: () => void } } }
-    | undefined
+    { action?: { props?: { onClick?: () => void } } } | undefined
   payload?.action?.props?.onClick?.()
 }
 
-function stubMatchMedia(matchesMinWidthLg: boolean) {
-  const original = window.matchMedia
-  window.matchMedia = ((query: string) => ({
-    matches: matchesMinWidthLg && query.includes('min-width: 1024px'),
+function matchMediaStub(matches: (query: string) => boolean): typeof window.matchMedia {
+  return ((query: string) => ({
+    matches: matches(query),
     media: query,
     onchange: null,
     addListener: () => undefined,
@@ -232,6 +284,14 @@ function stubMatchMedia(matchesMinWidthLg: boolean) {
     removeEventListener: () => undefined,
     dispatchEvent: () => false,
   })) as typeof window.matchMedia
+}
+
+function stubMatchMedia(matchesMinWidthLg: boolean) {
+  const original = window.matchMedia
+  window.matchMedia = matchMediaStub((query) => {
+    if (query.includes('min-width: 1024px')) return matchesMinWidthLg
+    return query.includes('min-width: 768px')
+  })
   return () => {
     window.matchMedia = original
   }
@@ -247,45 +307,47 @@ function clickDialogAction(container: HTMLElement, name: string) {
   fireEvent.click(labeled ?? buttons[0])
 }
 
+function versionEntry(
+  overrides: Partial<configApi.ModelConfigVersionInfo> &
+    Pick<configApi.ModelConfigVersionInfo, 'id' | 'label'>
+): configApi.ModelConfigVersionInfo {
+  return {
+    created_at: 1700000000,
+    modified_at: 1700000000,
+    size: 10,
+    active: false,
+    inner_config_version: '1.17.6',
+    valid: true,
+    error: null,
+    ...overrides,
+  }
+}
+
 function extraVersions() {
   return {
     ...baseVersions(),
     versions: [
-      {
-        id: 'v1',
-        label: '夜间副本',
-        created_at: 1700000000,
-        modified_at: 1700000000,
-        size: 10,
-        active: false,
-        inner_config_version: '1.17.6',
-        valid: true,
-        error: null,
-      },
-      {
+      versionEntry({ id: 'v1', label: '夜间副本' }),
+      versionEntry({
         id: 'v-invalid',
         label: '损坏副本',
         created_at: 0,
         modified_at: 0,
-        size: 10,
-        active: false,
-        inner_config_version: '1.17.6',
         valid: false,
         error: '解析失败',
-      },
+      }),
     ],
   }
 }
 
 beforeEach(() => {
   routeState.searchStr = ''
+  window.matchMedia = matchMediaStub((query) => query.includes('min-width: 768px'))
   window.history.replaceState(null, '', '/config/model')
   localStorage.removeItem('maibot-model-task-guide-dismissed')
-  installPointerCaptureStub()
   vi.mocked(configApi.fetchModelClientTypes).mockResolvedValue([])
-  vi.mocked(configApi.getModelConfigCached).mockResolvedValue(baseConfig() as never)
-  vi.mocked(configApi.getModelConfig).mockResolvedValue(baseConfig() as never)
-  vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(baseSchema() as never)
+  useLoadedModelConfig(makeMockModelConfig())
+  vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(baseSchema().schema as never)
   vi.mocked(configApi.getModelConfigVersions).mockResolvedValue(baseVersions() as never)
   vi.mocked(expressionApi.getExpressionVectorBuildProgress).mockResolvedValue({
     status: 'running',
@@ -308,8 +370,11 @@ beforeEach(() => {
     baseVersions().active_version as never
   )
   vi.mocked(configApi.deleteModelConfigVersion).mockResolvedValue(undefined as never)
-  vi.mocked(configApi.updateModelConfig).mockResolvedValue(baseConfig() as never)
-  vi.mocked(configApi.updateModelConfigSection).mockResolvedValue(baseConfig() as never)
+  vi.mocked(configApi.updateModelConfig).mockResolvedValue({
+    success: true,
+    catalog_revision: 'catalog-1',
+    task_revision: 'tasks-1',
+  })
   vi.mocked(configApi.testProviderConnection).mockResolvedValue({
     network_ok: true,
     api_key_valid: true,
@@ -336,8 +401,8 @@ beforeEach(() => {
 
 async function renderModelPage() {
   render(<ModelConfigPage />)
-  // 等待初始加载完成（任意一个 tab 出现）
-  await screen.findByRole('tab', { name: /^模型库/ })
+  // 等待初始加载完成（任意一个 tab 出现；深链打开抽屉时 Radix Dialog 会将背景 tab 标为 aria-hidden）
+  await screen.findByRole('tab', { name: /^模型库/, hidden: true })
 }
 
 async function openConfigurationTab(user: ReturnType<typeof userEvent.setup>) {
@@ -355,7 +420,11 @@ async function openVersionAction(user: ReturnType<typeof userEvent.setup>, name:
   await user.click(screen.getByRole('menuitem', { name }))
 }
 
-async function openTaskEditor(user: ReturnType<typeof userEvent.setup>, task: string, title: string) {
+async function openTaskEditor(
+  user: ReturnType<typeof userEvent.setup>,
+  task: string,
+  title: string
+) {
   const selector = `[data-config-field-path="model_task_config.${task}"]`
   if (!document.querySelector(selector)) {
     await user.click(screen.getByRole('button', { name: /MORE/ }))
@@ -365,27 +434,50 @@ async function openTaskEditor(user: ReturnType<typeof userEvent.setup>, task: st
   return screen.findByRole('dialog', { name: new RegExp(title) })
 }
 
-async function selectTaskModel(user: ReturnType<typeof userEvent.setup>, editor: HTMLElement, name: string) {
+async function selectTaskModel(
+  user: ReturnType<typeof userEvent.setup>,
+  editor: HTMLElement,
+  name: string
+) {
   await user.click(within(editor).getByRole('combobox', { name: '添加模型' }))
   await user.click(await screen.findByRole('option', { name: new RegExp(`^${name}`) }))
 }
 
 describe('ModelConfigPage 特征化', () => {
   const mediaPlugin: configApi.ModelClientType = {
-    client_type: 'fixture.media', owner_plugin_id: 'fixture.plugin', version: '1', description: '',
-    builtin: false, formats: {
-      asr: {}, tts: { 'deepseek-tts': { label: '插件朗读', voices: { soft: '轻声' } } }, web: ['web_search'],
+    client_type: 'fixture.media',
+    owner_plugin_id: 'fixture.plugin',
+    version: '1',
+    description: '',
+    builtin: false,
+    formats: {
+      asr: {},
+      tts: { 'deepseek-tts': { label: '插件朗读', voices: { soft: '轻声' } } },
+      web: ['web_search'],
     },
   }
 
   it('同标识符的插件合成模板使用自己的账号和音色', async () => {
     const user = userEvent.setup()
-    const config = { ...baseConfig(), models: [], api_providers: [
-      { name: '官方账号', client_type: 'openai', api_key: 'a', base_url: 'https://api.deepseek.com' },
-      { name: '插件账号', client_type: 'fixture.media', api_key: 'b', base_url: 'https://example.org' },
-    ] }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(config as never)
+    const config = {
+      ...baseConfig(),
+      models: [],
+      api_providers: [
+        {
+          name: '官方账号',
+          client_type: 'openai',
+          api_key: 'a',
+          base_url: 'https://api.deepseek.com',
+        },
+        {
+          name: '插件账号',
+          client_type: 'fixture.media',
+          api_key: 'b',
+          base_url: 'https://example.org',
+        },
+      ],
+    }
+    useLoadedModelConfig(config)
     vi.mocked(configApi.fetchModelClientTypes).mockResolvedValueOnce([mediaPlugin])
     await renderModelPage()
     await openConfigurationTab(user)
@@ -403,8 +495,12 @@ describe('ModelConfigPage 特征化', () => {
     await user.click(dialog.getByRole('button', { name: '保存' }))
     await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalled())
     expect(vi.mocked(configApi.updateModelConfig).mock.calls.at(-1)![0].models).toContainEqual(
-      expect.objectContaining({ model_identifier: 'deepseek-tts', model_type: 'tts',
-        api_provider: '插件账号', extra_params: { voice_id: 'soft' } })
+      expect.objectContaining({
+        model_identifier: 'deepseek-tts',
+        model_type: 'tts',
+        api_provider: '插件账号',
+        extra_params: { voice_id: 'soft' },
+      })
     )
   })
 
@@ -426,7 +522,9 @@ describe('ModelConfigPage 特征化', () => {
     const connection = within(await screen.findByRole('dialog', { name: '添加提供商' }))
     await user.type(connection.getByLabelText(/基础 URL/), 'https://example.org/v1')
     await user.click(connection.getByRole('button', { name: '保存' }))
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '添加提供商' })).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '添加提供商' })).not.toBeInTheDocument()
+    )
     expect(form.getByLabelText(/连接方式/)).toHaveTextContent('fixture.media')
     await user.click(form.getByLabelText(/合成模型/))
     await user.click(await screen.findByRole('option', { name: '插件朗读' }))
@@ -436,7 +534,11 @@ describe('ModelConfigPage 特征化', () => {
     await user.click(form.getByRole('button', { name: '保存' }))
     await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalled())
     expect(vi.mocked(configApi.updateModelConfig).mock.calls.at(-1)![0].models).toContainEqual(
-      expect.objectContaining({ name: '轻声朗读', api_provider: 'fixture.media', model_identifier: 'deepseek-tts' })
+      expect.objectContaining({
+        name: '轻声朗读',
+        api_provider: 'fixture.media',
+        model_identifier: 'deepseek-tts',
+      })
     )
   })
 
@@ -444,15 +546,33 @@ describe('ModelConfigPage 特征化', () => {
     const user = userEvent.setup()
     const onSave = vi.fn().mockResolvedValue(undefined)
     vi.mocked(configApi.fetchModelClientTypes).mockResolvedValueOnce([mediaPlugin])
-    render(<WebSearchDialog config={{ services: {}, preview_chars: 4000 }} models={[]} providers={[]}
-      editingName={null} assignedService="" onClose={vi.fn()} onSave={onSave} />)
+    render(
+      <WebSearchDialog
+        config={{ services: {}, preview_chars: 4000 }}
+        models={[]}
+        providers={[]}
+        editingName={null}
+        assignedService=""
+        onClose={vi.fn()}
+        onSave={onSave}
+      />
+    )
     await user.type(screen.getByLabelText('服务名称'), '插件搜索')
     await user.click(screen.getByLabelText('服务商'))
     await user.click(await screen.findByRole('option', { name: /fixture\.media/ }))
     await user.click(screen.getByRole('button', { name: '保存' }))
-    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
-      services: { 插件搜索: expect.objectContaining({ adapter: 'plugin:fixture.plugin/fixture.media', api_key: '' }) },
-    })))
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({
+          services: {
+            插件搜索: expect.objectContaining({
+              adapter: 'plugin:fixture.plugin/fixture.media',
+              api_key: '',
+            }),
+          },
+        })
+      )
+    )
   })
 
   it('初始加载调用 getModelConfigCached + getModelConfigSchema 并渲染', async () => {
@@ -466,13 +586,19 @@ describe('ModelConfigPage 特征化', () => {
     const user = userEvent.setup()
     const config = {
       ...baseConfig(),
-      api_providers: reuse ? [{
-        name: '语音账号', base_url: 'https://api.deepseek.com/v1/', api_key: 'saved-key', client_type: 'openai_responses',
-      }] : [],
+      api_providers: reuse
+        ? [
+            {
+              name: '语音账号',
+              base_url: 'https://api.deepseek.com/v1/',
+              api_key: 'saved-key',
+              client_type: 'openai_responses',
+            },
+          ]
+        : [],
       models: [],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(config as never)
+    useLoadedModelConfig(config)
     await renderModelPage()
     await openConfigurationTab(user)
     await user.click(document.querySelector<HTMLButtonElement>('[data-tour="add-model-button"]')!)
@@ -488,82 +614,118 @@ describe('ModelConfigPage 特征化', () => {
     const provider = reuse ? '语音账号' : 'DeepSeek'
     await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalled())
     const saved = vi.mocked(configApi.updateModelConfig).mock.calls.at(-1)![0]
-    expect(saved.models).toEqual([expect.objectContaining({
-      name: 'DeepSeek ASR', model_identifier: 'deepseek-asr', model_type: 'asr', api_provider: provider,
-    })])
-    if (!reuse) expect(saved.api_providers).toEqual([expect.objectContaining({
-      name: provider, base_url: 'https://api.deepseek.com', api_key: 'new-key',
-    })])
+    expect(saved.models).toEqual([
+      expect.objectContaining({
+        name: 'DeepSeek ASR',
+        model_identifier: 'deepseek-asr',
+        model_type: 'asr',
+        api_provider: provider,
+      }),
+    ])
+    if (!reuse)
+      expect(saved.api_providers).toEqual([
+        expect.objectContaining({
+          name: provider,
+          base_url: 'https://api.deepseek.com',
+          api_key: 'new-key',
+        }),
+      ])
   })
 
   it.each([
     ['DeepSeek TTS', 'deepseek-tts', 'DeepSeek', '海星', '暗潮（男声）', 'tide'],
-    ['StepAudio 3 TTS', 'stepaudio-3-tts', 'StepFun', '自信男声', '气质温婉', 'elegantgentle-female'],
-  ])('从模型库试听 %s 并保存所选音色', async (label, identifier, provider, initial, selected, voice) => {
-    const user = userEvent.setup()
-    await renderModelPage()
-    await openConfigurationTab(user)
-    await user.click(document.querySelector<HTMLButtonElement>('[data-tour="add-model-button"]')!)
-    await user.click(screen.getByRole('menuitem', { name: '其他模型' }))
-    fireEvent.click(await screen.findByRole('menuitem', { name: '语音合成模型' }))
-    const dialog = within(await screen.findByRole('dialog', { name: '添加语音合成模型' }))
-    expect(dialog.queryByLabelText(/连接方式/)).not.toBeInTheDocument()
-    await user.click(dialog.getByLabelText(/语音类型/))
-    await user.click(await screen.findByRole('option', { name: new RegExp(provider) }))
-    expect(dialog.queryByLabelText(/合成模型/)).not.toBeInTheDocument()
-    await user.type(dialog.getByLabelText(/API Key/), 'test-key')
-    await user.click(dialog.getByLabelText(/合成模型/))
-    await user.click(await screen.findByRole('option', { name: label }))
-    expect(dialog.getByLabelText(/音色/)).toHaveTextContent(initial)
-    expect(dialog.getByRole('button', { name: '试听' })).toBeEnabled()
-    await user.click(dialog.getByLabelText(/音色/))
-    await user.click(await screen.findByRole('option', { name: selected }))
-    vi.mocked(configApi.previewSpeech).mockResolvedValue(new Blob([], { type: 'audio/wav' }))
-    vi.stubGlobal('URL', class extends URL {
-      static createObjectURL = vi.fn(() => 'blob:preview')
-      static revokeObjectURL = vi.fn()
-    })
-    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
-    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
-    try {
-      await user.click(dialog.getByRole('button', { name: '试听' }))
-      expect(configApi.previewSpeech).toHaveBeenCalledWith(identifier, voice, { draft_api_key: 'test-key' }, expect.any(AbortSignal))
-      expect(play).toHaveBeenCalledOnce()
-      expect(configApi.updateModelConfig).not.toHaveBeenCalled()
-      await user.click(dialog.getByRole('button', { name: '停止' }))
-      await user.click(dialog.getByRole('button', { name: '试听' }))
-      expect(configApi.previewSpeech).toHaveBeenCalledTimes(1)
-      await user.click(dialog.getByLabelText(/音色/))
-      await user.click(await screen.findByRole('option', { name: new RegExp(initial) }))
-      await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview'))
+    [
+      'StepAudio 3 TTS',
+      'stepaudio-3-tts',
+      'StepFun',
+      '自信男声',
+      '气质温婉',
+      'elegantgentle-female',
+    ],
+  ])(
+    '从模型库试听 %s 并保存所选音色',
+    async (label, identifier, provider, initial, selected, voice) => {
+      const user = userEvent.setup()
+      await renderModelPage()
+      await openConfigurationTab(user)
+      await user.click(document.querySelector<HTMLButtonElement>('[data-tour="add-model-button"]')!)
+      await user.click(screen.getByRole('menuitem', { name: '其他模型' }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: '语音合成模型' }))
+      const dialog = within(await screen.findByRole('dialog', { name: '添加语音合成模型' }))
+      expect(dialog.queryByLabelText(/连接方式/)).not.toBeInTheDocument()
+      await user.click(dialog.getByLabelText(/语音类型/))
+      await user.click(await screen.findByRole('option', { name: new RegExp(provider) }))
+      expect(dialog.queryByLabelText(/合成模型/)).not.toBeInTheDocument()
+      await user.type(dialog.getByLabelText(/API Key/), 'test-key')
+      await user.click(dialog.getByLabelText(/合成模型/))
+      await user.click(await screen.findByRole('option', { name: label }))
+      expect(dialog.getByLabelText(/音色/)).toHaveTextContent(initial)
       expect(dialog.getByRole('button', { name: '试听' })).toBeEnabled()
       await user.click(dialog.getByLabelText(/音色/))
       await user.click(await screen.findByRole('option', { name: selected }))
-      await user.click(dialog.getByRole('button', { name: '保存' }))
-    } finally {
-      play.mockRestore()
-      pause.mockRestore()
-      vi.unstubAllGlobals()
+      vi.mocked(configApi.previewSpeech).mockResolvedValue(new Blob([], { type: 'audio/wav' }))
+      vi.stubGlobal(
+        'URL',
+        class extends URL {
+          static createObjectURL = vi.fn(() => 'blob:preview')
+          static revokeObjectURL = vi.fn()
+        }
+      )
+      const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+      const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+      try {
+        await user.click(dialog.getByRole('button', { name: '试听' }))
+        expect(configApi.previewSpeech).toHaveBeenCalledWith(
+          identifier,
+          voice,
+          { draft_api_key: 'test-key' },
+          expect.any(AbortSignal)
+        )
+        expect(play).toHaveBeenCalledOnce()
+        expect(configApi.updateModelConfig).not.toHaveBeenCalled()
+        await user.click(dialog.getByRole('button', { name: '停止' }))
+        await user.click(dialog.getByRole('button', { name: '试听' }))
+        expect(configApi.previewSpeech).toHaveBeenCalledTimes(1)
+        await user.click(dialog.getByLabelText(/音色/))
+        await user.click(await screen.findByRole('option', { name: new RegExp(initial) }))
+        await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview'))
+        expect(dialog.getByRole('button', { name: '试听' })).toBeEnabled()
+        await user.click(dialog.getByLabelText(/音色/))
+        await user.click(await screen.findByRole('option', { name: selected }))
+        await user.click(dialog.getByRole('button', { name: '保存' }))
+      } finally {
+        play.mockRestore()
+        pause.mockRestore()
+        vi.unstubAllGlobals()
+      }
+      await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalled())
+      const saved = vi.mocked(configApi.updateModelConfig).mock.calls.at(-1)![0]
+      expect(saved.models).toContainEqual(
+        expect.objectContaining({
+          name: label,
+          model_identifier: identifier,
+          model_type: 'tts',
+          api_provider: provider,
+          extra_params: { voice_id: voice },
+        })
+      )
     }
-    await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalled())
-    const saved = vi.mocked(configApi.updateModelConfig).mock.calls.at(-1)![0]
-    expect(saved.models).toContainEqual(expect.objectContaining({
-      name: label, model_identifier: identifier, model_type: 'tts',
-      api_provider: provider, extra_params: { voice_id: voice },
-    }))
-  })
+  )
 
   it('从语音分工跳转到模型库添加语音识别模型', async () => {
     const user = userEvent.setup()
     const config = baseConfig()
     vi.mocked(configApi.getModelConfigCached).mockResolvedValue({
-      ...config, model_task_config: { ...config.model_task_config, voice: { model_list: [] } },
+      ...config,
+      model_task_config: { ...config.model_task_config, voice: { model_list: [] } },
     } as never)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
     await renderModelPage()
     await user.click(screen.getByRole('tab', { name: /^分工/ }))
     await user.click(screen.getByRole('button', { name: /MORE/ }))
-    const row = document.querySelector<HTMLElement>('[data-config-field-path="model_task_config.voice"]')!
+    const row = document.querySelector<HTMLElement>(
+      '[data-config-field-path="model_task_config.voice"]'
+    )!
     await user.click(within(row).getByRole('button', { name: /设置|安排模型|开启/ }))
     await user.click(screen.getByRole('button', { name: '添加语音识别模型' }))
     const form = within(await screen.findByRole('dialog', { name: '添加语音识别' }))
@@ -581,15 +743,27 @@ describe('ModelConfigPage 特征化', () => {
     const config = baseConfig()
     vi.mocked(configApi.getModelConfigCached).mockResolvedValue({
       ...config,
-      models: [...config.models, { name: '朗读', model_type: 'tts', model_identifier: 'deepseek-tts', api_provider: 'openai' }],
+      models: [
+        ...config.models,
+        {
+          name: '朗读',
+          model_type: 'tts',
+          model_identifier: 'deepseek-tts',
+          api_provider: 'openai',
+        },
+      ],
       model_task_config: { ...config.model_task_config, tts: { model_list: [] } },
     } as never)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
     await renderModelPage()
     await user.click(screen.getByRole('button', { name: /MORE/ }))
-    const row = document.querySelector<HTMLElement>('[data-config-field-path="model_task_config.tts"]')!
+    const row = document.querySelector<HTMLElement>(
+      '[data-config-field-path="model_task_config.tts"]'
+    )!
     await user.click(within(row).getByRole('button', { name: /设置|安排模型|开启/ }))
-    await user.click(within(await screen.findByRole('dialog')).getByRole('combobox', { name: '添加模型' }))
+    await user.click(
+      within(await screen.findByRole('dialog')).getByRole('combobox', { name: '添加模型' })
+    )
     expect(await screen.findByRole('option', { name: /朗读/ })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: /gpt-4/ })).not.toBeInTheDocument()
     await user.keyboard('{Escape}')
@@ -598,10 +772,20 @@ describe('ModelConfigPage 特征化', () => {
     expect(window.location.search).toBe('?tab=configuration')
   })
 
+  it('加载失败只显示错误和重试，读取成功后开放编辑', async () => {
+    const user = userEvent.setup()
+    vi.mocked(configApi.getModelConfigCached).mockRejectedValueOnce(new Error('后端超时'))
+    render(<ModelConfigPage />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('后端超时')
+    expect(screen.queryByRole('tab', { name: /^模型库/ })).not.toBeInTheDocument()
+    expect(configApi.updateModelConfig).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '重新加载' }))
+    expect(await screen.findByRole('tab', { name: /^模型库/ })).toBeInTheDocument()
+    expect(configApi.getModelConfigCached).toHaveBeenLastCalledWith(true)
+  })
+
   it('加载未完成时展示加载状态', async () => {
-    vi.mocked(configApi.getModelConfigCached).mockImplementation(
-      () => new Promise(() => undefined)
-    )
+    vi.mocked(configApi.getModelConfigCached).mockImplementation(() => new Promise(() => undefined))
     render(<ModelConfigPage />)
     expect(await screen.findByRole('status', { name: '加载中' })).toBeInTheDocument()
   })
@@ -620,8 +804,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(deepSeekConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(deepSeekConfig as never)
+    useLoadedModelConfig(deepSeekConfig)
 
     await renderModelPage()
     await user.click(screen.getByRole('tab', { name: /^模型库/ }))
@@ -630,7 +813,9 @@ describe('ModelConfigPage 特征化', () => {
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByRole('heading', { name: '添加 LLM 模型' })).toBeInTheDocument()
     expect(within(dialog).queryByText('支持缓存')).not.toBeInTheDocument()
-    fireEvent.change(within(dialog).getByLabelText(/模型标识符/), { target: { value: 'deepseek-v4-pro' } })
+    fireEvent.change(within(dialog).getByLabelText(/模型标识符/), {
+      target: { value: 'deepseek-v4-pro' },
+    })
     const thinkingSwitch = within(dialog).getByRole('switch', { name: '启用思考' })
     const effortSelect = within(dialog).getByRole('combobox', { name: '思考力度' })
     const webSearchSwitch = within(dialog).getByRole('switch', { name: '启用联网搜索' })
@@ -718,8 +903,7 @@ describe('ModelConfigPage 特征化', () => {
   describe('embedding 换模型警告', () => {
     beforeEach(() => {
       const config = withEmbeddingModels()
-      vi.mocked(configApi.getModelConfigCached).mockResolvedValue(config as never)
-      vi.mocked(configApi.getModelConfig).mockResolvedValue(config as never)
+      useLoadedModelConfig(config)
     })
 
     it('显示表达库进度和记忆库重建状态', async () => {
@@ -744,7 +928,9 @@ describe('ModelConfigPage 特征化', () => {
 
       await user.click(screen.getByRole('button', { name: '确认更换' }))
       await waitFor(() =>
-        expect(within(editor).getByRole('list', { name: '文本嵌入的模型顺序' })).toHaveTextContent('new-embed-model')
+        expect(within(editor).getByRole('list', { name: '文本嵌入的模型顺序' })).toHaveTextContent(
+          'new-embed-model'
+        )
       )
     })
 
@@ -758,7 +944,9 @@ describe('ModelConfigPage 特征化', () => {
 
       await user.click(screen.getByRole('button', { name: '取消' }))
       await waitFor(() => expect(screen.queryByText('更换嵌入模型警告')).not.toBeInTheDocument())
-      expect(within(editor).getByRole('list', { name: '文本嵌入的模型顺序' })).toHaveTextContent('old-embed-model')
+      expect(within(editor).getByRole('list', { name: '文本嵌入的模型顺序' })).toHaveTextContent(
+        'old-embed-model'
+      )
     })
   })
 
@@ -792,27 +980,27 @@ describe('ModelConfigPage 特征化', () => {
     expect(savedConfig.models[0].name).toBe('renamed-gpt-4')
     expect(savedConfig.model_task_config.replyer.model_list).toEqual(['renamed-gpt-4'])
     expect(savedConfig.model_task_config.embedding.model_list).toEqual(['old-embed-model'])
-    expect(configApi.updateModelConfigSection).not.toHaveBeenCalled()
   })
 
   it('分时价格保存零价、跨午夜和缓存价，回填后可删除所有时段', async () => {
     const user = userEvent.setup()
-    const periods = [{
-      start_time: '23:00',
-      end_time: '07:00',
-      price_in: 0.5,
-      price_out: 1,
-      cache_price_in: 0.1,
-    }]
+    const periods = [
+      {
+        start_time: '23:00',
+        end_time: '07:00',
+        price_in: 0.5,
+        price_out: 1,
+        cache_price_in: 0.1,
+      },
+    ]
     const timedConfig = {
       ...baseConfig(),
       models: [{ ...baseConfig().models[0], price_in: 2, price_out: 4, price_periods: periods }],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(timedConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(timedConfig as never)
+    useLoadedModelConfig(timedConfig)
     await renderModelPage()
     await openConfigurationTab(user)
-    expect(screen.getAllByText('1 个价格时段')).toHaveLength(2)
+    expect(screen.getAllByText('1 个价格时段')).toHaveLength(1)
     expect(within(getModelTable()).getByRole('columnheader', { name: /^价格/ })).toBeInTheDocument()
     await user.click(within(getModelTable()).getByRole('button', { name: '编辑模型 gpt-4' }))
     const dialog = await screen.findByRole('dialog', { name: '编辑模型' })
@@ -831,18 +1019,25 @@ describe('ModelConfigPage 特征化', () => {
     expect(saved.models[0]).toMatchObject({
       price_in: 2,
       price_out: 4,
-      price_periods: [{ start_time: '23:00', end_time: '07:00', price_in: 0, price_out: 0, cache_price_in: 0 }],
+      price_periods: [
+        { start_time: '23:00', end_time: '07:00', price_in: 0, price_out: 0, cache_price_in: 0 },
+      ],
     })
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '编辑模型' })).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '编辑模型' })).not.toBeInTheDocument()
+    )
     await user.click(within(getModelTable()).getByRole('button', { name: '编辑模型 gpt-4' }))
     const reopened = await screen.findByRole('dialog', { name: '编辑模型' })
     expect(within(reopened).getByLabelText('时段 1 输入价格')).toHaveValue(0)
     await user.click(within(reopened).getByRole('button', { name: '删除时段 1' }))
     await user.click(within(reopened).getByRole('button', { name: '保存' }))
     await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalledTimes(2))
-    expect(configApi.updateModelConfig).toHaveBeenLastCalledWith(expect.objectContaining({
-      models: [expect.objectContaining({ price_periods: [] })],
-    }))
+    expect(configApi.updateModelConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        models: [expect.objectContaining({ price_periods: [] })],
+      }),
+      'catalog-1'
+    )
     expect(screen.queryByText('1 个价格时段')).not.toBeInTheDocument()
   })
 
@@ -866,10 +1061,14 @@ describe('ModelConfigPage 特征化', () => {
     change('时段 1 结束时间', '07:00')
     change('时段 1 输入价格', '')
     await save()
-    expect(within(dialog).getByRole('alert')).toHaveTextContent('时段 1 的输入价格必须为非负有限数值')
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      '时段 1 的输入价格必须为非负有限数值'
+    )
     change('时段 1 输入价格', '-1')
     await save()
-    expect(within(dialog).getByRole('alert')).toHaveTextContent('时段 1 的输入价格必须为非负有限数值')
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      '时段 1 的输入价格必须为非负有限数值'
+    )
     change('时段 1 输入价格', '0')
     await user.click(within(dialog).getByRole('button', { name: '添加时段' }))
     change('时段 2 开始时间', '06:00')
@@ -881,65 +1080,117 @@ describe('ModelConfigPage 特征化', () => {
     expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument()
     await save()
     await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalledTimes(1))
-    expect(configApi.updateModelConfig).toHaveBeenCalledWith(expect.objectContaining({
-      models: [expect.objectContaining({
-        price_periods: [
-          { start_time: '23:00', end_time: '07:00', price_in: 0, price_out: 0, cache_price_in: 0 },
-          { start_time: '07:00', end_time: '09:00', price_in: 0, price_out: 0, cache_price_in: 0 },
+    expect(configApi.updateModelConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        models: [
+          expect.objectContaining({
+            price_periods: [
+              {
+                start_time: '23:00',
+                end_time: '07:00',
+                price_in: 0,
+                price_out: 0,
+                cache_price_in: 0,
+              },
+              {
+                start_time: '07:00',
+                end_time: '09:00',
+                price_in: 0,
+                price_out: 0,
+                cache_price_in: 0,
+              },
+            ],
+          }),
         ],
-      })],
-    }))
+      }),
+      'catalog-1'
+    )
   })
 
   it('取消分时价格编辑不会污染原配置，再次打开恢复已保存时段', async () => {
     const user = userEvent.setup()
-    const periods = [{ start_time: '23:00', end_time: '07:00', price_in: 1, price_out: 2, cache_price_in: 0.3 }]
+    const periods = [
+      { start_time: '23:00', end_time: '07:00', price_in: 1, price_out: 2, cache_price_in: 0.3 },
+    ]
     const timedConfig = {
       ...baseConfig(),
       models: [{ ...baseConfig().models[0], price_periods: periods }],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(timedConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(timedConfig as never)
+    useLoadedModelConfig(timedConfig)
     await renderModelPage()
     await openConfigurationTab(user)
     await user.click(within(getModelTable()).getByRole('button', { name: '编辑模型 gpt-4' }))
     const dialog = await screen.findByRole('dialog', { name: '编辑模型' })
-    fireEvent.change(within(dialog).getByLabelText('时段 1 开始时间'), { target: { value: '22:00' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 开始时间'), {
+      target: { value: '22:00' },
+    })
     fireEvent.change(within(dialog).getByLabelText('时段 1 缓存价格'), { target: { value: '9' } })
     expect(periods[0]).toMatchObject({ start_time: '23:00', cache_price_in: 0.3 })
     await user.click(within(dialog).getByRole('button', { name: '添加时段' }))
     await user.click(within(dialog).getByRole('button', { name: '删除时段 1' }))
     await user.click(within(dialog).getByRole('button', { name: '取消' }))
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '编辑模型' })).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '编辑模型' })).not.toBeInTheDocument()
+    )
     await user.click(within(getModelTable()).getByRole('button', { name: '编辑模型 gpt-4' }))
     const reopened = await screen.findByRole('dialog', { name: '编辑模型' })
     expect(within(reopened).getByLabelText('时段 1 开始时间')).toHaveValue('23:00')
     expect(within(reopened).getByLabelText('时段 1 缓存价格')).toHaveValue(0.3)
     expect(within(reopened).queryByLabelText('时段 2 开始时间')).not.toBeInTheDocument()
     expect(configApi.updateModelConfig).not.toHaveBeenCalled()
-    expect(configApi.updateModelConfigSection).not.toHaveBeenCalled()
+  })
+
+  it('可切换时段仅工作日开关并配置及校验排除日期', async () => {
+    const user = userEvent.setup()
+    await renderModelPage()
+    await openConfigurationTab(user)
+    await user.click(within(getModelTable()).getByRole('button', { name: '编辑模型 gpt-4' }))
+    const dialog = await screen.findByRole('dialog', { name: '编辑模型' })
+
+    await user.click(within(dialog).getByRole('button', { name: '添加时段' }))
+    fireEvent.change(within(dialog).getByLabelText('时段 1 开始时间'), { target: { value: '09:00' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 结束时间'), { target: { value: '12:00' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 输入价格'), { target: { value: '2' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 输出价格'), { target: { value: '8' } })
+    fireEvent.change(within(dialog).getByLabelText('时段 1 缓存价格'), { target: { value: '0.04' } })
+    await user.click(within(dialog).getByRole('switch', { name: '时段 1 仅工作日' }))
+
+    const excludedInput = within(dialog).getByLabelText('排除日期')
+    fireEvent.change(excludedInput, { target: { value: '2026-02-30' } })
+    await user.click(within(dialog).getByRole('button', { name: '保存' }))
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('排除日期 "2026-02-30" 无效')
+    expect(configApi.updateModelConfig).not.toHaveBeenCalled()
+
+    fireEvent.change(excludedInput, { target: { value: '2026-10-02, 2026-10-01' } })
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument()
+    await user.click(within(dialog).getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalledTimes(1))
+    expect(configApi.updateModelConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        models: [
+          expect.objectContaining({
+            price_periods: [
+              {
+                start_time: '09:00',
+                end_time: '12:00',
+                price_in: 2,
+                price_out: 8,
+                cache_price_in: 0.04,
+                weekdays_only: true,
+              },
+            ],
+            price_excluded_dates: ['2026-10-01', '2026-10-02'],
+          }),
+        ],
+      }),
+      'catalog-1'
+    )
   })
 
   it('选择左侧厂商后只显示该厂商的模型，选择全部后恢复', async () => {
     const user = userEvent.setup()
-    const filteredConfig = {
-      ...baseConfig(),
-      models: [
-        { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
-        { model_type: 'llm', name: 'local-model', model_identifier: 'local-model', api_provider: 'ollama' },
-      ],
-      api_providers: [
-        ...baseConfig().api_providers,
-        {
-          name: 'ollama',
-          base_url: 'http://127.0.0.1:11434/v1',
-          api_key: 'local',
-          client_type: 'openai',
-        },
-      ],
-    }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(filteredConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(filteredConfig as never)
+    useLoadedModelConfig(ollamaAndOpenAiConfig())
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -952,7 +1203,11 @@ describe('ModelConfigPage 特征化', () => {
     expect(screen.getByRole('heading', { name: 'ollama' })).toBeInTheDocument()
     expect(screen.getByText('客户端类型：openai')).toBeInTheDocument()
 
-    await user.click(within(document.querySelector<HTMLElement>('[data-config-field-path="api_providers"]')!).getByRole('button', { name: '全部' }))
+    await user.click(
+      within(
+        document.querySelector<HTMLElement>('[data-config-field-path="api_providers"]')!
+      ).getByRole('button', { name: '全部' })
+    )
     expectTableHasModel('gpt-4')
   })
 
@@ -971,7 +1226,7 @@ describe('ModelConfigPage 特征化', () => {
     expect(await screen.findByText('删除提供商会同时移除关联模型')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '确认删除' }))
 
-    // saveProviders 以 manual 上下文整保存：models 已移除 gpt-4
+    // 级联删除一次写入提供商、模型和分工。
     await waitFor(() => expect(configApi.updateModelConfig).toHaveBeenCalled())
     const savedConfig = vi.mocked(configApi.updateModelConfig).mock.calls.at(-1)?.[0] as {
       models?: { name: string }[]
@@ -979,7 +1234,7 @@ describe('ModelConfigPage 特征化', () => {
     expect(savedConfig.models?.some((m) => m.name === 'gpt-4')).toBe(false)
   })
 
-  it('同时渲染移动端卡片和桌面端表格，并用响应式 class 切换', async () => {
+  it('按视口只挂载桌面表格或移动端卡片其中一套', async () => {
     const user = userEvent.setup()
     await renderModelPage()
     await openConfigurationTab(user)
@@ -987,17 +1242,27 @@ describe('ModelConfigPage 特征化', () => {
     const tableSurface = document.querySelector('[data-model-config-table-surface="true"]')
     expect(tableSurface).toHaveClass('hidden', 'md:block')
     expectTableHasModel('gpt-4')
+    expect(document.querySelector('div.space-y-2\\.5.md\\:hidden')).not.toBeInTheDocument()
 
-    // 卡片标题用测试状态作为 aria-label，不能按 heading name=模型名查询
+    cleanup()
+    window.matchMedia = matchMediaStub(() => false)
+    await renderModelPage()
+    await user.click(screen.getByRole('tab', { name: /^模型库/ }))
     const cardList = document.querySelector('div.space-y-2\\.5.md\\:hidden')
     expect(cardList).toHaveClass('md:hidden')
     expect(cardList).toHaveTextContent('gpt-4')
-    expect(within(cardList as HTMLElement).getByRole('button', { name: '编辑模型 gpt-4' })).toBeInTheDocument()
+    expect(
+      within(cardList as HTMLElement).getByRole('button', { name: '编辑模型 gpt-4' })
+    ).toBeInTheDocument()
+    expect(
+      document.querySelector('[data-model-config-table-surface="true"]')
+    ).not.toBeInTheDocument()
   })
 
   it('空厂商与空模型时展示侧栏全部入口和双视图空态', async () => {
     const user = userEvent.setup()
     const emptyConfig = {
+      ...baseConfig(),
       models: [],
       api_providers: [],
       model_task_config: {
@@ -1005,32 +1270,40 @@ describe('ModelConfigPage 特征化', () => {
         embedding: { model_list: [] },
       },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(emptyConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(emptyConfig as never)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    useLoadedModelConfig(emptyConfig)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
 
     await renderModelPage()
     expect(screen.getByText('以下任务未配置模型')).toBeInTheDocument()
     expect(screen.getByText(/replyer、embedding 还未分配模型/)).toBeInTheDocument()
 
     await openConfigurationTab(user)
-    expect(within(document.querySelector<HTMLElement>('[data-config-field-path="api_providers"]')!).getByRole('button', { name: '全部' })).toBeInTheDocument()
+    expect(
+      within(
+        document.querySelector<HTMLElement>('[data-config-field-path="api_providers"]')!
+      ).getByRole('button', { name: '全部' })
+    ).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /筛选厂商/ })).not.toBeInTheDocument()
-    expect(screen.getAllByText('暂无模型配置')).toHaveLength(2)
+    expect(screen.getAllByText('暂无模型配置')).toHaveLength(1)
     expect(screen.queryByRole('heading', { name: 'openai' })).not.toBeInTheDocument()
   })
 
   it('空厂商时禁用添加 LLM 模型入口，编辑缺失提供商的模型时校验必填项', async () => {
     const user = userEvent.setup()
     const incompleteConfig = {
+      ...baseConfig(),
       models: [
-        { model_type: 'llm', name: 'broken-model', model_identifier: 'broken-id', api_provider: '' },
+        {
+          model_type: 'llm',
+          name: 'broken-model',
+          model_identifier: 'broken-id',
+          api_provider: '',
+        },
       ],
       api_providers: [],
       model_task_config: { embedding: { model_list: [] } },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(incompleteConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(incompleteConfig as never)
+    useLoadedModelConfig(incompleteConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1077,8 +1350,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(configWithTwoProviders as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(configWithTwoProviders as never)
+    useLoadedModelConfig(configWithTwoProviders)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1091,14 +1363,14 @@ describe('ModelConfigPage 特征化', () => {
     )
   })
 
-  it('搜索无匹配时卡片和表格都显示未找到，并给出结果计数', async () => {
+  it('搜索无匹配时当前视口的列表显示未找到，并给出结果计数', async () => {
     const user = userEvent.setup()
     await renderModelPage()
     await openConfigurationTab(user)
 
     await user.type(screen.getByRole('textbox', { name: '搜索模型' }), 'zzzz-missing')
     expect(screen.getByText('找到 0 个')).toBeInTheDocument()
-    expect(screen.getAllByText('未找到匹配的模型')).toHaveLength(2)
+    expect(screen.getAllByText('未找到匹配的模型')).toHaveLength(1)
   })
 
   it('模型列表首屏只展示 20 条，接近底部时再加载下一批', async () => {
@@ -1107,8 +1379,7 @@ describe('ModelConfigPage 特征化', () => {
       ...baseConfig(),
       models: makeModels(25),
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(pagedConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(pagedConfig as never)
+    useLoadedModelConfig(pagedConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1135,8 +1406,7 @@ describe('ModelConfigPage 特征化', () => {
       ...baseConfig(),
       models: makeModels(25),
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(pagedConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(pagedConfig as never)
+    useLoadedModelConfig(pagedConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1165,23 +1435,27 @@ describe('ModelConfigPage 特征化', () => {
         embedding: { model_list: ['old-embed-model'] },
       },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(invalidConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(invalidConfig as never)
+    useLoadedModelConfig(invalidConfig)
 
     await renderModelPage()
     expect(screen.getByText('模型配置需要修正')).toBeInTheDocument()
     expect(screen.getByText(/引用了不存在的模型: ghost-model/)).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: '一键清理' }))
-    await waitFor(() => expect(screen.queryByRole('button', { name: '一键清理' })).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '一键清理' })).not.toBeInTheDocument()
+    )
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({ title: '清理完成', description: '已删除所有无效的模型引用' })
     )
     await waitFor(
       () => {
-        expect(configApi.updateModelConfigSection).toHaveBeenCalledWith(
-          'model_task_config',
-          expect.objectContaining({ replyer: { model_list: [] } })
+        expect(configApi.updateModelConfig).toHaveBeenCalledWith(
+          {
+            model_task_config: expect.objectContaining({ replyer: { model_list: [] } }),
+            _task_revision: 'tasks-1',
+          },
+          'catalog-1'
         )
         expect(screen.queryByText('模型配置需要修正')).not.toBeInTheDocument()
       },
@@ -1209,7 +1483,9 @@ describe('ModelConfigPage 特征化', () => {
     await renderModelPage()
 
     await user.click(screen.getByRole('tab', { name: /^模型库/ }))
-    expect(window.location.pathname + window.location.search).toBe('/config/model?tab=configuration')
+    expect(window.location.pathname + window.location.search).toBe(
+      '/config/model?tab=configuration'
+    )
 
     await user.click(screen.getByRole('tab', { name: /^分工/ }))
     expect(window.location.pathname + window.location.search).toBe('/config/model')
@@ -1230,28 +1506,15 @@ describe('ModelConfigPage 特征化', () => {
     const versions = {
       ...baseVersions(),
       versions: [
-        {
-          id: 'v1',
-          label: '夜间副本',
-          created_at: 1700000000,
-          modified_at: 1700000000,
-          size: 10,
-          active: false,
-          inner_config_version: '1.17.6',
-          valid: true,
-          error: null,
-        },
-        {
+        versionEntry({ id: 'v1', label: '夜间副本' }),
+        versionEntry({
           id: 'v2',
           label: '无时间副本',
           created_at: 0,
           modified_at: 0,
-          size: 10,
-          active: false,
-          inner_config_version: '1.17.6',
           valid: false,
           error: '解析失败',
-        },
+        }),
       ],
     }
     vi.mocked(configApi.getModelConfigVersions).mockResolvedValue(versions as never)
@@ -1322,13 +1585,16 @@ describe('ModelConfigPage 特征化', () => {
 
   it('任务搜索直接打开对应抽屉，其他任务仍可从面板编辑', async () => {
     const user = userEvent.setup()
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
     routeState.searchStr = '?field=model_task_config.vlm.model_list'
     window.history.replaceState(null, '', '/config/model?field=model_task_config.vlm.model_list')
 
     await renderModelPage()
     await waitFor(() =>
-      expect(screen.getByRole('tab', { name: /^分工/, hidden: true })).toHaveAttribute('data-state', 'active')
+      expect(screen.getByRole('tab', { name: /^分工/, hidden: true })).toHaveAttribute(
+        'data-state',
+        'active'
+      )
     )
     const visualEditor = await screen.findByRole('dialog', { name: /识图/ })
     expect(within(visualEditor).getByLabelText('温度')).toBeInTheDocument()
@@ -1337,6 +1603,19 @@ describe('ModelConfigPage 特征化', () => {
     const voiceEditor = await openTaskEditor(user, 'voice', '语音')
     expect(within(voiceEditor).queryByLabelText('最大 Token')).not.toBeInTheDocument()
     expect(within(voiceEditor).getByLabelText('超时')).toBeInTheDocument()
+  })
+
+  it('宽屏类型筛选会清空隐藏模型的勾选', async () => {
+    const user = userEvent.setup()
+    await renderModelPage()
+    await openConfigurationTab(user)
+    await user.click(within(getModelTable()).getAllByRole('checkbox')[0])
+    expect(await screen.findByRole('button', { name: /批量删除 \(1\)/ })).toBeInTheDocument()
+    const filters = within(screen.getByRole('group', { name: '筛选模型' }))
+    await user.click(filters.getByRole('button', { name: '嵌入' }))
+    expect(screen.queryByRole('button', { name: /批量删除 \(1\)/ })).not.toBeInTheDocument()
+    await user.click(filters.getByRole('button', { name: '全部' }))
+    expect(within(getModelTable()).getAllByRole('checkbox')[0]).not.toBeChecked()
   })
 
   it('全选后可批量删除当前页模型', async () => {
@@ -1350,8 +1629,10 @@ describe('ModelConfigPage 特征化', () => {
     await user.click(batchButton)
     expect(await screen.findByText('确认批量删除')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '批量删除' }))
-    await waitFor(() => expect(within(getModelTable()).queryByText('gpt-4')).not.toBeInTheDocument())
-    expect(screen.getAllByText('暂无模型配置')).toHaveLength(2)
+    await waitFor(() =>
+      expect(within(getModelTable()).queryByText('gpt-4')).not.toBeInTheDocument()
+    )
+    expect(screen.getAllByText('暂无模型配置')).toHaveLength(1)
   })
 
   it('确认删除单个模型后从列表移除', async () => {
@@ -1362,7 +1643,9 @@ describe('ModelConfigPage 特征化', () => {
     await user.click(within(getModelTable()).getByRole('button', { name: '删除模型 gpt-4' }))
     expect(await screen.findByText('确认删除')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '删除' }))
-    await waitFor(() => expect(within(getModelTable()).queryByText('gpt-4')).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(within(getModelTable()).queryByText('gpt-4')).not.toBeInTheDocument()
+    )
   })
 
   it('schema 加载失败时功能分配不渲染任务卡片', async () => {
@@ -1389,9 +1672,8 @@ describe('ModelConfigPage 特征化', () => {
         embedding: { model_list: [] },
       },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(emptyEmbeddingConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(emptyEmbeddingConfig as never)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    useLoadedModelConfig(emptyEmbeddingConfig)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
 
     await renderModelPage()
     await user.click(screen.getByRole('tab', { name: /^分工/ }))
@@ -1422,7 +1704,11 @@ describe('ModelConfigPage 特征化', () => {
 
     await waitFor(() => expect(configApi.switchModelConfigVersion).toHaveBeenCalledWith('v1'))
     expect(toastMock).toHaveBeenCalledWith(
-      expect.objectContaining({ title: '切换分工方案失败', description: '副本损坏', variant: 'destructive' })
+      expect.objectContaining({
+        title: '切换分工方案失败',
+        description: '副本损坏',
+        variant: 'destructive',
+      })
     )
     await openConfigurationTab(user)
     expectTableHasModel('gpt-4')
@@ -1487,7 +1773,9 @@ describe('ModelConfigPage 特征化', () => {
     expect(within(successDialog).getByText('推理内容')).toBeInTheDocument()
     expect(within(successDialog).getByText('chain')).toBeInTheDocument()
     clickDialogAction(successDialog, '关闭')
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '模型测试详情' })).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '模型测试详情' })).not.toBeInTheDocument()
+    )
 
     vi.mocked(configApi.testModelCapability).mockResolvedValueOnce({
       success: false,
@@ -1532,8 +1820,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(configWithSpare as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(configWithSpare as never)
+    useLoadedModelConfig(configWithSpare)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1549,7 +1836,9 @@ describe('ModelConfigPage 特征化', () => {
     await waitFor(() =>
       expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ title: '删除成功' }))
     )
-    await waitFor(() => expect(screen.queryByRole('button', { name: '筛选厂商 spare' })).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '筛选厂商 spare' })).not.toBeInTheDocument()
+    )
     expect(screen.queryByText('删除提供商会同时移除关联模型')).not.toBeInTheDocument()
   })
 
@@ -1559,8 +1848,7 @@ describe('ModelConfigPage 特征化', () => {
       ...baseConfig(),
       models: makeModels(9),
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(manyModelsConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(manyModelsConfig as never)
+    useLoadedModelConfig(manyModelsConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1608,14 +1896,18 @@ describe('ModelConfigPage 特征化', () => {
     await user.click(screen.getByRole('button', { name: '取消' }))
     await waitFor(() => expect(screen.queryByText('删除分工方案')).not.toBeInTheDocument())
     clickDialogAction(manageDialog, '关闭')
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '分工方案' })).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '分工方案' })).not.toBeInTheDocument()
+    )
   })
 
   it('切换副本过程中管理弹窗展示切换中', async () => {
     const user = userEvent.setup()
     const switchJob = deferred<never>()
     vi.mocked(configApi.getModelConfigVersions).mockResolvedValue(extraVersions() as never)
-    vi.mocked(configApi.switchModelConfigVersion).mockImplementation(() => switchJob.promise as never)
+    vi.mocked(configApi.switchModelConfigVersion).mockImplementation(
+      () => switchJob.promise as never
+    )
 
     await renderModelPage()
     await openVersionAction(user, '管理分工方案')
@@ -1643,8 +1935,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(deepSeekChatConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(deepSeekChatConfig as never)
+    useLoadedModelConfig(deepSeekChatConfig)
 
     await renderModelPage()
     await user.click(screen.getByRole('tab', { name: /^模型库/ }))
@@ -1654,7 +1945,9 @@ describe('ModelConfigPage 特征化', () => {
     expect(within(dialog).getByText('写入 thinking.type')).toBeInTheDocument()
     const webSearchSwitch = within(dialog).getByRole('switch', { name: '启用联网搜索' })
     expect(webSearchSwitch).toBeDisabled()
-    fireEvent.change(within(dialog).getByLabelText(/模型标识符/), { target: { value: 'deepseek-flash' } })
+    fireEvent.change(within(dialog).getByLabelText(/模型标识符/), {
+      target: { value: 'deepseek-flash' },
+    })
     await user.click(webSearchSwitch)
     expect(webSearchSwitch).toBeChecked()
     expect(within(dialog).getByText(/服务端搜索（deepseek_web_search）/)).toBeInTheDocument()
@@ -1688,8 +1981,7 @@ describe('ModelConfigPage 特征化', () => {
         },
       ],
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(richConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(richConfig as never)
+    useLoadedModelConfig(richConfig)
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1728,12 +2020,16 @@ describe('ModelConfigPage 特征化', () => {
     await user.click(within(dialog).getByRole('button', { name: '已配置 4 个参数' }))
     const extraDialog = await screen.findByRole('dialog', { name: '编辑额外参数' })
     fireEvent.click(within(dialog).getByRole('button', { name: '关闭', hidden: true }))
-    expect(within(dialog).getByRole('heading', { name: '编辑模型', hidden: true })).toBeInTheDocument()
+    expect(
+      within(dialog).getByRole('heading', { name: '编辑模型', hidden: true })
+    ).toBeInTheDocument()
     await user.click(within(extraDialog).getByRole('button', { name: '取消' }))
     expect(within(dialog).getByRole('heading', { name: '编辑模型' })).toBeInTheDocument()
 
     await user.click(within(dialog).getByRole('button', { name: '取消' }))
-    await waitFor(() => expect(screen.queryByRole('heading', { name: '编辑模型' })).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.queryByRole('heading', { name: '编辑模型' })).not.toBeInTheDocument()
+    )
   })
 
   it('自动获取模型列表可选中项，刷新失败后提示手动填写', async () => {
@@ -1762,7 +2058,9 @@ describe('ModelConfigPage 特征化', () => {
     await user.click(screen.getByRole('button', { name: '刷新列表' }))
     expect(await screen.findByText(/请求超时，请检查网络连接后重试/)).toBeInTheDocument()
     expect(screen.getByText(/可直接手动输入/)).toBeInTheDocument()
-    fireEvent.change(within(dialog).getByLabelText(/模型标识符/), { target: { value: 'manual-model' } })
+    fireEvent.change(within(dialog).getByLabelText(/模型标识符/), {
+      target: { value: 'manual-model' },
+    })
     expect(within(dialog).getByLabelText(/模型标识符/)).toHaveValue('manual-model')
   })
 
@@ -1799,24 +2097,7 @@ describe('ModelConfigPage 特征化', () => {
 
   it('添加模型时切换厂商会清空列表，重复名称会校验失败', async () => {
     const user = userEvent.setup()
-    const twoProviderConfig = {
-      ...baseConfig(),
-      models: [
-        { model_type: 'llm', name: 'gpt-4', model_identifier: 'gpt-4', api_provider: 'openai' },
-        { model_type: 'llm', name: 'local-model', model_identifier: 'local-model', api_provider: 'ollama' },
-      ],
-      api_providers: [
-        ...baseConfig().api_providers,
-        {
-          name: 'ollama',
-          base_url: 'http://127.0.0.1:11434/v1',
-          api_key: 'local',
-          client_type: 'openai',
-        },
-      ],
-    }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(twoProviderConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(twoProviderConfig as never)
+    useLoadedModelConfig(ollamaAndOpenAiConfig())
 
     await renderModelPage()
     await openConfigurationTab(user)
@@ -1839,8 +2120,8 @@ describe('ModelConfigPage 特征化', () => {
   it('分工面板可展开进阶任务，空模型列表显示安排入口', async () => {
     const user = userEvent.setup()
     const emptyModelsConfig = {
+      ...baseConfig(),
       models: [],
-      api_providers: baseConfig().api_providers,
       model_task_config: {
         replyer: { model_list: [] },
         embedding: { model_list: [] },
@@ -1848,9 +2129,8 @@ describe('ModelConfigPage 特征化', () => {
         voice: { model_list: [] },
       },
     }
-    vi.mocked(configApi.getModelConfigCached).mockResolvedValue(emptyModelsConfig as never)
-    vi.mocked(configApi.getModelConfig).mockResolvedValue(emptyModelsConfig as never)
-    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks() as never)
+    useLoadedModelConfig(emptyModelsConfig)
+    vi.mocked(configApi.getModelConfigSchema).mockResolvedValue(schemaWithTasks().schema as never)
 
     await renderModelPage()
     expect(screen.getByText('以下任务未配置模型')).toBeInTheDocument()

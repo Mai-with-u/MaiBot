@@ -45,7 +45,11 @@ vi.mock('@/components/ui/multi-select', () => ({
     <div data-empty-text={emptyText} data-testid="command-chats">
       <span>{selected.length === 0 ? placeholder : selected.join(',')}</span>
       {options.map((option) => (
-        <button key={option.value} type="button" onClick={() => onChange([...selected, option.value])}>
+        <button
+          key={option.value}
+          type="button"
+          onClick={() => onChange([...selected, option.value])}
+        >
           {option.label}
         </button>
       ))}
@@ -100,10 +104,7 @@ beforeEach(() => {
   })
 })
 
-function renderPermissions(
-  pluginSection: Record<string, unknown> | null = {},
-  onChange = vi.fn()
-) {
+function renderPermissions(pluginSection: Record<string, unknown> | null = {}, onChange = vi.fn()) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -164,6 +165,16 @@ describe('CommandPermissions', () => {
     expect(screen.getByText('测试群 · qq')).toBeInTheDocument()
     expect(screen.getByText('小明的私聊 · qq')).toBeInTheDocument()
     expect(screen.getByText('选择群聊或私聊')).toBeInTheDocument()
+  })
+
+  it('切换命令时保留未注册插件的禁用记录并按 ID 排序', async () => {
+    const { onChange } = renderPermissions({ disabled_commands: ['offline.mute', 'cmd-help'] })
+
+    fireEvent.click(await screen.findByRole('switch', { name: '停用命令' }))
+
+    expect(onChange).toHaveBeenCalledWith({
+      disabled_commands: ['cmd-help', 'cmd-kick', 'offline.mute'],
+    })
   })
 
   it('命令列表为空时提示选择命令', async () => {

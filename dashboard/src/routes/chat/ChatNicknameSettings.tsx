@@ -34,9 +34,7 @@ export function ChatNicknameSettings({
         setOpen(nextOpen)
       }}
     >
-      <PopoverTrigger asChild>
-        {trigger}
-      </PopoverTrigger>
+      <PopoverTrigger asChild>{trigger}</PopoverTrigger>
       <PopoverContent side="top" align="start" className="w-64 space-y-3">
         <Label htmlFor={inputId}>{t('chat.identity.editName')}</Label>
         <Input

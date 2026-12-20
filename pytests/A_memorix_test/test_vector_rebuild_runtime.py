@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, Optional, cast
 
 import asyncio
 import hashlib
@@ -15,6 +15,26 @@ from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
 from src.A_memorix.core.runtime.services.embedding_state_service import MemoryEmbeddingStateService
 from src.A_memorix.core.runtime.services.vector_rebuild_checkpoint import VectorRebuildCheckpoint
 from src.A_memorix.core.storage import MetadataStore, VectorStore
+
+
+def _require_vector_store(store: Optional[VectorStore]) -> VectorStore:
+    if store is None:
+        raise AssertionError("vector store 未初始化")
+    return store
+
+
+def _require_metadata_store(kernel: SDKMemoryKernel) -> MetadataStore:
+    store = kernel.metadata_store
+    if store is None:
+        raise AssertionError("metadata store 未初始化")
+    return store
+
+
+def _require_retriever(kernel: SDKMemoryKernel) -> Any:
+    retriever = kernel.retriever
+    if retriever is None:
+        raise AssertionError("retriever 未初始化")
+    return retriever
 
 
 class _FakeEmbeddingManager:
@@ -203,9 +223,7 @@ async def test_pending_single_pool_recovers_after_real_probe(
         assert embedding.encode_calls == []
         if stored_state == "missing":
             (data_dir / "vectors" / "vectors_metadata.json").unlink()
-        files_before = {
-            path.name: path.read_bytes() for path in (data_dir / "vectors").iterdir() if path.is_file()
-        }
+        files_before = {path.name: path.read_bytes() for path in (data_dir / "vectors").iterdir() if path.is_file()}
 
         result = await kernel.memory_runtime_admin(action="recover_embedding")
 
@@ -216,7 +234,7 @@ async def test_pending_single_pool_recovers_after_real_probe(
         assert result["vector_restored"] is True
         assert result["vector_available"] is True
         assert result["vector_health"]["state"] == "healthy"
-        current_store = kernel._paragraph_store()
+        current_store = _require_vector_store(kernel._paragraph_store())
         assert paragraph_hash in current_store
         assert kernel._runtime_capabilities["vector_read"] is True
         assert kernel._runtime_capabilities["vector_write"] is True
@@ -226,7 +244,9 @@ async def test_pending_single_pool_recovers_after_real_probe(
         assert kernel._dual_vector_pools_enabled() == (pool_mode == "dual")
         # 旧模型的已知身份仍保存在独立目录，重建不会覆写旧库内容。
         if stored_state in {"fingerprint_mismatch", "dual_fingerprint_mismatch"}:
-            old_hash = "different-model-fingerprint" if stored_state == "fingerprint_mismatch" else "different-dual-model"
+            old_hash = (
+                "different-model-fingerprint" if stored_state == "fingerprint_mismatch" else "different-dual-model"
+            )
             old_id = kernel._vector_space_service.space_id({"hash": old_hash})
             old_root = data_dir / "vectors" / "spaces" / old_id
             for name, content in files_before.items():
@@ -282,7 +302,7 @@ def test_embedding_fingerprint_validation_only_trusts_observed_source(
         default_dimension=8,
         get_embedding_fingerprint=lambda *, dimension: fingerprint,
     )
-    service = MemoryEmbeddingStateService(SimpleNamespace(embedding_manager=manager))
+    service = MemoryEmbeddingStateService(cast(SDKMemoryKernel, SimpleNamespace(embedding_manager=manager)))
 
     result = service._current_embedding_fingerprint_for_validation()
 
@@ -461,9 +481,14 @@ async def test_runtime_admin_rebuild_all_vectors_replaces_existing_store(
     relation_hash = kernel.metadata_store.add_relation("用户", "喜欢", "蓝色围巾")
     inactive_relation_hash = kernel.metadata_store.add_relation("旧用户", "忘记", "旧围巾")
     kernel.metadata_store.mark_relations_inactive([inactive_relation_hash])
-    old_summary_importer_store = kernel.summary_importer.vector_store
-    old_profile_store = kernel.person_profile_service.vector_store
-    old_episode_retriever = kernel.episode_retriever.retriever
+    summary_importer = kernel.summary_importer
+    person_profile_service = kernel.person_profile_service
+    episode_retriever_service = kernel.episode_retriever
+    if summary_importer is None or person_profile_service is None or episode_retriever_service is None:
+        raise AssertionError("运行时服务未初始化")
+    old_summary_importer_store = summary_importer.vector_store
+    old_profile_store = person_profile_service.vector_store
+    old_episode_retriever = episode_retriever_service.retriever
     kernel.vector_store.add(
         np.ones((1, fake_embedding_manager.default_dimension), dtype=np.float32),
         ["stale-vector"],
@@ -487,12 +512,17 @@ async def test_runtime_admin_rebuild_all_vectors_replaces_existing_store(
     assert relation_hash in kernel.vector_store
     assert inactive_relation_hash not in kernel.vector_store
     assert "stale-vector" not in kernel.vector_store
-    assert kernel.summary_importer.vector_store is kernel.vector_store
-    assert kernel.person_profile_service.vector_store is kernel.vector_store
-    assert kernel.episode_retriever.retriever is kernel.retriever
-    assert kernel.summary_importer.vector_store is not old_summary_importer_store
-    assert kernel.person_profile_service.vector_store is not old_profile_store
-    assert kernel.episode_retriever.retriever is not old_episode_retriever
+    rebuilt_summary_importer = kernel.summary_importer
+    rebuilt_profile_service = kernel.person_profile_service
+    rebuilt_episode_retriever = kernel.episode_retriever
+    if rebuilt_summary_importer is None or rebuilt_profile_service is None or rebuilt_episode_retriever is None:
+        raise AssertionError("重建后的运行时服务未初始化")
+    assert rebuilt_summary_importer.vector_store is kernel.vector_store
+    assert rebuilt_profile_service.vector_store is kernel.vector_store
+    assert rebuilt_episode_retriever.retriever is kernel.retriever
+    assert rebuilt_summary_importer.vector_store is not old_summary_importer_store
+    assert rebuilt_profile_service.vector_store is not old_profile_store
+    assert rebuilt_episode_retriever.retriever is not old_episode_retriever
     assert kernel.retriever._runtime_sparse_only is False
 
     config = await kernel.memory_runtime_admin(action="get_config")
@@ -502,6 +532,70 @@ async def test_runtime_admin_rebuild_all_vectors_replaces_existing_store(
     assert config["stored_embedding_fingerprint"]["hash"] == config["embedding_fingerprint"]["hash"]
 
     await kernel.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("paragraph_cache", "graph_cache"), [(1, 0), (0, 1), (1, 2)])
+async def test_dual_rebuild_reopens_windowed_pools_with_native_faiss(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    paragraph_cache: int,
+    graph_cache: int,
+) -> None:
+    faiss = pytest.importorskip("faiss")
+    if not hasattr(faiss, "ZeroCopyIOReader") or not hasattr(faiss, "IO_FLAG_MMAP_IFC"):
+        pytest.skip("当前 FAISS 不支持 SQ8 编码分块访问")
+    embedding = _FakeEmbeddingManager(dimension=8)
+    monkeypatch.setattr(kernel_module, "create_embedding_api_adapter", lambda **kwargs: embedding)
+    monkeypatch.setattr(kernel_module, "run_embedding_runtime_self_check", _fake_runtime_self_check)
+    data_dir = tmp_path / "data"
+    config = _dual_kernel_config(data_dir, embedding.default_dimension)
+    config["embedding"]["paragraph_index_cache_mib"] = paragraph_cache
+    config["embedding"]["graph_index_cache_mib"] = graph_cache
+    kernel = SDKMemoryKernel(plugin_root=tmp_path / "plugin", config=config)
+    await kernel.initialize()
+    try:
+        assert kernel.metadata_store is not None
+        keys = [kernel.metadata_store.add_paragraph(f"测试段落 {i}", source="test") for i in range(48)]
+        for i in range(48):
+            kernel.metadata_store.add_entity(f"测试实体 {i}")
+        report = await kernel.memory_runtime_admin(action="rebuild_all_vectors", batch_size=16)
+        assert report["success"], report
+        assert kernel._dual_vector_pools_enabled()
+        graph = kernel.graph_vector_store
+        assert graph is not None
+        assert graph.index_cache_bytes == graph_cache * 1024**2
+        assert graph._is_trained and graph._index.ntotal == 48
+        graph_query = await embedding.encode("测试实体 13")
+        expected_graph = graph.search(graph_query, k=5)
+        assert len(expected_graph[0]) == 5
+        assert kernel.vector_store is not None
+        assert kernel.vector_store.index_cache_bytes == 0
+        store = kernel.paragraph_vector_store
+        assert store is not None
+        assert store.index_cache_bytes == paragraph_cache * 1024**2
+        assert store._is_trained and store._index.ntotal == len(keys)
+        query = await embedding.encode("测试段落 13")
+        expected = store.search(query, k=5)
+        assert len(expected[0]) == 5
+    finally:
+        await kernel.shutdown()
+
+    reopened = SDKMemoryKernel(
+        plugin_root=tmp_path / "reopened",
+        config=_dual_kernel_config(data_dir, embedding.default_dimension),
+    )
+    await reopened.initialize()
+    try:
+        assert reopened._dual_vector_pools_enabled()
+        assert reopened.paragraph_vector_store is not None
+        assert isinstance(reopened.paragraph_vector_store._index, faiss.IndexIDMap2)
+        assert reopened.paragraph_vector_store.search(query, k=5) == expected
+        assert reopened.graph_vector_store is not None
+        assert isinstance(reopened.graph_vector_store._index, faiss.IndexIDMap2)
+        assert reopened.graph_vector_store.search(graph_query, k=5) == expected_graph
+    finally:
+        await reopened.shutdown()
 
 
 @pytest.mark.asyncio
@@ -558,7 +652,7 @@ async def test_dual_rebuild_copies_existing_single_pool_vectors_without_embeddin
     assert manifest["paragraph_vectors"] == 1
     assert manifest["graph_vectors"] == 2
     assert not list((data_dir / "vectors").glob("dual_build_*"))
-    assert kernel.retriever.config.vector_pools.mode == "dual"
+    assert _require_retriever(kernel).config.vector_pools.mode == "dual"
 
     await kernel.shutdown()
 
@@ -568,7 +662,7 @@ async def test_dual_rebuild_copies_existing_single_pool_vectors_without_embeddin
     )
     await reloaded_kernel.initialize()
     assert reloaded_kernel._dual_vector_pools_enabled() is True
-    assert reloaded_kernel.retriever.config.vector_pools.mode == "dual"
+    assert _require_retriever(reloaded_kernel).config.vector_pools.mode == "dual"
     assert reloaded_kernel.paragraph_vector_store is not None
     assert reloaded_kernel.graph_vector_store is not None
     assert paragraph_hash in reloaded_kernel.paragraph_vector_store
@@ -598,7 +692,7 @@ async def test_dual_rebuild_reencodes_when_single_pool_fingerprint_mismatches(
         action="rebuild_all_vectors", batch_size=2, include_relations=False
     )
     assert result["success"] is True
-    assert paragraph_hash in first_kernel.vector_store
+    assert paragraph_hash in _require_vector_store(first_kernel.vector_store)
     await first_kernel.shutdown()
 
     second_embedding_manager = _FakeEmbeddingManager(dimension=8, model_name="fake-embedding-b")
@@ -706,14 +800,16 @@ async def test_dual_rebuild_backfills_writes_created_during_pool_activation(
     late_hashes: dict[str, str] = {}
 
     def _activate_with_late_write(build_root: Path) -> None:
-        paragraph_hash = kernel.metadata_store.add_paragraph("迁移期间新增的段落", source="test")
-        entity_hash = kernel.metadata_store.add_entity("迁移期间新增的实体")
-        relation_hash = kernel.metadata_store.add_relation("用户", "提到", "迁移期间新增的实体")
-        kernel.vector_store.add(
+        metadata_store = _require_metadata_store(kernel)
+        vector_store = _require_vector_store(kernel.vector_store)
+        paragraph_hash = metadata_store.add_paragraph("迁移期间新增的段落", source="test")
+        entity_hash = metadata_store.add_entity("迁移期间新增的实体")
+        relation_hash = metadata_store.add_relation("用户", "提到", "迁移期间新增的实体")
+        vector_store.add(
             np.eye(3, fake_embedding_manager.default_dimension, dtype=np.float32),
             [paragraph_hash, entity_hash, relation_hash],
         )
-        kernel._save_vector_store(kernel.vector_store)
+        kernel._save_vector_store(vector_store)
         late_hashes.update(
             {
                 "paragraph": paragraph_hash,
@@ -729,9 +825,9 @@ async def test_dual_rebuild_backfills_writes_created_during_pool_activation(
 
     assert result["success"] is True
     assert kernel._dual_vector_pools_enabled() is True
-    assert late_hashes["paragraph"] in kernel.paragraph_vector_store
-    assert f"entity:{late_hashes['entity']}" in kernel.graph_vector_store
-    assert f"relation:{late_hashes['relation']}" in kernel.graph_vector_store
+    assert late_hashes["paragraph"] in _require_vector_store(kernel.paragraph_vector_store)
+    assert f"entity:{late_hashes['entity']}" in _require_vector_store(kernel.graph_vector_store)
+    assert f"relation:{late_hashes['relation']}" in _require_vector_store(kernel.graph_vector_store)
     config = await kernel.memory_runtime_admin(action="get_config")
     assert config["vector_pools"]["paragraph_pool"]["num_vectors"] == 2
     assert config["vector_pools"]["graph_pool"]["num_vectors"] == 4
@@ -780,7 +876,7 @@ async def test_dual_initialize_without_ready_manifest_falls_back_to_single_pool(
     await dual_kernel.initialize()
 
     assert dual_kernel._dual_vector_pools_enabled() is False
-    assert dual_kernel.retriever.config.vector_pools.mode == "single"
+    assert _require_retriever(dual_kernel).config.vector_pools.mode == "single"
     assert not stale_build_dir.exists()
 
     await dual_kernel.shutdown()
@@ -838,6 +934,7 @@ async def test_default_dual_mode_does_not_start_historical_reembedding(
         plugin_root=tmp_path / "plugin_root",
         config=_default_dual_kernel_config(data_dir, fake_embedding_manager.default_dimension),
     )
+
     async def _unexpected_rebuild(**kwargs: Any) -> dict[str, Any]:
         nonlocal rebuild_calls
         del kwargs
@@ -847,7 +944,7 @@ async def test_default_dual_mode_does_not_start_historical_reembedding(
     monkeypatch.setattr(kernel, "_rebuild_all_vectors", _unexpected_rebuild)
     await kernel.initialize()
     try:
-        assert kernel.retriever.config.vector_pools.mode == "single"
+        assert _require_retriever(kernel).config.vector_pools.mode == "single"
         assert kernel._dual_vector_pools_enabled() is False
         await asyncio.sleep(0)
         config = await kernel.memory_runtime_admin(action="get_config")
@@ -893,10 +990,10 @@ async def test_existing_single_pool_is_not_automatically_reembedded_into_dual_po
     await kernel.initialize()
     try:
         assert kernel._dual_vector_pools_enabled() is False
-        assert kernel.retriever.config.vector_pools.mode == "single"
+        assert _require_retriever(kernel).config.vector_pools.mode == "single"
         assert not (data_dir / "vectors" / "dual_ready.json").exists()
-        assert paragraph_hash in kernel.vector_store
-        assert entity_hash in kernel.vector_store
+        assert paragraph_hash in _require_vector_store(kernel.vector_store)
+        assert entity_hash in _require_vector_store(kernel.vector_store)
         assert len(fake_embedding_manager.encode_calls) == encode_calls_before_reload
         config = await kernel.memory_runtime_admin(action="get_config")
         assert config["vector_pools"]["auto_migration"]["attempted"] is False
@@ -933,7 +1030,7 @@ async def test_dual_auto_migration_callback_is_never_invoked(
         await asyncio.sleep(0)
         assert rebuild_calls == 0
         assert kernel._dual_vector_pools_enabled() is False
-        assert kernel.retriever.config.vector_pools.mode == "single"
+        assert _require_retriever(kernel).config.vector_pools.mode == "single"
         assert not (data_dir / "vectors" / "dual_ready.json").exists()
         config = await kernel.memory_runtime_admin(action="get_config")
         assert config["vector_pools"]["auto_migration"]["attempted"] is False
@@ -1012,7 +1109,7 @@ async def test_failed_dual_rebuild_keeps_single_pool_and_drops_temp_dirs(
     assert not (data_dir / "vectors" / "dual_ready.json").exists()
     assert not list((data_dir / "vectors").glob("dual_build_*"))
     assert kernel._dual_vector_pools_enabled() is False
-    assert kernel.retriever.config.vector_pools.mode == "single"
+    assert _require_retriever(kernel).config.vector_pools.mode == "single"
 
     await kernel.shutdown()
 
@@ -1038,6 +1135,7 @@ async def test_runtime_admin_rebuild_all_vectors_rejects_concurrent_request(
 
     async def no_background_tasks():
         pass
+
     monkeypatch.setattr(kernel, "_start_background_tasks", no_background_tasks)
 
     await kernel.initialize()
@@ -1194,8 +1292,9 @@ async def test_rebuild_all_vectors_detects_new_embedding_dimension_without_recov
         assert result["failed"] == 0
         assert result["embedding_dimension"] == second_embedding_manager.default_dimension
         assert result["stored_vector_dimension"] == second_embedding_manager.default_dimension
-        assert second_kernel.vector_store.dimension == second_embedding_manager.default_dimension
-        assert paragraph_hash in second_kernel.vector_store
+        rebuilt_store = _require_vector_store(second_kernel.vector_store)
+        assert rebuilt_store.dimension == second_embedding_manager.default_dimension
+        assert paragraph_hash in rebuilt_store
     finally:
         await second_kernel.shutdown()
 
@@ -1661,7 +1760,7 @@ async def test_restart_waits_for_observed_fallback_model_before_loading_vectors(
             batch_size=2,
         )
         assert rebuilt["success"] is True
-        assert paragraph_hash in first_kernel.vector_store
+        assert paragraph_hash in _require_vector_store(first_kernel.vector_store)
     finally:
         await first_kernel.shutdown()
 
@@ -1788,15 +1887,16 @@ async def test_dual_migration_cleans_legacy_single_pool_files(
     eh = kernel.metadata_store.add_entity("旧池实体")
     rh = kernel.metadata_store.add_relation("用户", "喜欢", "旧池关系")
 
-    kernel.vector_store.add(np.eye(3, fake_embedding_manager.default_dimension, dtype=np.float32), [ph, eh, rh])
-    kernel.vector_store.save()
+    legacy_store = _require_vector_store(kernel.vector_store)
+    legacy_store.add(np.eye(3, fake_embedding_manager.default_dimension, dtype=np.float32), [ph, eh, rh])
+    legacy_store.save()
 
     result = await kernel.memory_runtime_admin(action="rebuild_all_vectors", batch_size=2)
     assert result["success"] is True
 
-    assert not kernel.vector_store.has_data()
-    assert kernel.paragraph_vector_store.has_data()
-    assert kernel.graph_vector_store.has_data()
+    assert not _require_vector_store(kernel.vector_store).has_data()
+    assert _require_vector_store(kernel.paragraph_vector_store).has_data()
+    assert _require_vector_store(kernel.graph_vector_store).has_data()
     assert not (data_dir / "vectors" / "vectors.bin").exists()
     assert not (data_dir / "vectors" / "vectors_ids.bin").exists()
     assert not (data_dir / "vectors" / "vectors_metadata.json").exists()
@@ -1837,7 +1937,7 @@ async def test_dual_ready_manifest_recovers_when_deleted(
     )
     await reloaded.initialize()
     assert reloaded._dual_vector_pools_enabled() is True
-    assert reloaded.retriever.config.vector_pools.mode == "dual"
+    assert _require_retriever(reloaded).config.vector_pools.mode == "dual"
     assert manifest_path.exists()
 
     await reloaded.shutdown()
@@ -1879,9 +1979,7 @@ async def test_valid_dual_pools_ignore_damaged_legacy_single_pool(
     with (data_dir / "vectors" / "vectors.bin").open("ab") as vector_file:
         vector_file.write(np.eye(1, fake_embedding_manager.default_dimension, dtype=np.float16).tobytes())
     with (data_dir / "vectors" / "vectors_ids.bin").open("ab") as id_file:
-        id_file.write(
-            np.asarray([kernel_module.VectorStore._generate_id("orphan")], dtype=">i8").tobytes()
-        )
+        id_file.write(np.asarray([kernel_module.VectorStore._generate_id("orphan")], dtype=">i8").tobytes())
 
     reloaded = SDKMemoryKernel(
         plugin_root=tmp_path / "plugin_root_reloaded",
@@ -1974,11 +2072,12 @@ async def test_filter_current_effective_hits_all_expired(tmp_path: Path) -> None
 @pytest.mark.parametrize("switch_space", [False, True])
 async def test_rebuild_publishes_batch_progress_for_manual_and_model_sync(monkeypatch, tmp_path, switch_space):
     kernel = SDKMemoryKernel(
-        plugin_root=tmp_path / "plugin", config=_kernel_config(tmp_path / "data", 8),
+        plugin_root=tmp_path / "plugin",
+        config=_kernel_config(tmp_path / "data", 8),
     )
     kernel._target_vector_space_id = "new-space" if switch_space else ""
-    kernel.embedding_manager = _FakeEmbeddingManager()
-    kernel.vector_store = SimpleNamespace(add=lambda **kwargs: None)
+    kernel.embedding_manager = cast(Any, _FakeEmbeddingManager())
+    kernel.vector_store = cast(VectorStore, SimpleNamespace(add=lambda **kwargs: None))
     service = kernel._vector_runtime_service
     snapshots = []
 
@@ -1993,7 +2092,8 @@ async def test_rebuild_publishes_batch_progress_for_manual_and_model_sync(monkey
         kernel._update_dual_vector_auto_migration_stage("prepare_rebuild", total=3)
         kernel._update_dual_vector_auto_migration_stage("paragraphs_start")
         done, failed, *_ = await service._encode_and_add_rebuild_vectors(
-            items=[("a", "A"), ("b", "B"), ("c", "C")], batch_size=2,
+            items=[("a", "A"), ("b", "B"), ("c", "C")],
+            batch_size=2,
         )
         return {"success": True, "done": done, "failed": failed}
 
@@ -2012,7 +2112,8 @@ async def test_rebuild_publishes_batch_progress_for_manual_and_model_sync(monkey
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_rebuild_progress_finishes_on_error_or_cancellation(monkeypatch, tmp_path, cancelled):
     kernel = SDKMemoryKernel(
-        plugin_root=tmp_path / "plugin", config=_kernel_config(tmp_path / "data", 8),
+        plugin_root=tmp_path / "plugin",
+        config=_kernel_config(tmp_path / "data", 8),
     )
     service = kernel._vector_runtime_service
     error = asyncio.CancelledError() if cancelled else RuntimeError("encode failed")
@@ -2111,19 +2212,24 @@ async def test_rebuild_retries_failures_after_all_other_items(monkeypatch, tmp_p
     config = _kernel_config(tmp_path / "data", 8)
     config["retrieval"]["vector_pools"]["mode"] = mode
     kernel = SDKMemoryKernel(plugin_root=tmp_path, config=config)
+
     async def no_background():
         pass
+
     monkeypatch.setattr(kernel, "_start_background_tasks", no_background)
     await kernel.initialize()
-    first_id = kernel.metadata_store.add_paragraph("first", source="test")
-    second_id = kernel.metadata_store.add_paragraph("second", source="test")
+    metadata_store = _require_metadata_store(kernel)
+    first_id = metadata_store.add_paragraph("first", source="test")
+    second_id = metadata_store.add_paragraph("second", source="test")
     calls = []
     original = embedding.encode_batch
+
     async def encode(texts, **kwargs):
         calls.extend(texts)
         if calls == ["first"] or (permanent and "first" in texts):
             raise RuntimeError("temporary failure")
         return await original(texts, **kwargs)
+
     monkeypatch.setattr(embedding, "encode_batch", encode)
     try:
         result = await kernel.memory_runtime_admin(action="rebuild_all_vectors", batch_size=1, include_relations=False)
@@ -2134,7 +2240,8 @@ async def test_rebuild_retries_failures_after_all_other_items(monkeypatch, tmp_p
         assert bool(result["errors"]) is permanent
         checkpoint = VectorRebuildCheckpoint(
             kernel._vectors_root() / "rebuild_checkpoint.sqlite3",
-            embedding.get_embedding_fingerprint()["hash"], 8,
+            embedding.get_embedding_fingerprint()["hash"],
+            8,
         )
         assert checkpoint.read("paragraph", [(first_id, "first"), (second_id, "second")]) == {}
     finally:
@@ -2149,20 +2256,24 @@ async def test_rebuild_resumes_committed_batches_in_new_kernel(monkeypatch, tmp_
     monkeypatch.setattr(kernel_module, "run_embedding_runtime_self_check", _fake_runtime_self_check)
     config = _kernel_config(tmp_path / "data", 8)
     config["retrieval"]["vector_pools"]["mode"] = mode
+
     async def no_background():
         pass
+
     kernel = SDKMemoryKernel(plugin_root=tmp_path, config=config)
     monkeypatch.setattr(kernel, "_start_background_tasks", no_background)
     await kernel.initialize()
     for text in ("first", "second", "third"):
-        kernel.metadata_store.add_paragraph(text, source="test")
+        _require_metadata_store(kernel).add_paragraph(text, source="test")
     original = embedding.encode_batch
     calls = []
+
     async def encode(texts, **kwargs):
         calls.extend(texts)
         if "second" in texts:
             raise asyncio.CancelledError()
         return await original(texts, **kwargs)
+
     monkeypatch.setattr(embedding, "encode_batch", encode)
     with pytest.raises(asyncio.CancelledError):
         await kernel.memory_runtime_admin(action="rebuild_all_vectors", batch_size=1, include_relations=False)
@@ -2177,7 +2288,9 @@ async def test_rebuild_resumes_committed_batches_in_new_kernel(monkeypatch, tmp_
     await restarted.initialize()
     fresh_embedding.encode_calls.clear()
     try:
-        result = await restarted.memory_runtime_admin(action="rebuild_all_vectors", batch_size=1, include_relations=False)
+        result = await restarted.memory_runtime_admin(
+            action="rebuild_all_vectors", batch_size=1, include_relations=False
+        )
         assert result["success"] is True
         assert result["done"] == 3
         batch_calls = [texts for texts in fresh_embedding.encode_calls if isinstance(texts, list)]
@@ -2205,7 +2318,12 @@ def test_checkpoint_rejects_changed_text_and_model_and_preserves_other_models(tm
 @pytest.mark.parametrize("during_request", [False, True])
 @pytest.mark.parametrize("via_sync", [False, True])
 async def test_model_switch_discards_old_build_and_restarts(
-    monkeypatch, tmp_path, mode, new_dimension, during_request, via_sync,
+    monkeypatch,
+    tmp_path,
+    mode,
+    new_dimension,
+    during_request,
+    via_sync,
 ):
     from src.config.config import config_manager
 
@@ -2215,12 +2333,14 @@ async def test_model_switch_discards_old_build_and_restarts(
     config = _kernel_config(tmp_path / "data", 8)
     config["retrieval"]["vector_pools"]["mode"] = mode
     kernel = SDKMemoryKernel(plugin_root=tmp_path, config=config)
+
     async def no_background():
         pass
+
     monkeypatch.setattr(kernel, "_start_background_tasks", no_background)
     await kernel.initialize()
     for text in ("first", "second"):
-        kernel.metadata_store.add_paragraph(text, source="test")
+        _require_metadata_store(kernel).add_paragraph(text, source="test")
     old_root = kernel._vectors_root()
     old_model = embedding.model_name
     original = embedding.encode_batch
@@ -2249,11 +2369,15 @@ async def test_model_switch_discards_old_build_and_restarts(
             else:
                 switch()
         return await original(texts, **kwargs)
+
     monkeypatch.setattr(embedding, "encode_batch", encode)
     task = asyncio.create_task(
         kernel._vector_space_service.synchronize(force=True, batch_size=1, include_relations=False)
-        if via_sync else kernel.memory_runtime_admin(
-            action="rebuild_all_vectors", batch_size=1, include_relations=False,
+        if via_sync
+        else kernel.memory_runtime_admin(
+            action="rebuild_all_vectors",
+            batch_size=1,
+            include_relations=False,
         )
     )
     try:
@@ -2261,25 +2385,27 @@ async def test_model_switch_discards_old_build_and_restarts(
             await asyncio.wait_for(pending.wait(), timeout=5)
             switch()
             registrations = [
-                entry for entry in config_manager._reload_callbacks
-                if entry.callback.__name__ == "on_reload"
+                entry for entry in config_manager._reload_callbacks if entry.callback.__name__ == "on_reload"
             ]
             assert len(registrations) == 1
             await asyncio.to_thread(
-                asyncio.run, config_manager._invoke_reload_callback(registrations[0].callback, ["model"]),
+                asyncio.run,
+                config_manager._invoke_reload_callback(registrations[0].callback, ["model"]),
             )
         result = await asyncio.wait_for(task, timeout=15)
         assert result["success"] is True
         assert result["done"] == 2
         assert old_cancelled is during_request
         assert calls == [
-            (old_model, ["first"]), (old_model, ["second"]),
-            ("new-model", ["first"]), ("new-model", ["second"]),
+            (old_model, ["first"]),
+            (old_model, ["second"]),
+            ("new-model", ["first"]),
+            ("new-model", ["second"]),
         ]
         assert not (old_root / "rebuild_checkpoint.sqlite3").exists()
         assert not list(old_root.glob("dual_build_*"))
         assert not list(old_root.glob("single_build_*"))
-        store = kernel.paragraph_vector_store if mode == "dual" else kernel.vector_store
+        store = _require_vector_store(kernel.paragraph_vector_store if mode == "dual" else kernel.vector_store)
         assert store.dimension == new_dimension
         assert not any(entry.callback.__name__ == "on_reload" for entry in config_manager._reload_callbacks)
     finally:

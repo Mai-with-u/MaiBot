@@ -1,5 +1,5 @@
 import { Card } from '@/components/ui/card'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { Textarea } from '@/components/ui/textarea'
 import { fieldTitleClassName } from '@/components/dynamic-form/fieldStyle'
@@ -18,7 +18,11 @@ function resolveLabel(schema?: ConfigSchema | FieldSchema, fieldPath?: string): 
     return fieldPath?.split('.').at(-1) || 'JSON 配置'
   }
   if ('label' in schema && schema.label) {
-    return resolveLocalizedText(schema.label, undefined, fieldPath?.split('.').at(-1) || 'JSON 配置')
+    return resolveLocalizedText(
+      schema.label,
+      undefined,
+      fieldPath?.split('.').at(-1) || 'JSON 配置'
+    )
   }
   if ('uiLabel' in schema && schema.uiLabel) {
     return schema.uiLabel
@@ -56,23 +60,47 @@ export function createJsonFieldHook(options: JsonFieldHookOptions): FieldHookCom
 
     const [editorValue, setEditorValue] = useState(() => JSON.stringify(normalizedValue, null, 2))
     const [errorMessage, setErrorMessage] = useState('')
-    const [seenNormalizedValue, setSeenNormalizedValue] = useState(normalizedValue)
-    if (seenNormalizedValue !== normalizedValue) {
-      setSeenNormalizedValue(normalizedValue)
+    const prevNormalizedValueRef = useRef(normalizedValue)
+    const lastEmittedValueRef = useRef<unknown>(undefined)
+    const lastEmittedJsonRef = useRef<string | null>(null)
+
+    useEffect(() => {
+      if (Object.is(prevNormalizedValueRef.current, normalizedValue)) {
+        return
+      }
+      prevNormalizedValueRef.current = normalizedValue
+
+      if (Object.is(normalizedValue, lastEmittedValueRef.current)) {
+        lastEmittedJsonRef.current = null
+        return
+      }
+
+      if (
+        lastEmittedJsonRef.current !== null &&
+        JSON.stringify(normalizedValue) === lastEmittedJsonRef.current
+      ) {
+        lastEmittedValueRef.current = normalizedValue
+        lastEmittedJsonRef.current = null
+        return
+      }
+
+      lastEmittedValueRef.current = undefined
+      lastEmittedJsonRef.current = null
       setEditorValue(JSON.stringify(normalizedValue, null, 2))
       setErrorMessage('')
-    }
+    }, [normalizedValue])
 
     const label = resolveLabel(schema, fieldPath)
     const rawDescription = resolveDescription(schema)
-    const summaryText = (rawDescription && rawDescription !== label ? rawDescription : '') || options.helperText
+    const summaryText =
+      (rawDescription && rawDescription !== label ? rawDescription : '') || options.helperText
 
     return (
       <Card className="space-y-3 p-4 sm:p-6">
         <div className="space-y-1">
           <h3 className={fieldTitleClassName(schema, 'text-base font-semibold')}>{label}</h3>
           {summaryText && (
-            <p className="text-xs text-muted-foreground whitespace-pre-line">{summaryText}</p>
+            <p className="text-muted-foreground text-xs whitespace-pre-line">{summaryText}</p>
           )}
         </div>
 
@@ -86,6 +114,8 @@ export function createJsonFieldHook(options: JsonFieldHookOptions): FieldHookCom
 
             try {
               const parsed = JSON.parse(nextValue)
+              lastEmittedValueRef.current = parsed
+              lastEmittedJsonRef.current = JSON.stringify(parsed)
               setErrorMessage('')
               onChange?.(parsed)
             } catch (error) {
@@ -95,9 +125,9 @@ export function createJsonFieldHook(options: JsonFieldHookOptions): FieldHookCom
         />
 
         {errorMessage ? (
-          <p className="text-sm text-destructive">JSON 解析失败：{errorMessage}</p>
+          <p className="text-destructive text-sm">JSON 解析失败：{errorMessage}</p>
         ) : (
-          <p className="text-sm text-muted-foreground">JSON 有效，修改会立即写回配置草稿。</p>
+          <p className="text-muted-foreground text-sm">JSON 有效，修改会立即写回配置草稿。</p>
         )}
       </Card>
     )

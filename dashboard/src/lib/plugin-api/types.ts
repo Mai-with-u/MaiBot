@@ -57,7 +57,18 @@ export interface InstalledPlugin {
   loaded?: boolean
   /** 后端累计的实际运行秒数，不含禁用或停机时间。 */
   usage_seconds?: number
-  load_status?: 'success' | 'failed' | 'inactive' | 'disabled' | 'offline' | 'unknown' | 'loading' | 'timed_out' | 'stopping' | 'not_loaded' | 'stopped'
+  load_status?:
+    | 'success'
+    | 'failed'
+    | 'inactive'
+    | 'disabled'
+    | 'offline'
+    | 'unknown'
+    | 'loading'
+    | 'timed_out'
+    | 'stopping'
+    | 'not_loaded'
+    | 'stopped'
   load_error?: string
   circuit_status?: {
     state: 'open' | 'half_open'
@@ -99,12 +110,21 @@ export interface PluginLoadProgress {
 }
 
 /**
+ * 配置提示展示模式
+ */
+export type FieldHintDisplay = 'inline' | 'popover'
+
+/**
  * 列表项字段定义（用于 object 类型的数组项）
  */
 export interface ItemFieldDefinition {
   type: string
   label?: string
   placeholder?: string
+  hint?: string
+  hint_display?: FieldHintDisplay
+  copy_text?: string
+  copy_label?: string
   default?: unknown
   multiple?: boolean
   choices?: unknown[]
@@ -138,6 +158,9 @@ export interface ConfigFieldSchema {
   label: string
   placeholder?: string
   hint?: string
+  hint_display?: FieldHintDisplay
+  copy_text?: string
+  copy_label?: string
   i18n?: Record<string, Record<string, string>>
   icon?: string
   hidden: boolean

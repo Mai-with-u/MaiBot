@@ -8,6 +8,7 @@ from src.common.data_models.message_component_data_model import (
     ForwardNodeComponent,
     ImageComponent,
     StandardMessageComponents,
+    TextComponent,
 )
 from src.common.logger import get_logger
 from src.common.utils.utils_image import ImageUtils
@@ -65,6 +66,8 @@ def _process_image_components(
                     handle_method,
                 )
                 _merge_process_report(report, child_report)
+                if not forward_component.content:
+                    forward_component.content.append(TextComponent("[图片过大已丢弃]"))
         retained_components.append(component)
     components[:] = retained_components
     return report

@@ -55,6 +55,31 @@ afterEach(() => {
 })
 
 describe('useDashboardData', () => {
+  it('重复选择当前周期不会丢弃请求，刷新失败时保留该周期的缓存', async () => {
+    const request = createDeferred<DashboardData>()
+    backendGetMock
+      .mockImplementationOnce(() => request.promise)
+      .mockRejectedValueOnce(new Error('刷新失败'))
+    const { result } = renderHook(() => useDashboardData())
+
+    act(() => result.current.setTimeRange(720))
+    let loading: Promise<void>
+    act(() => {
+      loading = result.current.fetchDashboardData()
+    })
+    act(() => result.current.setTimeRange(720))
+    await act(async () => {
+      request.resolve(createDashboardData(720))
+      await loading
+    })
+    expect(result.current.dashboardData?.summary.total_requests).toBe(720)
+    await act(() => result.current.fetchDashboardData())
+    expect(backendGetMock).toHaveBeenCalledTimes(1)
+    await act(() => result.current.fetchDashboardData(true))
+    expect(result.current.error).toBe('刷新失败')
+    expect(result.current.dashboardData?.summary.total_requests).toBe(720)
+  })
+
   it('较早时间范围的响应不会覆盖当前范围', async () => {
     const olderRequest = createDeferred<DashboardData>()
     const currentRequest = createDeferred<DashboardData>()

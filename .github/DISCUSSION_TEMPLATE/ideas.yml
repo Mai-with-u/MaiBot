@@ -1,0 +1,23 @@
+title: "[想法] "
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: 使用场景与痛点
+      description: 举一个具体例子，说明谁在什么情况下遇到困难。
+    validations:
+      required: true
+  - type: textarea
+    id: interaction
+    attributes:
+      label: 期望交互
+      description: 描述用户会怎样操作，以及 MaiBot 应该给出什么反馈。
+    validations:
+      required: true
+  - type: textarea
+    id: plugin
+    attributes:
+      label: 独立插件的可行性
+      description: 说明现有插件接口能否满足需求，以及仍需核心提供的能力。
+    validations:
+      required: true

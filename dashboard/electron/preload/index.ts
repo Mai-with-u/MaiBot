@@ -36,20 +36,37 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateBackend: (id: string, patch: object) =>
     ipcRenderer.invoke('electron:update-backend', id, patch),
   removeBackend: (id: string) => ipcRenderer.invoke('electron:remove-backend', id),
-  setActiveBackend: (id: string) =>
-    ipcRenderer.invoke('electron:set-active-backend', id),
+  setActiveBackend: (id: string) => ipcRenderer.invoke('electron:set-active-backend', id),
   getActiveBackend: () => ipcRenderer.invoke('electron:get-active-backend'),
   getActiveBackendUrl: () => ipcRenderer.invoke('electron:get-active-url'),
 
   // ── App state ───────────────────────────────────────────────────────────
   isFirstLaunch: () => ipcRenderer.invoke('electron:is-first-launch'),
-  markFirstLaunchComplete: () =>
-    ipcRenderer.invoke('electron:mark-first-launch-complete'),
+  markFirstLaunchComplete: () => ipcRenderer.invoke('electron:mark-first-launch-complete'),
   getAppVersion: () => ipcRenderer.invoke('electron:get-app-version'),
 
   // ── Backend event listener ──────────────────────────────────────────────
-  onBackendChanged: (callback: (backend: { id: string; name: string; url: string; isDefault: boolean; lastConnected?: number } | null) => void) => {
-    const listener = (_event: unknown, backend: { id: string; name: string; url: string; isDefault: boolean; lastConnected?: number } | null) => callback(backend)
+  onBackendChanged: (
+    callback: (
+      backend: {
+        id: string
+        name: string
+        url: string
+        isDefault: boolean
+        lastConnected?: number
+      } | null
+    ) => void
+  ) => {
+    const listener = (
+      _event: unknown,
+      backend: {
+        id: string
+        name: string
+        url: string
+        isDefault: boolean
+        lastConnected?: number
+      } | null
+    ) => callback(backend)
     ipcRenderer.on('electron:backend-changed', listener)
     return () => ipcRenderer.removeListener('electron:backend-changed', listener)
   },

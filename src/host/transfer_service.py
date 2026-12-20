@@ -1,16 +1,16 @@
 """MaiBot 数据导入导出路由。"""
 
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Set
-
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pathlib import Path
 from pydantic import BaseModel, Field
 from starlette.types import Receive, Scope, Send
+from stat import S_ISDIR, S_ISLNK, S_ISREG
+from typing import Any, Dict, List, Literal, Set, Tuple
 
-import asyncio
 import anyio
+import asyncio
 import json
 import os
 import re
@@ -30,10 +30,12 @@ _REQUIRED_EXPORT_PARTS = ("config", "data")
 _OPTIONAL_EXPORT_PARTS = ("plugins", "logs")
 _ALLOWED_IMPORT_PARTS = {"config", "data", "plugins", "logs"}
 _EXCLUDED_EXPORT_PATHS = {
+    # 运行时写者锁不包含业务数据，Windows 下持锁读取还会触发 PermissionError。
     "data/.a_memorix_runtime_writer.lock",
     "data/a-memorix/.a_memorix_runtime_writer.lock",
+    # 推理预览图片只用于查看历史推理，默认不随业务数据导出。
+    "data/prompt_imgs",
 }
-_EXCLUDED_EXPORT_DIR_PREFIXES = ("data/prompt_imgs/",)
 _CHUNK_SIZE = 1024 * 1024
 _EXPORT_RETENTION_SECONDS = 24 * 60 * 60
 _TEMP_ENTRY_PATTERN = re.compile(r"(?P<job_id>[0-9a-f]{32})(?:\.zip|-upload\.zip|-snapshots-[a-z0-9_]+)")
@@ -50,13 +52,6 @@ class DataExportRequest(BaseModel):
 
     include_plugins: bool = False
     include_logs: bool = False
-
-
-class DataImportResponse(BaseModel):
-    """数据导入任务创建响应。"""
-
-    job_id: str
-    status: TransferJobStatus
 
 
 class DataTransferJobResponse(BaseModel):
@@ -85,7 +80,7 @@ class _TransferJob:
 
     def __init__(self, job_id: str, kind: Literal["export", "import"]) -> None:
         self.job_id = job_id
-        self.kind = kind
+        self.kind: Literal["export", "import"] = kind
         self.status: TransferJobStatus = "pending"
         self.progress = 0
         self.message = "等待处理"
@@ -104,17 +99,26 @@ class _TransferJob:
         self.completed_at: float | None = None
         self.archive_bytes = 0
 
-    def to_response(self) -> DataTransferJobResponse:
+    def to_response(self, *, for_history: bool = False) -> DataTransferJobResponse:
+        # 文件完成后先持久化导出记录。所有终态都等宿主尝试恢复 Bot 后再结束轮询。
+        status = self.status
+        message = self.message
+        if status in {"pending", "running"}:
+            if self.cancel_requested:
+                message = "正在取消导出"
+        elif self.worker_active and not for_history:
+            status = "running"
+            message = f"{message}，正在恢复 Bot"
         download_url = None
-        if self.kind == "export" and self.status == "completed" and self.file_path is not None:
+        if self.kind == "export" and status == "completed" and self.file_path is not None:
             download_url = f"/api/webui/data-transfer/export/{self.job_id}/download"
 
         return DataTransferJobResponse(
             job_id=self.job_id,
             kind=self.kind,
-            status=self.status,
+            status=status,
             progress=self.progress,
-            message=self.message,
+            message=message,
             total_files=self.total_files,
             processed_files=self.processed_files,
             total_bytes=self.total_bytes,
@@ -167,6 +171,7 @@ class TransferService:
         self._TRANSFER_TEMP_DIR = transfer_dir
         self._temp_cleanup_lock = threading.RLock()
         self._jobs: Dict[str, _TransferJob] = {}
+        self._history_restored = False
         self.version = version
         self.run_operation = run_operation
         self.prepare_export = prepare_export
@@ -177,7 +182,7 @@ class TransferService:
         self.router.add_api_route("/exports", response_model=List[DataTransferJobResponse], endpoint=self.list_data_exports, methods=["GET"])
         self.router.add_api_route("/export/{job_id}/download", response_model=None, endpoint=self.download_data_export, methods=["GET"])
         self.router.add_api_route("/export/{job_id}/cancel", response_model=DataTransferJobResponse, endpoint=self.cancel_data_export, methods=["POST"])
-        self.router.add_api_route("/import", response_model=DataImportResponse, endpoint=self.create_data_import, methods=["POST"])
+        self.router.add_api_route("/import", response_model=DataTransferJobResponse, endpoint=self.create_data_import, methods=["POST"])
         self.router.add_api_route("/jobs/{job_id}", response_model=dict[str, bool], endpoint=self.delete_data_transfer_job, methods=["DELETE"])
 
     async def _execute(self, operation: Any, job_id: str, *args: Any) -> None:
@@ -187,11 +192,20 @@ class TransferService:
             if self.run_operation is None:
                 await asyncio.to_thread(operation, job_id, *args)
             else:
-                await self.run_operation(operation, job_id, *args)
+                await self.run_operation(operation, job_id, *args, importing=job.kind == "import")
         except Exception as exc:
-            detail = f"数据传输已完成，但恢复 Bot 失败: {exc}" if job.status == "completed" else str(exc)
-            job.status, job.error, job.message = "failed", detail, "传输失败"
-            logger.exception("宿主数据传输失败")
+            if job.status in {"completed", "cancelled", "failed"}:
+                error = f"恢复 Bot 失败：{exc}"
+                job.error = f"{job.error}；{error}" if job.error else error
+                logger.exception(f"数据传输后恢复 Bot 失败: job_id={job_id}")
+                if job.status == "cancelled":
+                    job.status = "failed"
+                    job.message = "导出已取消，恢复 Bot 失败"
+                elif job.status == "completed" and job.kind == "export":
+                    await asyncio.to_thread(self._save_export_history, job)
+            else:
+                job.status, job.error, job.message = "failed", str(exc), "传输失败"
+                logger.exception(f"宿主数据传输失败: job_id={job_id}")
         finally:
             job.worker_active = False
 
@@ -199,11 +213,17 @@ class TransferService:
         """持久化已完成导出，刷新页面或重启后仍能恢复下载入口和保留期限。"""
         record_path = self._TRANSFER_TEMP_DIR / f"{job.job_id}.export.json"
         temporary_path = record_path.with_suffix(".tmp")
-        temporary_path.write_text(job.to_response().model_dump_json(), encoding="utf-8")
-        os.replace(temporary_path, record_path)
+        with self._temp_cleanup_lock:
+            temporary_path.write_text(job.to_response(for_history=True).model_dump_json(), encoding="utf-8")
+            os.replace(temporary_path, record_path)
 
 
     def _restore_export_history(self) -> None:
+        if self._history_restored:
+            return
+        if not self._TRANSFER_TEMP_DIR.exists():
+            self._history_restored = True
+            return
         for record_path in self._TRANSFER_TEMP_DIR.glob("*.export.json"):
             job_id = record_path.name.removesuffix(".export.json")
             if re.fullmatch(r"[0-9a-f]{32}", job_id) is None or job_id in self._jobs or record_path.is_symlink():
@@ -215,6 +235,7 @@ class TransferService:
             job.status = "completed"
             job.progress = 100
             job.message = record.message
+            job.error = record.error
             job.filename = record.filename
             job.manifest = record.manifest
             job.total_files = record.total_files
@@ -231,6 +252,7 @@ class TransferService:
                 job.message = "导出文件已过期或已删除"
             self._jobs[job_id] = job
         self._recover_legacy_export_history()
+        self._history_restored = True
 
 
     def _recover_legacy_export_history(self) -> None:
@@ -296,7 +318,7 @@ class TransferService:
                     continue
                 job = self._jobs.get(match["job_id"])
                 if job is not None:
-                    # 取消状态可能先于后台写入停止；下载传输期间也不能删除包。
+                    # 任务收尾和下载传输期间不能删除包。
                     if job.worker_active or job.status in {"pending", "running"} or job.active_downloads:
                         continue
                     if job.status == "completed" and job.expires_at is not None and now < job.expires_at:
@@ -332,53 +354,40 @@ class TransferService:
         return job
 
 
-    def _mark_export_cancelled(self, job: _TransferJob) -> None:
-        job.status = "cancelled"
-        job.progress = 0
-        job.message = "导出已取消"
-        job.error = None
-
-
     def _raise_if_cancelled(self, job: _TransferJob) -> None:
-        if not job.cancel_requested:
-            return
-        self._mark_export_cancelled(job)
-        raise _ExportCancelled
+        if job.cancel_requested:
+            raise _ExportCancelled
 
 
-    def _iter_export_files(self,
-        root: Path, archive_root: str, job: _TransferJob, excluded_paths: Optional[Set[Path]] = None,
-    ) -> list[tuple[Path, str, int]]:
-        if not root.exists():
+    def _iter_export_files(
+        self, root: Path, archive_root: str, job: _TransferJob, excluded_paths: Set[Path],
+    ) -> List[Tuple[Path, str, int]]:
+        root = root.resolve()
+        try:
+            root_stat = root.stat()
+        except FileNotFoundError:
             return []
-        if root.is_file():
-            self._raise_if_cancelled(job)
-            archive_name = f"{archive_root}/{root.name}"
-            if archive_name in _EXCLUDED_EXPORT_PATHS or archive_name.startswith(_EXCLUDED_EXPORT_DIR_PREFIXES):
-                return []
-            stat = root.stat()
-            return [(root, archive_name, stat.st_size)]
+        if S_ISREG(root_stat.st_mode):
+            return [(root, f"{archive_root}/{root.name}", root_stat.st_size)]
 
-        files: list[tuple[Path, str, int]] = []
-        root_resolved = root.resolve()
-        for file_path in root.rglob("*"):
-            self._raise_if_cancelled(job)
-            if excluded_paths and any(path == file_path or path in file_path.parents for path in excluded_paths):
-                continue
-            if not file_path.is_file() or file_path.is_symlink():
-                continue
-            try:
-                resolved_path = file_path.resolve()
-                resolved_path.relative_to(root_resolved)
-                relative_path = resolved_path.relative_to(root_resolved).as_posix()
-                archive_name = f"{archive_root}/{relative_path}"
-                # 运行时写者锁不包含业务数据，Windows 下持锁读取还会触发 PermissionError。
-                # 推理预览图片只用于查看历史推理，默认不随业务数据导出。
-                if archive_name in _EXCLUDED_EXPORT_PATHS or archive_name.startswith(_EXCLUDED_EXPORT_DIR_PREFIXES):
+        # rglob 会忽略目录扫描错误。显式遍历让无法读取的文件或目录终止整个快照。
+        files: List[Tuple[Path, str, int]] = []
+        pending = [root]
+        while pending:
+            for path in pending.pop().iterdir():
+                self._raise_if_cancelled(job)
+                archive_name = f"{archive_root}/{path.relative_to(root).as_posix()}"
+                if path in excluded_paths or archive_name in _EXCLUDED_EXPORT_PATHS:
                     continue
-                files.append((resolved_path, archive_name, resolved_path.stat().st_size))
-            except (OSError, RuntimeError, ValueError) as exc:
-                logger.warning(f"跳过无法导出的文件: {file_path}, error={exc}")
+                info = path.lstat()
+                if S_ISLNK(info.st_mode) or path.is_junction():
+                    continue
+                resolved = path.resolve(strict=True)
+                resolved.relative_to(root)
+                if S_ISDIR(info.st_mode):
+                    pending.append(resolved)
+                elif S_ISREG(info.st_mode):
+                    files.append((resolved, archive_name, info.st_size))
         return files
 
 
@@ -404,8 +413,6 @@ class TransferService:
 
 
     def _update_progress(self, job: _TransferJob) -> None:
-        if job.status == "cancelled":
-            return
         if job.total_bytes > 0:
             job.progress = min(99, int(job.processed_bytes * 100 / job.total_bytes))
         elif job.total_files > 0:
@@ -437,13 +444,12 @@ class TransferService:
         job = self._get_job_or_404(job_id, "export")
         archive_path: Path | None = None
         snapshot_directory = None
-        job.worker_active = True
         try:
             self._raise_if_cancelled(job)
             job.status = "running"
             job.message = "正在扫描需要导出的文件"
 
-            parts = list(_REQUIRED_EXPORT_PARTS)
+            parts: List[str] = list(_REQUIRED_EXPORT_PARTS)
             if request.include_plugins:
                 parts.append("plugins")
             if request.include_logs:
@@ -484,17 +490,20 @@ class TransferService:
                     job.processed_files += 1
                     self._update_progress(job)
 
-            self._raise_if_cancelled(job)
-            job.expires_at = time.time() + _EXPORT_RETENTION_SECONDS
-            job.status = "completed"
-            job.progress = 100
-            job.message = "导出完成"
-            job.completed_at = time.time()
             job.archive_bytes = archive_path.stat().st_size
+            # 取消请求和最后一次取消检查共用锁，已接受的取消不能再发布为完成。
             with self._temp_cleanup_lock:
-                self._save_export_history(job)
+                self._raise_if_cancelled(job)
+                job.completed_at = time.time()
+                job.expires_at = job.completed_at + _EXPORT_RETENTION_SECONDS
+                job.progress = 100
+                job.message = "导出完成"
+                job.status = "completed"
+            self._save_export_history(job)
         except _ExportCancelled:
-            pass
+            job.progress = 0
+            job.message = "导出已取消"
+            job.status = "cancelled"
         except HTTPException as exc:
             logger.warning(f"导出 MaiBot 数据失败: {exc.detail}")
             job.status = "failed"
@@ -513,7 +522,6 @@ class TransferService:
                 if job.status != "completed" and archive_path is not None:
                     if self._remove_transfer_temp_path(archive_path):
                         job.file_path = None
-                job.worker_active = False
 
 
     def _safe_zip_member_path(self, member_name: str) -> tuple[str, str]:
@@ -550,16 +558,6 @@ class TransferService:
             self._safe_zip_member_path(member.filename)
             if (member.external_attr >> 16) & 0o170000 == 0o120000:
                 raise HTTPException(status_code=400, detail=f"压缩包不允许包含符号链接: {member.filename}")
-
-
-    def _resolve_import_target(self, top_level: str, relative_path: str) -> Path:
-        root = self._EXPORT_DIRS[top_level].resolve()
-        target_path = (root / relative_path).resolve()
-        try:
-            target_path.relative_to(root)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"压缩包包含非法路径: {top_level}/{relative_path}") from exc
-        return target_path
 
 
     def _run_import_job(self, job_id: str, archive_path: Path, enabled_parts: set[str]) -> None:
@@ -608,6 +606,7 @@ class TransferService:
 
     def create_data_export(self, request: DataExportRequest, background_tasks: BackgroundTasks) -> DataTransferJobResponse:
         """创建 MaiBot 数据导出任务。"""
+        self.cleanup_transfer_temp_files()
         job = self._new_job("export")
         background_tasks.add_task(self._execute, self._run_export_job, job.job_id, request)
         return job.to_response()
@@ -623,7 +622,8 @@ class TransferService:
         with self._temp_cleanup_lock:
             self._restore_export_history()
             jobs = sorted(
-                (job for job in self._jobs.values() if job.kind == "export" and job.status == "completed"),
+                (job for job in self._jobs.values()
+                 if job.kind == "export" and job.status == "completed" and not job.worker_active),
                 key=lambda job: job.completed_at or 0,
                 reverse=True,
             )
@@ -659,23 +659,23 @@ class TransferService:
 
 
     def cancel_data_export(self, job_id: str) -> DataTransferJobResponse:
-        """取消正在执行的数据导出任务。"""
-        job = self._get_job_or_404(job_id, "export")
-        if job.status in {"completed", "failed", "cancelled"}:
+        """请求取消导出，由后台任务清理文件并恢复 Bot。"""
+        with self._temp_cleanup_lock:
+            job = self._get_job_or_404(job_id, "export")
+            if job.status in {"pending", "running"}:
+                job.cancel_requested = True
             return job.to_response()
-        job.cancel_requested = True
-        self._mark_export_cancelled(job)
-        return job.to_response()
 
 
-    async def create_data_import(self,
+    async def create_data_import(
+        self,
         background_tasks: BackgroundTasks,
         file: UploadFile = File(...),
         import_config: bool = Form(True),
         import_data: bool = Form(True),
         import_plugins: bool = Form(False),
         import_logs: bool = Form(False),
-    ) -> DataImportResponse:
+    ) -> DataTransferJobResponse:
         """上传 MaiBot 数据压缩包并创建导入任务。"""
         filename = file.filename or ""
         if not filename.lower().endswith(".zip"):
@@ -694,13 +694,14 @@ class TransferService:
         if not enabled_parts:
             raise HTTPException(status_code=400, detail="请至少选择一个导入范围")
 
+        await asyncio.to_thread(self.cleanup_transfer_temp_files)
         job = self._new_job("import")
         upload_path = self._TRANSFER_TEMP_DIR / f"{job.job_id}-upload.zip"
         await self._save_upload_file(file, upload_path)
         await file.close()
 
         background_tasks.add_task(self._execute, self._run_import_job, job.job_id, upload_path, enabled_parts)
-        return DataImportResponse(job_id=job.job_id, status=job.status)
+        return job.to_response()
 
 
     def delete_data_transfer_job(self, job_id: str) -> dict[str, bool]:
@@ -714,4 +715,5 @@ class TransferService:
                 raise HTTPException(status_code=500, detail="删除导出文件失败，请查看日志")
             (self._TRANSFER_TEMP_DIR / f"{job_id}.export.json").unlink(missing_ok=True)
             self._jobs.pop(job_id, None)
+        self.cleanup_transfer_temp_files()
         return {"success": True}

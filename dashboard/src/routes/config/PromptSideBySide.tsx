@@ -2,7 +2,13 @@ import { Check, Save } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { StatefulButton } from '@/components/ui/stateful-button'
 import { useToast } from '@/hooks/use-toast'
 import {
@@ -83,10 +89,15 @@ export function PromptSideBySide({
     let cancelled = false
     void getPromptFile(language, rightFilename)
       .then((result) => {
-        if (!cancelled) setRight({
-          key, content: result.content, savedContent: result.content, error: '', file: result,
-          versionId: result.active_version_id ?? '__default__',
-        })
+        if (!cancelled)
+          setRight({
+            key,
+            content: result.content,
+            savedContent: result.content,
+            error: '',
+            file: result,
+            versionId: result.active_version_id ?? '__default__',
+          })
       })
       .catch((cause: unknown) => {
         if (!cancelled)
@@ -108,12 +119,24 @@ export function PromptSideBySide({
     if (dirty || rightSaving) return
     setLoadingVersion(true)
     try {
-      const result = versionId === '__default__'
-        ? await getDefaultPromptFile(language, rightFilename)
-        : await getPromptVersionFile(language, rightFilename, versionId)
-      setRight({ key, content: result.content, savedContent: result.content, error: '', file: result, versionId })
+      const result =
+        versionId === '__default__'
+          ? await getDefaultPromptFile(language, rightFilename)
+          : await getPromptVersionFile(language, rightFilename, versionId)
+      setRight({
+        key,
+        content: result.content,
+        savedContent: result.content,
+        error: '',
+        file: result,
+        versionId,
+      })
     } catch (error) {
-      toast({ title: t('promptCompare.loadFailed'), description: (error as Error).message, variant: 'destructive' })
+      toast({
+        title: t('promptCompare.loadFailed'),
+        description: (error as Error).message,
+        variant: 'destructive',
+      })
     } finally {
       setLoadingVersion(false)
     }
@@ -130,13 +153,21 @@ export function PromptSideBySide({
             createVersion: right.versionId === '__default__',
           })
       setRight({
-        key, content: result.content, savedContent: result.content, error: '', file: result,
+        key,
+        content: result.content,
+        savedContent: result.content,
+        error: '',
+        file: result,
         versionId: editingDefault ? '__default__' : (result.active_version_id ?? '__default__'),
       })
       toast({ title: t('promptCompare.saved'), description: `${language}/${rightFilename}` })
       onSaved()
     } catch (error) {
-      toast({ title: t('promptCompare.saveFailed'), description: (error as Error).message, variant: 'destructive' })
+      toast({
+        title: t('promptCompare.saveFailed'),
+        description: (error as Error).message,
+        variant: 'destructive',
+      })
     } finally {
       setRightSaving(false)
     }
@@ -184,14 +215,24 @@ export function PromptSideBySide({
             {rightFile?.display_name || t('promptCompare.right')}
           </span>
           {!sameFile && right.key === key && right.file && (
-            <Select value={right.versionId} onValueChange={(value) => void handleVersionChange(value)} disabled={dirty || rightSaving || loadingVersion}>
-              <SelectTrigger controlSize="xs" aria-label={t('promptCompare.rightVersion')} className="w-[120px] shrink-0 text-xs">
+            <Select
+              value={right.versionId}
+              onValueChange={(value) => void handleVersionChange(value)}
+              disabled={dirty || rightSaving || loadingVersion}
+            >
+              <SelectTrigger
+                controlSize="xs"
+                aria-label={t('promptCompare.rightVersion')}
+                className="w-[120px] shrink-0 text-xs"
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="__default__">{t('promptCompare.defaultVersion')}</SelectItem>
                 {right.file.versions.map((version) => (
-                  <SelectItem key={version.id} value={version.id}>{version.label}</SelectItem>
+                  <SelectItem key={version.id} value={version.id}>
+                    {version.label}
+                  </SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -212,7 +253,9 @@ export function PromptSideBySide({
             idleIcon={<Save className="size-3" />}
             successIcon={<Check className="size-3" />}
             onClick={() => void (sameFile ? onSave() : handleSaveRight())}
-            disabled={sameFile ? !hasUnsavedChanges || saving : !dirty || rightSaving || loadingVersion}
+            disabled={
+              sameFile ? !hasUnsavedChanges || saving : !dirty || rightSaving || loadingVersion
+            }
           />
         </div>
         {!rightFilename ? (

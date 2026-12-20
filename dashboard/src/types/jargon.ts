@@ -121,7 +121,13 @@ export interface JargonExportResponse {
  */
 export interface JargonImportConflict {
   content: string
-  records: { group_name?: string | null; id: number; meaning: string; is_global: boolean; session_ids: string[] }[]
+  records: {
+    group_name?: string | null
+    id: number
+    meaning: string
+    is_global: boolean
+    session_ids: string[]
+  }[]
 }
 
 export type JargonConflictAction = 'skip' | 'replace' | 'merge'

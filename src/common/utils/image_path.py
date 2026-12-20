@@ -32,8 +32,3 @@ def serialize_stored_image_path(file_path: str | Path) -> str:
         return resolved_path.relative_to(PROJECT_ROOT).as_posix()
     except ValueError as exc:
         raise StoredImagePathError(f"图片路径不在项目目录内: {file_path}") from exc
-
-
-def stored_image_paths_equal(left: str | Path, right: str | Path) -> bool:
-    """按项目内真实路径语义比较两个图片存储路径。"""
-    return resolve_stored_image_path(left) == resolve_stored_image_path(right)

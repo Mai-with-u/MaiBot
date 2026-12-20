@@ -1,34 +1,30 @@
 """本地聊天室路由 - WebUI 与麦麦直接对话。"""
 
 from datetime import datetime
-from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, delete, func
-from sqlmodel import col, select
+from sqlalchemy import and_, case, delete, func, or_
+from sqlmodel import SQLModel, Session, col, select
 import asyncio
 import json
-import tomlkit
 
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
 from src.chat.message_receive.chat_manager import chat_manager as core_chat_manager
-from src.common.database.jargon_snapshots import detach_snapshots
+from src.common.async_work import run_sync_work
 from src.common.database.database import get_db_session
 from src.common.database.database_model import (
     ChatSession,
     Expression,
-    HighFrequencyTerm,
+    Individual,
     Jargon,
     JargonEvidenceLink,
     JargonLearningRecord,
     Messages,
-    Individual,
     PersonInfo,
-    StatisticsMessageHourly,
-    ToolRecord,
 )
+from src.common.database.jargon_snapshots import detach_snapshots
 from src.common.logger import get_logger
 from src.common.runtime_loop import run_on_main_loop
 from src.common.utils.utils_config import (
@@ -38,9 +34,15 @@ from src.common.utils.utils_config import (
 )
 from src.config.config import BOT_CONFIG_PATH, config_manager, global_config
 from src.config.config_utils import recursive_parse_item_to_table
-from src.config.official_configs import TalkRuleGroups, TalkRulesItem, get_active_talk_rule_group
+from src.config.official_configs import (
+    ExtraPromptItem,
+    LearningItem,
+    TalkRuleGroups,
+    TalkRulesItem,
+    get_active_talk_rule_group,
+)
 from src.core.chat_pause import chat_pause_state
-from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
+from src.maisaka.scenes.group_scheduling import GroupTurnScheduler
 from src.platform_io import (
     AdapterIdentity,
     AdapterPolicyManager,
@@ -49,11 +51,21 @@ from src.platform_io import (
     get_adapter_policy_manager,
     get_platform_io_manager,
 )
-from src.webui.utils.toml_utils import save_toml_with_format
+from src.services.chat_data_scopes import CHAT_DATA_SCOPES, ChatDataScope
+from src.services.chat_migration_gate import chat_migration_gate
+from src.webui.services.chat_display_resolver import (
+    batch_latest_message_identities,
+    session_display_name,
+    session_needs_latest_message_name,
+)
+from src.webui.utils.toml_utils import config_revision, edit_bot_config
 
 from .service import (
-    INTERNAL_CHAT_USER_ID,
     INTERNAL_CHAT_PLATFORM,
+    INTERNAL_CHAT_USER_ID,
+    VIRTUAL_GROUP_ID_PREFIX,
+    WEBUI_CHAT_PLATFORM,
+    AmbiguousVirtualGroup,
     chat_history,
     chat_manager,
     get_chat_bot_qq,
@@ -91,6 +103,7 @@ class ChatPromptUpdateRequest(BaseModel):
     """聊天流专属 Prompt 编辑请求。"""
 
     prompt: str = Field(default="")
+    revision: Optional[str] = None
 
 
 class AdapterPolicyUpdateRequest(BaseModel):
@@ -172,165 +185,71 @@ def _get_chat_target_id(chat_session: ChatSession) -> str:
     return chat_session.group_id or chat_session.user_id or ""
 
 
-def _get_chat_display_name(chat_session: ChatSession, latest_message: Optional[Any]) -> str:
-    """优先展示聊天流实际名称，缺失时再退回到可读的 ID 名称。"""
-
-    if chat_session.group_id:
-        # 群聊会话只能使用仍带群聊身份的消息补齐名称，避免发送侧消息缺少群信息时显示成私聊。
-        if latest_message and latest_message.group_id:
-            group_name = str(latest_message.group_name or "").strip()
-            if group_name:
-                return group_name
-        if chat_session.group_name:
-            return chat_session.group_name
-        return f"群聊{chat_session.group_id}"
-
-    if latest_message and not latest_message.group_id:
-        private_name = str(
-            latest_message.user_cardname
-            or latest_message.user_nickname
-            or (f"用户{latest_message.user_id}" if latest_message.user_id else "")
-        ).strip()
-        if private_name:
-            return f"{private_name}的私聊"
-
-    private_name = chat_session.user_cardname or chat_session.user_nickname or (
-        f"用户{chat_session.user_id}" if chat_session.user_id else ""
-    )
-    return f"{private_name}的私聊" if private_name else chat_session.session_id
-
-
-def _needs_latest_message_for_display_name(chat_session: ChatSession) -> bool:
-    """判断是否需要读取最新消息来补齐聊天流名称。"""
-
-    if chat_session.group_id:
-        return not str(chat_session.group_name or "").strip()
-    return not str(
-        chat_session.user_cardname
-        or chat_session.user_nickname
-        or (f"用户{chat_session.user_id}" if chat_session.user_id else "")
-    ).strip()
-
-
-def _get_latest_messages_by_session(session_ids: List[str]) -> Dict[str, Any]:
-    """批量获取每个聊天流的最新消息。"""
-
-    if not session_ids:
-        return {}
-
-    with get_db_session() as session:
-        latest_timestamp_subquery = (
-            select(
-                Messages.session_id,
-                func.max(Messages.timestamp).label("latest_timestamp"),
-            )
-            .where(col(Messages.session_id).in_(session_ids))
-            .group_by(Messages.session_id)
-            .subquery()
-        )
-        statement = (
-            select(
-                Messages.session_id,
-                Messages.group_id,
-                Messages.group_name,
-                Messages.user_id,
-                Messages.user_nickname,
-                Messages.user_cardname,
-                Messages.timestamp,
-            )
-            .join(
-                latest_timestamp_subquery,
-                and_(
-                    Messages.session_id == latest_timestamp_subquery.c.session_id,
-                    Messages.timestamp == latest_timestamp_subquery.c.latest_timestamp,
-                ),
-            )
-            .order_by(col(Messages.session_id).asc(), col(Messages.id).desc())
-        )
-        latest_messages: Dict[str, Any] = {}
-        for row in session.exec(statement).all():
-            session_id = str(row.session_id or "").strip()
-            if session_id and session_id not in latest_messages:
-                latest_messages[session_id] = SimpleNamespace(
-                    session_id=row.session_id,
-                    group_id=row.group_id,
-                    group_name=row.group_name,
-                    user_id=row.user_id,
-                    user_nickname=row.user_nickname,
-                    user_cardname=row.user_cardname,
-                    timestamp=row.timestamp,
-                )
-        return latest_messages
-
-
-def _get_message_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
+def _get_message_counts_by_session(session: Session, session_ids: List[str]) -> Dict[str, int]:
     """批量统计每个聊天流的消息数量。"""
 
     if not session_ids:
         return {}
 
-    with get_db_session() as session:
-        statement = (
-            select(Messages.session_id, func.count(Messages.id))
-            .where(col(Messages.session_id).in_(session_ids))
-            .group_by(Messages.session_id)
-        )
-        return {
-            str(session_id): int(count)
-            for session_id, count in session.exec(statement).all()
-            if session_id
-        }
+    statement = (
+        select(col(Messages.session_id), func.count(col(Messages.id)))
+        .where(col(Messages.session_id).in_(session_ids))
+        .group_by(col(Messages.session_id))
+    )
+    return {
+        str(session_id): int(count)
+        for session_id, count in session.exec(statement).all()
+        if session_id
+    }
 
 
-def _get_expression_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
+def _get_expression_counts_by_session(session: Session, session_ids: List[str]) -> Dict[str, int]:
     """批量统计每个聊天流的表达数量。"""
 
     if not session_ids:
         return {}
 
-    with get_db_session() as session:
-        statement = (
-            select(Expression.session_id, func.count(Expression.id))
-            .where(col(Expression.session_id).in_(session_ids))
-            .group_by(Expression.session_id)
-        )
-        return {
-            str(session_id): int(count)
-            for session_id, count in session.exec(statement).all()
-            if session_id
-        }
+    statement = (
+        select(col(Expression.session_id), func.count(col(Expression.id)))
+        .where(col(Expression.session_id).in_(session_ids))
+        .group_by(col(Expression.session_id))
+    )
+    return {
+        str(session_id): int(count)
+        for session_id, count in session.exec(statement).all()
+        if session_id
+    }
 
 
-def _get_jargon_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
+def _get_jargon_counts_by_session(session: Session, session_ids: List[str]) -> Dict[str, int]:
     """批量统计每个聊天流关联的黑话数量。"""
 
     if not session_ids:
         return {}
 
-    with get_db_session(auto_commit=False) as session:
-        counts = dict(session.exec(select(Jargon.scope_id, func.count()).where(
-            Jargon.scope_kind == "chat", col(Jargon.scope_id).in_(session_ids), col(Jargon.archived).is_(False)
-        ).group_by(Jargon.scope_id)).all())
-        # 每个快照只统计一次总词数；扣除该聊天已分离（包括已归档）的词。
-        for chat, inherited in session.connection().exec_driver_sql("""WITH members AS (
-                SELECT * FROM jargon_snapshot_members WHERE chat IN (SELECT value FROM json_each(?))
-            ), sizes AS (
-                SELECT scope_id,count(*) n FROM jargons WHERE scope_kind='snapshot'
-                AND scope_id IN (SELECT snapshot FROM members) GROUP BY scope_id
-            ), overrides AS (
-                SELECT m.chat,count(*) n FROM jargons j JOIN members m ON m.end_id=(
-                    SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id>=-j.id)
-                WHERE j.id<0 GROUP BY m.chat
-            )
-            SELECT m.chat,s.n-coalesce(o.n,0) FROM members m JOIN sizes s ON m.snapshot=s.scope_id
-            LEFT JOIN overrides o ON o.chat=m.chat""", (json.dumps(session_ids),)):
-            counts[chat] = counts.get(chat, 0) + inherited
-        return counts
+    counts = dict(session.exec(select(Jargon.scope_id, func.count()).where(
+        Jargon.scope_kind == "chat", col(Jargon.scope_id).in_(session_ids), col(Jargon.archived).is_(False)
+    ).group_by(Jargon.scope_id)).all())
+    # 每个快照只统计一次总词数；扣除该聊天已分离（包括已归档）的词。
+    for chat, inherited in session.connection().exec_driver_sql("""WITH members AS (
+            SELECT * FROM jargon_snapshot_members WHERE chat IN (SELECT value FROM json_each(?))
+        ), sizes AS (
+            SELECT scope_id,count(*) n FROM jargons WHERE scope_kind='snapshot'
+            AND scope_id IN (SELECT snapshot FROM members) GROUP BY scope_id
+        ), overrides AS (
+            SELECT m.chat,count(*) n FROM jargons j JOIN members m ON m.end_id=(
+                SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id>=-j.id)
+            WHERE j.id<0 GROUP BY m.chat
+        )
+        SELECT m.chat,s.n-coalesce(o.n,0) FROM members m JOIN sizes s ON m.snapshot=s.scope_id
+        LEFT JOIN overrides o ON o.chat=m.chat""", (json.dumps(session_ids),)):
+        counts[chat] = counts.get(chat, 0) + inherited
+    return counts
 
 
 def _chat_session_to_response(
     chat_session: ChatSession,
-    latest_message: Optional[Any],
+    latest_identity: Optional[Dict[str, Optional[str]]],
     message_count: int,
     expression_count: int,
     jargon_count: int,
@@ -341,7 +260,7 @@ def _chat_session_to_response(
     return {
         "id": chat_session.id,
         "session_id": chat_session.session_id,
-        "display_name": _get_chat_display_name(chat_session, latest_message),
+        "display_name": session_display_name(chat_session, latest_identity=latest_identity),
         "chat_type": chat_type,
         "target_id": _get_chat_target_id(chat_session),
         "platform": chat_session.platform,
@@ -357,8 +276,6 @@ def _chat_session_to_response(
         "jargon_count": jargon_count,
         "created_at": _datetime_to_timestamp(chat_session.created_timestamp),
         "last_active_at": _datetime_to_timestamp(chat_session.last_active_timestamp),
-        "latest_message": "",
-        "latest_message_at": _datetime_to_timestamp(latest_message.timestamp) if latest_message else None,
     }
 
 
@@ -379,39 +296,69 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
         if platform and item_id
     }
 
-    with get_db_session() as session:
-        for rule_type, target_attr in (("group", "group_id"), ("private", "user_id")):
-            scoped_keys = [(platform, item_id) for platform, item_id, key_rule_type in query_keys if key_rule_type == rule_type]
-            if not scoped_keys:
-                continue
+    latest_identities: Dict[str, Dict[str, Optional[str]]] = {}
+    if query_keys:
+        with get_db_session(auto_commit=False) as session:
+            for rule_type, target_column, target_getter, scope_filters in (
+                (
+                    "group",
+                    col(ChatSession.group_id),
+                    lambda row: row.group_id,
+                    (col(ChatSession.group_id).is_not(None), col(ChatSession.group_id) != ""),
+                ),
+                (
+                    "private",
+                    col(ChatSession.user_id),
+                    lambda row: row.user_id,
+                    (
+                        or_(col(ChatSession.group_id).is_(None), col(ChatSession.group_id) == ""),
+                        col(ChatSession.user_id).is_not(None),
+                        col(ChatSession.user_id) != "",
+                    ),
+                ),
+            ):
+                scoped_keys = [
+                    (platform, item_id)
+                    for platform, item_id, key_rule_type in query_keys
+                    if key_rule_type == rule_type
+                ]
+                if not scoped_keys:
+                    continue
 
-            platform_values = {platform for platform, _ in scoped_keys}
-            item_values = {item_id for _, item_id in scoped_keys}
-            statement = (
-                select(ChatSession)
-                .where(
-                    col(ChatSession.platform).in_(platform_values),
-                    col(getattr(ChatSession, target_attr)).in_(item_values),
+                platform_values = {platform for platform, _ in scoped_keys}
+                item_values = {item_id for _, item_id in scoped_keys}
+                statement = (
+                    select(ChatSession)
+                    .where(
+                        col(ChatSession.platform).in_(platform_values),
+                        target_column.in_(item_values),
+                        *scope_filters,
+                    )
+                    .order_by(
+                        case((col(ChatSession.last_active_timestamp).is_(None), 1), else_=0),
+                        col(ChatSession.last_active_timestamp).desc(),
+                        col(ChatSession.created_timestamp).desc(),
+                    )
                 )
-                .order_by(
-                    case((col(ChatSession.last_active_timestamp).is_(None), 1), else_=0),
-                    col(ChatSession.last_active_timestamp).desc(),
-                    col(ChatSession.created_timestamp).desc(),
-                )
-            )
-            for chat_session in session.exec(statement).all():
-                platform = str(chat_session.platform or "").strip()
-                item_id = str(getattr(chat_session, target_attr) or "").strip()
-                key = (platform, item_id, rule_type)
-                if key in query_keys and key not in resolved_by_key:
-                    resolved_by_key[key] = chat_session
+                for chat_session in session.exec(statement).all():
+                    platform = str(chat_session.platform or "").strip()
+                    item_id = str(target_getter(chat_session) or "").strip()
+                    if not core_chat_manager._db_row_matches_chat_type(
+                        chat_session,
+                        chat_type=rule_type,
+                        target_id=item_id,
+                    ):
+                        continue
+                    key = (platform, item_id, rule_type)
+                    if key in query_keys and key not in resolved_by_key:
+                        resolved_by_key[key] = chat_session
 
-    fallback_session_ids = [
-        chat_session.session_id
-        for chat_session in resolved_by_key.values()
-        if chat_session.session_id and _needs_latest_message_for_display_name(chat_session)
-    ]
-    latest_messages = _get_latest_messages_by_session(fallback_session_ids)
+            fallback_session_ids = [
+                chat_session.session_id
+                for chat_session in resolved_by_key.values()
+                if chat_session.session_id and session_needs_latest_message_name(chat_session)
+            ]
+            latest_identities = batch_latest_message_identities(fallback_session_ids, session)
 
     results: List[Dict[str, Any]] = []
     for key in normalized_targets:
@@ -425,7 +372,7 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
                 "found": True,
                 "session": _chat_session_to_response(
                     chat_session=chat_session,
-                    latest_message=latest_messages.get(chat_session.session_id),
+                    latest_identity=latest_identities.get(chat_session.session_id),
                     message_count=0,
                     expression_count=0,
                     jargon_count=0,
@@ -436,7 +383,7 @@ def _resolve_chat_targets(targets: List[ChatTargetResolveItem]) -> List[Dict[str
     return results
 
 
-def _target_config_to_dict(config_item: Any) -> Optional[Dict[str, Any]]:
+def _target_config_to_dict(config_item: Optional[LearningItem]) -> Optional[Dict[str, Any]]:
     """序列化学习配置项，方便前端展示命中的规则来源。"""
 
     if config_item is None:
@@ -447,26 +394,24 @@ def _target_config_to_dict(config_item: Any) -> Optional[Dict[str, Any]]:
         "platform": platform,
         "item_id": item_id,
         "type": rule_type,
-        "use": bool(getattr(config_item, "use", True)),
-        "learn": bool(getattr(config_item, "learn", True)),
+        "use": config_item.use,
+        "learn": config_item.learn,
         "is_default": ChatConfigUtils.is_default_target(config_item),
         "is_platform_default": ChatConfigUtils.is_platform_default_target(config_item),
         "is_wildcard": ChatConfigUtils.is_wildcard_target(config_item),
     }
 
 
-def _learning_item_to_config_dict(config_item: Any) -> Dict[str, Any]:
-    """把学习配置项转换为可保存的普通字典。"""
+def _learning_item_to_config_dict(config_item: Dict[str, Any]) -> Dict[str, Any]:
+    """把配置文件中的学习规则转换为可保存的普通字典。"""
 
     platform, item_id, rule_type = ChatConfigUtils._target_values(config_item)
     return {
         "platform": platform,
         "item_id": item_id,
         "type": rule_type or "group",
-        "use": bool(getattr(config_item, "use", True) if not isinstance(config_item, dict) else config_item.get("use", True)),
-        "learn": bool(
-            getattr(config_item, "learn", True) if not isinstance(config_item, dict) else config_item.get("learn", True)
-        ),
+        "use": bool(config_item.get("use", True)),
+        "learn": bool(config_item.get("learn", True)),
     }
 
 
@@ -482,22 +427,23 @@ def _is_same_learning_target(rule: Dict[str, Any], chat_session: ChatSession) ->
 
 def _format_frequency(value: float) -> str:
     normalized_value = max(0.0, float(value))
-    return f"{normalized_value:.2f}（{normalized_value * 100:.1f}%）"
+    prob = min(1.0, max(0.0, normalized_value)) ** 2
+    return f"{normalized_value:.2f}（查看概率 {prob * 100:.1f}%）"
 
 
 def _talk_rule_to_dict(
-    rule: TalkRulesItem, session_id: str, is_group_chat: bool, now_min: int
+    rule: TalkRulesItem, chat_session: ChatSession, now_min: int
 ) -> Optional[Dict[str, Any]]:
     """序列化一条匹配当前聊天流的查看频率规则。"""
 
-    target_priority = ChatConfigUtils._talk_rule_target_priority(rule, session_id, is_group_chat)
+    target_priority = ChatConfigUtils._talk_rule_target_priority(rule, chat_session.session_id, chat_session)
     if target_priority is None:
         return None
 
     platform, item_id, rule_type = ChatConfigUtils._target_values(rule)
-    rule_time = ChatConfigUtils._get_rule_time(rule)
+    rule_time = rule.time.strip()
     time_priority = ChatConfigUtils._talk_rule_time_priority(rule_time, now_min)
-    value = ChatConfigUtils._get_rule_value(rule)
+    value = rule.value
     return {
         "platform": platform,
         "item_id": item_id,
@@ -541,7 +487,7 @@ def _get_talk_rule_details(chat_session: ChatSession) -> Dict[str, Any]:
     rules = [
         rule_detail
         for rule in active_group.rules
-        if (rule_detail := _talk_rule_to_dict(rule, session_id, is_group_chat, now_min)) is not None
+        if (rule_detail := _talk_rule_to_dict(rule, chat_session, now_min)) is not None
     ]
     selected_index: Optional[int] = None
     selected_priority = (0, 0)
@@ -613,34 +559,30 @@ def _write_private_reply_pause(chat_session: ChatSession, paused: Optional[bool]
     item_id = _get_chat_target_id(chat_session)
     if not platform or not item_id:
         raise HTTPException(status_code=400, detail="私聊缺少平台或用户 ID")
-    if not BOT_CONFIG_PATH.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-    with BOT_CONFIG_PATH.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
-    reply_timing = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
-    rules = [
-        rule
-        for rule in reply_timing.get("private_reply_pause_rules", [])
-        if not (rule["platform"] == platform and rule["item_id"] == item_id)
-    ]
-    if paused is not None:
-        rules.append({"platform": platform, "item_id": item_id, "paused": paused})
-    reply_timing["private_reply_pause_rules"] = rules
-    save_toml_with_format(config_data, str(BOT_CONFIG_PATH))
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        reply_timing = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
+        rules = [
+            rule
+            for rule in reply_timing.get("private_reply_pause_rules", [])
+            if not (rule["platform"] == platform and rule["item_id"] == item_id)
+        ]
+        if paused is not None:
+            rules.append({"platform": platform, "item_id": item_id, "paused": paused})
+        reply_timing["private_reply_pause_rules"] = rules
 
 
 def _chat_prompt_item_values(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
     """解析一条聊天 Prompt 配置，兼容旧字符串格式。"""
 
-    if hasattr(chat_prompt_item, "platform"):
-        platform = str(chat_prompt_item.platform or "").strip()
-        item_id = str(chat_prompt_item.item_id or "").strip()
-        rule_type = str(chat_prompt_item.rule_type or "").strip()
-        prompt = str(chat_prompt_item.prompt or "").strip()
+    if isinstance(chat_prompt_item, ExtraPromptItem):
+        platform = chat_prompt_item.platform.strip()
+        item_id = chat_prompt_item.item_id.strip()
+        rule_type = chat_prompt_item.rule_type
+        prompt = chat_prompt_item.prompt.strip()
     elif isinstance(chat_prompt_item, dict):
         platform = str(chat_prompt_item.get("platform") or "").strip()
         item_id = str(chat_prompt_item.get("item_id") or "").strip()
-        rule_type = str(chat_prompt_item.get("rule_type") or chat_prompt_item.get("type") or "").strip()
+        rule_type = str(chat_prompt_item.get("rule_type", chat_prompt_item.get("type", "group"))).strip()
         prompt = str(chat_prompt_item.get("prompt") or "").strip()
     elif isinstance(chat_prompt_item, str):
         parts = chat_prompt_item.split(":", 3)
@@ -660,28 +602,17 @@ def _chat_prompt_item_values(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def _chat_prompt_to_config_dict(chat_prompt_item: Any) -> Optional[Dict[str, Any]]:
-    """把聊天 Prompt 配置转换为可保存的普通字典。"""
-
-    values = _chat_prompt_item_values(chat_prompt_item)
-    if values is None:
-        return None
-    return {
-        "platform": values["platform"],
-        "item_id": values["item_id"],
-        "rule_type": values["rule_type"],
-        "prompt": values["prompt"],
-    }
-
-
-def _is_same_prompt_target(prompt_item: Dict[str, Any], chat_session: ChatSession) -> bool:
-    """判断 Prompt 配置是否精确作用于当前聊天流。"""
-
-    return (
-        str(prompt_item.get("platform") or "").strip() == str(chat_session.platform or "").strip()
-        and str(prompt_item.get("item_id") or "").strip() == _get_chat_target_id(chat_session)
-        and str(prompt_item.get("rule_type") or "").strip() == _get_chat_type(chat_session)
-    )
+def _chat_prompt_rows(chat_session: ChatSession, items: List[Any]) -> List[Dict[str, Any]]:
+    """展示和写入均保留原始数组下标，包含同一聊天流的全部规则。"""
+    platform = chat_session.platform.strip()
+    item_id = _get_chat_target_id(chat_session)
+    rule_type = _get_chat_type(chat_session)
+    rows = []
+    for index, item in enumerate(items):
+        row = _chat_prompt_item_values(item)
+        if row and row["platform"] == platform and row["item_id"] == item_id and row["rule_type"] == rule_type:
+            rows.append({"index": index, **row})
+    return rows
 
 
 def _get_chat_prompt_details(chat_session: ChatSession) -> Dict[str, Any]:
@@ -692,27 +623,13 @@ def _get_chat_prompt_details(chat_session: ChatSession) -> Dict[str, Any]:
     base_prompt_type = "group" if is_group_chat else "private"
     base_prompt_title = "群聊提示词" if is_group_chat else "私聊提示词"
     base_prompt = reply_style_config.group_chat_prompt if is_group_chat else reply_style_config.private_chat_prompts
-    chat_prompts = []
-    for index, chat_prompt_item in enumerate(reply_style_config.chat_prompts):
-        prompt_config = _chat_prompt_item_values(chat_prompt_item)
-        if prompt_config is None:
-            continue
-        if not _is_same_prompt_target(prompt_config, chat_session):
-            continue
-        chat_prompts.append(
-            {
-                "index": index,
-                "platform": prompt_config["platform"],
-                "item_id": prompt_config["item_id"],
-                "rule_type": prompt_config["rule_type"],
-                "prompt": prompt_config["prompt"],
-            }
-        )
+    chat_prompts = _chat_prompt_rows(chat_session, reply_style_config.chat_prompts)
     return {
         "base_prompt_type": base_prompt_type,
         "base_prompt_title": base_prompt_title,
         "base_prompt": base_prompt,
         "chat_prompts": chat_prompts,
+        "revision": config_revision(chat_prompts),
     }
 
 
@@ -751,7 +668,7 @@ async def _save_chat_talk_frequency_rule(
     """写入当前聊天流的精确查看频率规则，并热重载配置。"""
 
     await asyncio.to_thread(_write_chat_talk_frequency_rule, chat_session, request)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -759,10 +676,6 @@ def _write_chat_talk_frequency_rule(chat_session: ChatSession, request: TalkFreq
     """在线程池中保存群聊频率，拒绝继续创建已停用的私聊频率规则。"""
     if _get_chat_type(chat_session) != "group":
         raise HTTPException(status_code=400, detail="私聊不再使用查看频率，请使用暂停回复开关")
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
     normalized_time = _normalize_talk_rule_time(request.time)
     previous_time = (
         _normalize_talk_rule_time(request.previous_time)
@@ -774,35 +687,34 @@ def _write_chat_talk_frequency_rule(chat_session: ChatSession, request: TalkFreq
     if not platform or not item_id:
         raise HTTPException(status_code=400, detail="聊天流缺少平台或目标 ID，无法保存规则")
 
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
+        groups = _read_talk_rule_groups(reply_timing_config, request.active_group)
+        rules = get_active_talk_rule_group(groups).rules
+        # 旧时间定位原规则，新时间只能用于检查冲突。
+        target_index: Optional[int] = None
+        for index, rule in enumerate(rules):
+            if not _is_same_talk_rule_target(rule, chat_session):
+                continue
+            rule_time = rule.time.strip()
+            if rule_time == previous_time:
+                if target_index is not None:
+                    raise HTTPException(status_code=409, detail="原时间段存在多条规则，请先在配置页合并")
+                target_index = index
+            elif rule_time == normalized_time:
+                raise HTTPException(status_code=409, detail="该聊天流已存在同一时间段的规则，请选择其他时间段")
+        if previous_time is not None and target_index is None:
+            raise HTTPException(status_code=409, detail="原查看频率规则已变更，请刷新后重试")
+        enabled = request.enabled
+        if enabled is None:
+            enabled = target_index is None or rules[target_index].enabled
+        next_rule = TalkRulesItem(platform=platform, item_id=item_id, time=normalized_time, value=request.value, enabled=enabled)
+        if target_index is None:
+            rules.append(next_rule)
+        else:
+            rules[target_index] = next_rule
 
-    reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
-    groups = _read_talk_rule_groups(reply_timing_config, request.active_group)
-    rules = get_active_talk_rule_group(groups).rules
-    replace_index: Optional[int] = None
-    fallback_index: Optional[int] = None
-    for index, rule in enumerate(rules):
-        if not _is_same_talk_rule_target(rule, chat_session):
-            continue
-        if rule.time.strip() == normalized_time:
-            replace_index = index
-            break
-        if previous_time is not None and rule.time.strip() == previous_time:
-            fallback_index = index
-
-    target_index = replace_index if replace_index is not None else fallback_index
-    enabled = request.enabled
-    if enabled is None:
-        enabled = target_index is None or rules[target_index].enabled
-    next_rule = TalkRulesItem(platform=platform, item_id=item_id, time=normalized_time, value=request.value, enabled=enabled)
-    if target_index is None:
-        rules.append(next_rule)
-    else:
-        rules[target_index] = next_rule
-
-    reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
-    save_toml_with_format(config_data, str(config_path))
+        reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
 
 
 async def _delete_chat_talk_frequency_rule(
@@ -811,7 +723,7 @@ async def _delete_chat_talk_frequency_rule(
     """删除当前聊天流的一条精确查看频率规则，并热重载配置。"""
 
     await asyncio.to_thread(_remove_chat_talk_frequency_rule, chat_session, rule_time, active_group)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -821,28 +733,21 @@ def _remove_chat_talk_frequency_rule(
     """在线程池中删除群聊频率规则。"""
     if _get_chat_type(chat_session) != "group":
         raise HTTPException(status_code=400, detail="私聊不再使用查看频率，请使用暂停回复开关")
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
     normalized_time = _normalize_talk_rule_time(rule_time)
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
+        groups = _read_talk_rule_groups(reply_timing_config, active_group)
+        group = get_active_talk_rule_group(groups)
+        next_rules = [
+            rule
+            for rule in group.rules
+            if not (_is_same_talk_rule_target(rule, chat_session) and rule.time.strip() == normalized_time)
+        ]
+        if len(next_rules) == len(group.rules):
+            raise HTTPException(status_code=404, detail="未找到可删除的当前聊天流查看频率规则")
 
-    reply_timing_config = _get_config_table(_get_config_table(config_data, "chat"), "reply_timing")
-    groups = _read_talk_rule_groups(reply_timing_config, active_group)
-    group = get_active_talk_rule_group(groups)
-    next_rules = [
-        rule
-        for rule in group.rules
-        if not (_is_same_talk_rule_target(rule, chat_session) and rule.time.strip() == normalized_time)
-    ]
-    if len(next_rules) == len(group.rules):
-        raise HTTPException(status_code=404, detail="未找到可删除的当前聊天流查看频率规则")
-
-    group.rules = next_rules
-    reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
-    save_toml_with_format(config_data, str(config_path))
+        group.rules = next_rules
+        reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
 
 
 def _get_config_table(config_data: Any, section_name: str) -> Any:
@@ -854,8 +759,8 @@ def _get_config_table(config_data: Any, section_name: str) -> Any:
     return config_section
 
 
-async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> None:
-    """写入当前聊天流的精确学习规则，并热重载配置。"""
+def _write_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> str:
+    """在线程池中写入当前聊天流的精确学习规则，返回需要热重载的配置节名。"""
 
     learning_config_map = {
         "expression": ("expression", "learning_list"),
@@ -864,10 +769,6 @@ async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request
     config_target = learning_config_map.get(kind)
     if config_target is None:
         raise HTTPException(status_code=400, detail="未知学习类型")
-
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
 
     next_rule = {
         "platform": str(chat_session.platform or "").strip(),
@@ -879,33 +780,90 @@ async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request
     if not next_rule["platform"] or not next_rule["item_id"]:
         raise HTTPException(status_code=400, detail="聊天流缺少平台或目标 ID，无法保存学习规则")
 
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        section_name, field_name = config_target
+        config_section = _get_config_table(config_data, section_name)
+        raw_rules = config_section.get(field_name)
+        rules = (
+            [_learning_item_to_config_dict(rule) for rule in raw_rules]
+            if raw_rules is not None and not isinstance(raw_rules, (str, bytes, dict))
+            else []
+        )
+        replace_index: Optional[int] = None
+        for index, rule in enumerate(rules):
+            if _is_same_learning_target(rule, chat_session):
+                replace_index = index
+                break
 
-    section_name, field_name = config_target
-    config_section = _get_config_table(config_data, section_name)
-    raw_rules = config_section.get(field_name)
-    rules = (
-        [_learning_item_to_config_dict(rule) for rule in raw_rules]
-        if raw_rules is not None and not isinstance(raw_rules, (str, bytes, dict))
-        else []
-    )
-    replace_index: Optional[int] = None
-    for index, rule in enumerate(rules):
-        if _is_same_learning_target(rule, chat_session):
-            replace_index = index
-            break
+        if replace_index is None:
+            rules.append(next_rule)
+        else:
+            rules[replace_index] = next_rule
 
-    if replace_index is None:
-        rules.append(next_rule)
-    else:
-        rules[replace_index] = next_rule
+        config_section[field_name] = rules
+    return section_name
 
-    config_section[field_name] = rules
-    save_toml_with_format(config_data, str(config_path))
 
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=[section_name]):
+async def _save_chat_learning_rule(chat_session: ChatSession, kind: str, request: LearningUpdateRequest) -> None:
+    """写入当前聊天流的精确学习规则，并热重载配置。"""
+
+    section_name = await asyncio.to_thread(_write_chat_learning_rule, chat_session, kind, request)
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=[section_name])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
+
+
+def _chat_prompt_list(config_data: Dict[str, Any]) -> List[Any]:
+    reply_style = _get_config_table(_get_config_table(config_data, "chat"), "reply_style")
+    if "chat_prompts" not in reply_style:
+        reply_style["chat_prompts"] = []
+    prompts = reply_style["chat_prompts"]
+    if not isinstance(prompts, list):
+        raise HTTPException(status_code=400, detail="chat.reply_style.chat_prompts 必须是数组")
+    return prompts
+
+
+def _check_chat_prompt(
+    chat_session: ChatSession, prompts: List[Any], index: int, revision: Optional[str]
+) -> None:
+    """同一群可有多条规则，按目标和显示时的原始下标、内容共同校验。"""
+    rows = _chat_prompt_rows(chat_session, prompts)
+    if revision != config_revision(rows):
+        raise HTTPException(status_code=409, detail="聊天流 Prompt 版本不一致，请刷新后重试")
+    if not any(row["index"] == index for row in rows):
+        raise HTTPException(status_code=404, detail="未找到当前聊天流的 Prompt")
+
+
+def _write_chat_prompt_rule(
+    chat_session: ChatSession,
+    prompt_index: Optional[int],
+    request: ChatPromptUpdateRequest,
+) -> None:
+    """在线程池中新增或更新当前聊天流的一条专属 Prompt。"""
+    prompt = request.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Prompt 不能为空")
+
+    platform = chat_session.platform.strip()
+    item_id = _get_chat_target_id(chat_session)
+    if not platform or not item_id:
+        raise HTTPException(status_code=400, detail="聊天流缺少平台或目标 ID，无法保存 Prompt")
+
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        prompts = _chat_prompt_list(config_data)
+        if prompt_index is None:
+            prompts.append({
+                "platform": platform,
+                "item_id": item_id,
+                "rule_type": _get_chat_type(chat_session),
+                "prompt": prompt,
+            })
+        else:
+            _check_chat_prompt(chat_session, prompts, prompt_index, request.revision)
+            item = prompts[prompt_index]
+            if isinstance(item, str):
+                prompts[prompt_index] = f"{platform}:{item_id}:{_get_chat_type(chat_session)}:{prompt}"
+            else:
+                item["prompt"] = prompt
 
 
 async def _save_chat_prompt_rule(
@@ -915,89 +873,24 @@ async def _save_chat_prompt_rule(
 ) -> None:
     """新增或更新当前聊天流的一条专属 Prompt，并热重载配置。"""
 
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
-    prompt = request.prompt.strip()
-    if not prompt:
-        raise HTTPException(status_code=400, detail="Prompt 不能为空")
-
-    next_prompt = {
-        "platform": str(chat_session.platform or "").strip(),
-        "item_id": _get_chat_target_id(chat_session),
-        "rule_type": _get_chat_type(chat_session),
-        "prompt": prompt,
-    }
-    if not next_prompt["platform"] or not next_prompt["item_id"]:
-        raise HTTPException(status_code=400, detail="聊天流缺少平台或目标 ID，无法保存 Prompt")
-
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
-
-    chat_config = _get_config_table(config_data, "chat")
-    reply_style_config = chat_config.get("reply_style")
-    if not isinstance(reply_style_config, dict):
-        raise HTTPException(status_code=400, detail="配置文件缺少 [chat.reply_style] 配置节")
-
-    raw_prompts = reply_style_config.get("chat_prompts")
-    prompts = (
-        [
-            prompt_config
-            for item in raw_prompts
-            if (prompt_config := _chat_prompt_to_config_dict(item)) is not None
-        ]
-        if raw_prompts is not None and not isinstance(raw_prompts, (str, bytes, dict))
-        else []
-    )
-
-    if prompt_index is None:
-        prompts.append(next_prompt)
-    elif 0 <= prompt_index < len(prompts) and _is_same_prompt_target(prompts[prompt_index], chat_session):
-        prompts[prompt_index] = next_prompt
-    else:
-        raise HTTPException(status_code=404, detail="未找到可修改的当前聊天流 Prompt")
-
-    reply_style_config["chat_prompts"] = prompts
-    save_toml_with_format(config_data, str(config_path))
-
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"]):
+    await asyncio.to_thread(_write_chat_prompt_rule, chat_session, prompt_index, request)
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
-async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int) -> None:
+def _remove_chat_prompt_rule(chat_session: ChatSession, prompt_index: int, revision: Optional[str]) -> None:
+    """在线程池中删除当前聊天流的一条专属 Prompt。"""
+    with edit_bot_config(BOT_CONFIG_PATH) as config_data:
+        prompts = _chat_prompt_list(config_data)
+        _check_chat_prompt(chat_session, prompts, prompt_index, revision)
+        del prompts[prompt_index]
+
+
+async def _delete_chat_prompt_rule(chat_session: ChatSession, prompt_index: int, revision: Optional[str]) -> None:
     """删除当前聊天流的一条专属 Prompt，并热重载配置。"""
 
-    config_path = BOT_CONFIG_PATH
-    if not config_path.exists():
-        raise HTTPException(status_code=404, detail="配置文件不存在")
-
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config_data = tomlkit.load(config_file)
-
-    chat_config = _get_config_table(config_data, "chat")
-    reply_style_config = chat_config.get("reply_style")
-    if not isinstance(reply_style_config, dict):
-        raise HTTPException(status_code=400, detail="配置文件缺少 [chat.reply_style] 配置节")
-
-    raw_prompts = reply_style_config.get("chat_prompts")
-    prompts = (
-        [
-            prompt_config
-            for item in raw_prompts
-            if (prompt_config := _chat_prompt_to_config_dict(item)) is not None
-        ]
-        if raw_prompts is not None and not isinstance(raw_prompts, (str, bytes, dict))
-        else []
-    )
-    if not (0 <= prompt_index < len(prompts)) or not _is_same_prompt_target(prompts[prompt_index], chat_session):
-        raise HTTPException(status_code=404, detail="未找到可删除的当前聊天流 Prompt")
-
-    del prompts[prompt_index]
-    reply_style_config["chat_prompts"] = prompts
-    save_toml_with_format(config_data, str(config_path))
-
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"]):
+    await asyncio.to_thread(_remove_chat_prompt_rule, chat_session, prompt_index, revision)
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_style"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
 
 
@@ -1012,7 +905,7 @@ def _chat_session_detail_to_response(chat_session: ChatSession) -> Dict[str, Any
     jargon_use, jargon_learn = JargonConfigUtils.get_jargon_config_for_chat(session_id)
     return {
         "session_id": session_id,
-        "display_name": _get_chat_display_name(chat_session, None),
+        "display_name": session_display_name(chat_session),
         "chat_type": _get_chat_type(chat_session),
         "platform": chat_session.platform,
         "target_id": _get_chat_target_id(chat_session),
@@ -1096,13 +989,7 @@ def _get_adapter_policy_details(chat_session: ChatSession) -> List[Dict[str, Any
 def _summarize_session_adapter_allowance(chat_session: ChatSession) -> Dict[str, Any]:
     """汇总单个聊天流是否被适配器放行，供聊天页侧边栏分组展示。"""
 
-    platform = str(chat_session.platform or "").strip().lower()
-    # 只统计同平台适配器，避免其它平台的默认放行结果把阻止结果掩盖掉
-    platform_adapters = [
-        adapter
-        for adapter in _get_adapter_policy_details(chat_session)
-        if str(adapter.get("platform") or "").strip().lower() == platform
-    ]
+    platform_adapters = _get_adapter_policy_details(chat_session)
     # 正在承载当前聊天流的适配器优先，没有接入记录时退回同平台的全部适配器
     candidates = [adapter for adapter in platform_adapters if adapter.get("routed")] or platform_adapters
     if not candidates:
@@ -1174,30 +1061,29 @@ def _save_adapter_policy_rule(chat_session: ChatSession, request: AdapterPolicyU
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-SESSION_DELETE_TABLES = [
-    ("messages", "消息", Messages, "session_id"),
-    ("expressions", "表达", Expression, "session_id"),
-    ("tool_records", "工具调用记录", ToolRecord, "session_id"),
-    ("statistics_message_hourly", "消息统计", StatisticsMessageHourly, "chat_id"),
-    ("high_frequency_terms", "高频词", HighFrequencyTerm, "chat_id"),
-    ("chat_sessions", "聊天流记录", ChatSession, "session_id"),
-]
-
-
-def _delete_rows_by_text_field(session: Any, model: Any, field_name: str, session_id: str) -> int:
+def _delete_scoped_rows(session: Session, scope: ChatDataScope, session_id: str) -> int:
     """删除指定模型中归属于当前聊天流的记录。"""
 
-    field = getattr(model, field_name)
-    result = session.exec(delete(model).where(col(field) == session_id))
-    return int(result.rowcount or 0)
+    table = SQLModel.metadata.tables[scope.table]
+    column = table.c[scope.column]
+    belongs_to_chat = column == session_id
+    if scope.table == "maisaka_monitor_events":
+        # Focus 流另存了一份成员消息，按来源清除，保留其他成员的时间线。
+        belongs_to_chat = or_(
+            belongs_to_chat,
+            and_(column.startswith("focus:"), func.json_extract(table.c.payload_json, "$.source_session_id") == session_id),
+        )
+    return session.exec(delete(table).where(belongs_to_chat)).rowcount
 
 
 def _delete_or_unlink_jargons(session: Any, session_id: str) -> Dict[str, int]:
     """删除聊天时清理可确定来源的原始素材，保留其他作用域的释义及推断进度。"""
-    evidence = select(JargonLearningRecord.id).where(JargonLearningRecord.session_id == session_id)
+    evidence = select(col(JargonLearningRecord.id)).where(col(JargonLearningRecord.session_id) == session_id)
     removed_links = session.exec(delete(JargonEvidenceLink).where(col(JargonEvidenceLink.record_id).in_(evidence)))
     detach_snapshots(session.connection(), [session_id])
-    removed_records = session.exec(delete(JargonLearningRecord).where(JargonLearningRecord.session_id == session_id))
+    removed_records = session.exec(
+        delete(JargonLearningRecord).where(col(JargonLearningRecord.session_id) == session_id)
+    )
     rows = session.exec(select(Jargon).where(
         Jargon.scope_kind == "chat", Jargon.scope_id == session_id, col(Jargon.archived).is_(False)
     )).all()
@@ -1207,39 +1093,13 @@ def _delete_or_unlink_jargons(session: Any, session_id: str) -> Dict[str, int]:
     return {"deleted": len(rows), "unlinked": removed_records.rowcount, "removed_refs": removed_links.rowcount}
 
 
-def _release_deleted_chat_runtime(session_id: str) -> None:
-    """移除运行期缓存，避免定时保存把已删除聊天流重新写回数据库。"""
+def _delete_chat_session_scope(chat_session: ChatSession) -> Dict[str, Any]:
+    """在同一事务内清理聊天流、观察记录、附件绑定和学习数据。"""
 
-    core_chat_manager.sessions.pop(session_id, None)
-    heartflow_manager.heartflow_chat_list.pop(session_id, None)
-
-
-def _delete_chat_session_scope(session_id: str) -> Dict[str, Any]:
-    """删除聊天流及所有直接归属该 session_id 的数据库记录。"""
-
-    with get_db_session() as session:
-        chat_session = session.exec(select(ChatSession).where(col(ChatSession.session_id) == session_id)).first()
-        if chat_session is None:
-            raise HTTPException(status_code=404, detail=f"聊天流不存在: {session_id}")
-
+    session_id = chat_session.session_id
+    with core_chat_manager.deleting_session(session_id), get_db_session(auto_commit=False) as session:
         items: List[Dict[str, Any]] = []
         total_deleted = 0
-
-        removed_adapter_policy_count = get_adapter_policy_manager().remove_chat_overrides(
-            chat_type=_get_chat_type(chat_session),
-            target_id=_get_chat_target_id(chat_session),
-            platform=str(chat_session.platform or "").strip(),
-            account_id=str(chat_session.account_id or "").strip() or None,
-            scope=str(chat_session.scope or "").strip() or None,
-        )
-        if removed_adapter_policy_count:
-            items.append(
-                {
-                    "key": "adapter_policy_overrides",
-                    "label": "适配器显式放行规则",
-                    "count": removed_adapter_policy_count,
-                }
-            )
 
         jargon_result = _delete_or_unlink_jargons(session, session_id)
         if jargon_result["deleted"] or jargon_result["unlinked"]:
@@ -1253,12 +1113,32 @@ def _delete_chat_session_scope(session_id: str) -> Dict[str, Any]:
             )
         total_deleted += jargon_result["deleted"]
 
-        for key, label, model, field_name in SESSION_DELETE_TABLES:
-            deleted_count = _delete_rows_by_text_field(session, model, field_name, session_id)
+        for scope in CHAT_DATA_SCOPES:
+            if scope.delete_key is None:
+                continue
+            deleted_count = _delete_scoped_rows(session, scope, session_id)
+            if scope.table == ChatSession.__tablename__ and deleted_count != 1:
+                raise HTTPException(status_code=404, detail=f"聊天流不存在: {session_id}")
             total_deleted += deleted_count
-            items.append({"key": key, "label": label, "count": deleted_count})
+            items.append({"key": scope.delete_key, "label": scope.label, "count": deleted_count})
 
-    _release_deleted_chat_runtime(session_id)
+        # 先执行全部数据库写入，避免 SQL 失败时已删除文件中的策略。
+        session.flush()
+        with get_adapter_policy_manager().deleting_chat_overrides(
+            chat_type=_get_chat_type(chat_session),
+            target_id=_get_chat_target_id(chat_session),
+            platform=chat_session.platform,
+            account_id=chat_session.account_id,
+            scope=chat_session.scope,
+        ) as removed_adapter_policy_count:
+            session.commit()
+        if removed_adapter_policy_count:
+            items.insert(0, {
+                "key": "adapter_policy_overrides",
+                "label": "适配器显式放行规则",
+                "count": removed_adapter_policy_count,
+            })
+
     logger.warning(
         "已删除聊天流及关联数据: "
         f"session_id={session_id} total_deleted={total_deleted} items={items}"
@@ -1272,39 +1152,54 @@ def _delete_chat_session_scope(session_id: str) -> Dict[str, Any]:
     }
 
 
+def _history_target(group_id: Optional[str], platform: Optional[str]) -> Dict[str, Optional[str]]:
+    """本地历史接口只接受主人私聊、虚拟群或旧 WebUI 群聊。"""
+    if group_id is None and platform is None:
+        return {"user_id": INTERNAL_CHAT_USER_ID}
+    if not group_id or not group_id.strip():
+        raise HTTPException(status_code=400, detail="虚拟群聊需要指定 group_id")
+    group_id = group_id.strip()
+    if platform is not None:
+        platform = platform.strip()
+        if not platform:
+            raise HTTPException(status_code=400, detail="platform 不能为空")
+    if not group_id.startswith(VIRTUAL_GROUP_ID_PREFIX):
+        if platform is not None and platform != WEBUI_CHAT_PLATFORM:
+            raise HTTPException(status_code=400, detail="本地聊天历史接口不能操作平台真实群聊")
+        platform = WEBUI_CHAT_PLATFORM
+    return {"group_id": group_id, "platform": platform}
+
+
 @router.get("/history")
 def get_chat_history(
     limit: int = Query(default=50, ge=1, le=200),
-    group_id: Optional[str] = Query(default=None),
+    group_id: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> Dict[str, object]:
     """获取聊天历史记录。
 
-    优先按 ``group_id`` 加载虚拟群聊历史；未提供时加载内部统一聊天的历史。
+    按 ``platform`` 和 ``group_id`` 加载虚拟群聊历史；均未提供时加载内部统一聊天的历史。
     """
-    if group_id:
-        history = chat_history.get_history(limit, group_id=group_id)
-    else:
-        history = chat_history.get_history(limit, user_id=INTERNAL_CHAT_USER_ID)
+    try:
+        history = chat_history.get_history(limit, **_history_target(group_id, platform))
+    except AmbiguousVirtualGroup as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"success": True, "messages": history, "total": len(history)}
 
 
 @router.get("/platforms")
 def get_available_platforms() -> Dict[str, object]:
     """获取可用平台列表。"""
-    try:
-        with get_db_session() as session:
-            statement = (
-                select(PersonInfo.platform, func.count().label("count"))
-                .group_by(PersonInfo.platform)
-                .order_by(func.count().desc())
-            )
-            platforms = session.exec(statement).all()
+    with get_db_session(auto_commit=False) as session:
+        statement = (
+            select(PersonInfo.platform, func.count().label("count"))
+            .group_by(PersonInfo.platform)
+            .order_by(func.count().desc())
+        )
+        platforms = session.exec(statement).all()
 
-        result = [{"platform": platform, "count": count} for platform, count in platforms if platform]
-        return {"success": True, "platforms": result}
-    except Exception as e:
-        logger.error(f"获取平台列表失败: {e}")
-        return {"success": False, "error": str(e), "platforms": []}
+    result = [{"platform": platform, "count": count} for platform, count in platforms if platform]
+    return {"success": True, "platforms": result}
 
 
 @router.get("/targets")
@@ -1324,14 +1219,18 @@ def search_config_targets(
                 statement = statement.where(ChatSession.platform == platform)
             if search:
                 statement = statement.where(col(ChatSession.group_name).contains(search) | col(ChatSession.group_id).contains(search))
-            statement = statement.group_by(ChatSession.platform, ChatSession.group_id).order_by(ChatSession.platform, ChatSession.group_id).limit(limit)
+            statement = statement.group_by(col(ChatSession.platform), col(ChatSession.group_id)).order_by(
+                col(ChatSession.platform), col(ChatSession.group_id)
+            ).limit(limit)
         else:
             statement = select(PersonInfo.platform, PersonInfo.user_id, func.max(PersonInfo.user_nickname))
             if platform:
                 statement = statement.where(PersonInfo.platform == platform)
             if search:
                 statement = statement.where(col(PersonInfo.user_nickname).contains(search) | col(PersonInfo.person_name).contains(search) | col(PersonInfo.user_id).contains(search))
-            statement = statement.group_by(PersonInfo.platform, PersonInfo.user_id).order_by(PersonInfo.platform, PersonInfo.user_id).limit(limit)
+            statement = statement.group_by(col(PersonInfo.platform), col(PersonInfo.user_id)).order_by(
+                col(PersonInfo.platform), col(PersonInfo.user_id)
+            ).limit(limit)
         targets = [{"platform": p, "type": target_type, "id": identity, "name": name or identity}
                    for p, identity, name in session.exec(statement).all()]
     return {"success": True, "targets": targets}
@@ -1344,38 +1243,36 @@ def get_persons_by_platform(
     limit: int = Query(default=50, ge=1, le=200),
 ) -> Dict[str, object]:
     """获取指定平台的用户列表。"""
-    try:
-        statement = select(PersonInfo).join(Individual, PersonInfo.individual_id == Individual.individual_id).where(col(PersonInfo.platform) == platform)
-        if search:
-            statement = statement.where(
-                (col(Individual.display_name).contains(search))
-                | (col(PersonInfo.user_nickname).contains(search))
-                | (col(PersonInfo.user_id).contains(search))
-            )
+    statement = select(PersonInfo).join(
+        Individual, col(PersonInfo.individual_id) == col(Individual.individual_id)
+    ).where(col(PersonInfo.platform) == platform)
+    if search:
+        statement = statement.where(
+            (col(Individual.display_name).contains(search))
+            | (col(PersonInfo.user_nickname).contains(search))
+            | (col(PersonInfo.user_id).contains(search))
+        )
 
-        statement = statement.order_by(
-            case((col(PersonInfo.last_known_time).is_(None), 1), else_=0),
-            col(PersonInfo.last_known_time).desc(),
-        ).limit(limit)
+    statement = statement.order_by(
+        case((col(PersonInfo.last_known_time).is_(None), 1), else_=0),
+        col(PersonInfo.last_known_time).desc(),
+    ).limit(limit)
 
-        with get_db_session() as session:
-            persons = session.exec(statement).all()
-            result = [
-                {
-                    "person_id": person.person_id,
-                    "user_id": person.user_id,
-                    "person_name": person.individual.display_name,
-                    "nickname": person.user_nickname,
-                    "is_known": person.individual.is_known,
-                    "platform": person.platform,
-                    "display_name": person.individual.display_name or person.user_nickname or person.user_id,
-                }
-                for person in persons
-            ]
-        return {"success": True, "persons": result, "total": len(result)}
-    except Exception as e:
-        logger.error(f"获取用户列表失败: {e}")
-        return {"success": False, "error": str(e), "persons": []}
+    with get_db_session(auto_commit=False) as session:
+        persons = session.exec(statement).all()
+        result = [
+            {
+                "person_id": person.person_id,
+                "user_id": person.user_id,
+                "person_name": person.individual.display_name,
+                "nickname": person.user_nickname,
+                "is_known": person.individual.is_known,
+                "platform": person.platform,
+                "display_name": person.individual.display_name or person.user_nickname or person.user_id,
+            }
+            for person in persons
+        ]
+    return {"success": True, "persons": result, "total": len(result)}
 
 
 @router.get("/sessions")
@@ -1385,7 +1282,7 @@ def get_chat_sessions(
 ) -> Dict[str, object]:
     """获取已存在的聊天流列表。"""
 
-    with get_db_session() as session:
+    with get_db_session(auto_commit=False) as session:
         statement = (
             select(ChatSession)
             .order_by(
@@ -1398,27 +1295,26 @@ def get_chat_sessions(
             .limit(limit)
         )
         chat_sessions = session.exec(statement).all()
-
-    session_ids = [chat_session.session_id for chat_session in chat_sessions if chat_session.session_id]
-    display_fallback_session_ids = [
-        chat_session.session_id
-        for chat_session in chat_sessions
-        if chat_session.session_id and _needs_latest_message_for_display_name(chat_session)
-    ]
-    latest_messages = _get_latest_messages_by_session(display_fallback_session_ids)
-    message_counts = _get_message_counts_by_session(session_ids)
-    expression_counts = _get_expression_counts_by_session(session_ids)
-    jargon_counts = _get_jargon_counts_by_session(session_ids)
-    items = [
-        _chat_session_to_response(
-            chat_session=chat_session,
-            latest_message=latest_messages.get(chat_session.session_id),
-            message_count=message_counts.get(chat_session.session_id, 0),
-            expression_count=expression_counts.get(chat_session.session_id, 0),
-            jargon_count=jargon_counts.get(chat_session.session_id, 0),
-        )
-        for chat_session in chat_sessions
-    ]
+        session_ids = [chat_session.session_id for chat_session in chat_sessions if chat_session.session_id]
+        display_fallback_session_ids = [
+            chat_session.session_id
+            for chat_session in chat_sessions
+            if chat_session.session_id and session_needs_latest_message_name(chat_session)
+        ]
+        latest_identities = batch_latest_message_identities(display_fallback_session_ids, session)
+        message_counts = _get_message_counts_by_session(session, session_ids)
+        expression_counts = _get_expression_counts_by_session(session, session_ids)
+        jargon_counts = _get_jargon_counts_by_session(session, session_ids)
+        items = [
+            _chat_session_to_response(
+                chat_session=chat_session,
+                latest_identity=latest_identities.get(chat_session.session_id),
+                message_count=message_counts.get(chat_session.session_id, 0),
+                expression_count=expression_counts.get(chat_session.session_id, 0),
+                jargon_count=jargon_counts.get(chat_session.session_id, 0),
+            )
+            for chat_session in chat_sessions
+        ]
     return {"success": True, "sessions": items, "total": len(items)}
 
 
@@ -1449,25 +1345,15 @@ def get_chat_sessions_adapter_status(request: SessionAdapterStatusRequest) -> Di
     }
 
 
-@router.get("/resolve-target")
-def resolve_chat_target(
-    platform: str = Query(..., description="平台名称"),
-    item_id: str = Query(..., description="群号或用户 ID"),
-    rule_type: str = Query(default="group", description="聊天类型：group/private"),
-) -> Dict[str, object]:
-    """按配置目标解析真实聊天流，用于配置页即时校验。"""
-
-    result = _resolve_chat_targets(
-        [ChatTargetResolveItem(platform=platform, item_id=item_id, rule_type=rule_type)]
-    )[0]
-    return {"success": True, **result}
-
-
 @router.post("/resolve-targets")
 def resolve_chat_targets(request: ChatTargetResolveBatchRequest) -> Dict[str, object]:
     """批量按配置目标解析真实聊天流，用于配置页即时校验。"""
 
-    return {"success": True, "results": _resolve_chat_targets(request.targets[:200])}
+    results: List[Dict[str, Any]] = []
+    batch_size = 200
+    for start in range(0, len(request.targets), batch_size):
+        results.extend(_resolve_chat_targets(request.targets[start : start + batch_size]))
+    return {"success": True, "results": results}
 
 
 @router.get("/sessions/{session_id}")
@@ -1528,14 +1414,31 @@ async def _read_chat_scheduling_status(session_id: str) -> Dict[str, object]:
 
 
 @router.delete("/sessions/{session_id}")
-def delete_chat_session(session_id: str) -> Dict[str, object]:
-    """删除聊天流及所有与该 session_id 直接关联的数据。"""
+async def delete_chat_session(session_id: str) -> Dict[str, object]:
+    """删除聊天流及关联的消息、观察记录、附件绑定、学习数据和策略。"""
 
     normalized_session_id = str(session_id or "").strip()
     if not normalized_session_id:
         raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
 
-    return _delete_chat_session_scope(normalized_session_id)
+    return await run_on_main_loop(_delete_chat_session_on_main_loop(normalized_session_id))
+
+
+async def _delete_chat_session_on_main_loop(session_id: str) -> Dict[str, object]:
+    """与迁移共用主循环门控，等在途消息退出，停机并提交删除后再放行新消息。"""
+    target = {session_id}
+    try:
+        await chat_migration_gate.pause(target)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="聊天流正在迁移或删除，请稍后重试") from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=409, detail="等待聊天流完成在途任务超时") from exc
+    try:
+        chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
+        await heartflow_manager.clear_chat_history_context(session_id)
+        return await run_sync_work(_delete_chat_session_scope, chat_session)
+    finally:
+        chat_migration_gate.resume(target)
 
 
 @router.put("/sessions/{session_id}/talk-frequency")
@@ -1571,7 +1474,7 @@ async def update_private_reply_pause(
     """切换当前私聊的暂停回复开关，或恢复跟随全局。"""
     chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await asyncio.to_thread(_write_private_reply_pause, chat_session, request.paused)
-    if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
+    if not await run_on_main_loop(config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"])):
         raise HTTPException(status_code=500, detail="配置已写入，但热重载失败")
     return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
@@ -1584,20 +1487,9 @@ async def update_chat_session_learning(
 ) -> Dict[str, object]:
     """为当前聊天流新增或更新一条精确学习配置。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _save_chat_learning_rule(chat_session, kind, request)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.put("/sessions/{session_id}/prompts")
@@ -1608,20 +1500,9 @@ async def upsert_chat_session_prompt(
 ) -> Dict[str, object]:
     """为当前聊天流新增或更新一条专属 Prompt。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _save_chat_prompt_rule(chat_session, index, request)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.put("/sessions/{session_id}/adapters/policy")
@@ -1779,38 +1660,30 @@ def update_adapter_plugin_policy(
 
 
 @router.delete("/sessions/{session_id}/prompts/{index}")
-async def delete_chat_session_prompt(session_id: str, index: int) -> Dict[str, object]:
+async def delete_chat_session_prompt(session_id: str, index: int, revision: Optional[str] = None) -> Dict[str, object]:
     """删除当前聊天流的一条专属 Prompt。"""
 
-    normalized_session_id = str(session_id or "").strip()
-    if not normalized_session_id:
-        raise HTTPException(status_code=400, detail="缺少聊天流 session_id")
-
-    with get_db_session() as session:
-        chat_session = session.exec(
-            select(ChatSession).where(col(ChatSession.session_id) == normalized_session_id)
-        ).first()
-
-    if chat_session is None:
-        raise HTTPException(status_code=404, detail=f"聊天流不存在: {normalized_session_id}")
-
-    await _delete_chat_prompt_rule(chat_session, index)
-    return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
+    chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
+    await _delete_chat_prompt_rule(chat_session, index, revision)
+    return {"success": True, "detail": await asyncio.to_thread(_chat_session_detail_to_response, chat_session)}
 
 
 @router.delete("/history")
 async def clear_chat_history(
-    group_id: Optional[str] = Query(default=None),
+    group_id: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> Dict[str, object]:
     """清空聊天历史记录。
 
-    优先按 ``group_id`` 清理虚拟群聊历史；未提供时清理内部统一聊天的历史。
+    按 ``platform`` 和 ``group_id`` 清理虚拟群聊历史；均未提供时清理内部统一聊天的历史。
     """
-    target = {"group_id": group_id} if group_id else {"user_id": INTERNAL_CHAT_USER_ID}
-    session_ids = await asyncio.to_thread(chat_history._resolve_session_ids, **target)
+    try:
+        session_ids = await asyncio.to_thread(chat_history._resolve_session_ids, **_history_target(group_id, platform))
+    except AmbiguousVirtualGroup as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     for session_id in session_ids:
         await run_on_main_loop(heartflow_manager.clear_chat_history_context(session_id))
-    deleted = await asyncio.to_thread(chat_history.clear_history, **target)
+    deleted = await asyncio.to_thread(chat_history.clear_session_messages, session_ids)
     return {"success": True, "message": f"已清空 {deleted} 条聊天记录"}
 
 

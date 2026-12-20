@@ -70,29 +70,34 @@ export function useMemoryRuntimeConfig(statusDialogOpen = false): UseMemoryRunti
     enabled: statusDialogOpen,
     refetchInterval: statusDialogOpen ? 5000 : false,
   })
+  const { refetch: refetchSpaces } = spacesQuery
   const [deletingSpaceId, setDeletingSpaceId] = useState<string | null>(null)
-  const deleteVectorSpace = useCallback(async (spaceId: string) => {
-    setDeletingSpaceId(spaceId)
-    try {
-      await deleteMemoryVectorSpace(spaceId)
-      await spacesQuery.refetch()
-      toast({ title: '已删除向量库' })
-    } catch (error) {
-      toast({
-        title: '删除向量库失败',
-        description: error instanceof Error ? error.message : '未知错误',
-        variant: 'destructive',
-      })
-    } finally {
-      setDeletingSpaceId(null)
-    }
-  }, [spacesQuery, toast])
+  const deleteVectorSpace = useCallback(
+    async (spaceId: string) => {
+      setDeletingSpaceId(spaceId)
+      try {
+        await deleteMemoryVectorSpace(spaceId)
+        await refetchSpaces()
+        toast({ title: '已删除向量库' })
+      } catch (error) {
+        toast({
+          title: '删除向量库失败',
+          description: error instanceof Error ? error.message : '未知错误',
+          variant: 'destructive',
+        })
+      } finally {
+        setDeletingSpaceId(null)
+      }
+    },
+    [refetchSpaces, toast]
+  )
 
   // 运行时配置：服务于概览区/图谱，默认即拉取（沿用原页面初始化时加载、非懒加载的时机）
   const runtimeQuery = useQuery({
     queryKey: ['memory-runtime', 'config'],
     queryFn: () => getMemoryRuntimeConfig(),
   })
+  const { refetch: refetchRuntime } = runtimeQuery
   const runtimeConfig = runtimeQuery.data ?? null
   const runtimeErrorText = runtimeQuery.error
     ? runtimeQuery.error instanceof Error
@@ -101,8 +106,8 @@ export function useMemoryRuntimeConfig(statusDialogOpen = false): UseMemoryRunti
     : ''
 
   const refreshRuntimeConfig = useCallback(async () => {
-    await runtimeQuery.refetch()
-  }, [runtimeQuery])
+    await refetchRuntime()
+  }, [refetchRuntime])
 
   const setRuntimeConfig = useCallback(
     (next: MemoryRuntimeConfigPayload) => {
@@ -167,6 +172,12 @@ export function useMemoryRuntimeConfig(statusDialogOpen = false): UseMemoryRunti
       },
     })
 
+  const {
+    submit: submitVectorRebuildOp,
+    confirm: confirmVectorRebuildOp,
+    cancel: cancelVectorRebuildOp,
+  } = vectorRebuildPendingOp
+
   const openVectorRebuildDialog = useCallback(async () => {
     try {
       setVectorRebuildDialogOpenState(true)
@@ -175,7 +186,7 @@ export function useMemoryRuntimeConfig(statusDialogOpen = false): UseMemoryRunti
       const preview = payload.counts ?? null
       setVectorRebuildPreview(preview)
       // 预览完成后暂存待定操作，进入等待确认态
-      vectorRebuildPendingOp.submit({ preview })
+      submitVectorRebuildOp({ preview })
     } catch (error) {
       toast({
         title: '读取向量重建预览失败',
@@ -183,22 +194,22 @@ export function useMemoryRuntimeConfig(statusDialogOpen = false): UseMemoryRunti
         variant: 'destructive',
       })
     }
-  }, [toast, vectorRebuildPendingOp])
+  }, [submitVectorRebuildOp, toast])
 
   const confirmVectorRebuild = useCallback(async () => {
-    await vectorRebuildPendingOp.confirm()
-  }, [vectorRebuildPendingOp])
+    await confirmVectorRebuildOp()
+  }, [confirmVectorRebuildOp])
 
   // 对话框关闭时同步放弃待定操作，保持 dialogOpen 与 pending 一致
   const setVectorRebuildDialogOpen = useCallback(
     (open: boolean) => {
       setVectorRebuildDialogOpenState(open)
       if (!open) {
-        vectorRebuildPendingOp.cancel()
+        cancelVectorRebuildOp()
         setVectorRebuildPreview(null)
       }
     },
-    [vectorRebuildPendingOp]
+    [cancelVectorRebuildOp]
   )
 
   return useMemo(

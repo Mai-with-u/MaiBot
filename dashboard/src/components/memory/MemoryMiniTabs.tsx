@@ -29,9 +29,9 @@ export function MemoryMiniTabs<TValue extends string>({
     <TabsList
       data-memory-mini-tabs="true"
       className={cn(
-        'h-auto w-full flex-wrap justify-start gap-1 rounded-full border border-border/60',
+        'border-border/60 h-auto w-full flex-wrap justify-start gap-1 rounded-full border',
         'bg-muted/55 p-1 shadow-none [&>[data-modern-tab-indicator="pill"]]:rounded-full',
-        className,
+        className
       )}
     >
       {items.map((item) => (
@@ -40,9 +40,9 @@ export function MemoryMiniTabs<TValue extends string>({
           value={item.value}
           title={item.description}
           className={cn(
-            'rounded-full px-3.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors',
+            'text-muted-foreground rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors',
             'hover:text-foreground data-[state=active]:text-foreground',
-            triggerClassName,
+            triggerClassName
           )}
         >
           {item.label}

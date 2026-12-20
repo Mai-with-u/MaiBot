@@ -80,14 +80,10 @@
     --m-glass-outer-line: rgb(0 0 0 / 0.085);
     --m-glass-tail-top: rgb(255 255 255 / 0.68);
     --m-glass-tail-bottom: rgb(255 255 255 / 0.4);
-    --m-glass-shadow:
-      0 10px 30px -4px rgb(0 0 0 / 0.12),
-      0 2px 7px -1px rgb(0 0 0 / 0.06);
+    --m-glass-shadow: 0 10px 30px -4px rgb(0 0 0 / 0.12), 0 2px 7px -1px rgb(0 0 0 / 0.06);
     --m-glass-press-glow: rgb(255 255 255 / 0.52);
     --m-dock-platter-bg: color-mix(in srgb, hsl(var(--foreground)) 8.5%, rgb(255 255 255 / 0.35));
-    --m-dock-platter-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.68),
-      0 1px 3px rgb(0 0 0 / 0.06);
+    --m-dock-platter-shadow: inset 0 1px 0 rgb(255 255 255 / 0.68), 0 1px 3px rgb(0 0 0 / 0.06);
     --m-lens-bg: linear-gradient(
       180deg,
       rgb(255 255 255 / 0.44) 0%,
@@ -95,10 +91,8 @@
       rgb(255 255 255 / 0.34) 100%
     );
     --m-lens-shadow:
-      0 0 0 0.75px rgb(0 0 0 / 0.09),
-      inset 0 2px 5px rgb(255 255 255 / 0.8),
-      inset 0 -2px 4px rgb(255 255 255 / 0.45),
-      0 8px 22px -2px rgb(0 0 0 / 0.15);
+      0 0 0 0.75px rgb(0 0 0 / 0.09), inset 0 2px 5px rgb(255 255 255 / 0.8),
+      inset 0 -2px 4px rgb(255 255 255 / 0.45), 0 8px 22px -2px rgb(0 0 0 / 0.15);
   }
 
   .dark .m-glass,
@@ -126,14 +120,11 @@
     --m-glass-outer-line: rgb(0 0 0 / 0.56);
     --m-glass-tail-top: rgb(255 255 255 / 0.18);
     --m-glass-tail-bottom: rgb(255 255 255 / 0.09);
-    --m-glass-shadow:
-      0 12px 34px -4px rgb(0 0 0 / 0.52),
-      0 2px 8px -2px rgb(0 0 0 / 0.34);
+    --m-glass-shadow: 0 12px 34px -4px rgb(0 0 0 / 0.52), 0 2px 8px -2px rgb(0 0 0 / 0.34);
     --m-glass-press-glow: rgb(255 255 255 / 0.16);
     --m-dock-platter-bg: color-mix(in srgb, rgb(255 255 255 / 0.11) 70%, hsl(var(--card)) 30%);
     --m-dock-platter-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.22),
-      inset 0 -0.5px 0 rgb(255 255 255 / 0.08),
+      inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 -0.5px 0 rgb(255 255 255 / 0.08),
       0 1px 4px rgb(0 0 0 / 0.26);
     --m-lens-bg: linear-gradient(
       180deg,
@@ -142,10 +133,8 @@
       rgb(255 255 255 / 0.07) 100%
     );
     --m-lens-shadow:
-      0 0 0 0.75px rgb(0 0 0 / 0.5),
-      inset 0 2px 6px rgb(255 255 255 / 0.26),
-      inset 0 -2px 5px rgb(255 255 255 / 0.14),
-      0 10px 26px -2px rgb(0 0 0 / 0.45);
+      0 0 0 0.75px rgb(0 0 0 / 0.5), inset 0 2px 6px rgb(255 255 255 / 0.26),
+      inset 0 -2px 5px rgb(255 255 255 / 0.14), 0 10px 26px -2px rgb(0 0 0 / 0.45);
   }
 
   .m-glass {
@@ -498,7 +487,8 @@
     border-top: 0.5px solid var(--m-hairline);
   }
 
-  :root[data-dashboard-style='modern'] [data-dashboard-resource-row='true'][data-interactive='true']:hover {
+  :root[data-dashboard-style='modern']
+    [data-dashboard-resource-row='true'][data-interactive='true']:hover {
     transform: none;
     background-color: var(--m-surface-press);
   }
@@ -637,7 +627,9 @@
     gap: 2px;
   }
 
-  :root[data-dashboard-style='modern'] [data-dashboard-segmented-control='true'] > .dashboard-button {
+  :root[data-dashboard-style='modern']
+    [data-dashboard-segmented-control='true']
+    > .dashboard-button {
     border-radius: 9999px;
     padding-inline: 0.75rem;
   }
@@ -716,7 +708,9 @@
     [data-dashboard-tabs-list='true']:not([data-dashboard-folder-tabs] > *)
     > [data-dashboard-settings-tabs='true'][data-state='active'],
   :root[data-dashboard-style='modern']
-    [data-dashboard-tabs-list='true']:not([data-dashboard-folder-tabs] > *)[data-modern-tab-glide='underline']
+    [data-dashboard-tabs-list='true']:not(
+      [data-dashboard-folder-tabs] > *
+    )[data-modern-tab-glide='underline']
     > [data-dashboard-settings-tabs='true'][data-state='active'] {
     background-color: var(--m-surface-elevated);
     color: hsl(var(--foreground));
@@ -737,12 +731,16 @@
     gap: 0.5rem;
   }
 
-  :root[data-dashboard-style='modern'] [data-dashboard-folder-tabs] > [data-dashboard-tabs-list='true'] {
+  :root[data-dashboard-style='modern']
+    [data-dashboard-folder-tabs]
+    > [data-dashboard-tabs-list='true'] {
     gap: 0.5rem;
     padding: 2px;
   }
 
-  :root[data-dashboard-style='modern'] [data-dashboard-folder-tabs] [data-dashboard-tabs-trigger='true'] {
+  :root[data-dashboard-style='modern']
+    [data-dashboard-folder-tabs]
+    [data-dashboard-tabs-trigger='true'] {
     height: 2.375rem !important;
     padding: 0 1rem !important;
     margin-bottom: 0 !important;
@@ -1072,7 +1070,10 @@
     [data-config-field-path]
     [data-dynamic-field]
     + [data-dynamic-field],
-  :root[data-dashboard-style='modern'] [data-config-field-path] [data-config-row] + [data-config-row] {
+  :root[data-dashboard-style='modern']
+    [data-config-field-path]
+    [data-config-row]
+    + [data-config-row] {
     border-top: 0.5px solid var(--m-hairline);
     padding-top: 10px;
   }

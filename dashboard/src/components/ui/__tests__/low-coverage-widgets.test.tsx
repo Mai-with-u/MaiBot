@@ -1,31 +1,16 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import {
-  ChartContainer,
-  ChartLegendContent,
-  ChartStyle,
-  ChartTooltipContent,
-} from '../chart'
+import { ChartContainer, ChartLegendContent, ChartStyle, ChartTooltipContent } from '../chart'
 import { DraftNumberInput } from '../draft-number-input'
 import { ExtraParamsDialog } from '../extra-params-dialog'
 import { FloatingPanel } from '../floating-panel'
 import { KeyValueEditor } from '../key-value-editor'
 import { MultiSelect } from '../multi-select'
-
-// jsdom 未实现 Pointer Capture，浮动面板拖拽与 Radix 浮层会调用这些方法
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {}
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {}
-}
+import { Textarea } from '../textarea'
 
 const dndState = vi.hoisted(() => ({
   onDragEnd: undefined as
@@ -89,7 +74,11 @@ const MULTI_OPTIONS = [
 
 function setViewport(width: number, height: number) {
   Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width })
-  Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: height })
+  Object.defineProperty(window, 'innerHeight', {
+    configurable: true,
+    writable: true,
+    value: height,
+  })
 }
 
 function mockRect(
@@ -452,7 +441,9 @@ describe('ExtraParamsDialog', () => {
     )
 
     const dialog = screen.getByRole('dialog', { name: '编辑额外参数' })
-    expect(within(dialog).getByText('配置模型调用时的额外参数，支持嵌套对象和数组')).toBeInTheDocument()
+    expect(
+      within(dialog).getByText('配置模型调用时的额外参数，支持嵌套对象和数组')
+    ).toBeInTheDocument()
     const valueInput = within(dialog).getByDisplayValue('0.8')
     fireEvent.change(valueInput, { target: { value: '1.2' } })
     fireEvent.click(within(dialog).getByRole('button', { name: '保存' }))
@@ -503,12 +494,7 @@ describe('ExtraParamsDialog', () => {
     const onChange = vi.fn()
     const onOpenChange = vi.fn()
     render(
-      <ExtraParamsDialog
-        open
-        value={{ a: 1 }}
-        onChange={onChange}
-        onOpenChange={onOpenChange}
-      />
+      <ExtraParamsDialog open value={{ a: 1 }} onChange={onChange} onOpenChange={onOpenChange} />
     )
 
     await user.click(screen.getByRole('tab', { name: 'JSON 编辑' }))
@@ -650,13 +636,16 @@ describe('FloatingPanel', () => {
 describe('MultiSelect', () => {
   it('空选展示占位；未知值回退显示 value 本身', () => {
     const { rerender } = render(
-      <MultiSelect options={MULTI_OPTIONS} selected={[]} onChange={vi.fn()} placeholder="请选择水果" />
+      <MultiSelect
+        options={MULTI_OPTIONS}
+        selected={[]}
+        onChange={vi.fn()}
+        placeholder="请选择水果"
+      />
     )
     expect(screen.getByText('请选择水果')).toBeInTheDocument()
 
-    rerender(
-      <MultiSelect options={MULTI_OPTIONS} selected={['ghost']} onChange={vi.fn()} />
-    )
+    rerender(<MultiSelect options={MULTI_OPTIONS} selected={['ghost']} onChange={vi.fn()} />)
     expect(screen.getByText('ghost')).toBeInTheDocument()
   })
 
@@ -715,12 +704,7 @@ describe('MultiSelect', () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
     render(
-      <MultiSelect
-        options={MULTI_OPTIONS}
-        selected={['apple']}
-        onChange={onChange}
-        singleSelect
-      />
+      <MultiSelect options={MULTI_OPTIONS} selected={['apple']} onChange={onChange} singleSelect />
     )
     await user.click(getMultiSelectTrigger())
     await user.click(await screen.findByRole('option', { name: '樱桃' }))
@@ -813,11 +797,7 @@ describe('KeyValueEditor', () => {
     const onChange = vi.fn()
     const onValidationChange = vi.fn()
     render(
-      <KeyValueEditor
-        value={{}}
-        onChange={onChange}
-        onValidationChange={onValidationChange}
-      />
+      <KeyValueEditor value={{}} onChange={onChange} onValidationChange={onValidationChange} />
     )
     const user = userEvent.setup()
     await user.click(screen.getByRole('tab', { name: 'JSON 编辑' }))
@@ -854,6 +834,46 @@ describe('KeyValueEditor', () => {
     expect(screen.getByText('自定义占位')).toBeInTheDocument()
     expect(screen.getByText('0 个参数')).toBeInTheDocument()
   })
+
+  it('JSON 编辑器收到自身变更回流时保留用户输入空白与格式', async () => {
+    function ControlledEditor() {
+      const [val, setVal] = useState<Record<string, unknown>>({})
+      return (
+        <KeyValueEditor
+          value={val}
+          onChange={(next) => setVal({ ...next })}
+        />
+      )
+    }
+    const user = userEvent.setup()
+    render(<ControlledEditor />)
+    await user.click(screen.getByRole('tab', { name: 'JSON 编辑' }))
+    const textarea = screen.getByRole('textbox')
+
+    fireEvent.change(textarea, { target: { value: '{"top_p":0.9}' } })
+    expect(textarea).toHaveValue('{"top_p":0.9}')
+  })
+})
+
+describe('Textarea', () => {
+  it('带 min-h-[...] 时仍保持 autoResize，仅显式 h-[...] 或 autoResize=false 时禁用', () => {
+    const { container, rerender } = render(<Textarea className="min-h-[120px]" value="hello" readOnly />)
+    const textarea = container.querySelector('textarea')!
+    expect(textarea.style.overflowY).toBe('hidden')
+    expect(textarea.style.minHeight).toBe('60px')
+
+    rerender(<Textarea className="h-[120px]" value="hello" readOnly />)
+    expect(textarea.style.overflowY).toBe('')
+    expect(textarea.style.height).toBe('')
+    expect(textarea.style.minHeight).toBe('')
+
+    rerender(<Textarea value="hello" readOnly />)
+    expect(textarea.style.overflowY).toBe('hidden')
+
+    rerender(<Textarea value="hello" autoResize={false} readOnly />)
+    expect(textarea.style.overflowY).toBe('')
+    expect(textarea.style.height).toBe('')
+  })
 })
 
 describe('DraftNumberInput', () => {
@@ -882,12 +902,7 @@ describe('DraftNumberInput', () => {
     const onBlur = vi.fn()
     const onFocus = vi.fn()
     render(
-      <DraftNumberInput
-        value={3}
-        onValueChange={onValueChange}
-        onBlur={onBlur}
-        onFocus={onFocus}
-      />
+      <DraftNumberInput value={3} onValueChange={onValueChange} onBlur={onBlur} onFocus={onFocus} />
     )
     const input = screen.getByRole('spinbutton')
 
@@ -909,17 +924,13 @@ describe('DraftNumberInput', () => {
   })
 
   it('integer 截断小数；非法 value 回退 defaultValue，再不行落到 0', () => {
-    const { rerender } = render(
-      <DraftNumberInput value="3.8" integer onValueChange={vi.fn()} />
-    )
+    const { rerender } = render(<DraftNumberInput value="3.8" integer onValueChange={vi.fn()} />)
     expect(screen.getByRole('spinbutton')).toHaveValue(3)
 
     rerender(<DraftNumberInput value="nope" defaultValue={8} integer onValueChange={vi.fn()} />)
     expect(screen.getByRole('spinbutton')).toHaveValue(8)
 
-    rerender(
-      <DraftNumberInput value="nope" defaultValue="still-nope" onValueChange={vi.fn()} />
-    )
+    rerender(<DraftNumberInput value="nope" defaultValue="still-nope" onValueChange={vi.fn()} />)
     expect(screen.getByRole('spinbutton')).toHaveValue(0)
 
     rerender(<DraftNumberInput value={Number.NaN} onValueChange={vi.fn()} />)

@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 
 class LegacyPlatformDriver(PlatformIODriver):
-    """面向 ``UniversalMessageSender`` 旧链的 Platform IO 驱动。"""
+    """通过 WebUI 或旧版消息服务发送预处理后的消息。"""
 
     def __init__(
         self,
@@ -61,17 +61,7 @@ class LegacyPlatformDriver(PlatformIODriver):
         if isinstance(metadata, dict):
             show_log = bool(metadata.get("show_log", False))
 
-        try:
-            sent = await send_prepared_message_to_platform(message, show_log=show_log)
-        except Exception as exc:
-            return DeliveryReceipt(
-                internal_message_id=message.message_id,
-                route_key=route_key,
-                status=DeliveryStatus.FAILED,
-                driver_id=self.driver_id,
-                driver_kind=self.descriptor.kind,
-                error=str(exc),
-            )
+        sent = await send_prepared_message_to_platform(message, show_log=show_log)
 
         if not sent:
             return DeliveryReceipt(

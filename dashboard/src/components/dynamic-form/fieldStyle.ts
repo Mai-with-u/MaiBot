@@ -10,12 +10,10 @@ export function isAdvancedField(schema?: ConfigSchema | FieldSchema): boolean {
 
 export function fieldTitleClassName(
   schema: ConfigSchema | FieldSchema | undefined,
-  className?: string,
+  className?: string
 ) {
   return cn(
     className,
-    isAdvancedField(schema)
-      ? advancedFieldTitleClassName
-      : normalFieldTitleClassName,
+    isAdvancedField(schema) ? advancedFieldTitleClassName : normalFieldTitleClassName
   )
 }

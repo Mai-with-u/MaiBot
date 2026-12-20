@@ -99,97 +99,105 @@ const ConversationItem = memo(function ConversationItem({
   )
 })
 
-const ObservedConversationItem = memo(function ObservedConversationItem({
-  session,
-  status,
-  latestMessage,
-  active,
-  onSelect,
-  onOpenSettings,
-}: {
-  session: SessionInfo
-  status?: StageStatusInfo
-  latestMessage?: ObservedMessagePreview
-  active: boolean
-  onSelect: (sessionId: string) => void
-  onOpenSettings: (sessionId: string) => void
-}) {
-  const { t } = useTranslation()
-  const targetId = session.isGroupChat ? session.groupId : session.userId
-  const targetType = session.isGroupChat ? 'group' : 'user'
-  const avatarUrl = useResolvedAvatarUrl(session.platform, targetId ?? undefined, targetType)
-  // 最新消息预览：优先正文，纯媒体消息退回媒体占位文案
-  const messagePreview =
-    latestMessage?.content || latestMessage?.mediaText || t('chat.sidebar.emptyPreview')
-  const previewText =
-    session.isGroupChat && latestMessage?.speakerName
-      ? `${latestMessage.speakerName}: ${messagePreview}`
-      : messagePreview
-  return (
-    <ObservedConversationHoverCard
-      sessionId={session.sessionId}
-      name={session.sessionName}
-      platform={session.platform}
-      targetId={targetId}
-      isGroupChat={session.isGroupChat}
-      status={status?.stage ? <StageStatusLabel status={status} /> : '暂无运行状态'}
-      preview={previewText}
-    >
-      <ConversationListItem
-        title={session.sessionName}
+const ObservedConversationItem = memo(
+  function ObservedConversationItem({
+    session,
+    status,
+    latestMessage,
+    active,
+    onSelect,
+    onOpenSettings,
+  }: {
+    session: SessionInfo
+    status?: StageStatusInfo
+    latestMessage?: ObservedMessagePreview
+    active: boolean
+    onSelect: (sessionId: string) => void
+    onOpenSettings: (sessionId: string) => void
+  }) {
+    const { t } = useTranslation()
+    const targetId = session.isGroupChat ? session.groupId : session.userId
+    const targetType = session.isGroupChat ? 'group' : 'user'
+    const avatarUrl = useResolvedAvatarUrl(session.platform, targetId ?? undefined, targetType)
+    // 最新消息预览：优先正文，纯媒体消息退回媒体占位文案
+    const messagePreview =
+      latestMessage?.content || latestMessage?.mediaText || t('chat.sidebar.emptyPreview')
+    const previewText =
+      session.isGroupChat && latestMessage?.speakerName
+        ? `${latestMessage.speakerName}: ${messagePreview}`
+        : messagePreview
+    return (
+      <ObservedConversationHoverCard
+        sessionId={session.sessionId}
+        name={session.sessionName}
+        platform={session.platform}
+        targetId={targetId}
+        isGroupChat={session.isGroupChat}
+        status={status?.stage ? <StageStatusLabel status={status} /> : '暂无运行状态'}
         preview={previewText}
-        selected={active}
-        onSelect={() => onSelect(session.sessionId)}
-        avatar={<ConversationAvatar src={avatarUrl} name={session.sessionName} />}
-        status={
-          <span className="inline-flex min-w-0 max-w-full items-center gap-1">
-            <StatusIndicator
-              variant="inline"
-              status={getStageStatusLight(status)}
-            />
-            {status?.stage && <span className="truncate"><StageStatusLabel status={status} /></span>}
-          </span>
-        }
-        actions={isFocusFlowId(session.sessionId) ? undefined : (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={t('chat.sidebar.openSettings', { name: session.sessionName })}
-                onClick={() => onOpenSettings(session.sessionId)}
-              >
-                <Settings />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              {t('chat.sidebar.openSettings', { name: session.sessionName })}
-            </TooltipContent>
-          </Tooltip>
-        )}
-      />
+      >
+        <ConversationListItem
+          title={session.sessionName}
+          preview={previewText}
+          selected={active}
+          onSelect={() => onSelect(session.sessionId)}
+          avatar={<ConversationAvatar src={avatarUrl} name={session.sessionName} />}
+          status={
+            <span className="inline-flex max-w-full min-w-0 items-center gap-1">
+              <StatusIndicator variant="inline" status={getStageStatusLight(status)} />
+              {status?.stage && (
+                <span className="truncate">
+                  <StageStatusLabel status={status} />
+                </span>
+              )}
+            </span>
+          }
+          actions={
+            isFocusFlowId(session.sessionId) ? undefined : (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={t('chat.sidebar.openSettings', { name: session.sessionName })}
+                    onClick={() => onOpenSettings(session.sessionId)}
+                  >
+                    <Settings />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="right">
+                  {t('chat.sidebar.openSettings', { name: session.sessionName })}
+                </TooltipContent>
+              </Tooltip>
+            )
+          }
+        />
       </ObservedConversationHoverCard>
-  )
-}, (previous, next) => {
-  // 父页面会重建会话/预览对象，只比较本行实际使用的字段。
-  // 活动时间由父列表用于排序，事件数量不参与本行展示；稳定的 sessionId key 让 React 移动原有行。
-  return previous.active === next.active
-    && previous.onSelect === next.onSelect
-    && previous.onOpenSettings === next.onOpenSettings
-    && previous.session.sessionId === next.session.sessionId
-    && previous.session.sessionName === next.session.sessionName
-    && previous.session.isGroupChat === next.session.isGroupChat
-    && previous.session.platform === next.session.platform
-    && previous.session.groupId === next.session.groupId
-    && previous.session.userId === next.session.userId
-    && previous.status?.agentState === next.status?.agentState
-    && previous.status?.stage === next.status?.stage
-    && previous.status?.waitUntil === next.status?.waitUntil
-    && previous.latestMessage?.content === next.latestMessage?.content
-    && previous.latestMessage?.mediaText === next.latestMessage?.mediaText
-    && previous.latestMessage?.speakerName === next.latestMessage?.speakerName
-})
+    )
+  },
+  (previous, next) => {
+    // 父页面会重建会话/预览对象，只比较本行实际使用的字段。
+    // 活动时间由父列表用于排序，事件数量不参与本行展示；稳定的 sessionId key 让 React 移动原有行。
+    return (
+      previous.active === next.active &&
+      previous.onSelect === next.onSelect &&
+      previous.onOpenSettings === next.onOpenSettings &&
+      previous.session.sessionId === next.session.sessionId &&
+      previous.session.sessionName === next.session.sessionName &&
+      previous.session.isGroupChat === next.session.isGroupChat &&
+      previous.session.platform === next.session.platform &&
+      previous.session.groupId === next.session.groupId &&
+      previous.session.userId === next.session.userId &&
+      previous.status?.agentState === next.status?.agentState &&
+      previous.status?.stage === next.status?.stage &&
+      previous.status?.waitUntil === next.status?.waitUntil &&
+      previous.latestMessage?.content === next.latestMessage?.content &&
+      previous.latestMessage?.mediaText === next.latestMessage?.mediaText &&
+      previous.latestMessage?.speakerName === next.latestMessage?.speakerName
+    )
+  }
+)
 
 export function ChatWorkspaceSidebar({
   className,
@@ -209,9 +217,15 @@ export function ChatWorkspaceSidebar({
   onClose,
 }: ChatWorkspaceSidebarProps) {
   const { t } = useTranslation()
+  const botName =
+    tabs.find((tab) => tab.id === 'webui-default')?.sessionInfo.bot_name?.trim() ||
+    t('chat.botNameFallback')
   const [searchQuery, setSearchQuery] = useState('')
   const sortedObservedSessions = useMemo(
-    () => Array.from(observedSessions.values()).filter((session) => session.platform !== 'internal').sort((a, b) => b.lastActivity - a.lastActivity),
+    () =>
+      Array.from(observedSessions.values())
+        .filter((session) => session.platform !== 'internal')
+        .sort((a, b) => b.lastActivity - a.lastActivity),
     [observedSessions]
   )
 
@@ -225,22 +239,34 @@ export function ChatWorkspaceSidebar({
       )
     : tabs
   const filteredObservedSessions = useMemo(
-    () => normalizedQuery
-      ? sortedObservedSessions.filter((session) =>
-          session.sessionName.toLowerCase().includes(normalizedQuery)
-        )
-      : sortedObservedSessions,
+    () =>
+      normalizedQuery
+        ? sortedObservedSessions.filter((session) =>
+            session.sessionName.toLowerCase().includes(normalizedQuery)
+          )
+        : sortedObservedSessions,
     [normalizedQuery, sortedObservedSessions]
   )
   const observedSections = [
-    { title: 'Focus 共享流', sessions: filteredObservedSessions.filter((session) => isFocusFlowId(session.sessionId)) },
-    { title: '聊天会话', sessions: filteredObservedSessions.filter((session) => !isFocusFlowId(session.sessionId)) },
+    {
+      title: 'Focus 共享流',
+      sessions: filteredObservedSessions.filter((session) => isFocusFlowId(session.sessionId)),
+    },
+    {
+      title: '聊天会话',
+      sessions: filteredObservedSessions.filter((session) => !isFocusFlowId(session.sessionId)),
+    },
   ].filter((section) => section.sessions.length > 0)
-  const showAgent = agentEnabled && (!normalizedQuery || t('sidebar.menu.agent').toLowerCase().includes(normalizedQuery))
+  const showAgent =
+    agentEnabled &&
+    (!normalizedQuery || t('sidebar.menu.agent').toLowerCase().includes(normalizedQuery))
   const showLocalSection = !normalizedQuery || filteredTabs.length > 0
   const showObservedSection = !normalizedQuery || filteredObservedSessions.length > 0
   const showNoResults =
-    normalizedQuery.length > 0 && !showAgent && filteredTabs.length === 0 && filteredObservedSessions.length === 0
+    normalizedQuery.length > 0 &&
+    !showAgent &&
+    filteredTabs.length === 0 &&
+    filteredObservedSessions.length === 0
 
   return (
     <PageFrame asChild>
@@ -286,7 +312,9 @@ export function ChatWorkspaceSidebar({
                 {filteredTabs.map((tab) => (
                   <ConversationItem
                     key={tab.id}
-                    active={!agentActive && activeObservedSessionId === null && activeTabId === tab.id}
+                    active={
+                      !agentActive && activeObservedSessionId === null && activeTabId === tab.id
+                    }
                     tab={tab}
                     onSwitch={onSwitch}
                     onClose={onClose}
@@ -318,7 +346,7 @@ export function ChatWorkspaceSidebar({
                 id="chat-sidebar-observed-heading"
                 className="text-muted-foreground px-2.5 pt-0.5 pb-1 text-[11px] font-medium tracking-wide"
               >
-                {t('chat.sidebar.observedChats')}
+                {t('chat.sidebar.observedChats', { name: botName })}
                 <span>{filteredObservedSessions.length}</span>
               </h2>
               <DataPanel padding="none" className="flex min-h-0 flex-1 flex-col">
@@ -341,7 +369,9 @@ export function ChatWorkspaceSidebar({
                     ) : (
                       observedSections.map((section) => (
                         <div key={section.title}>
-                          <h3 className="text-muted-foreground px-2.5 pt-2 pb-1 text-xs">{section.title}</h3>
+                          <h3 className="text-muted-foreground px-2.5 pt-2 pb-1 text-xs">
+                            {section.title}
+                          </h3>
                           {section.sessions.map((session) => (
                             <ObservedConversationItem
                               key={session.sessionId}

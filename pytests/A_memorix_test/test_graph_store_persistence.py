@@ -1,21 +1,22 @@
 from __future__ import annotations
 
-import json
-import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+import json
+import os
+import sqlite3
+import time
 
 import pytest
 
 try:
     from src.A_memorix.core.storage.graph_store import GraphStore
 except SystemExit as exc:
-    GraphStore = None  # type: ignore[assignment]
-    IMPORT_ERROR = f"config initialization exited during import: {exc}"
-else:
-    IMPORT_ERROR = None
-
-
-pytestmark = pytest.mark.skipif(IMPORT_ERROR is not None, reason=IMPORT_ERROR or "")
+    pytest.skip(
+        f"config initialization exited during import: {exc}",
+        allow_module_level=True,
+    )
 
 
 def _build_empty_graph_metadata() -> dict:
@@ -151,7 +152,7 @@ def test_graph_store_failed_mirror_save_does_not_activate_partial_snapshot(
 
     store.add_edges([("Bob", "Carol")], relation_hashes=["rel-2"])
 
-    def fail_edge_map(_data_dir: Path) -> bool:
+    def fail_edge_map(_data_dir: Path, _edge_hash_map: dict) -> bool:
         raise sqlite3.OperationalError("forced edge map failure")
 
     monkeypatch.setattr(store, "_save_edge_hash_map", fail_edge_map)
@@ -164,6 +165,47 @@ def test_graph_store_failed_mirror_save_does_not_activate_partial_snapshot(
 
     assert active_after == active_before
     assert reloaded.num_edges == 1
+
+
+def test_graph_mutation_during_snapshot_keeps_disk_mirrors_consistent(tmp_path, monkeypatch):
+    data_dir = tmp_path / "graph"
+    db = tmp_path / "metadata" / "metadata.db"
+    db.parent.mkdir()
+    db.touch()
+    store = GraphStore(data_dir=data_dir)
+    store.add_edges([("a", "b")], relation_hashes=["r1"])
+    captured, release = Event(), Event()
+    prepare = store._prepare_snapshot
+
+    def hold_snapshot(*args):
+        captured.set()
+        assert release.wait(5)
+        return prepare(*args)
+
+    monkeypatch.setattr(store, "_prepare_snapshot", hold_snapshot)
+    with ThreadPoolExecutor(2) as workers:
+        saving = workers.submit(store.save)
+        try:
+            assert captured.wait(5)
+            workers.submit(store.add_edges, [("b", "c")], relation_hashes=["r2"]).result(5)
+        finally:
+            release.set()
+        saving.result(5)
+
+    def check_saved(expected):
+        reloaded = GraphStore(data_dir=data_dir)
+        reloaded.load()
+        assert reloaded.num_edges == len(expected)
+        assert {h for _, _, hashes in reloaded.iter_edge_hash_entries() for h in hashes} == expected
+        with sqlite3.connect(db) as conn:
+            assert {r[0] for r in conn.execute("SELECT relation_hash FROM graph_edge_relation_map")} == expected
+        generation = json.loads((data_dir / "graph_snapshot.json").read_text())["generation"]
+        snapshot = data_dir / "graph_snapshots" / generation / "graph_adjacency.npz"
+        assert snapshot.read_bytes() == (data_dir / "graph_adjacency.npz").read_bytes()
+
+    check_saved({"r1"})
+    store.save()
+    check_saved({"r1", "r2"})
 
 
 def test_graph_store_cleanup_failure_does_not_mask_activated_snapshot(
@@ -184,3 +226,65 @@ def test_graph_store_cleanup_failure_does_not_mask_activated_snapshot(
     reloaded = GraphStore(data_dir=data_dir)
     reloaded.load()
     assert reloaded.num_edges == 1
+
+
+@pytest.mark.parametrize("on_startup", [True, False])
+def test_only_expired_graph_temps_are_collected(tmp_path, on_startup):
+    store = GraphStore(data_dir=tmp_path, snapshot_tmp_max_age_hours=2)
+    root = tmp_path / "graph_snapshots"
+    root.mkdir()
+    old = time.time() - 3 * 3600
+    expired = root / (".graph-" + "a" * 32 + ".tmp")
+    busy = root / (".graph-" + "b" * 32 + ".tmp")
+    fresh = root / (".graph-" + "c" * 32 + ".tmp")
+    foreign = root / ".graph-manual.tmp"
+    backup = root / "backup"
+    for folder in (expired, busy, fresh, foreign, backup):
+        folder.mkdir()
+        child = folder / "graph_metadata.json"
+        child.write_text("{}", encoding="utf8")
+        if folder != busy:
+            os.utime(child, (old, old))
+        if folder != fresh:
+            os.utime(folder, (old, old))
+    if on_startup:
+        store.cleanup_stale_snapshot_temps()
+    else:
+        store.save()
+    assert not expired.exists()
+    assert all(folder.exists() for folder in (busy, fresh, foreign, backup))
+
+
+@pytest.mark.parametrize("retain", [1, 2, 4])
+def test_graph_retention_includes_active_generation(tmp_path, retain):
+    store = GraphStore(data_dir=tmp_path, snapshot_retention=retain)
+    root = tmp_path / "graph_snapshots"
+    for _ in range(6):
+        store.save()
+    active = json.loads((tmp_path / "graph_snapshot.json").read_text())["generation"]
+    assert (root / active / "graph_metadata.json").is_file()
+    assert len(list(root.iterdir())) == retain
+    store.load()
+
+
+@pytest.mark.parametrize("operation", ["get_neighbors", "compute_pagerank", "get_incident_relation_hashes"])
+def test_graph_read_waits_for_writer(tmp_path: Path, operation: str) -> None:
+    graph = GraphStore(data_dir=tmp_path)
+    graph.add_edges([("a", "b")], relation_hashes=["ab"])
+    started = Event()
+
+    def read():
+        started.set()
+        if operation == "compute_pagerank":
+            return graph.compute_pagerank()
+        if operation == "get_neighbors":
+            return graph.get_neighbors("a")
+        return graph.get_incident_relation_hashes("a")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with graph._state_lock:
+            future = pool.submit(read)
+            assert started.wait(2)
+            assert not future.done()
+            graph.clear()
+        assert not future.result(timeout=3)

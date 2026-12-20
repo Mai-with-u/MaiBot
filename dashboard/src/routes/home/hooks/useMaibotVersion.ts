@@ -2,12 +2,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import {
-  getVersionCompatibility,
-  type VersionCompatibilityResult,
-} from '@/lib/version-compatibility-api'
-
-
 const HITOKOTO_SETTINGS_STORAGE_KEY = 'maibot-home-hitokoto-settings-v1'
 const HITOKOTO_INDEX_STORAGE_KEY = 'maibot-home-hitokoto-index-v1'
 const HITOKOTO_REQUEST_TIMEOUT_MS = 8000
@@ -78,8 +72,6 @@ export function useMaibotVersion() {
   const [hitokoto, setHitokoto] = useState<{ hitokoto: string; from: string } | null>(null)
   const [hitokotoLoading, setHitokotoLoading] = useState(true)
   const [hitokotoSettings, setHitokotoSettings] = useState(loadHitokotoSettings)
-  const [versionCompatibility, setVersionCompatibility] =
-    useState<VersionCompatibilityResult | null>(null)
   const hitokotoIndexRef = useRef(loadHitokotoIndex())
   const hitokotoSettingsRef = useRef(hitokotoSettings)
   const hitokotoRequestRef = useRef<AbortController | null>(null)
@@ -92,26 +84,6 @@ export function useMaibotVersion() {
       isMountedRef.current = false
       hitokotoRequestRef.current?.abort()
     }
-  }, [])
-
-  useEffect(() => {
-    const controller = new AbortController()
-
-    const loadVersionCompatibility = async () => {
-      try {
-        const result = await getVersionCompatibility(controller.signal)
-        if (!controller.signal.aborted) {
-          setVersionCompatibility(result)
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          console.debug('检查版本匹配状态失败:', error)
-        }
-      }
-    }
-
-    void loadVersionCompatibility()
-    return () => controller.abort()
   }, [])
 
   const loadHitokoto = useCallback(
@@ -206,7 +178,6 @@ export function useMaibotVersion() {
     hitokoto,
     hitokotoLoading,
     hitokotoSettings,
-    versionCompatibility,
     fetchHitokoto,
     saveHitokotoSettings,
   }

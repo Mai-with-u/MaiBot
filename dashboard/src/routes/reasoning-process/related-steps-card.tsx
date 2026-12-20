@@ -1,4 +1,4 @@
-import { Brain, Database, GitBranch, Loader2, MessageSquare, WandSparkles } from 'lucide-react'
+import { Brain, Database, GitBranch, MessageSquare, WandSparkles } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import type { ReasoningToolCallRecord } from '@/lib/reasoning-process-api'
@@ -16,13 +16,11 @@ function stepIcon(stage: string) {
 export function RelatedStepsCard({
   records,
   current,
-  loading,
   error,
   onSelect,
 }: {
   records: ReasoningToolCallRecord[]
   current: { stage: string; session_id: string; stem: string }
-  loading: boolean
   error: string | null
   onSelect: (record: ReasoningToolCallRecord) => void
 }) {
@@ -34,11 +32,7 @@ export function RelatedStepsCard({
       <div className="text-muted-foreground mb-2 flex items-center gap-1.5 text-xs">
         <GitBranch className="h-3.5 w-3.5" />
         <span className="text-foreground font-medium">关联步骤</span>
-        {loading ? (
-          <Loader2 className="h-3 w-3 animate-spin" />
-        ) : (
-          <span>{records.length} 个步骤</span>
-        )}
+        {!error && <span>{records.length} 个步骤</span>}
         <span className="ml-auto">按记录时间排列</span>
       </div>
       {error ? (
@@ -73,12 +67,14 @@ export function RelatedStepsCard({
                     {formatStageName(record.stage)}
                     {active && ' · 当前'}
                   </span>
-                  <span className="text-muted-foreground text-xs font-normal tabular-nums">{time}</span>
+                  <span className="text-muted-foreground text-xs font-normal tabular-nums">
+                    {time}
+                  </span>
                 </span>
               </Button>
             )
           })}
-          {!loading && records.length <= 1 && (
+          {records.length <= 1 && (
             <span className="text-muted-foreground self-center text-xs">尚无其他关联记录</span>
           )}
         </div>

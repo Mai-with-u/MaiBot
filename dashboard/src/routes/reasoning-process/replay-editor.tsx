@@ -1,6 +1,6 @@
 /* eslint-disable react-refresh/only-export-components -- Replay 编辑组件需与其 Item 编辑工厂共同导出。 */
 
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { Braces, FileText, Loader2, Play, Plus, Trash2, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -26,7 +26,6 @@ import {
   type ReasoningPromptFile,
   type ReasoningReplayResponse,
 } from '@/lib/reasoning-process-api'
-import { cn } from '@/lib/utils'
 import {
   ContextItemImagePreview,
   ContextItemTimeline,
@@ -35,6 +34,7 @@ import {
 } from './context-items'
 import { GenerationAttemptTimeline } from './generation-attempts'
 import {
+  formatDurationMs,
   isRecord,
   normalizeContextItemSnapshot,
   normalizeGenerationAttempt,
@@ -42,11 +42,8 @@ import {
 } from './schema'
 
 const REPLAY_COUNT_MAX = 20
-function formatDurationMs(durationMs: number | null): string {
-  if (durationMs === null || !Number.isFinite(durationMs)) return ''
-  if (durationMs < 1000) return `${durationMs.toFixed(durationMs >= 100 ? 0 : 1)} ms`
-  return `${(durationMs / 1000).toFixed(2)} s`
-}
+const EMPTY_AVATAR_MAP = {}
+const EMPTY_BOT_SELF_NAMES = new Set<string>()
 
 export type EditableReplayItem = {
   id: string
@@ -65,40 +62,11 @@ export type ReplayModelOption = {
   name: string
 }
 
-export function unwrapModelConfigPayload(payload: unknown): Record<string, unknown> {
-  if (!payload || typeof payload !== 'object') {
-    return {}
-  }
-
-  const record = payload as Record<string, unknown>
-  const config = record.config
-  return config && typeof config === 'object' ? (config as Record<string, unknown>) : record
-}
-
-export function normalizeReplayModelOptions(payload: unknown): ReplayModelOption[] {
-  const config = unwrapModelConfigPayload(payload)
-  const rawModels = config.models
-  if (!Array.isArray(rawModels)) {
-    return []
-  }
-
-  return rawModels
-    .map((item) => {
-      if (!item || typeof item !== 'object') {
-        return null
-      }
-
-      const record = item as Record<string, unknown>
-      const name = String(record.name ?? '').trim()
-      if (!name) {
-        return null
-      }
-
-      return {
-        name,
-      }
-    })
-    .filter((item): item is ReplayModelOption => item !== null)
+export function normalizeReplayModelOptions(models: unknown[]): ReplayModelOption[] {
+  return models.flatMap((item) => {
+    const name = isRecord(item) && typeof item.name === 'string' ? item.name.trim() : ''
+    return name ? [{ name }] : []
+  })
 }
 
 export function createEditableReplayItems(
@@ -150,16 +118,11 @@ export function parseEditableReplayItems(items: EditableReplayItem[]): ContextIt
   })
 }
 
-type ReplayTextPart = {
-  index: number
-  text: string
-}
-
 type ReplayBodyPart =
   | { type: 'text'; index: number; text: string; textIndex: number }
   | { type: 'image'; index: number; image: ContextItemImage; imageIndex: number }
 
-function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
+export function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
   let parsed: unknown
   try {
     parsed = JSON.parse(jsonText) as unknown
@@ -186,41 +149,61 @@ function getReplayBodyParts(jsonText: string): ReplayBodyPart[] {
   })
 }
 
-export function getReplayTextParts(jsonText: string): ReplayTextPart[] {
-  try {
-    const parsed = JSON.parse(jsonText) as unknown
-    if (!isRecord(parsed) || !Array.isArray(parsed.parts)) return []
-    return parsed.parts.flatMap((part, index) =>
-      isRecord(part) && part.type === 'text' && typeof part.text === 'string'
-        ? [{ index, text: part.text }]
-        : []
-    )
-  } catch {
-    return []
-  }
-}
-
-export function updateReplayTextPart(jsonText: string, partIndex: number, text: string): string {
+export function applyReplayTextParts(
+  jsonText: string,
+  textOverrides: Record<number, string>
+): string {
+  const entries = Object.entries(textOverrides)
+  if (entries.length === 0) return jsonText
   const parsed = JSON.parse(jsonText) as unknown
-  if (!isRecord(parsed) || !Array.isArray(parsed.parts) || !isRecord(parsed.parts[partIndex])) {
+  if (!isRecord(parsed) || !Array.isArray(parsed.parts)) {
     throw new Error('无法更新正文：Item 的 parts 结构无效')
   }
-  const parts = parsed.parts.map((part, index) =>
-    index === partIndex && isRecord(part) ? { ...part, text } : part
-  )
+  const parts = [...parsed.parts]
+  for (const [rawIndex, text] of entries) {
+    const partIndex = Number(rawIndex)
+    const part = parts[partIndex]
+    if (!Number.isInteger(partIndex) || !isRecord(part)) {
+      throw new Error('无法更新正文：Item 的 parts 结构无效')
+    }
+    parts[partIndex] = { ...part, text }
+  }
   return JSON.stringify({ ...parsed, parts }, null, 2)
 }
 
-function ReplayItemBodyEditor({
+export function updateReplayTextPart(jsonText: string, partIndex: number, text: string): string {
+  return applyReplayTextParts(jsonText, { [partIndex]: text })
+}
+
+export function flushReplayTextOverrides(
+  items: EditableReplayItem[],
+  overrides: ReadonlyMap<string, Record<number, string>>
+): EditableReplayItem[] {
+  if (overrides.size === 0) return items
+  return items.map((item) => {
+    const itemOverrides = overrides.get(item.id)
+    if (!itemOverrides || Object.keys(itemOverrides).length === 0) return item
+    return { ...item, jsonText: applyReplayTextParts(item.jsonText, itemOverrides) }
+  })
+}
+
+const ReplayItemBodyEditor = memo(function ReplayItemBodyEditor({
   item,
   updateItem,
+  textOverridesRef,
 }: {
   item: EditableReplayItem
   updateItem: (id: string, patch: Partial<EditableReplayItem>) => void
+  textOverridesRef?: MutableRefObject<Map<string, Record<number, string>>>
 }) {
   const [showJson, setShowJson] = useState(false)
-  const bodyParts = getReplayBodyParts(item.jsonText)
-  const textParts = getReplayTextParts(item.jsonText)
+  const [localTexts, setLocalTexts] = useState<Record<number, string>>({})
+  const pendingTextsRef = useRef<Record<number, string>>({})
+  const bodyParts = useMemo(() => getReplayBodyParts(item.jsonText), [item.jsonText])
+  const textPartCount = useMemo(
+    () => bodyParts.reduce((count, part) => count + (part.type === 'text' ? 1 : 0), 0),
+    [bodyParts]
+  )
   const hasReadableContent = bodyParts.length > 0
 
   const updateJsonText = (jsonText: string) => {
@@ -229,6 +212,31 @@ function ReplayItemBodyEditor({
       jsonText,
       ...(itemTypeMatch ? { itemType: itemTypeMatch[1] } : {}),
     })
+  }
+
+  const flushLocalTexts = () => {
+    const pending = pendingTextsRef.current
+    if (Object.keys(pending).length === 0) return
+    pendingTextsRef.current = {}
+    textOverridesRef?.current.delete(item.id)
+    setLocalTexts({})
+    updateItem(item.id, { jsonText: applyReplayTextParts(item.jsonText, pending) })
+  }
+
+  const handleTextChange = (partIndex: number, text: string) => {
+    const nextPending = { ...pendingTextsRef.current, [partIndex]: text }
+    pendingTextsRef.current = nextPending
+    textOverridesRef?.current.set(item.id, nextPending)
+    setLocalTexts(nextPending)
+  }
+
+  const handleToggleJson = () => {
+    if (!showJson) {
+      flushLocalTexts()
+      setShowJson(true)
+      return
+    }
+    setShowJson(false)
   }
 
   return (
@@ -245,15 +253,12 @@ function ReplayItemBodyEditor({
             ) : (
               <div key={part.index} className="space-y-1.5">
                 <Label className="text-muted-foreground text-xs">
-                  {textParts.length > 1 ? `正文 ${part.textIndex + 1}` : '正文'}
+                  {textPartCount > 1 ? `正文 ${part.textIndex + 1}` : '正文'}
                 </Label>
                 <Textarea
-                  value={part.text}
-                  onChange={(event) => {
-                    updateJsonText(
-                      updateReplayTextPart(item.jsonText, part.index, event.target.value)
-                    )
-                  }}
+                  value={localTexts[part.index] ?? part.text}
+                  onChange={(event) => handleTextChange(part.index, event.target.value)}
+                  onBlur={flushLocalTexts}
                   minHeight={80}
                   maxHeight={560}
                   className="text-sm leading-6"
@@ -281,7 +286,7 @@ function ReplayItemBodyEditor({
             variant="outline"
             size="sm"
             className="h-8 gap-1.5"
-            onClick={() => setShowJson((current) => !current)}
+            onClick={handleToggleJson}
           >
             {showJson ? <FileText className="h-3.5 w-3.5" /> : <Braces className="h-3.5 w-3.5" />}
             {showJson ? '正文编辑' : 'JSON 编辑'}
@@ -290,7 +295,7 @@ function ReplayItemBodyEditor({
       </div>
     </div>
   )
-}
+})
 
 // 后端 /replay 的 generation_attempts 是 serialize_generation_attempt 输出的精简结构（仅元数据与 error），
 // 而 GenerationAttemptTimeline 渲染依赖 attempt 上的完整字段；与详情页一致地规范化补齐默认值。
@@ -325,13 +330,14 @@ export function formatReplayTokenSummary(result: ReasoningReplayResponse): strin
   return parts.join(' · ')
 }
 
-export function ReplayItemEditorColumn({
+export const ReplayItemEditorColumn = memo(function ReplayItemEditorColumn({
   selectedTitle,
   items,
   updateItem,
   addItem,
   deleteItem,
   onClose,
+  textOverridesRef,
 }: {
   selectedTitle: string
   items: EditableReplayItem[]
@@ -339,6 +345,7 @@ export function ReplayItemEditorColumn({
   addItem: () => void
   deleteItem: (id: string) => void
   onClose: () => void
+  textOverridesRef?: MutableRefObject<Map<string, Record<number, string>>>
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -396,7 +403,11 @@ export function ReplayItemEditorColumn({
                     <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>
-                <ReplayItemBodyEditor item={item} updateItem={updateItem} />
+                <ReplayItemBodyEditor
+                  item={item}
+                  updateItem={updateItem}
+                  textOverridesRef={textOverridesRef}
+                />
               </section>
             ))
           )}
@@ -404,9 +415,9 @@ export function ReplayItemEditorColumn({
       </ScrollArea>
     </div>
   )
-}
+})
 
-export function ReplayResultItem({ item }: { item: ReplayRunResult }) {
+export const ReplayResultItem = memo(function ReplayResultItem({ item }: { item: ReplayRunResult }) {
   const result = item.result
 
   if (!result) {
@@ -442,32 +453,35 @@ export function ReplayResultItem({ item }: { item: ReplayRunResult }) {
       <ContextItemTimeline
         title="重放输出"
         items={result.output_items}
-        avatarMap={{}}
-        botSelfNames={new Set<string>()}
+        avatarMap={EMPTY_AVATAR_MAP}
+        botSelfNames={EMPTY_BOT_SELF_NAMES}
       />
     </div>
   )
-}
+})
 
-export function ReasoningReplayPanel({
-  open,
+export const ReasoningReplayPanel = memo(function ReasoningReplayPanel({
   onClose,
   selected,
   selectedTitle,
   structuredPrompt,
   items,
+  textOverridesRef,
 }: {
-  open: boolean
   onClose: () => void
   selected: ReasoningPromptFile | null
   selectedTitle: string
-  structuredPrompt: StructuredPromptPayload | null
+  structuredPrompt: StructuredPromptPayload
   items: EditableReplayItem[]
+  textOverridesRef?: MutableRefObject<Map<string, Record<number, string>>>
 }) {
   const { toast } = useToast()
+  const mountedRef = useRef(true)
+  const replayAbortControllerRef = useRef<AbortController | null>(null)
+  const submittingRef = useRef(false)
   const [modelName, setModelName] = useState('')
   const [modelOptions, setModelOptions] = useState<ReplayModelOption[]>([])
-  const [loadingModels, setLoadingModels] = useState(false)
+  const [loadingModels, setLoadingModels] = useState(true)
   const [modelLoadError, setModelLoadError] = useState<string | null>(null)
   const [temperature, setTemperature] = useState('')
   const [maxTokens, setMaxTokens] = useState('')
@@ -477,50 +491,36 @@ export function ReasoningReplayPanel({
   const [runningReplayIndex, setRunningReplayIndex] = useState(0)
 
   useEffect(() => {
-    if (!open) {
-      return
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      replayAbortControllerRef.current?.abort()
+      replayAbortControllerRef.current = null
     }
-
-    const snapshotModelName = structuredPrompt?.metadata?.model_name || selected?.model_name || ''
-    setModelName(snapshotModelName)
-    setTemperature('')
-    setMaxTokens('')
-    setReplayCount('1')
-    setReplayResults([])
-    setRunningReplayIndex(0)
-  }, [open, selected, structuredPrompt])
+  }, [])
 
   useEffect(() => {
-    if (!open) {
-      return
-    }
-
     let cancelled = false
     const snapshotModelName = (
-      structuredPrompt?.metadata?.model_name ||
+      structuredPrompt.metadata?.model_name ||
       selected?.model_name ||
       ''
     ).trim()
-    setLoadingModels(true)
-    setModelLoadError(null)
-
     getModelConfig()
       .then((payload) => {
         if (cancelled) {
           return
         }
 
-        const nextModelOptions = normalizeReplayModelOptions(payload)
+        const nextModelOptions = normalizeReplayModelOptions(payload.models)
         setModelOptions(nextModelOptions)
         if (nextModelOptions.length === 0) {
           setModelName('')
           return
         }
 
-        const modelNames = new Set(nextModelOptions.map((model) => model.name))
-        setModelName(
-          modelNames.has(snapshotModelName) ? snapshotModelName : nextModelOptions[0].name
-        )
+        const matched = nextModelOptions.find((model) => model.name === snapshotModelName)
+        setModelName((matched ?? nextModelOptions[0]).name)
       })
       .catch((error: unknown) => {
         if (cancelled) {
@@ -546,9 +546,10 @@ export function ReasoningReplayPanel({
     return () => {
       cancelled = true
     }
-  }, [open, selected?.model_name, structuredPrompt?.metadata?.model_name, toast])
+  }, [selected?.model_name, structuredPrompt.metadata?.model_name, toast])
 
   const handleReplay = async () => {
+    if (submittingRef.current) return
     const normalizedModelName = modelName.trim()
     if (!normalizedModelName) {
       toast({
@@ -571,7 +572,10 @@ export function ReasoningReplayPanel({
       })
       return
     }
-    if (items.length === 0) {
+    const latestItems = textOverridesRef
+      ? flushReplayTextOverrides(items, textOverridesRef.current)
+      : items
+    if (latestItems.length === 0) {
       toast({
         title: '没有可重放的 Items',
         description: '这条记录没有结构化 request_items。',
@@ -582,7 +586,7 @@ export function ReasoningReplayPanel({
 
     let requestItems: ContextItemSnapshot[]
     try {
-      requestItems = parseEditableReplayItems(items)
+      requestItems = parseEditableReplayItems(latestItems)
     } catch (err) {
       toast({
         title: 'Item JSON 无效',
@@ -591,34 +595,49 @@ export function ReasoningReplayPanel({
       })
       return
     }
-    const toolDefinitions = (structuredPrompt?.tool_definitions ?? []).filter(isRecord)
+    const toolDefinitions = (structuredPrompt.tool_definitions ?? []).filter(isRecord)
 
+    replayAbortControllerRef.current?.abort()
+    const controller = new AbortController()
+    replayAbortControllerRef.current = controller
+    submittingRef.current = true
     setSubmitting(true)
     setReplayResults([])
     setRunningReplayIndex(0)
     let successCount = 0
     try {
       for (let index = 1; index <= normalizedReplayCount; index += 1) {
+        if (!mountedRef.current || controller.signal.aborted) break
         setRunningReplayIndex(index)
         try {
-          const replayResult = await replayReasoningPrompt({
-            source_path: selected?.json_path ?? null,
-            stage: selected?.stage ?? structuredPrompt?.request?.kind ?? '',
-            model_name: normalizedModelName,
-            item_schema_version: 1,
-            request_items: requestItems,
-            tool_definitions: toolDefinitions,
-            temperature: temperature.trim() ? Number(temperature) : null,
-            max_tokens: maxTokens.trim() ? Number(maxTokens) : null,
-          })
+          const replayResult = await replayReasoningPrompt(
+            {
+              source_path: selected?.json_path ?? null,
+              stage: selected?.stage ?? structuredPrompt.request?.kind ?? '',
+              model_name: normalizedModelName,
+              item_schema_version: 1,
+              request_items: requestItems,
+              tool_definitions: toolDefinitions,
+              temperature: temperature.trim() ? Number(temperature) : null,
+              max_tokens: maxTokens.trim() ? Number(maxTokens) : null,
+            },
+            { signal: controller.signal }
+          )
+          if (!mountedRef.current || controller.signal.aborted) break
           if (replayResult.success) {
             successCount += 1
           }
           setReplayResults((current) => [
             ...current,
-            { id: `${Date.now()}-${index}`, index, result: normalizeReplayResult(replayResult), error: null },
+            {
+              id: `${Date.now()}-${index}`,
+              index,
+              result: normalizeReplayResult(replayResult),
+              error: null,
+            },
           ])
         } catch (err) {
+          if (!mountedRef.current || controller.signal.aborted) break
           setReplayResults((current) => [
             ...current,
             {
@@ -630,25 +649,28 @@ export function ReasoningReplayPanel({
           ])
         }
       }
+      if (!mountedRef.current || controller.signal.aborted) return
       toast({
         title: '批量重放完成',
         description: `成功 ${successCount}/${normalizedReplayCount} 次。`,
         variant: successCount === normalizedReplayCount ? 'default' : 'destructive',
       })
     } finally {
-      setRunningReplayIndex(0)
-      setSubmitting(false)
+      if (replayAbortControllerRef.current === controller) {
+        replayAbortControllerRef.current = null
+      }
+      submittingRef.current = false
+      if (mountedRef.current) {
+        setRunningReplayIndex(0)
+        setSubmitting(false)
+      }
     }
   }
 
   return (
     <aside
       data-reasoning-panel="true"
-      className={cn(
-        'bg-background min-h-0 flex-col overflow-hidden rounded-md border shadow-sm',
-        open ? 'flex' : 'hidden'
-      )}
-      aria-hidden={!open}
+      className="bg-background flex min-h-0 flex-col overflow-hidden rounded-md border shadow-sm"
     >
       <div
         data-reasoning-panel-header="true"
@@ -793,4 +815,4 @@ export function ReasoningReplayPanel({
       </ScrollArea>
     </aside>
   )
-}
+})

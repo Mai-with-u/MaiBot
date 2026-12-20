@@ -13,6 +13,7 @@ import {
   resetAllSettings,
   setSetting,
 } from '../settings-manager'
+import { loadThemeConfig, THEME_STORAGE_KEYS } from '../theme/storage'
 
 describe('settings-manager', () => {
   beforeEach(() => {
@@ -72,12 +73,16 @@ describe('settings-manager', () => {
       expect(getAllSettings()).toEqual(DEFAULT_SETTINGS)
     })
 
-    it('exportSettings 附带已完成的引导列表', () => {
+    it('导出当前主题模式、归一化的强调色和已完成的引导', () => {
       localStorage.setItem(STORAGE_KEYS.COMPLETED_TOURS, JSON.stringify(['tour-a']))
-      setSetting('theme', 'dark')
+      localStorage.setItem('maibot-ui-theme', 'light')
+      localStorage.setItem('accent-color', '#0000ff')
+      localStorage.setItem(THEME_STORAGE_KEYS.MODE, 'dark')
+      localStorage.setItem(THEME_STORAGE_KEYS.ACCENT, '#ff0000')
 
       const exported = exportSettings()
       expect(exported.theme).toBe('dark')
+      expect(exported.accentColor).toBe('0 100% 50%')
       expect(exported.completedTours).toEqual(['tour-a'])
     })
 
@@ -87,6 +92,32 @@ describe('settings-manager', () => {
   })
 
   describe('importSettings', () => {
+    it('旧备份跳过已移除的首页刷新间隔，继续导入其他设置', () => {
+      const backup = { dataSyncInterval: 10, enableAnimations: false }
+      expect(importSettings(backup)).toEqual({
+        success: true,
+        imported: ['enableAnimations'],
+        skipped: ['dataSyncInterval'],
+      })
+      expect(exportSettings()).not.toHaveProperty('dataSyncInterval')
+      expect(localStorage.getItem('enable-animations')).toBe('false')
+    })
+
+    it('旧备份的主题字段写入当前主题存储，保留其他外观配置', () => {
+      localStorage.setItem(THEME_STORAGE_KEYS.DASHBOARD_STYLE, 'modern')
+      const result = importSettings({ theme: 'dark', accentColor: '#00ff00' })
+
+      expect(result.imported).toEqual(['theme', 'accentColor'])
+      expect(localStorage.getItem(THEME_STORAGE_KEYS.MODE)).toBe('dark')
+      expect(localStorage.getItem(THEME_STORAGE_KEYS.ACCENT)).toBe('120 100% 50%')
+      expect(loadThemeConfig()).toMatchObject({
+        accentColor: '120 100% 50%',
+        dashboardStyle: 'modern',
+      })
+      expect(localStorage.getItem('maibot-ui-theme')).toBeNull()
+      expect(localStorage.getItem('accent-color')).toBeNull()
+    })
+
     it('导入合法设置并跳过非法与未知项', () => {
       const result = importSettings({
         theme: 'dark',
@@ -112,14 +143,17 @@ describe('settings-manager', () => {
       expect(getSetting('logCacheSize')).toBe(1000)
     })
 
-    it('非法主题与非法日志级别被跳过', () => {
+    it('非法主题、强调色与日志级别被跳过', () => {
+      localStorage.setItem(THEME_STORAGE_KEYS.ACCENT, '120 100% 50%')
       const result = importSettings({
         theme: 'rainbow' as unknown as 'dark',
+        accentColor: '#xyz',
         logLevelFilter: 'VERBOSE' as unknown as 'INFO',
       })
 
       expect(result.success).toBe(false)
-      expect(result.skipped).toEqual(['theme', 'logLevelFilter'])
+      expect(result.skipped).toEqual(['theme', 'accentColor', 'logLevelFilter'])
+      expect(loadThemeConfig().accentColor).toBe('120 100% 50%')
     })
 
     it('completedTours 为数组时写入，非数组时跳过', () => {
@@ -136,7 +170,8 @@ describe('settings-manager', () => {
 
   describe('resetAllSettings', () => {
     it('重置全部设置为默认值并清除引导记录', () => {
-      setSetting('theme', 'dark')
+      localStorage.setItem(THEME_STORAGE_KEYS.MODE, 'dark')
+      localStorage.setItem(THEME_STORAGE_KEYS.ACCENT, '0 100% 50%')
       setSetting('logCacheSize', 42)
       localStorage.setItem(STORAGE_KEYS.COMPLETED_TOURS, JSON.stringify(['tour-a']))
 
@@ -153,25 +188,32 @@ describe('settings-manager', () => {
       }
 
       expect(getAllSettings()).toEqual(DEFAULT_SETTINGS)
+      expect(localStorage.getItem(THEME_STORAGE_KEYS.MODE)).toBe('system')
+      expect(loadThemeConfig().accentColor).toBe(DEFAULT_SETTINGS.accentColor)
       expect(localStorage.getItem(STORAGE_KEYS.COMPLETED_TOURS)).toBeNull()
       expect(resetEvents).toHaveLength(1)
     })
   })
 
   describe('clearLocalCache', () => {
-    it('只清除 maibot 与 accent-color 前缀的键', () => {
+    it('清除 maibot、accent-color 前缀及 enable-animations 键，保留第三方键', () => {
       localStorage.setItem('maibot-ui-theme', 'dark')
       localStorage.setItem('maibot_user_id', 'user-1')
       localStorage.setItem('accent-color', '1 2% 3%')
+      localStorage.setItem(STORAGE_KEYS.ENABLE_ANIMATIONS, 'false')
       localStorage.setItem('third-party-key', 'keep')
 
       const result = clearLocalCache()
 
-      expect(result.clearedKeys.sort()).toEqual(['accent-color', 'maibot-ui-theme', 'maibot_user_id'])
-      // 现状特征化：preservedKeys 始终为空数组，不会记录被保留的键
-      expect(result.preservedKeys).toEqual([])
+      expect(result.clearedKeys.sort()).toEqual([
+        'accent-color',
+        'enable-animations',
+        'maibot-ui-theme',
+        'maibot_user_id',
+      ])
       expect(localStorage.getItem('third-party-key')).toBe('keep')
       expect(localStorage.getItem('maibot-ui-theme')).toBeNull()
+      expect(localStorage.getItem(STORAGE_KEYS.ENABLE_ANIMATIONS)).toBeNull()
     })
   })
 

@@ -16,6 +16,7 @@ from src.common.logger import get_logger
 from src.common.runtime_context import runtime_context
 from src.config.config import global_config
 from src.llm_models.payload_content.context_item import AssistantMessageItem, ContextItemMeta, ContextTextPart
+from src.maisaka.context.messages import LLMContextMessage
 
 from .display_utils import build_tool_call_summary_lines, format_token_count
 from .prompt_cli_renderer import PromptCLIVisualizer
@@ -31,6 +32,18 @@ class ToolPromptAccessPanel:
 
 class MaisakaRuntimeDisplayMixin:
     """Rich terminal rendering and runtime log helpers."""
+
+    session_id: str
+    log_prefix: str
+    _max_internal_rounds: int
+    _chat_history: List[LLMContextMessage]
+
+    def _get_effective_reply_frequency(self) -> float:
+        raise NotImplementedError
+
+    @staticmethod
+    def _format_reply_frequency_for_display(frequency: float) -> str:
+        raise NotImplementedError
 
     def _render_context_usage_panel(
         self,
@@ -82,7 +95,6 @@ class MaisakaRuntimeDisplayMixin:
             tool_calls=planner_tool_calls,
             tool_results=planner_tool_results,
             tool_detail_results=planner_tool_detail_results,
-            planner_style=True,
             tool_prompt_panels=tool_prompt_panels,
         )
         if planner_tool_cards:
@@ -165,7 +177,6 @@ class MaisakaRuntimeDisplayMixin:
         tool_calls: Optional[list[Any]] = None,
         tool_results: Optional[list[str]] = None,
         tool_detail_results: Optional[list[dict[str, Any]]] = None,
-        planner_style: bool = False,
         tool_prompt_panels: Optional[Dict[str, List[RenderableType]]] = None,
     ) -> list[RenderableType]:
         """构建与阶段同级的工具执行卡片列表。"""
@@ -174,7 +185,6 @@ class MaisakaRuntimeDisplayMixin:
         cards = self._build_tool_detail_cards(
             detail_results,
             stage_title=stage_title,
-            planner_style=planner_style,
             tool_prompt_panels=tool_prompt_panels,
         )
         if cards:
@@ -294,14 +304,6 @@ class MaisakaRuntimeDisplayMixin:
                 "output_title": "Reply 输出",
                 "prompt_category": "replyer",
                 "request_kind": "replyer",
-            }
-        if normalized_tool_name == "send_emoji":
-            return {
-                "prompt_title": "Emotion Prompt",
-                "reasoning_title": "Emotion 思考",
-                "output_title": "Emotion 输出",
-                "prompt_category": "emotion",
-                "request_kind": "emotion",
             }
         display_name = normalized_tool_name or "tool"
         return {
@@ -515,47 +517,6 @@ class MaisakaRuntimeDisplayMixin:
                 detail["prompt_html_uri"] = prompt_access_panel.prompt_html_uri
             parts.append(prompt_access_panel.panel)
 
-        additional_prompt_records = detail.get("additional_prompt_records")
-        if isinstance(additional_prompt_records, list):
-            prompt_record_uris: list[str] = []
-            for index, record in enumerate(additional_prompt_records, start=1):
-                if not isinstance(record, dict):
-                    continue
-                record_prompt_text = str(record.get("prompt_text") or "").strip()
-                record_request_messages = (
-                    record.get("request_messages") if isinstance(record.get("request_messages"), list) else None
-                )
-                if not record_prompt_text and not record_request_messages:
-                    continue
-                record_metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
-                record_metadata = self._build_prompt_preview_metadata_from_tool_metrics(record_metrics)
-                prompt_access_panel = self._build_tool_prompt_access_panel(
-                    tool_name=tool_name,
-                    prompt_text=record_prompt_text,
-                    request_messages=record_request_messages,
-                    tool_call_id=tool_call_id,
-                    border_style=prompt_border_style,
-                    output_content=str(record.get("output_text") or ""),
-                    output_items=(
-                        record.get("output_items") if isinstance(record.get("output_items"), list) else None
-                    ),
-                    metadata=record_metadata,
-                    generation_attempts=(
-                        record.get("generation_attempts")
-                        if isinstance(record.get("generation_attempts"), list)
-                        else []
-                    ),
-                    prompt_title=str(record.get("prompt_title") or f"Prompt #{index}"),
-                    prompt_category=str(record.get("prompt_category") or ""),
-                    request_kind=str(record.get("request_kind") or ""),
-                    selection_reason=str(record.get("selection_reason") or ""),
-                )
-                if prompt_access_panel.prompt_html_uri:
-                    prompt_record_uris.append(prompt_access_panel.prompt_html_uri)
-                parts.append(prompt_access_panel.panel)
-            if prompt_record_uris:
-                detail["additional_prompt_html_uris"] = prompt_record_uris
-
         return parts
 
     def _build_default_tool_detail_parts(
@@ -567,7 +528,6 @@ class MaisakaRuntimeDisplayMixin:
         summary: str,
         duration_ms: Any,
         detail: dict[str, Any],
-        planner_style: bool,
         prompt_panels: Optional[List[RenderableType]] = None,
     ) -> list[RenderableType]:
         """构建工具卡片默认内容块。"""
@@ -662,7 +622,6 @@ class MaisakaRuntimeDisplayMixin:
         tool_detail_results: list[dict[str, Any]],
         *,
         stage_title: str,
-        planner_style: bool = False,
         tool_prompt_panels: Optional[Dict[str, List[RenderableType]]] = None,
     ) -> list[RenderableType]:
         """将 tool monitor detail 渲染为与 Planner/Timing 平级的工具卡片。"""
@@ -705,7 +664,6 @@ class MaisakaRuntimeDisplayMixin:
                         summary=summary,
                         duration_ms=duration_ms,
                         detail=detail_dict,
-                        planner_style=planner_style,
                         prompt_panels=(tool_prompt_panels or {}).get(tool_call_id),
                     )
                 )
@@ -751,11 +709,8 @@ class MaisakaRuntimeDisplayMixin:
             f"阶段耗时={', '.join(timer_strings) if timer_strings else '无'}"
         )
 
-    def _log_history_trimmed(self, removed_count: int, user_message_count: int) -> None:
-        logger.debug(
-            f"{self.log_prefix} 已裁剪 {removed_count} 条历史消息; "
-            # f"剩余计入上下文的消息数={user_message_count}"
-        )
+    def _log_history_trimmed(self, removed_count: int) -> None:
+        logger.debug(f"{self.log_prefix} 已裁剪 {removed_count} 条历史消息")
 
     def _log_internal_loop_cancelled(self) -> None:
         logger.debug(f"{self.log_prefix} Maisaka 内部循环已取消")

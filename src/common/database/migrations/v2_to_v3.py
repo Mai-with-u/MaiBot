@@ -205,7 +205,7 @@ def _migrate_images_table_to_v3(connection: Connection) -> int:
         payload: Dict[str, Any] = {
             "id": row.get("id"),
             "image_hash": str(row.get("image_hash") or "").strip(),
-            "description": _migrate_v3_emoji_description(row),
+            "description": _migrate_v3_emoji_description({str(key): value for key, value in row.items()}),
             "full_path": str(row.get("full_path") or "").strip(),
             "image_type": row.get("image_type"),
             "query_count": int(row.get("query_count") or 0),

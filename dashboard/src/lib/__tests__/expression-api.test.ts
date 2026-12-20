@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, backendApi } from '@/lib/http'
@@ -123,6 +124,7 @@ describe('getExpressionList', () => {
         search: '',
         chat_id: '',
         chat_ids: ['c1', 'c2'],
+        group_id: '',
         include_legacy: false,
         review_filter: 'all',
         sort_by: 'time',
@@ -135,11 +137,37 @@ describe('getExpressionList', () => {
         page_size: 50,
         search: undefined,
         chat_id: undefined,
+        group_id: undefined,
         include_legacy: undefined,
         review_filter: 'all',
         sort_by: 'time',
         chat_ids: ['c1', 'c2'],
       },
+      errorMessage: '获取表达方式列表失败',
+    })
+  })
+
+  it('透传 group_id 参数到列表接口', async () => {
+    const response = { success: true, total: 0, page: 1, page_size: 20, data: [] }
+    getMock.mockResolvedValue(response)
+
+    await expect(getExpressionList({ page: 1, page_size: 20, group_id: 'team' })).resolves.toBe(
+      response
+    )
+
+    expect(getMock).toHaveBeenCalledWith('/api/webui/expression/list', {
+      query: {
+        page: 1,
+        page_size: 20,
+        search: undefined,
+        chat_id: undefined,
+        group_id: 'team',
+        include_legacy: undefined,
+        review_filter: undefined,
+        sort_by: undefined,
+        chat_ids: undefined,
+      },
+      signal: undefined,
       errorMessage: '获取表达方式列表失败',
     })
   })

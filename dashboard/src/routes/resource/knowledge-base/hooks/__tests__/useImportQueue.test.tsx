@@ -31,9 +31,7 @@ vi.mock('@/lib/memory-api', () => ({
 
 import * as memoryApi from '@/lib/memory-api'
 
-function makeFile(
-  overrides: Partial<MemoryImportFilePayload> = {},
-): MemoryImportFilePayload {
+function makeFile(overrides: Partial<MemoryImportFilePayload> = {}): MemoryImportFilePayload {
   return {
     file_id: 'file-1',
     name: 'alpha.txt',
@@ -54,9 +52,7 @@ function makeFile(
   }
 }
 
-function makeChunk(
-  overrides: Partial<MemoryImportChunkPayload> = {},
-): MemoryImportChunkPayload {
+function makeChunk(overrides: Partial<MemoryImportChunkPayload> = {}): MemoryImportChunkPayload {
   return {
     chunk_id: 'chunk-1',
     index: 0,
@@ -73,9 +69,7 @@ function makeChunk(
   }
 }
 
-function makeTask(
-  overrides: Partial<MemoryImportTaskPayload> = {},
-): MemoryImportTaskPayload {
+function makeTask(overrides: Partial<MemoryImportTaskPayload> = {}): MemoryImportTaskPayload {
   return {
     task_id: 'task-1',
     source: 'webui',
@@ -108,8 +102,9 @@ function renderQueue(options: Partial<UseImportQueueOptions> = {}) {
       wrapper,
       initialProps: {
         active: options.active ?? true,
+        detailOpen: options.detailOpen,
         buildRetryOverrides: options.buildRetryOverrides,
-      },
+      } as UseImportQueueOptions,
     }),
   }
 }
@@ -117,16 +112,14 @@ function renderQueue(options: Partial<UseImportQueueOptions> = {}) {
 function getTasksRefetchInterval(queryClient: QueryClient) {
   const query = queryClient.getQueryCache().find({ queryKey: ['memory-import', 'tasks'] })
   const observers = (
-    query as
-      | { observers?: Array<{ options: { refetchInterval?: unknown } }> }
-      | undefined
+    query as { observers?: Array<{ options: { refetchInterval?: unknown } }> } | undefined
   )?.observers
   return observers?.[0]?.options.refetchInterval
 }
 
 async function waitForSelectedTask(
   result: { current: { selectedImportTaskId: string } },
-  taskId: string,
+  taskId: string
 ) {
   await waitFor(() => expect(result.current.selectedImportTaskId).toBe(taskId))
 }
@@ -201,7 +194,7 @@ describe('useImportQueue 任务列表', () => {
         'task-1',
         'file-1',
         0,
-        IMPORT_CHUNK_PAGE_SIZE,
+        IMPORT_CHUNK_PAGE_SIZE
       )
     })
     expect(result.current.selectedImportFileId).toBe('file-1')
@@ -288,7 +281,7 @@ describe('useImportQueue 取消与重试', () => {
       expect.objectContaining({
         title: '已请求取消任务',
         description: '任务 task-1234567 正在取消',
-      }),
+      })
     )
   })
 
@@ -310,7 +303,7 @@ describe('useImportQueue 取消与重试', () => {
         title: '取消导入任务失败',
         description: '任务已结束',
         variant: 'destructive',
-      }),
+      })
     )
   })
 
@@ -370,7 +363,7 @@ describe('useImportQueue 取消与重试', () => {
       expect.objectContaining({
         title: '重试任务已创建',
         description: '重试任务 retry-task-1 已进入队列',
-      }),
+      })
     )
   })
 
@@ -390,7 +383,7 @@ describe('useImportQueue 取消与重试', () => {
       expect.objectContaining({
         title: '重试任务已创建',
         description: '失败项已提交重试',
-      }),
+      })
     )
 
     vi.mocked(memoryApi.retryMemoryImportTask).mockResolvedValueOnce({
@@ -406,8 +399,33 @@ describe('useImportQueue 取消与重试', () => {
         title: '重试失败项失败',
         description: '重试失败项失败',
         variant: 'destructive',
-      }),
+      })
     )
+  })
+
+  it('detailOpen=false 时跳过详情与切片查询，打开后单次触发加载', async () => {
+    const { result, rerender } = renderQueue({ active: true, detailOpen: false })
+    await waitForSelectedTask(result, 'task-1')
+    expect(memoryApi.getMemoryImportTask).not.toHaveBeenCalled()
+    expect(memoryApi.getMemoryImportTaskChunks).not.toHaveBeenCalled()
+
+    rerender({ active: true, detailOpen: true })
+    await waitFor(() => expect(memoryApi.getMemoryImportTask).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(memoryApi.getMemoryImportTaskChunks).toHaveBeenCalledTimes(1))
+  })
+
+  it('无活跃任务（全部完成）时停止队列轮询 refetchInterval=false', async () => {
+    vi.mocked(memoryApi.getMemoryImportTasks).mockResolvedValue({
+      success: true,
+      items: [makeTask({ task_id: 'done-1', status: 'completed' })],
+    })
+    vi.mocked(memoryApi.getMemoryImportSettings).mockResolvedValue({
+      success: true,
+      settings: { poll_interval_ms: 1500 },
+    })
+    const { queryClient, result } = renderQueue()
+    await waitForSelectedTask(result, 'done-1')
+    await waitFor(() => expect(getTasksRefetchInterval(queryClient)).toBe(false))
   })
 
   it('afterCreated 会静默刷新队列并选中新建任务', async () => {
@@ -427,5 +445,95 @@ describe('useImportQueue 取消与重试', () => {
 
     expect(result.current.selectedImportTaskId).toBe('new-task')
     expect(memoryApi.getMemoryImportTask).toHaveBeenCalledWith('new-task', false)
+  })
+
+  it('选中任务从活跃变为终态时触发最后一次详情与分块补拉并停止轮询', async () => {
+    const runningTask = makeTask({ task_id: 'run-1', status: 'running', current_step: 'running' })
+    const completedTask = makeTask({
+      task_id: 'run-1',
+      status: 'completed',
+      current_step: 'completed',
+      done_chunks: 10,
+    })
+    let taskState: MemoryImportTaskPayload = runningTask
+    let chunkContent = 'chunk-running'
+
+    vi.mocked(memoryApi.getMemoryImportTasks).mockImplementation(async () => ({
+      success: true,
+      items: [taskState],
+    }))
+    vi.mocked(memoryApi.getMemoryImportTask).mockImplementation(async () => ({
+      success: true,
+      task: taskState,
+      files: [makeFile({ file_id: 'file-1', status: taskState.status })],
+    }))
+    vi.mocked(memoryApi.getMemoryImportTaskChunks).mockImplementation(async () => ({
+      success: true,
+      items: [makeChunk({ chunk_id: chunkContent })],
+      total: 1,
+      offset: 0,
+      limit: IMPORT_CHUNK_PAGE_SIZE,
+    }))
+
+    const { queryClient, result } = renderQueue({ detailOpen: true })
+    await waitForSelectedTask(result, 'run-1')
+    await waitFor(() =>
+      expect(result.current.selectedImportChunks[0]?.chunk_id).toBe('chunk-running')
+    )
+
+    const getObserverInterval = (queryKey: readonly unknown[]) => {
+      const query = queryClient.getQueryCache().find({ queryKey })
+      const observers = (
+        query as { observers?: Array<{ options: { refetchInterval?: unknown } }> } | undefined
+      )?.observers
+      return observers?.[0]?.options.refetchInterval
+    }
+
+    expect(getTasksRefetchInterval(queryClient)).toBe(1000)
+    expect(getObserverInterval(['memory-import', 'task', 'run-1'])).toBe(1000)
+    expect(
+      getObserverInterval([
+        'memory-import',
+        'task-chunks',
+        'run-1',
+        'file-1',
+        0,
+        IMPORT_CHUNK_PAGE_SIZE,
+      ])
+    ).toBe(1000)
+
+    const detailCallsBefore = vi.mocked(memoryApi.getMemoryImportTask).mock.calls.length
+    const chunkCallsBefore = vi.mocked(memoryApi.getMemoryImportTaskChunks).mock.calls.length
+
+    // 列表先观测到任务进入终态 completed（此时详情缓存仍为 running）
+    taskState = completedTask
+    chunkContent = 'chunk-final'
+    await act(async () => {
+      await result.current.invalidate()
+    })
+
+    await waitFor(() => {
+      expect(result.current.selectedImportTaskResolved?.status).toBe('completed')
+      expect(result.current.selectedImportChunks[0]?.chunk_id).toBe('chunk-final')
+    })
+
+    expect(vi.mocked(memoryApi.getMemoryImportTask).mock.calls.length).toBeGreaterThan(
+      detailCallsBefore
+    )
+    expect(vi.mocked(memoryApi.getMemoryImportTaskChunks).mock.calls.length).toBeGreaterThan(
+      chunkCallsBefore
+    )
+    expect(getTasksRefetchInterval(queryClient)).toBe(false)
+    expect(getObserverInterval(['memory-import', 'task', 'run-1'])).toBe(false)
+    expect(
+      getObserverInterval([
+        'memory-import',
+        'task-chunks',
+        'run-1',
+        'file-1',
+        0,
+        IMPORT_CHUNK_PAGE_SIZE,
+      ])
+    ).toBe(false)
   })
 })

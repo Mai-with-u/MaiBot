@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import {
   addUserEmoji,
   deleteUserEmoji,
@@ -28,7 +28,6 @@ interface UserEmojiManagerProps {
 
 export function UserEmojiManager({ disabled, userId, onSendEmoji }: UserEmojiManagerProps) {
   const { t } = useTranslation()
-  const { toast } = useToast()
   const inputRef = useRef<HTMLInputElement>(null)
   const [open, setOpen] = useState(false)
   const [items, setItems] = useState<DisplayUserEmoji[]>([])
@@ -59,7 +58,7 @@ export function UserEmojiManager({ disabled, userId, onSendEmoji }: UserEmojiMan
     } finally {
       setIsLoading(false)
     }
-  }, [resolveDisplayItem, t, toast, userId])
+  }, [resolveDisplayItem, t, userId])
 
   useEffect(() => {
     if (open) {
@@ -147,11 +146,7 @@ export function UserEmojiManager({ disabled, userId, onSendEmoji }: UserEmojiMan
           <SmilePlus className="h-4 w-4" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent
-        align="start"
-        side="top"
-        className="w-[min(20rem,calc(100vw-1rem))] p-3"
-      >
+      <PopoverContent align="start" side="top" className="w-[min(20rem,calc(100vw-1rem))] p-3">
         <div className="mb-2 flex items-center justify-between gap-2">
           <div>
             <p className="text-sm font-medium">{t('chat.emojiManager.title')}</p>
@@ -227,7 +222,7 @@ export function UserEmojiManager({ disabled, userId, onSendEmoji }: UserEmojiMan
                     </button>
                     <button
                       type="button"
-                      className="bg-destructive text-destructive-foreground absolute top-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full opacity-80 shadow transition sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100"
+                      className="bg-destructive text-destructive-foreground absolute top-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full opacity-80 shadow transition focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
                       disabled={Boolean(sendingId || deletingId)}
                       aria-label={t('chat.emojiManager.delete')}
                       onClick={() => void handleDelete(item.id)}

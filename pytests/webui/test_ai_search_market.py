@@ -8,8 +8,18 @@ import pytest
 from pydantic import ValidationError
 
 from src.common.data_models.llm_service_data_models import LLMResponseResult
+from src.llm_models.payload_content.tool_option import ToolDefinitionInput, ToolOption
 from src.webui.services.ai_search_market import AISearchMarketStore, build_market_tools, service
 from src.webui.services.ai_search_models import AISearchCandidate, AISearchRequest
+
+
+def _tool_name(tool: ToolDefinitionInput) -> str:
+    if isinstance(tool, ToolOption):
+        return tool.name
+    name = tool["name"]
+    if not isinstance(name, str):
+        raise TypeError("工具名称必须是字符串")
+    return name
 
 
 @pytest.fixture
@@ -227,7 +237,7 @@ async def test_invalid_arguments_are_rejected_before_service_call(monkeypatch):
     with pytest.raises(ValidationError):
         await AISearchMarketStore().execute("lookup_plugins", {"query": " "})
     search.assert_not_awaited()
-    assert {tool["name"] for tool in build_market_tools()} == {
+    assert {_tool_name(tool) for tool in build_market_tools()} == {
         "lookup_plugins",
         "search_plugins",
         "read_plugin_detail",

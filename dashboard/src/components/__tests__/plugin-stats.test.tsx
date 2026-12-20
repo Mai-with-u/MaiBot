@@ -53,9 +53,7 @@ function renderWithQuery(ui: ReactNode) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  return render(
-    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
-  )
+  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>)
 }
 
 function makeStats(overrides: Partial<PluginStatsData> = {}): PluginStatsData {
@@ -169,9 +167,20 @@ describe('PluginStats', () => {
     vi.mocked(getPluginStats).mockResolvedValue(
       makeStats({
         recent_ratings: [
-          { user_id: 'u1', username: '测试用户', rating: null, comment: '重复评论不进纯评分', created_at: '2026-01-02T00:00:00Z' },
+          {
+            user_id: 'u1',
+            username: '测试用户',
+            rating: null,
+            comment: '重复评论不进纯评分',
+            created_at: '2026-01-02T00:00:00Z',
+          },
           { user_id: 'u2', rating: 5, created_at: '2026-01-03T00:00:00Z' },
-          { user_id: 'u3', rating: 4, comment: '带评分支不进纯评分', created_at: '2026-01-04T00:00:00Z' },
+          {
+            user_id: 'u3',
+            rating: 4,
+            comment: '带评分支不进纯评分',
+            created_at: '2026-01-04T00:00:00Z',
+          },
         ],
       })
     )
@@ -300,14 +309,20 @@ describe('PluginStats', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '提交评价' }))
 
     await waitFor(() => {
-      expect(ratePlugin).toHaveBeenCalledWith('demo-plugin', 4, undefined, undefined, { username: '麦麦', anonymous: false })
+      expect(ratePlugin).toHaveBeenCalledWith('demo-plugin', 4, undefined, undefined, {
+        username: '麦麦',
+        anonymous: false,
+      })
     })
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     })
     expect(screen.getByText('4.5')).toBeInTheDocument()
     expect(screen.getByText('10 条评分')).toBeInTheDocument()
-    expect(toastMock).toHaveBeenCalledWith({ title: '评价已更新', description: '你的评分或评论已保存' })
+    expect(toastMock).toHaveBeenCalledWith({
+      title: '评价已更新',
+      description: '你的评分或评论已保存',
+    })
   })
 
   it('只填写评论时以 undefined 评分提交', async () => {
@@ -328,7 +343,10 @@ describe('PluginStats', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '提交评价' }))
 
     await waitFor(() => {
-      expect(ratePlugin).toHaveBeenCalledWith('demo-plugin', undefined, '很好用', undefined, { username: '麦麦', anonymous: false })
+      expect(ratePlugin).toHaveBeenCalledWith('demo-plugin', undefined, '很好用', undefined, {
+        username: '麦麦',
+        anonymous: false,
+      })
     })
     // 评论保存后按钮文案变为「修改评价」
     await waitFor(() => {

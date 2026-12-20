@@ -10,7 +10,11 @@ import type { ChatInfo } from '@/types/expression'
 import type { JargonChatInfo } from '@/types/jargon'
 
 vi.mock('@/lib/expression-api', () => ({ getExpressionChatTargets: vi.fn() }))
-vi.mock('@/lib/jargon-api', () => ({ getJargonChatList: vi.fn(), importJargons: vi.fn(), previewJargonImport: vi.fn() }))
+vi.mock('@/lib/jargon-api', () => ({
+  getJargonChatList: vi.fn(),
+  importJargons: vi.fn(),
+  previewJargonImport: vi.fn(),
+}))
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: vi.fn() }) }))
 vi.mock('@/lib/text-learning-api', async (original) => ({
   ...(await original<typeof learning>()),
@@ -104,16 +108,23 @@ describe('LearningCreateDialog', () => {
 
   it('比较重复黑话后将替换决定应用到剩余候选', async () => {
     const actual = await vi.importActual<typeof learning>('@/lib/text-learning-api')
-    vi.mocked(learning.importLearningCandidates).mockImplementationOnce(actual.importLearningCandidates)
+    vi.mocked(learning.importLearningCandidates).mockImplementationOnce(
+      actual.importLearningCandidates
+    )
     vi.mocked(learning.prepareLearningText).mockResolvedValueOnce(['原文'])
     vi.mocked(learning.extractTextCandidates).mockResolvedValueOnce([first, second])
     const records = [{ id: 1, meaning: '库中的释义', is_global: true, session_ids: [] }]
     const otherRecords = [{ ...records[0], id: 2 }]
     vi.mocked(previewJargonImport).mockResolvedValueOnce([
-      { content: first.title, records }, { content: second.title, records: otherRecords },
+      { content: first.title, records },
+      { content: second.title, records: otherRecords },
     ])
     vi.mocked(importJargons).mockResolvedValueOnce({
-      success: true, message: '完成', imported_count: 2, skipped_count: 0, failed_count: 0,
+      success: true,
+      message: '完成',
+      imported_count: 2,
+      skipped_count: 0,
+      failed_count: 0,
     })
     show('jargon')
     await start()
@@ -128,10 +139,17 @@ describe('LearningCreateDialog', () => {
     expect(importJargons).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('checkbox', { name: '应用到剩余 2 个重复词条' }))
     fireEvent.click(screen.getByRole('button', { name: '确认替换' }))
-    await waitFor(() => expect(importJargons).toHaveBeenCalledWith(expect.objectContaining({
-      replacements: { [first.title]: records, [second.title]: otherRecords }, reviewed_skips: [],
-      jargons: [first, second].map(item => expect.objectContaining({ content: item.title, allow_update: true })),
-    })))
+    await waitFor(() =>
+      expect(importJargons).toHaveBeenCalledWith(
+        expect.objectContaining({
+          replacements: { [first.title]: records, [second.title]: otherRecords },
+          reviewed_skips: [],
+          jargons: [first, second].map((item) =>
+            expect.objectContaining({ content: item.title, allow_update: true })
+          ),
+        })
+      )
+    )
   })
 
   it('单段失败后继续后续段，结果可先导入，再单独重试补充新候选', async () => {
@@ -310,7 +328,9 @@ describe('LearningCreateDialog', () => {
       await start()
       await screen.findByText('学习完成')
       expect(screen.getByText('未提供原文依据，可确认后导入')).toBeInTheDocument()
-      fireEvent.click(screen.getByRole('button', { name: kind === 'jargon' ? '通用词库' : '全局（所有聊天）' }))
+      fireEvent.click(
+        screen.getByRole('button', { name: kind === 'jargon' ? '通用词库' : '全局（所有聊天）' })
+      )
       expect(screen.getByRole('button', { name: '导入所选（1）' })).toBeEnabled()
       const noun = kind === 'expression' ? '表达方式' : '黑话'
       fireEvent.click(screen.getByRole('button', { name: `编辑第 1 条${noun}` }))

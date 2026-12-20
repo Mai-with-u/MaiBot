@@ -14,8 +14,20 @@ if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
     from src.chat.message_receive.chat_manager import BotChatSession
     from src.common.data_models.image_data_model import MaiEmoji
+    from src.plugin_runtime.host.message_utils import MessageDict
 
 logger = get_logger("plugin_runtime.integration")
+
+_UNREADY_EMOJI_SEMANTIC_MATCH_MESSAGES = (
+    "未配置表情语义匹配所需的 Embedding 模型。",
+    "当前没有完成所需维度向量索引的可用表情包。",
+    "当前 Embedding 模型空间中没有已索引的可用表情包。",
+)
+
+
+def _is_unready_emoji_semantic_match(exc: ValueError) -> bool:
+    """语义索引或 Embedding 尚未就绪时才允许回退编辑距离。"""
+    return str(exc) in _UNREADY_EMOJI_SEMANTIC_MATCH_MESSAGES
 
 
 class RuntimeDataCapabilityMixin:
@@ -391,22 +403,13 @@ class RuntimeDataCapabilityMixin:
             return {"success": False, "error": str(e)}
 
     @staticmethod
-    def _serialize_messages(messages: list, include_binary_data: bool = True) -> List[Any]:
+    def _serialize_messages(messages: List["SessionMessage"], include_binary_data: bool = True) -> List["MessageDict"]:
         from src.plugin_runtime.host.message_utils import PluginMessageUtils
 
-        result: List[Any] = []
-        for msg in messages:
-            if all(hasattr(msg, attr) for attr in ("message_id", "timestamp", "platform", "message_info", "raw_message")):
-                result.append(
-                    dict(PluginMessageUtils._session_message_to_dict(msg, include_binary_data=include_binary_data))
-                )
-            elif hasattr(msg, "model_dump"):
-                result.append(msg.model_dump())
-            elif hasattr(msg, "__dict__"):
-                result.append(dict(msg.__dict__))
-            else:
-                result.append(str(msg))
-        return result
+        return [
+            PluginMessageUtils._session_message_to_dict(message, include_binary_data=include_binary_data)
+            for message in messages
+        ]
 
     @staticmethod
     def _deserialize_messages(messages: Any) -> List["SessionMessage"]:
@@ -424,34 +427,32 @@ class RuntimeDataCapabilityMixin:
         return result
 
     async def _cap_message_get_by_id(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
+        from src.plugin_runtime.host.message_utils import PluginMessageUtils
         from src.services import message_service
 
         message_id = str(args.get("message_id") or args.get("msg_id") or "").strip()
         if not message_id:
             return {"success": False, "error": "缺少必要参数 message_id"}
 
-        try:
+        def load() -> Optional["MessageDict"]:
             chat_id = str(args.get("chat_id") or args.get("stream_id") or "").strip()
-            include_binary_data = bool(args.get("include_binary_data", False))
-            message = await asyncio.to_thread(
-                message_service.get_message_by_id,
-                message_id=message_id,
-                chat_id=chat_id or None,
+            message = message_service.get_message_by_id(message_id=message_id, chat_id=chat_id or None)
+            if message is None:
+                return None
+            return PluginMessageUtils._session_message_to_dict(
+                message, include_binary_data=bool(args.get("include_binary_data", False))
             )
-            serialized_message = (
-                (await asyncio.to_thread(self._serialize_messages, [message], include_binary_data=include_binary_data))[0]
-                if message is not None
-                else None
-            )
-            return {"success": True, "message": serialized_message}
+
+        try:
+            return {"success": True, "message": await asyncio.to_thread(load)}
         except Exception as e:
             logger.error(f"[cap.message.get_by_id] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
 
     async def _cap_message_get_by_time(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        from src.services import message_service 
+        from src.services import message_service
 
-        try:
+        def load() -> List["MessageDict"]:
             messages = message_service.get_messages_by_time(
                 start_time=float(args.get("start_time", 0.0)),
                 end_time=float(args.get("end_time", 0.0)),
@@ -459,25 +460,22 @@ class RuntimeDataCapabilityMixin:
                 limit_mode=args.get("limit_mode", "latest"),
                 filter_mai=args.get("filter_mai", False),
             )
-            return {
-                "success": True,
-                "messages": self._serialize_messages(
-                    messages,
-                    include_binary_data=bool(args.get("include_binary_data", False)),
-                ),
-            }
+            return self._serialize_messages(messages, bool(args.get("include_binary_data", False)))
+
+        try:
+            return {"success": True, "messages": await asyncio.to_thread(load)}
         except Exception as e:
             logger.error(f"[cap.message.get_by_time] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
 
     async def _cap_message_get_by_time_in_chat(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        from src.services import message_service 
+        from src.services import message_service
 
         chat_id: str = args.get("chat_id", "")
         if not chat_id:
             return {"success": False, "error": "缺少必要参数 chat_id"}
 
-        try:
+        def load() -> List["MessageDict"]:
             messages = message_service.get_messages_by_time_in_chat(
                 chat_id=chat_id,
                 start_time=float(args.get("start_time", 0.0)),
@@ -487,28 +485,25 @@ class RuntimeDataCapabilityMixin:
                 filter_mai=args.get("filter_mai", False),
                 filter_command=args.get("filter_command", False),
             )
-            return {
-                "success": True,
-                "messages": self._serialize_messages(
-                    messages,
-                    include_binary_data=bool(args.get("include_binary_data", False)),
-                ),
-            }
+            return self._serialize_messages(messages, bool(args.get("include_binary_data", False)))
+
+        try:
+            return {"success": True, "messages": await asyncio.to_thread(load)}
         except Exception as e:
             logger.error(f"[cap.message.get_by_time_in_chat] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
 
     async def _cap_message_get_recent(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        from src.services import message_service 
+        from src.services import message_service
 
         chat_id: str = args.get("chat_id", "")
         if not chat_id:
             return {"success": False, "error": "缺少必要参数 chat_id"}
 
-        try:
+        def load() -> List["MessageDict"]:
             hours = float(args.get("hours", 24.0))
             if hours < 0:
-                return {"success": False, "error": "hours 不能是负数"}
+                raise ValueError("hours 不能是负数")
             current_time = time.time()
             messages = message_service.get_messages_by_time_in_chat(
                 chat_id=chat_id,
@@ -518,13 +513,10 @@ class RuntimeDataCapabilityMixin:
                 limit_mode=args.get("limit_mode", "latest"),
                 filter_mai=args.get("filter_mai", False),
             )
-            return {
-                "success": True,
-                "messages": self._serialize_messages(
-                    messages,
-                    include_binary_data=bool(args.get("include_binary_data", False)),
-                ),
-            }
+            return self._serialize_messages(messages, bool(args.get("include_binary_data", False)))
+
+        try:
+            return {"success": True, "messages": await asyncio.to_thread(load)}
         except Exception as e:
             logger.error(f"[cap.message.get_recent] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
@@ -539,10 +531,12 @@ class RuntimeDataCapabilityMixin:
         try:
             since = args.get("since")
             start_time = float(since) if since is not None else float(args.get("start_time", 0.0))
-            count = message_service.count_new_messages(
-                chat_id=chat_id,
-                start_time=start_time,
-                end_time=args.get("end_time"),
+            count = await asyncio.to_thread(
+                lambda: message_service.count_new_messages(
+                    chat_id=chat_id,
+                    start_time=start_time,
+                    end_time=args.get("end_time"),
+                )
             )
             return {"success": True, "count": count}
         except Exception as e:
@@ -553,25 +547,28 @@ class RuntimeDataCapabilityMixin:
         from src.services import message_service 
 
         try:
-            messages = args.get("messages")
-            if messages is None:
-                if not (chat_id := args.get("chat_id", "")):
-                    return {"success": False, "error": "缺少必要参数: messages 或 chat_id"}
-                messages = message_service.get_messages_by_time_in_chat(
-                    chat_id=chat_id,
-                    start_time=float(args.get("start_time", 0.0)),
-                    end_time=float(args.get("end_time", 0.0)),
-                    limit=args.get("limit", 0),
-                )
-            else:
-                messages = self._deserialize_messages(messages)
+            supplied_messages = args.get("messages")
+            if supplied_messages is None and not args.get("chat_id", ""):
+                return {"success": False, "error": "缺少必要参数: messages 或 chat_id"}
 
-            readable = message_service.build_readable_messages(
-                messages=messages,
-                replace_bot_name=args.get("replace_bot_name", True),
-                timestamp_mode=args.get("timestamp_mode", "relative"),
-                truncate=args.get("truncate", False),
-            )
+            def build() -> str:
+                if supplied_messages is None:
+                    loaded = message_service.get_messages_by_time_in_chat(
+                        chat_id=args.get("chat_id", ""),
+                        start_time=float(args.get("start_time", 0.0)),
+                        end_time=float(args.get("end_time", 0.0)),
+                        limit=args.get("limit", 0),
+                    )
+                else:
+                    loaded = self._deserialize_messages(supplied_messages)
+                return message_service.build_readable_messages(
+                    messages=loaded,
+                    replace_bot_name=args.get("replace_bot_name", True),
+                    timestamp_mode=args.get("timestamp_mode", "relative"),
+                    truncate=args.get("truncate", False),
+                )
+
+            readable = await asyncio.to_thread(build)
             return {"success": True, "text": readable}
         except Exception as e:
             logger.error(f"[cap.message.build_readable] 执行失败: {e}", exc_info=True)
@@ -586,7 +583,7 @@ class RuntimeDataCapabilityMixin:
             return {"success": False, "error": "缺少必要参数 platform 或 user_id"}
 
         try:
-            pid = Person(platform=platform, user_id=str(user_id)).person_id
+            pid = await asyncio.to_thread(lambda: Person(platform=platform, user_id=str(user_id)).person_id)
             return {"success": True, "person_id": pid}
         except Exception as e:
             logger.error(f"[cap.person.get_id] 执行失败: {e}", exc_info=True)
@@ -601,11 +598,14 @@ class RuntimeDataCapabilityMixin:
             return {"success": False, "error": "缺少必要参数 person_id 或 field_name"}
 
         try:
-            person = Person(person_id=person_id)
-            value = getattr(person, field_name)
-            if value is None:
-                value = args.get("default")
-            return {"success": True, "value": value}
+            def read_value() -> Any:
+                person = Person(person_id=person_id)
+                value = getattr(person, field_name)
+                if value is None:
+                    value = args.get("default")
+                return value
+
+            return {"success": True, "value": await asyncio.to_thread(read_value)}
         except Exception as e:
             logger.error(f"[cap.person.get_value] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
@@ -618,7 +618,7 @@ class RuntimeDataCapabilityMixin:
             return {"success": False, "error": "缺少必要参数 person_name"}
 
         try:
-            pid = Person(person_name=person_name).person_id
+            pid = await asyncio.to_thread(lambda: Person(person_name=person_name).person_id)
             return {"success": True, "person_id": pid}
         except Exception as e:
             logger.error(f"[cap.person.get_id_by_name] 执行失败: {e}", exc_info=True)
@@ -626,16 +626,29 @@ class RuntimeDataCapabilityMixin:
 
     async def _cap_emoji_get_by_description(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
         from src.emoji_system.emoji_manager import emoji_manager
+        from src.emoji_system.semantic_match import match_emoji_description
 
-        description: str = args.get("description", "")
-        if not description:
+        del plugin_id, capability
+        emotion = str(args.get("emotion") or args.get("description") or "").strip()
+        content = str(args.get("content") or "").strip()
+        session_id = str(args.get("session_id") or "").strip()
+        if not emotion and not content:
             return {"success": False, "error": "缺少必要参数 description"}
 
         try:
-            emoji = await emoji_manager.get_emoji_for_emotion(description)
+            try:
+                emoji_hash = await match_emoji_description(emotion, session_id, content=content)
+            except ValueError as exc:
+                if not _is_unready_emoji_semantic_match(exc):
+                    logger.warning(f"[cap.emoji.get_by_description] 表情语义匹配失败: {exc}")
+                    return {"success": False, "error": str(exc)}
+                logger.info(f"[cap.emoji.get_by_description] 表情语义索引未就绪，回退编辑距离匹配: {exc}")
+                emoji = await emoji_manager.get_emoji_for_emotion(emotion or content)
+            else:
+                emoji = emoji_manager.get_emoji_by_hash(emoji_hash)
             if emoji is None:
                 return {"success": True, "emoji": None}
-            serialized = self._serialize_emoji_payload(emoji)
+            serialized = await asyncio.to_thread(self._serialize_emoji_payload, emoji)
             if serialized is None:
                 return {"success": True, "emoji": None}
             return {
@@ -658,15 +671,18 @@ class RuntimeDataCapabilityMixin:
             if count == 0 or not emojis_source:
                 return {"success": True, "emojis": []}
 
-            selected = random.sample(emojis_source, min(count, len(emojis_source)))
-            emojis: List[Dict[str, str]] = []
-            for emoji in selected:
-                serialized = self._serialize_emoji_payload(emoji)
-                if serialized is not None:
-                    if not serialized["emotion"]:
-                        serialized["emotion"] = "随机表情"
-                    emojis.append(serialized)
-            return {"success": True, "emojis": emojis}
+            def build() -> List[Dict[str, str]]:
+                selected = random.sample(emojis_source, min(count, len(emojis_source)))
+                emojis: List[Dict[str, str]] = []
+                for emoji in selected:
+                    serialized = self._serialize_emoji_payload(emoji)
+                    if serialized is not None:
+                        if not serialized["emotion"]:
+                            serialized["emotion"] = "随机表情"
+                        emojis.append(serialized)
+                return emojis
+
+            return {"success": True, "emojis": await asyncio.to_thread(build)}
         except Exception as e:
             logger.error(f"[cap.emoji.get_random] 执行失败: {e}", exc_info=True)
             return {"success": False, "error": str(e)}
@@ -703,13 +719,32 @@ class RuntimeDataCapabilityMixin:
         try:
             from src.emoji_system.emoji_manager import emoji_manager
 
-            emojis = []
-            for emoji in emoji_manager.emojis:
-                serialized = self._serialize_emoji_payload(emoji)
-                if serialized is not None:
+            include_bytes = bool(args.get("include_binary_data") or args.get("include_bytes"))
+            emojis_source = list(emoji_manager.emojis)
+
+            def build() -> List[Dict[str, str]]:
+                emojis: List[Dict[str, str]] = []
+                for emoji in emojis_source:
+                    emotion = self._normalize_emoji_tags(emoji) or "随机表情"
+                    if not include_bytes:
+                        emojis.append(
+                            {
+                                "description": emoji.description or "",
+                                "emotion": emotion,
+                                "hash": emoji.file_hash or "",
+                            }
+                        )
+                        continue
+                    serialized = self._serialize_emoji_payload(emoji)
+                    if serialized is None:
+                        continue
                     if not serialized["emotion"]:
                         serialized["emotion"] = "随机表情"
+                    serialized["hash"] = emoji.file_hash or ""
                     emojis.append(serialized)
+                return emojis
+
+            emojis = await asyncio.to_thread(build) if include_bytes else build()
             return {"success": True, "emojis": emojis}
         except Exception as e:
             logger.error(f"[cap.emoji.get_all] 执行失败: {e}", exc_info=True)
@@ -744,8 +779,15 @@ class RuntimeDataCapabilityMixin:
             from src.common.utils.utils_image import ImageUtils
 
             count_before = len(emoji_manager.emojis)
-            temp_file_path = self._build_emoji_temp_path()
-            if not ImageUtils.base64_to_image(emoji_base64, str(temp_file_path)):
+
+            def prepare() -> Optional[Path]:
+                temp_file_path = self._build_emoji_temp_path()
+                if not ImageUtils.base64_to_image(emoji_base64, str(temp_file_path)):
+                    return None
+                return temp_file_path
+
+            temp_file_path = await asyncio.to_thread(prepare)
+            if temp_file_path is None:
                 return {"success": False, "message": "无法保存图片文件", "description": None, "emotions": None, "replaced": None, "hash": None}
 
             register_status = await emoji_manager.register_emoji_by_filename(temp_file_path)
@@ -806,12 +848,11 @@ class RuntimeDataCapabilityMixin:
 
             keep_desc_arg = self._normalize_optional_bool(args.get("keep_desc"))
             keep_desc = bool(emoji.description and emoji.description.strip()) if keep_desc_arg is None else keep_desc_arg
-            success = emoji_manager.delete_emoji(emoji, keep_desc=keep_desc)
+            success = await asyncio.to_thread(lambda: emoji_manager.delete_emoji(emoji, keep_desc=keep_desc))
             if not success:
                 return {"success": False, "message": f"删除表情包失败: {emoji_hash}", "hash": emoji_hash}
 
-            emoji_manager.emojis = [item for item in emoji_manager.emojis if item.file_hash != emoji_hash]
-            emoji_manager._emoji_num = len(emoji_manager.emojis)
+            emoji_manager.remove_emojis_by_hash([emoji_hash])
             return {"success": True, "message": f"成功删除表情包: {emoji_hash}", "hash": emoji_hash, "keep_desc": keep_desc}
         except Exception as e:
             logger.error(f"[cap.emoji.delete] 执行失败: {e}", exc_info=True)
@@ -834,7 +875,8 @@ class RuntimeDataCapabilityMixin:
             return {"success": False, "error": "缺少必要参数 chat_id"}
 
         try:
-            value = self._get_frequency_adjust_value(chat_id) * ChatConfigUtils.get_talk_value(chat_id)
+            configured = await asyncio.to_thread(ChatConfigUtils.get_talk_value, chat_id)
+            value = self._get_frequency_adjust_value(chat_id) * configured
             return {"success": True, "value": value}
         except Exception as e:
             logger.error(f"[cap.frequency.get_current_talk_value] 执行失败: {e}", exc_info=True)
@@ -928,6 +970,9 @@ class RuntimeDataCapabilityMixin:
         with engine.connect() as connection:
             return [dict(row) for row in connection.exec_driver_sql(sql, params).mappings().all()]
 
+    async def _statistics_query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._statistics_exec_mappings, sql, params)
+
     @staticmethod
     def _statistics_label_key(label: str, used_keys: set[str]) -> str:
         normalized = re.sub(r"[^0-9a-zA-Z_\u4e00-\u9fff]+", "_", str(label).strip()).strip("_")
@@ -1013,7 +1058,7 @@ class RuntimeDataCapabilityMixin:
         try:
             days = self._normalize_statistics_days(args)
             limit = self._normalize_statistics_limit(args, "limit", 10)
-            rows = self._statistics_exec_mappings(
+            rows = await self._statistics_query(
                 """
                 SELECT COALESCE(NULLIF(model_name, ''), 'Unknown') AS model_name,
                        SUM(request_count) AS request_count,
@@ -1062,7 +1107,7 @@ class RuntimeDataCapabilityMixin:
                 where_sql += " AND module_name = ?"
                 params.append(module_name)
 
-            top_rows = self._statistics_exec_mappings(
+            top_rows = await self._statistics_query(
                 f"""
                 SELECT COALESCE(NULLIF(model_name, ''), 'Unknown') AS model_label,
                        {top_metric_sql} AS total_value
@@ -1078,7 +1123,7 @@ class RuntimeDataCapabilityMixin:
             if not labels:
                 return {"success": True, "series": self._statistics_build_time_series(rows=[], label_column="model_label", value_column=value_column, ordered_labels=[])}
 
-            rows = self._statistics_exec_mappings(
+            rows = await self._statistics_query(
                 f"""
                 SELECT {self._statistics_bucket_sql("bucket_time", bucket)} AS bucket_label,
                        COALESCE(NULLIF(model_name, ''), 'Unknown') AS model_label,
@@ -1115,7 +1160,7 @@ class RuntimeDataCapabilityMixin:
             bucket_sql = self._statistics_bucket_sql("bucket_time", bucket)
             group_by = args.get("group_by")
             if group_by is None or str(group_by).strip() == "":
-                rows = self._statistics_exec_mappings(
+                rows = await self._statistics_query(
                     f"""
                     SELECT {bucket_sql} AS bucket_label,
                            SUM(prompt_tokens) AS prompt_tokens,
@@ -1150,7 +1195,7 @@ class RuntimeDataCapabilityMixin:
 
             top_items = self._normalize_statistics_limit(args, "top_items", 10)
             group_column, _group_label = self._statistics_token_group_column(str(group_by))
-            top_rows = self._statistics_exec_mappings(
+            top_rows = await self._statistics_query(
                 f"""
                 SELECT COALESCE(NULLIF({group_column}, ''), 'Unknown') AS group_label,
                        SUM(total_tokens) AS total_tokens
@@ -1166,7 +1211,7 @@ class RuntimeDataCapabilityMixin:
             if not labels:
                 return {"success": True, "series": self._statistics_build_time_series(rows=[], label_column="group_label", value_column="total_tokens", ordered_labels=[])}
 
-            rows = self._statistics_exec_mappings(
+            rows = await self._statistics_query(
                 f"""
                 SELECT {bucket_sql} AS bucket_label,
                        COALESCE(NULLIF({group_column}, ''), 'Unknown') AS group_label,
@@ -1200,7 +1245,7 @@ class RuntimeDataCapabilityMixin:
             days = self._normalize_statistics_days(args)
             top_items = self._normalize_statistics_limit(args, "top_items", 10)
             group_column, group_label_name = self._statistics_token_group_column(str(args.get("group_by") or "model"))
-            rows = self._statistics_exec_mappings(
+            rows = await self._statistics_query(
                 f"""
                 SELECT COALESCE(NULLIF({group_column}, ''), 'Unknown') AS group_label,
                        SUM(total_tokens) AS total_tokens,
@@ -1238,7 +1283,7 @@ class RuntimeDataCapabilityMixin:
             bucket = self._normalize_statistics_bucket(args)
             top_chats = self._normalize_statistics_limit(args, "top_chats", 10)
             start_time_text = self._statistics_start_time_text(days)
-            top_rows = self._statistics_exec_mappings(
+            top_rows = await self._statistics_query(
                 """
                 SELECT chat_id,
                        COALESCE(NULLIF(chat_name, ''), chat_id, 'Unknown') AS chat_label,
@@ -1256,7 +1301,7 @@ class RuntimeDataCapabilityMixin:
             if not chat_ids:
                 return {"success": True, "series": self._statistics_build_time_series(rows=[], label_column="chat_label", value_column="total_count", ordered_labels=[])}
 
-            rows = self._statistics_exec_mappings(
+            rows = await self._statistics_query(
                 f"""
                 SELECT {self._statistics_bucket_sql("bucket_time", bucket)} AS bucket_label,
                        chat_id,
@@ -1292,7 +1337,7 @@ class RuntimeDataCapabilityMixin:
             bucket = self._normalize_statistics_bucket(args)
             top_tools = self._normalize_statistics_limit(args, "top_tools", 10)
             start_time_text = self._statistics_start_time_text(days)
-            top_rows = self._statistics_exec_mappings(
+            top_rows = await self._statistics_query(
                 """
                 SELECT COALESCE(NULLIF(tool_name, ''), 'Unknown') AS tool_label,
                        SUM(call_count) AS total_count
@@ -1307,7 +1352,7 @@ class RuntimeDataCapabilityMixin:
             labels = [str(row["tool_label"]) for row in top_rows]
             if not labels:
                 return {"success": True, "series": self._statistics_build_time_series(rows=[], label_column="tool_label", value_column="total_count", ordered_labels=[])}
-            rows = self._statistics_exec_mappings(
+            rows = await self._statistics_query(
                 f"""
                 SELECT {self._statistics_bucket_sql("bucket_time", bucket)} AS bucket_label,
                        COALESCE(NULLIF(tool_name, ''), 'Unknown') AS tool_label,
@@ -1340,7 +1385,7 @@ class RuntimeDataCapabilityMixin:
         try:
             days = self._normalize_statistics_days(args)
             bucket = self._normalize_statistics_bucket(args)
-            rows = self._statistics_exec_mappings(
+            rows = await self._statistics_query(
                 f"""
                 SELECT {self._statistics_bucket_sql("COALESCE(start_timestamp, timestamp)", bucket)} AS bucket_label,
                        SUM(duration_minutes) / 60.0 AS online_hours

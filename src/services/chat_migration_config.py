@@ -2,13 +2,13 @@
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-
-import os
+from typing import Any, Callable, Dict, List, Optional
 
 import tomlkit
 
 from .chat_migration_store import digest
+from src.common.atomic_file import write_private
+from src.config.config_utils import BOT_CONFIG_WRITE_LOCK
 
 
 def identity(session: Dict[str, Any]) -> Dict[str, str]:
@@ -143,12 +143,21 @@ def render(state: Dict[str, Any], decisions: Dict[str, str]) -> str:
     return tomlkit.dumps(document)
 
 
-def replace(path: Path, expected: str, content: str) -> None:
-    if digest(path.read_text(encoding="utf-8")) != expected:
-        raise ValueError("配置在预览后发生变化，请重新预览")
-    temporary = path.with_name(path.name + ".chat-migration.tmp")
-    try:
-        temporary.write_text(content, encoding="utf-8")
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+def replace(path: Path, expected: str, content: str, *, before_write: Callable[[], None]) -> None:
+    """在同一写锁内确认配置版本、登记恢复点并替换文件。"""
+    with BOT_CONFIG_WRITE_LOCK:
+        if digest(path.read_text(encoding="utf-8")) != expected:
+            raise ValueError("配置在预览后发生变化，请重新预览")
+        before_write()
+        write_private(path, content)
+
+
+def restore(path: Path, original: str, rendered: str) -> None:
+    """仅撤销本次迁移的写入，保留之后由其他操作保存的配置。"""
+    with BOT_CONFIG_WRITE_LOCK:
+        current = path.read_text(encoding="utf-8")
+        if current == original:
+            return
+        if current != rendered:
+            raise ValueError("迁移写入后配置又被修改，请核对并还原迁移前的配置后重试恢复")
+        write_private(path, original)

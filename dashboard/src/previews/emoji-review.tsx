@@ -51,7 +51,8 @@ export function EmojiReview() {
   const [notice, setNotice] = useState('示例数据；操作仅在预览页生效')
   const items = samples.filter(
     (item) =>
-      (filters.status === 'all' || (filters.status === 'locked' ? item.is_locked : item.status === filters.status)) &&
+      (filters.status === 'all' ||
+        (filters.status === 'locked' ? item.is_locked : item.status === filters.status)) &&
       (filters.format === 'all' || item.format === filters.format) &&
       `${item.description} ${item.emoji_hash}`.includes(search)
   )

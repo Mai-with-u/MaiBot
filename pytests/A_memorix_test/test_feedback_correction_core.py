@@ -1,9 +1,14 @@
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict, cast
 
 import pytest
+
+from src.A_memorix.core.storage.metadata_store import MetadataStore
+
+if TYPE_CHECKING:
+    from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel as _Kernel
 
 IMPORT_ERROR: str | None = None
 
@@ -20,6 +25,24 @@ except SystemExit as exc:
 
 
 pytestmark = pytest.mark.skipif(IMPORT_ERROR is not None, reason=IMPORT_ERROR or "")
+
+
+def _new_kernel() -> "_Kernel":
+    kernel_cls = SDKMemoryKernel
+    if kernel_cls is None:
+        raise RuntimeError(IMPORT_ERROR or "SDKMemoryKernel 未能导入")
+    return kernel_cls(plugin_root=Path("."), config={})
+
+
+def _bind_metadata(kernel: "_Kernel", store: Any) -> None:
+    kernel.metadata_store = cast(MetadataStore, store)
+
+
+def _sparse_config(**kwargs: Any):
+    config_cls = SparseBM25Config
+    if config_cls is None:
+        raise RuntimeError(IMPORT_ERROR or "SparseBM25Config 未能导入")
+    return config_cls(**kwargs)
 
 
 @pytest.mark.asyncio
@@ -47,8 +70,8 @@ async def test_kernel_enqueue_feedback_task_delegates_to_metadata_store(monkeypa
     )
 
     query_time = datetime(2026, 4, 9, 10, 30, 0)
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
-    kernel.metadata_store = SimpleNamespace(enqueue_feedback_task=fake_enqueue_feedback_task)
+    kernel = _new_kernel()
+    _bind_metadata(kernel, SimpleNamespace(enqueue_feedback_task=fake_enqueue_feedback_task))
 
     payload = await kernel.enqueue_feedback_task(
         query_tool_id="tool-query-1",
@@ -74,8 +97,8 @@ async def test_kernel_enqueue_feedback_task_skipped_when_disabled(monkeypatch: p
         lambda: SimpleNamespace(feedback_correction_enabled=False),
     )
 
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
-    kernel.metadata_store = SimpleNamespace(enqueue_feedback_task=lambda **kwargs: kwargs)
+    kernel = _new_kernel()
+    _bind_metadata(kernel, SimpleNamespace(enqueue_feedback_task=lambda **kwargs: kwargs))
 
     payload = await kernel.enqueue_feedback_task(
         query_tool_id="tool-query-2",
@@ -98,7 +121,7 @@ async def test_apply_feedback_decision_resolves_paragraph_targets(monkeypatch: p
     episode_sources: list[str] = []
     profile_refresh_ids: list[str] = []
 
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
+    kernel = _new_kernel()
     monkeypatch.setattr(
         feedback_policy,
         "_integration_config",
@@ -109,7 +132,7 @@ async def test_apply_feedback_decision_resolves_paragraph_targets(monkeypatch: p
             feedback_correction_profile_refresh_enabled=True,
         ),
     )
-    kernel.metadata_store = SimpleNamespace(
+    _bind_metadata(kernel, SimpleNamespace(
         get_paragraph_relations=lambda paragraph_hash: (
             [
                 {
@@ -139,7 +162,7 @@ async def test_apply_feedback_decision_resolves_paragraph_targets(monkeypatch: p
             else None
         ),
         append_feedback_action_log=lambda **kwargs: action_logs.append(kwargs),
-    )
+    ))
     kernel._apply_v5_relation_action = lambda *, action, hashes, strength=1.0: (  # type: ignore[method-assign]
         forgotten_hashes.extend([str(item) for item in hashes]),
         {"success": True, "action": action, "hashes": list(hashes), "strength": strength},
@@ -208,13 +231,13 @@ async def test_apply_feedback_decision_resolves_paragraph_targets(monkeypatch: p
 
 
 def test_filter_active_relation_hits_removes_inactive_relations(monkeypatch: pytest.MonkeyPatch) -> None:
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
+    kernel = _new_kernel()
     monkeypatch.setattr(
         feedback_policy,
         "_integration_config",
         lambda: SimpleNamespace(feedback_correction_paragraph_hard_filter_enabled=True),
     )
-    kernel.metadata_store = SimpleNamespace(
+    _bind_metadata(kernel, SimpleNamespace(
         get_relation_status_batch=lambda hashes: {
             "r-active": {"is_inactive": False},
             "r-inactive": {"is_inactive": True},
@@ -229,7 +252,7 @@ def test_filter_active_relation_hits_removes_inactive_relations(monkeypatch: pyt
             "p-stale": [{"relation_hash": "r-stale-inactive"}],
             "p-restored": [{"relation_hash": "r-stale-active"}],
         },
-    )
+    ))
 
     hits = [
         {"hash": "r-active", "type": "relation", "content": "A 喜欢 B"},
@@ -255,7 +278,7 @@ def test_sparse_relation_search_requests_active_only() -> None:
 
     index = SparseBM25Index(
         metadata_store=FakeMetadataStore(),  # type: ignore[arg-type]
-        config=SparseBM25Config(enabled=True, lazy_load=False),
+        config=_sparse_config(enabled=True, lazy_load=False),
     )
     index._loaded = True
     index._conn = object()  # type: ignore[assignment]
@@ -402,8 +425,8 @@ async def test_feedback_task_rollback_restores_snapshots_and_requeues_followups(
         list_feedback_action_logs=lambda task_id: action_logs if int(task_id) == 1 else [],
     )
 
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
-    kernel.metadata_store = metadata_store
+    kernel = _new_kernel()
+    _bind_metadata(kernel, metadata_store)
 
     async def _noop_initialize() -> None:
         return None
@@ -446,8 +469,8 @@ async def test_feedback_task_rollback_restores_snapshots_and_requeues_followups(
 
 
 def test_fuzzy_modify_candidate_filter_blocks_protected_relation() -> None:
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
-    kernel.metadata_store = SimpleNamespace(
+    kernel = _new_kernel()
+    _bind_metadata(kernel, SimpleNamespace(
         get_relation=lambda hash_value, include_inactive=True: {"hash": hash_value},
         get_relation_status_batch=lambda hashes: {
             hashes[0]: {
@@ -456,14 +479,14 @@ def test_fuzzy_modify_candidate_filter_blocks_protected_relation() -> None:
                 "protected_until": 0.0,
             }
         },
-    )
+    ))
 
     candidate = {"target_type": "relation", "hash": "relation-1"}
     assert kernel._is_fuzzy_modify_candidate_mutable(candidate, {"deletable": True}) is False
 
 
 def test_fuzzy_modify_plan_logs_candidate_miss(caplog: pytest.LogCaptureFixture) -> None:
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
+    kernel = _new_kernel()
 
     with caplog.at_level("WARNING"):
         plan = kernel._normalize_fuzzy_modify_plan(
@@ -491,8 +514,8 @@ def test_fuzzy_modify_plan_logs_candidate_miss(caplog: pytest.LogCaptureFixture)
 def test_fuzzy_modify_superseded_change_type_matches_operation() -> None:
     previous_metadata = {"source_type": "person_fact"}
     updated_metadata: dict[str, Any] = {}
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
-    kernel.metadata_store = SimpleNamespace(
+    kernel = _new_kernel()
+    _bind_metadata(kernel, SimpleNamespace(
         get_paragraph=lambda hash_value: {"hash": hash_value, "metadata": previous_metadata},
         update_paragraph_metadata=lambda hash_value, patch, merge=True: (
             updated_metadata.update(patch) or {**previous_metadata, **updated_metadata}
@@ -507,7 +530,7 @@ def test_fuzzy_modify_superseded_change_type_matches_operation() -> None:
             "evidence": [],
             "transitions": [],
         },
-    )
+    ))
 
     result = kernel._mark_fuzzy_modify_target_superseded(
         operation={"target_type": "paragraph", "hash": "paragraph-1"},
@@ -524,8 +547,8 @@ def test_fuzzy_modify_superseded_change_type_matches_operation() -> None:
 @pytest.mark.asyncio
 async def test_fuzzy_modify_execute_recovers_stale_executing_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     plan_updates: list[dict[str, Any]] = []
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
-    kernel.metadata_store = SimpleNamespace(
+    kernel = _new_kernel()
+    _bind_metadata(kernel, SimpleNamespace(
         get_fuzzy_modify_plan=lambda plan_id: {
             "plan_id": plan_id,
             "status": "executing",
@@ -543,7 +566,7 @@ async def test_fuzzy_modify_execute_recovers_stale_executing_plan(monkeypatch: p
         update_fuzzy_modify_plan=lambda plan_id, **kwargs: (
             plan_updates.append({"plan_id": plan_id, **kwargs}) or {"plan_id": plan_id, **kwargs}
         ),
-    )
+    ))
 
     async def fake_apply(**kwargs: Any) -> dict[str, Any]:
         return {"success": True, "stored_ids": ["new-hash"]}
@@ -561,8 +584,8 @@ async def test_fuzzy_modify_execute_recovers_stale_executing_plan(monkeypatch: p
 @pytest.mark.asyncio
 async def test_fuzzy_modify_rollback_reports_delete_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     plan_updates: list[dict[str, Any]] = []
-    kernel = SDKMemoryKernel(plugin_root=Path("."), config={})
-    kernel.metadata_store = SimpleNamespace(
+    kernel = _new_kernel()
+    _bind_metadata(kernel, SimpleNamespace(
         get_fuzzy_modify_plan=lambda plan_id: {
             "plan_id": plan_id,
             "status": "executed",
@@ -573,7 +596,7 @@ async def test_fuzzy_modify_rollback_reports_delete_failure(monkeypatch: pytest.
         update_fuzzy_modify_plan=lambda plan_id, **kwargs: (
             plan_updates.append({"plan_id": plan_id, **kwargs}) or {"plan_id": plan_id, **kwargs}
         ),
-    )
+    ))
 
     async def fake_execute_delete_action(**kwargs):
         return {"success": False, "error": "delete failed"}

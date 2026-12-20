@@ -150,16 +150,43 @@ const rounds: TimelineEntry[] = [
     sessionId: '0',
     timestamp: 1792217910,
     data: {
-      session_id: '0', run_id: 'preview', cycle_id: 2,
-      step: 'context.trimmed', title: '上下文裁切', detail: '', timestamp: 1792217910,
+      session_id: '0',
+      run_id: 'preview',
+      cycle_id: 2,
+      step: 'context.trimmed',
+      title: '上下文裁切',
+      detail: '',
+      timestamp: 1792217910,
       trim: {
-        removed_count: 74, remaining_count: 50,
+        removed_count: 74,
+        remaining_count: 50,
         learning: {
-          status: 'completed', detail: '',
+          status: 'completed',
+          detail: '',
           learners: [
-            { name: '表达学习', status: 'completed', detail: '写入 4 条表达', contents: ['表示赞同 → 确实如此', '表示惊讶 → 这么厉害', '分享喜悦 → 今天真开心', '表达感谢 → 谢谢你'] },
-            { name: '黑话学习', status: 'completed', detail: '处理 2 个黑话候选', contents: ['好耶', '绝绝子'] },
-            { name: '高频词学习', status: 'completed', detail: '更新 2 个词条', contents: ['模型（4 次）', 'agent（2 次）'] },
+            {
+              name: '表达学习',
+              status: 'completed',
+              detail: '写入 4 条表达',
+              contents: [
+                '表示赞同 → 确实如此',
+                '表示惊讶 → 这么厉害',
+                '分享喜悦 → 今天真开心',
+                '表达感谢 → 谢谢你',
+              ],
+            },
+            {
+              name: '黑话学习',
+              status: 'completed',
+              detail: '处理 2 个黑话候选',
+              contents: ['好耶', '绝绝子'],
+            },
+            {
+              name: '高频词学习',
+              status: 'completed',
+              detail: '更新 2 个词条',
+              contents: ['模型（4 次）', 'agent（2 次）'],
+            },
           ],
         },
       },
@@ -216,142 +243,181 @@ function ConversationReview({ thinking = false }: { thinking?: boolean }) {
           />
           <PageFrame className="flex min-h-0 min-w-0 flex-1 flex-col">
             <ConversationTransition mode={observed === null ? 'chat' : 'observe'}>
-            {observed === null ? (
-              <ConversationHeader
-                title={title}
-                avatar={<ConversationAvatar name="麦麦" bot />}
-                subtitle={<StatusIndicator variant="inline" status="on">本地聊天室 · 已连接</StatusIndicator>}
-                actions={
-                  <Button variant="outline" size="icon-sm" aria-label="清空预览消息" onClick={() => setItems([])}>
-                    <Trash2 />
-                  </Button>
-                }
-              />
-            ) : (
-              <ObservationHeader
-                title={title}
-                subtitle={<StatusIndicator variant="inline" status="mixed">工具执行中 · 第 2/16 轮 · 更新于 1 分钟前</StatusIndicator>}
-                allExpanded={allOpen}
-                autoScroll={false}
-                onToggleAll={() => { setAllOpen(!allOpen); setOpen({}) }}
-                onScrollToTop={() => traceRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
-                onScrollToBottom={() => traceRef.current?.scrollTo({ top: traceRef.current.scrollHeight, behavior: 'smooth' })}
-                onFindPreviousBotMessage={() => traceRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
-                onClearTimeline={() => setNotice('预览保留示例记录；正式页面可清空记录')}
-                tools={
-                  <>
-                    {([
-                      { view: 'stats', label: '上下文统计', Icon: Activity, content: '2 轮 · 24,700 tokens · 上下文 31 条 · 可用工具 20' },
-                      { view: 'subagents', label: '子代理', Icon: Bot, content: '当前没有子代理任务' },
-                    ] as const).map(({ view, label, Icon, content }) => (
-                      <Popover key={label}>
-                        <PopoverTrigger asChild>
-                          <Button variant="outline" size="sm"><PixelIcon name={view} /><Icon />{label}</Button>
-                        </PopoverTrigger>
-                        <PopoverContent>{content}</PopoverContent>
-                      </Popover>
-                    ))}
-                  </>
-                }
-              />
-            )}
-            {observed !== null ? (
-              <DataPanel
-                padding="none"
-                data-conversation-screen="true"
-                className="overflow-y-auto!"
-                ref={traceRef}
-              >
-                <div data-conversation-messages="true" className="space-y-3">
-                  {rounds.map((entry) => (
-                    <TimelineEventRenderer
-                      key={entry.id}
-                      entry={entry}
-                      roundOpen={open[entry.id] ?? allOpen}
-                      onRoundOpenChange={(value) =>
-                        setOpen((current) => ({ ...current, [entry.id]: value }))
-                      }
-                      onJumpToMessage={() => {}}
-                      onOpenReasoning={() => {}}
-                    />
-                  ))}
-                </div>
-              </DataPanel>
-            ) : (
-              <>
-                <MessageList
-                  messages={items}
-                  isLoadingHistory={false}
-                  botDisplayName="麦麦"
-                  userName="人类"
-                  language="zh-CN"
-                />
-                <MessageComposerFrame
-                  tools={
-                    <>
-                      <input
-                        ref={imageRef}
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0]
-                          if (file) setNotice(`已选择 ${file.name}（预览不上传）`)
-                          e.target.value = ''
-                        }}
-                      />
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        aria-label="选择图片"
-                        onClick={() => imageRef.current?.click()}
-                      >
-                        <ImagePlus />
-                      </Button>
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        aria-label="插入表情"
-                        onClick={() => setDraft((current) => current + '😊')}
-                      >
-                        <Smile />
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setNotice('预览以「人类」发送；正式页面可编辑头像与昵称')}
-                      >
-                        以「人类」发送
-                      </Button>
-                    </>
+              {observed === null ? (
+                <ConversationHeader
+                  title={title}
+                  avatar={<ConversationAvatar name="麦麦" bot />}
+                  subtitle={
+                    <StatusIndicator variant="inline" status="on">
+                      本地聊天室 · 已连接
+                    </StatusIndicator>
                   }
-                  hint="Enter 发送 · Shift+Enter 换行"
-                  submit={
-                    <Button size="sm" disabled={!draft.trim()} onClick={send}>
-                      <Send />
-                      发送
+                  actions={
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      aria-label="清空预览消息"
+                      onClick={() => setItems([])}
+                    >
+                      <Trash2 />
                     </Button>
                   }
+                />
+              ) : (
+                <ObservationHeader
+                  title={title}
+                  subtitle={
+                    <StatusIndicator variant="inline" status="mixed">
+                      工具执行中 · 第 2/16 轮 · 更新于 1 分钟前
+                    </StatusIndicator>
+                  }
+                  allExpanded={allOpen}
+                  autoScroll={false}
+                  onToggleAll={() => {
+                    setAllOpen(!allOpen)
+                    setOpen({})
+                  }}
+                  onScrollToTop={() => traceRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+                  onScrollToBottom={() =>
+                    traceRef.current?.scrollTo({
+                      top: traceRef.current.scrollHeight,
+                      behavior: 'smooth',
+                    })
+                  }
+                  onFindPreviousBotMessage={() =>
+                    traceRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+                  }
+                  onClearTimeline={() => setNotice('预览保留示例记录；正式页面可清空记录')}
+                  tools={
+                    <>
+                      {(
+                        [
+                          {
+                            view: 'stats',
+                            label: '上下文统计',
+                            Icon: Activity,
+                            content: '2 轮 · 24,700 tokens · 上下文 31 条 · 可用工具 20',
+                          },
+                          {
+                            view: 'subagents',
+                            label: '子代理',
+                            Icon: Bot,
+                            content: '当前没有子代理任务',
+                          },
+                        ] as const
+                      ).map(({ view, label, Icon, content }) => (
+                        <Popover key={label}>
+                          <PopoverTrigger asChild>
+                            <Button variant="outline" size="sm">
+                              <PixelIcon name={view} />
+                              <Icon />
+                              {label}
+                            </Button>
+                          </PopoverTrigger>
+                          <PopoverContent>{content}</PopoverContent>
+                        </Popover>
+                      ))}
+                    </>
+                  }
+                />
+              )}
+              {observed !== null ? (
+                <DataPanel
+                  padding="none"
+                  data-conversation-screen="true"
+                  className="overflow-y-auto!"
+                  ref={traceRef}
                 >
-                  <Textarea
-                    variant="composer"
-                    autoResize
-                    minHeight={56}
-                    maxHeight={160}
-                    aria-label="输入消息"
-                    placeholder="输入消息…"
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                        e.preventDefault()
-                        send()
-                      }
-                    }}
+                  <div data-conversation-messages="true" className="space-y-3">
+                    {rounds.map((entry) => (
+                      <TimelineEventRenderer
+                        key={entry.id}
+                        entry={entry}
+                        roundOpen={open[entry.id] ?? allOpen}
+                        onRoundOpenChange={(value) =>
+                          setOpen((current) => ({ ...current, [entry.id]: value }))
+                        }
+                        onJumpToMessage={() => {}}
+                        onOpenReasoning={() => {}}
+                      />
+                    ))}
+                  </div>
+                </DataPanel>
+              ) : (
+                <>
+                  <MessageList
+                    messages={items}
+                    isLoadingHistory={false}
+                    botDisplayName="麦麦"
+                    userName="人类"
+                    language="zh-CN"
                   />
-                </MessageComposerFrame>
-              </>
-            )}
+                  <MessageComposerFrame
+                    tools={
+                      <>
+                        <input
+                          ref={imageRef}
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0]
+                            if (file) setNotice(`已选择 ${file.name}（预览不上传）`)
+                            e.target.value = ''
+                          }}
+                        />
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label="选择图片"
+                          onClick={() => imageRef.current?.click()}
+                        >
+                          <ImagePlus />
+                        </Button>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label="插入表情"
+                          onClick={() => setDraft((current) => current + '😊')}
+                        >
+                          <Smile />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setNotice('预览以「人类」发送；正式页面可编辑头像与昵称')}
+                        >
+                          以「人类」发送
+                        </Button>
+                      </>
+                    }
+                    hint="Enter 发送 · Shift+Enter 换行"
+                    submit={
+                      <Button size="sm" disabled={!draft.trim()} onClick={send}>
+                        <Send />
+                        发送
+                      </Button>
+                    }
+                  >
+                    <Textarea
+                      variant="composer"
+                      autoResize
+                      minHeight={56}
+                      maxHeight={160}
+                      aria-label="输入消息"
+                      placeholder="输入消息…"
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault()
+                          send()
+                        }
+                      }}
+                    />
+                  </MessageComposerFrame>
+                </>
+              )}
             </ConversationTransition>
           </PageFrame>
         </div>

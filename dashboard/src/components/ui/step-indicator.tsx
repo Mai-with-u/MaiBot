@@ -76,7 +76,10 @@ export function StepIndicator({
         ))}
       </ol>
       {!!active?.substeps?.length && (
-        <ol aria-label={active.label} className="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-2 text-xs sm:text-sm">
+        <ol
+          aria-label={active.label}
+          className="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-2 text-xs sm:text-sm"
+        >
           {active.substeps.map((step, index) => (
             <li
               key={step.id}

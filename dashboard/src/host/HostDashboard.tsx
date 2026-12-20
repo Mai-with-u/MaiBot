@@ -9,7 +9,7 @@ import {
   RotateCw,
   Square,
 } from 'lucide-react'
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -26,15 +26,20 @@ import { cn } from '@/lib/utils'
 
 import {
   type BotAction,
-  controlHostBot,
   createHostBot,
   type HostBot,
-  type HostBotList,
-  listHostBots,
+  refreshHostBots,
+  runBotAction,
   selectHostBot,
 } from './api'
 import { BotOperations } from './BotOperations'
-import { useHostRuntime } from './state'
+import {
+  botStatusKey,
+  getPendingBotActions,
+  useHostListStatus,
+  useHostRuntime,
+  usePendingBotActions,
+} from './state'
 
 function errorMessage(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
@@ -63,7 +68,7 @@ function BotError({ error }: { error: string }) {
           aria-readonly="true"
           aria-label="错误详情"
           tabIndex={0}
-          className="max-h-60 overflow-auto whitespace-pre-wrap break-all font-mono text-xs [overflow-wrap:anywhere]"
+          className="max-h-60 overflow-auto font-mono text-xs [overflow-wrap:anywhere] break-all whitespace-pre-wrap"
         >
           {error}
         </div>
@@ -71,16 +76,14 @@ function BotError({ error }: { error: string }) {
           <Copy className="size-3.5" />
           {t(copied ? 'errorBoundary.copiedToClipboard' : 'errorBoundary.copyError')}
         </Button>
-        {copyError && <p role="status" className="break-all text-xs">{copyError}</p>}
+        {copyError && (
+          <p role="status" className="text-xs break-all">
+            {copyError}
+          </p>
+        )}
       </AlertDescription>
     </Alert>
   )
-}
-
-function statusKey(bot: HostBot): string {
-  if (bot.initialization === 'initializing') return 'initializing'
-  if (bot.initialization === 'failed') return 'initializationFailed'
-  return bot.status === 'crash_loop' ? 'crashLoop' : bot.status
 }
 
 function botLightStatus(bot: HostBot): LightStatus {
@@ -117,47 +120,18 @@ function botMeterClassName(bot: HostBot): string {
 /** 复用于 /bots 路由与设置页的机器人管理标签，不另建页面外壳或登录入口。 */
 export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
   const { t, i18n } = useTranslation()
-  const runtime = useHostRuntime()
-  const [data, setData] = useState<HostBotList | null>(null)
-  const [readError, setReadError] = useState('')
+  const { bots, selected_bot_id } = useHostRuntime()
+  const { workspace, lastUpdated, readError } = useHostListStatus()
   const [actionError, setActionError] = useState('')
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
   const [name, setName] = useState('')
   const [creating, setCreating] = useState(false)
   const [selecting, setSelecting] = useState(false)
-  const [pending, setPending] = useState<Record<string, BotAction>>({})
-  const refreshRequest = useRef<Promise<void> | null>(null)
+  const pending = usePendingBotActions()
   const creatingRef = useRef(false)
-  const pendingIds = useRef(new Set<string>())
-
-  const refresh = useCallback((): Promise<void> => {
-    // 轮询和操作完成后的刷新共用一次读取，避免慢响应覆盖较新的状态。
-    if (refreshRequest.current) return refreshRequest.current
-    const request = listHostBots()
-      .then(
-        (result) => {
-          setData(result)
-          setLastUpdated(new Date())
-          setReadError('')
-        },
-        (reason: unknown) => {
-          setReadError(errorMessage(reason))
-        }
-      )
-      .finally(() => {
-        refreshRequest.current = null
-      })
-    refreshRequest.current = request
-    return request
-  }, [])
 
   useEffect(() => {
-    void refresh()
-    const timer = window.setInterval(() => {
-      void refresh()
-    }, 3_000)
-    return () => window.clearInterval(timer)
-  }, [refresh])
+    if (!lastUpdated && !readError) void refreshHostBots()
+  }, [lastUpdated, readError])
 
   function reportActionError(reason: unknown) {
     const message = errorMessage(reason)
@@ -179,31 +153,22 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
       reportActionError(reason)
     } finally {
       // 创建不自动重试：即使客户端超时，宿主仍可能已登记或正在初始化这个 Bot。
-      await refresh()
+      await refreshHostBots()
       creatingRef.current = false
       setCreating(false)
     }
   }
 
   async function controlBot(bot: HostBot, action: BotAction) {
-    if (pendingIds.current.has(bot.bot_id)) return
-    pendingIds.current.add(bot.bot_id)
-    setPending((current) => ({ ...current, [bot.bot_id]: action }))
+    if (bot.bot_id in getPendingBotActions()) return
     setActionError('')
     try {
-      const result = await controlHostBot(bot.bot_id, action)
-      if (result.status === 'failed')
+      const result = await runBotAction(bot.bot_id, action)
+      if (result?.status === 'failed') {
         setActionError(result.error || t('hostManager.operationFailed'))
+      }
     } catch (reason) {
       reportActionError(reason)
-    } finally {
-      await refresh()
-      pendingIds.current.delete(bot.bot_id)
-      setPending((current) => {
-        const next = { ...current }
-        delete next[bot.bot_id]
-        return next
-      })
     }
   }
 
@@ -219,17 +184,19 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
     }
   }
 
-  const bots = data?.bots ?? []
   const running = bots.filter((bot) => bot.status === 'running').length
   const failures = bots.filter(
     (bot) =>
       bot.status === 'failed' || bot.status === 'crash_loop' || bot.initialization === 'failed'
   ).length
-  const selectedBot = bots.find((bot) => bot.bot_id === runtime.selected_bot_id) ?? null
+  const selectedBot = bots.find((bot) => bot.bot_id === selected_bot_id) ?? null
 
   return (
     <div
-      className={cn('flex w-full flex-col gap-5', !embedded && 'mx-auto max-w-7xl p-4 sm:p-6 lg:p-7')}
+      className={cn(
+        'flex w-full flex-col gap-5',
+        !embedded && 'mx-auto max-w-7xl p-4 sm:p-6 lg:p-7'
+      )}
     >
       {selectedBot && (
         <div>
@@ -238,7 +205,9 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
             className="gap-1.5"
           >
             <StatusLight status={botLightStatus(selectedBot)} decorative />
-            <span>{t('hostManager.currentBot')}：{selectedBot.name}</span>
+            <span>
+              {t('hostManager.currentBot')}：{selectedBot.name}
+            </span>
           </Badge>
         </div>
       )}
@@ -250,7 +219,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
           <AlertTitle>{t('hostManager.refreshFailed')}</AlertTitle>
           <AlertDescription>
             <p>{readError}</p>
-            {data && <p>{t('hostManager.staleData')}</p>}
+            {lastUpdated && <p>{t('hostManager.staleData')}</p>}
           </AlertDescription>
         </Alert>
       )}
@@ -278,7 +247,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
               <div className="flex flex-col justify-between gap-1 pr-3">
                 <span data-board-label="true">{t('hostManager.total')}</span>
                 <strong data-board-number="true" className="text-2xl sm:text-3xl">
-                  {data ? bots.length : '—'}
+                  {lastUpdated ? bots.length : '—'}
                 </strong>
               </div>
               <div className="flex flex-col justify-between gap-1 px-3">
@@ -327,7 +296,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
                 segments={
                   bots.length > 0
                     ? bots.map((bot) => ({
-                        label: `${bot.name}：${t(`hostManager.status.${statusKey(bot)}`)}`,
+                        label: `${bot.name}：${t(`hostManager.status.${botStatusKey(bot)}`)}`,
                         value: 1,
                         className: botMeterClassName(bot),
                       }))
@@ -382,7 +351,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
             <h2 id="host-bot-list-heading" className="text-base font-bold">
               {t('hostManager.botList')}
             </h2>
-            {data && (
+            {lastUpdated && (
               <Badge variant="outline" className="tabular-nums">
                 {bots.length}
               </Badge>
@@ -397,7 +366,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
           )}
         </div>
 
-        {!data && !readError && (
+        {!lastUpdated && !readError && (
           <PageFrame className="p-3">
             <DataPanel className="py-10 text-center">
               <p role="status" className="text-muted-foreground text-sm">
@@ -407,7 +376,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
           </PageFrame>
         )}
 
-        {data?.bots.length === 0 && (
+        {lastUpdated && bots.length === 0 && (
           <PageFrame className="p-3">
             <DataPanel className="py-10 text-center">
               <h3 className="font-semibold">{t('hostManager.emptyTitle')}</h3>
@@ -421,7 +390,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
             const action = pending[bot.bot_id]
             const busy =
               Boolean(action) || ['starting', 'migrating', 'stopping'].includes(bot.status)
-            const selected = runtime.selected_bot_id === bot.bot_id
+            const selected = selected_bot_id === bot.bot_id
             const error = bot.error || bot.initialization_error
             const lightStatus = botLightStatus(bot)
 
@@ -443,7 +412,7 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
                         {bot.name}
                       </h3>
                       <Badge variant={botBadgeVariant(bot)} className="shrink-0">
-                        {t(`hostManager.status.${statusKey(bot)}`)}
+                        {t(`hostManager.status.${botStatusKey(bot)}`)}
                       </Badge>
                     </div>
 
@@ -542,7 +511,9 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
                           </dd>
                           {bot.started_at && (
                             <>
-                              <dt className="text-muted-foreground">{t('hostManager.startedAt')}</dt>
+                              <dt className="text-muted-foreground">
+                                {t('hostManager.startedAt')}
+                              </dt>
                               <dd className="tabular-nums">
                                 {new Date(bot.started_at).toLocaleString(i18n.language)}
                               </dd>
@@ -570,13 +541,15 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
                   {/* 底部单行键帽槽：左区进程启停 + 右区重命名/克隆/归档 */}
                   <BotOperations
                     bot={bot}
-                    onChanged={refresh}
+                    onChanged={refreshHostBots}
                     leadingActions={
                       <>
                         <Button
                           variant="outline"
                           size="sm"
-                          disabled={bot.initialization !== 'initialized' || bot.pid !== null || busy}
+                          disabled={
+                            bot.initialization !== 'initialized' || bot.pid !== null || busy
+                          }
                           onClick={() => void controlBot(bot, 'start')}
                         >
                           {action === 'start' ? <Loader2 className="animate-spin" /> : <Play />}
@@ -620,15 +593,11 @@ export function HostDashboard({ embedded = false }: { embedded?: boolean }) {
         className="mt-auto flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
       >
         <footer>
-          {data && (
+          {lastUpdated && (
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="text-muted-foreground">{t('hostManager.workspace')}：</span>
-              <DataPanel
-                asChild
-                padding="none"
-                className="px-2 py-0.5 font-mono text-xs break-all"
-              >
-                <code>{data.workspace}</code>
+              <DataPanel asChild padding="none" className="px-2 py-0.5 font-mono text-xs break-all">
+                <code>{workspace}</code>
               </DataPanel>
             </div>
           )}

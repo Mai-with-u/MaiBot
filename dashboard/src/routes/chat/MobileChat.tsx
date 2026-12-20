@@ -10,7 +10,7 @@ import {
   UsersRound,
 } from 'lucide-react'
 import { motion } from 'motion/react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -80,7 +80,11 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
       if (!(target instanceof Element) || headerRef.current?.contains(target)) return
       const viewport = target.closest<HTMLElement>('[data-radix-scroll-area-viewport]')
       if (!viewport) return
-      if (event.type === 'touchstart' || gestureViewport !== viewport || Date.now() - lastGestureAt > FLOATING_HEADER_SCROLL_IDLE_MS) {
+      if (
+        event.type === 'touchstart' ||
+        gestureViewport !== viewport ||
+        Date.now() - lastGestureAt > FLOATING_HEADER_SCROLL_IDLE_MS
+      ) {
         directionDistance = 0
         lastScrollTops.set(viewport, viewport.scrollTop)
       }
@@ -90,8 +94,12 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
     const handleScroll = (event: Event) => {
       const target = event.target
       // 只观察时间线视口，代码块等内嵌滚动区域不控制顶栏。
-      if (!(target instanceof HTMLElement) || !target.matches('[data-radix-scroll-area-viewport]')) return
-      const scrollTop = Math.max(0, Math.min(target.scrollTop, target.scrollHeight - target.clientHeight))
+      if (!(target instanceof HTMLElement) || !target.matches('[data-radix-scroll-area-viewport]'))
+        return
+      const scrollTop = Math.max(
+        0,
+        Math.min(target.scrollTop, target.scrollHeight - target.clientHeight)
+      )
       const previous = lastScrollTops.get(target) ?? scrollTop
       lastScrollTops.set(target, scrollTop)
       // 回到顶部附近始终显示，边界回弹不触发方向切换。
@@ -100,13 +108,13 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
         setHidden(false)
         return
       }
-      if (target !== gestureViewport || Date.now() - lastGestureAt > FLOATING_HEADER_SCROLL_IDLE_MS) return
+      if (target !== gestureViewport || Date.now() - lastGestureAt > FLOATING_HEADER_SCROLL_IDLE_MS)
+        return
       lastGestureAt = Date.now()
       const delta = scrollTop - previous
       if (delta === 0) return
-      directionDistance = Math.sign(delta) === Math.sign(directionDistance)
-        ? directionDistance + delta
-        : delta
+      directionDistance =
+        Math.sign(delta) === Math.sign(directionDistance) ? directionDistance + delta : delta
       if (directionDistance >= FLOATING_HEADER_HIDE_DISTANCE) setHidden(true)
       else if (directionDistance <= -FLOATING_HEADER_SHOW_DISTANCE) setHidden(false)
     }
@@ -137,19 +145,47 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
   )
 }
 
+const rowTimeFormatters = new Map<string, Intl.DateTimeFormat>()
+const rowDateFormatters = new Map<string, Intl.DateTimeFormat>()
+const rowRelativeDayFormatters = new Map<string, Intl.RelativeTimeFormat>()
+
+function getCachedFormatter<T>(cache: Map<string, T>, key: string, create: () => T): T {
+  let formatter = cache.get(key)
+  if (!formatter) {
+    if (cache.size >= 16) cache.clear()
+    formatter = create()
+    cache.set(key, formatter)
+  }
+  return formatter
+}
+
 /** 会话行的时间：今天显示时刻，昨天显示「昨天」，更早显示日期 */
-function formatRowTime(seconds: number | undefined, language: string): string {
+function formatRowTime(
+  seconds: number | undefined,
+  language: string,
+  startOfToday: number
+): string {
   if (!seconds) return ''
   const date = new Date(seconds * 1000)
-  const now = new Date()
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
   if (date.getTime() >= startOfToday) {
-    return new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit' }).format(date)
+    return getCachedFormatter(
+      rowTimeFormatters,
+      language,
+      () => new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit' })
+    ).format(date)
   }
   if (date.getTime() >= startOfToday - 86400_000) {
-    return new Intl.RelativeTimeFormat(language, { numeric: 'auto' }).format(-1, 'day')
+    return getCachedFormatter(
+      rowRelativeDayFormatters,
+      language,
+      () => new Intl.RelativeTimeFormat(language, { numeric: 'auto' })
+    ).format(-1, 'day')
   }
-  return new Intl.DateTimeFormat(language, { month: 'numeric', day: 'numeric' }).format(date)
+  return getCachedFormatter(
+    rowDateFormatters,
+    language,
+    () => new Intl.DateTimeFormat(language, { month: 'numeric', day: 'numeric' })
+  ).format(date)
 }
 
 interface SwipeAction {
@@ -365,7 +401,7 @@ interface MobileChatListProps {
 }
 
 /** 手机端会话列表：点按进入全屏对话页，左滑露出设置/关闭 */
-export function MobileChatList({
+export const MobileChatList = memo(function MobileChatList({
   agentEnabled = false,
   onOpenAgent,
   tabs,
@@ -379,21 +415,42 @@ export function MobileChatList({
   onClose,
 }: MobileChatListProps) {
   const { t, i18n } = useTranslation()
+  const botName =
+    tabs.find((tab) => tab.id === 'webui-default')?.sessionInfo.bot_name?.trim() ||
+    t('chat.botNameFallback')
   const [query, setQuery] = useState('')
   const language = i18n.resolvedLanguage ?? i18n.language
   const normalizedQuery = query.trim().toLowerCase()
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
 
-  const visibleTabs = tabs.filter(
-    (tab) =>
-      !normalizedQuery ||
-      getChatTabDisplayName(tab, t('chat.botNameFallback')).toLowerCase().includes(normalizedQuery)
+  const visibleTabs = useMemo(
+    () =>
+      normalizedQuery
+        ? tabs.filter((tab) =>
+            getChatTabDisplayName(tab, t('chat.botNameFallback'))
+              .toLowerCase()
+              .includes(normalizedQuery)
+          )
+        : tabs,
+    [normalizedQuery, t, tabs]
   )
-  const visibleObserved = Array.from(observedSessions.values())
-    .filter((session) => session.platform !== 'internal')
-    .sort((a, b) => b.lastActivity - a.lastActivity)
-    .filter(
-      (session) => !normalizedQuery || session.sessionName.toLowerCase().includes(normalizedQuery)
-    )
+  const sortedObserved = useMemo(
+    () =>
+      Array.from(observedSessions.values())
+        .filter((session) => session.platform !== 'internal')
+        .sort((a, b) => b.lastActivity - a.lastActivity),
+    [observedSessions]
+  )
+  const visibleObserved = useMemo(
+    () =>
+      normalizedQuery
+        ? sortedObserved.filter((session) =>
+            session.sessionName.toLowerCase().includes(normalizedQuery)
+          )
+        : sortedObserved,
+    [normalizedQuery, sortedObserved]
+  )
 
   const localSection = (
     // 与麦麦的会话固定在最上面
@@ -421,7 +478,7 @@ export function MobileChatList({
               title={displayName}
               badge={tab.type === 'virtual' ? t('chat.sidebar.virtualBadge') : undefined}
               preview={lastMessage?.content || t('chat.sidebar.emptyPreview')}
-              time={formatRowTime(lastMessage?.timestamp, language)}
+              time={formatRowTime(lastMessage?.timestamp, language, startOfToday)}
               onOpen={() => onOpenTab(tab.id)}
             />
           </SwipeRow>
@@ -432,7 +489,10 @@ export function MobileChatList({
 
   const observedSection = (
     // 麦麦的聊天流接在后面，按最近活跃排序，行内标「观察」区分
-    <section data-mobile-chat-section="observed" aria-label={t('chat.sidebar.observedChats')}>
+    <section
+      data-mobile-chat-section="observed"
+      aria-label={t('chat.sidebar.observedChats', { name: botName })}
+    >
       {observedSessionsError ? (
         <p className="text-destructive px-5 py-4 text-sm">
           {t('chat.sidebar.loadObservedChatsFailed')}
@@ -457,19 +517,27 @@ export function MobileChatList({
           return (
             <SwipeRow
               key={session.sessionId}
-              actions={isFocusFlowId(session.sessionId) ? [] : [
-                {
-                  label: t('chat.mobile.settings'),
-                  onClick: () => onOpenObservedSettings(session.sessionId),
-                },
-              ]}
+              actions={
+                isFocusFlowId(session.sessionId)
+                  ? []
+                  : [
+                      {
+                        label: t('chat.mobile.settings'),
+                        onClick: () => onOpenObservedSettings(session.sessionId),
+                      },
+                    ]
+              }
             >
               <ChatRow
                 avatar={<ObservedAvatar session={session} />}
                 title={session.sessionName}
-                badge={isFocusFlowId(session.sessionId) ? 'Focus 共享流' : t('chat.sidebar.observedBadge')}
+                badge={
+                  isFocusFlowId(session.sessionId)
+                    ? 'Focus 共享流'
+                    : t('chat.sidebar.observedBadge')
+                }
                 preview={preview}
-                time={formatRowTime(session.lastActivity, language)}
+                time={formatRowTime(session.lastActivity, language, startOfToday)}
                 onOpen={() => onOpenObserved(session.sessionId)}
               />
             </SwipeRow>
@@ -508,20 +576,22 @@ export function MobileChatList({
       {/* 与麦麦的会话和麦麦的聊天流放在同一个列表里 */}
       <div data-mobile-chat-screen="true">
         {localSection}
-        {agentEnabled && onOpenAgent && (!normalizedQuery || t('sidebar.menu.agent').toLowerCase().includes(normalizedQuery)) && (
-          <ChatRow
-            avatar={<ConversationAvatar name={t('sidebar.menu.agent')} bot />}
-            title={t('sidebar.menu.agent')}
-            preview=""
-            time=""
-            onOpen={onOpenAgent}
-          />
-        )}
+        {agentEnabled &&
+          onOpenAgent &&
+          (!normalizedQuery || t('sidebar.menu.agent').toLowerCase().includes(normalizedQuery)) && (
+            <ChatRow
+              avatar={<ConversationAvatar name={t('sidebar.menu.agent')} bot />}
+              title={t('sidebar.menu.agent')}
+              preview=""
+              time=""
+              onOpen={onOpenAgent}
+            />
+          )}
         {observedSection}
       </div>
     </div>
   )
-}
+})
 
 interface MobileChatRoomBarProps {
   title: string
@@ -555,7 +625,7 @@ export function MobileChatRoomBar({
   const { t } = useTranslation()
   const avatarInputRef = useRef<HTMLInputElement>(null)
   const userAvatarUrl = useResolvedAvatarUrl(
-    userAvatar?.userAvatarVersion ? 'webui' : undefined,
+    userAvatar?.userAvatarVersion ? 'internal' : undefined,
     userAvatar?.userId,
     'user',
     userAvatar?.userAvatarVersion
@@ -602,7 +672,11 @@ export function MobileChatRoomBar({
         </span>
       </div>
       <span className="flex-1" />
-      {onObserve && <Button variant="outline" size="sm" onClick={onObserve}>观察</Button>}
+      {onObserve && (
+        <Button variant="outline" size="sm" onClick={onObserve}>
+          观察
+        </Button>
+      )}
       {onOpenSettings && (
         <button
           type="button"
