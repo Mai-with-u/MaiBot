@@ -32,20 +32,74 @@ const DB_NAME = 'maibot-assets'
 const STORE_NAME = 'assets'
 const DB_VERSION = 1
 
+let dbPromise: Promise<IDBPDatabase<unknown>> | null = null
+let activeDb: IDBPDatabase<unknown> | null = null
+
 /**
- * 打开或创建资源数据库
- * 初始化 IndexedDB 数据库，如需要则创建 object store
+ * 打开或复用资源数据库单例
+ * 初始化 IndexedDB 数据库，并在 blocking/terminated 时自动释放与失效缓存句柄
  *
  * @returns 打开的数据库实例
  */
 export async function openAssetDB(): Promise<IDBPDatabase<unknown>> {
-  return openDB(DB_NAME, DB_VERSION, {
-    upgrade(db) {
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'id' })
-      }
-    },
-  })
+  if (!dbPromise) {
+    const promise = openDB(DB_NAME, DB_VERSION, {
+      upgrade(db) {
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME, { keyPath: 'id' })
+        }
+      },
+      blocking() {
+        if (dbPromise === promise) {
+          dbPromise = null
+        }
+        activeDb?.close()
+        activeDb = null
+      },
+      terminated() {
+        activeDb = null
+        if (dbPromise === promise) {
+          dbPromise = null
+        }
+      },
+    })
+      .then((db) => {
+        if (dbPromise === promise) {
+          activeDb = db
+        } else {
+          db.close()
+        }
+        return db
+      })
+      .catch((error: unknown) => {
+        if (dbPromise === promise) {
+          dbPromise = null
+        }
+        throw error
+      })
+
+    dbPromise = promise
+  }
+
+  return dbPromise
+}
+
+/**
+ * 关闭已缓存的资源数据库连接并重置单例句柄
+ */
+export async function closeAssetDB(): Promise<void> {
+  const pending = dbPromise
+  dbPromise = null
+  const db = activeDb
+  activeDb = null
+  if (db) {
+    db.close()
+    return
+  }
+  if (pending) {
+    const resolved = await pending.catch(() => null)
+    resolved?.close()
+  }
 }
 
 /**

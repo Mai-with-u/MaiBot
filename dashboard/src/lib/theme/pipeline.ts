@@ -6,7 +6,6 @@ import {
   getReadableForeground,
   isDefaultAccentColor,
 } from './palette'
-import { getPresetById } from './presets'
 import { sanitizeCSS } from './sanitizer'
 import {
   DEFAULT_DASHBOARD_STYLE,
@@ -68,17 +67,6 @@ const buildTokens = (config: UserThemeConfig, isDark: boolean): ThemeTokens => {
       mergedTokens = mergeTokens(mergedTokens, {
         color: generatePalette(config.accentColor, isDark),
       })
-    }
-  }
-
-  if (
-    config.selectedPreset &&
-    config.selectedPreset !== 'light' &&
-    config.selectedPreset !== 'dark'
-  ) {
-    const preset = getPresetById(config.selectedPreset)
-    if (preset?.tokens) {
-      mergedTokens = mergeTokens(mergedTokens, preset.tokens)
     }
   }
 

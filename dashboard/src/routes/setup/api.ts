@@ -1,8 +1,14 @@
 // 设置向导API调用函数
 
 import i18n from '@/i18n'
-import { authApi, backendApi } from '@/lib/http'
-import { testModelCapability, updateBotConfigSection } from '@/lib/config-api'
+import { ApiError, authApi, backendApi } from '@/lib/http'
+import {
+  getBotConfig,
+  getModelConfig,
+  testModelCapability,
+  updateBotConfigSection,
+  updateModelConfig,
+} from '@/lib/config-api'
 import {
   findTemplateByBaseUrl,
   PROVIDER_TEMPLATES,
@@ -16,7 +22,7 @@ import {
   setDeepSeekReasoningEffort,
   setDeepSeekThinkingEnabled,
 } from '@/routes/config/model/deepSeekExtraParams'
-import type { ModelListItem, ModelTestResult } from '@/lib/config-api'
+import type { ModelConfigData, ModelListItem, ModelTestResult } from '@/lib/config-api'
 import type { ModelPricePeriod } from '@/routes/config/model/types'
 
 import type {
@@ -36,6 +42,7 @@ interface ModelInfo {
   price_in?: number
   cache_price_in?: number
   price_periods?: ModelPricePeriod[]
+  price_excluded_dates?: string[]
   price_out?: number
   force_stream_mode?: boolean
   visual?: boolean
@@ -52,17 +59,10 @@ interface ApiProviderConfig {
   retry_interval?: number
 }
 
-interface TaskConfig {
-  model_list?: string[]
-  max_tokens?: number
-  temperature?: number
-  selection_strategy?: string
-}
-
-interface ModelConfig {
-  models?: ModelInfo[]
-  api_providers?: ApiProviderConfig[]
-  model_task_config?: Record<string, TaskConfig>
+interface ModelConfig extends ModelConfigData {
+  models: ModelInfo[]
+  api_providers: ApiProviderConfig[]
+  model_task_config?: Record<string, { model_list?: string[] }>
 }
 
 export interface SetupStatus {
@@ -136,22 +136,32 @@ export async function loadSetupStatus(): Promise<SetupStatus> {
 
 type ReplyTimingSetupConfig = Pick<BasicSetupConfig, 'inevitable_at_reply'>
 
-export async function loadBasicSetupConfig(): Promise<BasicSetupConfig> {
-  const { config } = await backendApi.get<{
-    config: {
-      chat: { reply_timing: ReplyTimingSetupConfig }
-      desktop_pet: { enabled: boolean }
-    }
-  }>('/api/webui/config/bot', { errorMessage: i18n.t('setupPage.errors.loadBot') })
-  const { inevitable_at_reply } = config.chat.reply_timing
-  return { inevitable_at_reply, desktop_pet_enabled: config.desktop_pet.enabled }
+// 从同一份配置读取向导中会回显的字段。
+export async function loadSetupBotConfig(): Promise<BotBasicConfig & BasicSetupConfig> {
+  const { bot, chat, desktop_pet } = (await getBotConfig()) as {
+    bot: BotBasicConfig
+    chat: { reply_timing: ReplyTimingSetupConfig }
+    desktop_pet: { enabled: boolean }
+  }
+  const nickname = bot?.nickname
+  const inevitable_at_reply = chat?.reply_timing?.inevitable_at_reply
+  const desktop_pet_enabled = desktop_pet?.enabled
+  if (
+    typeof nickname !== 'string' ||
+    typeof inevitable_at_reply !== 'boolean' ||
+    typeof desktop_pet_enabled !== 'boolean'
+  ) {
+    throw new Error(i18n.t('setupPage.errors.loadBot'))
+  }
+  return { nickname, inevitable_at_reply, desktop_pet_enabled }
 }
 
 export async function saveBasicSetupConfig(config: ReplyTimingSetupConfig) {
-  return backendApi.post('/api/webui/config/bot/section/chat', {
-    body: { reply_timing: config },
-    errorMessage: i18n.t('setupPage.toast.saveFailedTitle'),
-  })
+  return updateBotConfigSection(
+    'chat',
+    { reply_timing: config },
+    i18n.t('setupPage.toast.saveFailedTitle')
+  )
 }
 
 export async function saveDesktopPetEnabled(enabled: boolean) {
@@ -160,47 +170,6 @@ export async function saveDesktopPetEnabled(enabled: boolean) {
     { enabled },
     i18n.t('setupPage.toast.saveFailedTitle')
   )
-}
-
-// 读取Bot基础配置
-export async function loadBotBasicConfig(): Promise<BotBasicConfig> {
-  const data = await backendApi.get<{ config: { bot?: BotBasicConfig } }>('/api/webui/config/bot', {
-    errorMessage: i18n.t('setupPage.errors.loadBot'),
-  })
-  const botConfig = (data.config.bot || {}) as Partial<BotBasicConfig>
-  const qqAccount = String(botConfig.qq_account ?? '').trim()
-
-  return {
-    platform: botConfig.platform || (qqAccount ? 'qq' : ''),
-    qq_account: qqAccount,
-    platforms: botConfig.platforms || [],
-    nickname: botConfig.nickname || '',
-    alias_names: botConfig.alias_names || [],
-  }
-}
-
-// 读取人格配置
-export async function loadPersonalityConfig(): Promise<PersonalityConfig> {
-  const data = await backendApi.get<{ config: { personality?: PersonalityConfig } }>(
-    '/api/webui/config/bot',
-    { errorMessage: i18n.t('setupPage.errors.loadPersonality') }
-  )
-  const personalityConfig = (data.config.personality || {}) as Partial<PersonalityConfig>
-
-  return {
-    personality: personalityConfig.personality || '',
-    behavior_style: personalityConfig.behavior_style ?? '',
-    reply_style: personalityConfig.reply_style || '',
-    multiple_reply_style: personalityConfig.multiple_reply_style || [],
-    multiple_probability: personalityConfig.multiple_probability ?? 0.2,
-  }
-}
-
-async function loadModelConfig(): Promise<ModelConfig> {
-  const data = await backendApi.get<{ config: ModelConfig }>('/api/webui/config/model', {
-    errorMessage: i18n.t('setupPage.errors.loadModel'),
-  })
-  return data.config || {}
 }
 
 // API 提供商在向导中始终从内置预设开始，避免回显历史自定义服务商配置。
@@ -234,9 +203,7 @@ export async function fetchSetupModels(config: ApiProviderSetupConfig): Promise<
 
 // 读取基础模型配置
 export async function loadModelSetupConfig(): Promise<ModelSetupConfig> {
-  const modelConfig = await loadModelConfig()
-  const models = modelConfig.models || []
-  const taskConfig = modelConfig.model_task_config || {}
+  const { models, model_task_config: taskConfig = {} } = (await getModelConfig()) as ModelConfig
   const plannerName = taskConfig.planner?.model_list?.[0] || ''
   const replyerName = taskConfig.replyer?.model_list?.[0] || ''
   const plannerModel = models.find((model) => model.name === plannerName)
@@ -264,20 +231,22 @@ export async function loadModelSetupConfig(): Promise<ModelSetupConfig> {
 
 // ===== 保存配置 =====
 
-// 保存Bot基础配置
-export async function saveBotBasicConfig(config: BotBasicConfig) {
-  return backendApi.post('/api/webui/config/bot/section/bot', {
-    body: config,
-    errorMessage: i18n.t('setupPage.errors.saveBot'),
-  })
+// 保存昵称
+export async function saveBotBasicConfig({ nickname }: BotBasicConfig) {
+  return updateBotConfigSection('bot', { nickname }, i18n.t('setupPage.errors.saveBot'))
 }
 
 // 保存人格配置
-export async function savePersonalityConfig(config: PersonalityConfig) {
-  return backendApi.post('/api/webui/config/bot/section/personality', {
-    body: config,
-    errorMessage: i18n.t('setupPage.errors.savePersonality'),
-  })
+export async function savePersonalityConfig({
+  personality,
+  behavior_style,
+  reply_style,
+}: PersonalityConfig) {
+  return updateBotConfigSection(
+    'personality',
+    { personality, behavior_style, reply_style },
+    i18n.t('setupPage.errors.savePersonality')
+  )
 }
 
 function createBasicModel(
@@ -313,49 +282,12 @@ function createBasicModel(
   }
 }
 
-function upsertModel(models: ModelInfo[], model: ModelInfo): ModelInfo[] {
-  const index = models.findIndex((item) => item.name === model.name)
+function upsertByName<T extends { name: string }>(items: T[], item: T): T[] {
+  const index = items.findIndex((current) => current.name === item.name)
   if (index >= 0) {
-    return models.map((item, itemIndex) => (itemIndex === index ? model : item))
+    return items.map((current, i) => (i === index ? item : current))
   }
-  return [...models, model]
-}
-
-// 保存 API 提供商配置
-export async function saveApiProviderSetupConfig(config: ApiProviderSetupConfig) {
-  const modelConfig = await loadModelConfig()
-  const providerName = config.provider_name.trim()
-
-  const apiProviders = modelConfig.api_providers || []
-  const providerIndex = apiProviders.findIndex((provider) => provider.name === providerName)
-  const providerConfig: ApiProviderConfig = {
-    name: providerName,
-    base_url: config.base_url.trim(),
-    api_key: config.api_key.trim(),
-    client_type: findTemplateByBaseUrl(config.base_url)?.client_type ?? 'openai',
-    max_retry: 3,
-    timeout: 120,
-    retry_interval: 5,
-  }
-
-  if (providerIndex >= 0) {
-    apiProviders[providerIndex] = {
-      ...apiProviders[providerIndex],
-      ...providerConfig,
-    }
-  } else {
-    apiProviders.push(providerConfig)
-  }
-
-  const updatedConfig = {
-    ...modelConfig,
-    api_providers: apiProviders,
-  }
-
-  return backendApi.post('/api/webui/config/model', {
-    body: updatedConfig,
-    errorMessage: i18n.t('setupPage.errors.saveProvider'),
-  })
+  return [...items, item]
 }
 
 // 向导写入 model_config.toml 时使用的模型名称。
@@ -381,18 +313,33 @@ export async function testSetupModel(modelName: string): Promise<ModelTestResult
 // 保存基础模型配置
 export async function saveModelSetupConfig(
   config: ModelSetupConfig,
-  providerName: string,
+  provider: ApiProviderSetupConfig,
   testRole?: SetupModelRole
 ) {
-  const modelConfig = await loadModelConfig()
-  const trimmedProviderName = providerName.trim()
-  const provider = modelConfig.api_providers?.find((item) => item.name === trimmedProviderName)
-  const template = findTemplateByBaseUrl(provider?.base_url ?? '')
-  const clientType = provider?.client_type ?? 'openai'
+  const modelConfig = (await getModelConfig()) as ModelConfig
+  const catalogRevision = modelConfig._shared_catalog?.revision?.trim()
+  if (!catalogRevision || (!testRole && !modelConfig._task_revision?.trim())) {
+    throw new ApiError('模型配置缺少目录或分工版本，请重新加载')
+  }
+  const providers = modelConfig.api_providers
+  const providerName = provider.provider_name.trim()
+  const baseUrl = provider.base_url.trim()
+  const template = findTemplateByBaseUrl(baseUrl)
+  const clientType = template?.client_type ?? 'openai'
+  const api_providers = upsertByName(providers, {
+    max_retry: 3,
+    timeout: 120,
+    retry_interval: 5,
+    ...providers.find((item) => item.name === providerName),
+    name: providerName,
+    base_url: baseUrl,
+    api_key: provider.api_key.trim(),
+    client_type: clientType,
+  })
   const names = resolveSetupModelNames(config)
-  const modelTaskConfig = modelConfig.model_task_config || {}
-  const otherRoles = testRole === 'replyer' ? ['planner', 'utils'] : ['replyer']
   if (testRole) {
+    const modelTaskConfig = modelConfig.model_task_config ?? {}
+    const otherRoles = testRole === 'replyer' ? ['planner', 'utils'] : ['replyer']
     const reserved = new Set(otherRoles.flatMap((role) => modelTaskConfig[role]?.model_list ?? []))
     const name = names[testRole]
     for (let suffix = 1; reserved.has(names[testRole]); suffix += 1) {
@@ -401,15 +348,15 @@ export async function saveModelSetupConfig(
   }
 
   // 测试只写入当前模型，正式保存时才更新任务分配。
-  let models = modelConfig.models || []
+  let models = modelConfig.models
   for (const role of testRole ? [testRole] : (['planner', 'replyer'] as const)) {
     const name = names[role]
-    models = upsertModel(
+    models = upsertByName(
       models,
       createBasicModel(
         name,
         config[`${role}_model_identifier`].trim(),
-        trimmedProviderName,
+        providerName,
         config[`${role}_visual`],
         config[`${role}_thinking`],
         template,
@@ -420,35 +367,17 @@ export async function saveModelSetupConfig(
     )
   }
 
-  const updatedTaskConfig = testRole
-    ? modelConfig.model_task_config
-    : {
-        ...modelTaskConfig,
-        planner: {
-          ...(modelTaskConfig.planner || {}),
-          model_list: [names.planner],
-        },
-        replyer: {
-          ...(modelTaskConfig.replyer || {}),
-          model_list: [names.replyer],
-        },
-        utils: {
-          ...(modelTaskConfig.utils || {}),
-          model_list: [names.planner],
-        },
-      }
-
-  // vlm/voice/embedding 等其他任务配置保持原样。
-  const updatedConfig = {
-    ...modelConfig,
-    models,
-    model_task_config: updatedTaskConfig,
+  // 后端按任务合并字段，保留原有参数和其他任务的分配。
+  const changes: Record<string, unknown> = { api_providers, models }
+  if (!testRole) {
+    changes._task_revision = modelConfig._task_revision
+    changes.model_task_config = {
+      planner: { model_list: [names.planner] },
+      replyer: { model_list: [names.replyer] },
+      utils: { model_list: [names.planner] },
+    }
   }
-
-  await backendApi.post('/api/webui/config/model', {
-    body: updatedConfig,
-    errorMessage: i18n.t('setupPage.errors.saveModel'),
-  })
+  await updateModelConfig(changes, catalogRevision)
   return names
 }
 

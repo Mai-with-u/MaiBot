@@ -44,35 +44,17 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { GripVertical, Plus, Trash2, AlertCircle, X } from 'lucide-react'
+import {
+  FieldHintPopover,
+  RichHintContent,
+  resolveFieldHintDisplay,
+} from '@/components/ui/field-hint-popover'
+import type { FieldHintDisplay, ItemFieldDefinition } from '@/lib/plugin-api/types'
 import { cn } from '@/lib/utils'
 
 // ============ 类型定义 ============
 
-export interface ItemFieldDefinition {
-  /** 字段类型: "string" | "integer" | "number" | "boolean" | "switch" | "slider" | "select" | "array" */
-  type: string
-  label?: string
-  placeholder?: string
-  default?: unknown
-  /** select 是否允许多选 */
-  multiple?: boolean
-  /** 当字段本身仍是数组时，描述其元素类型 */
-  item_type?: string
-  /** select 类型的选项 */
-  choices?: unknown[]
-  /** slider 类型的最小值 */
-  min?: number
-  /** slider 类型的最大值 */
-  max?: number
-  /** slider 类型的步进 */
-  step?: number
-  /** 嵌套数组为 object 时的字段定义 */
-  item_fields?: Record<string, ItemFieldDefinition>
-  /** 嵌套数组最小项数 */
-  min_items?: number
-  /** 嵌套数组最大项数 */
-  max_items?: number
-}
+export type { FieldHintDisplay, ItemFieldDefinition }
 
 export interface ListFieldEditorProps {
   /** 当前值 */
@@ -290,6 +272,44 @@ interface ObjectItemEditorProps {
   disabled?: boolean
 }
 
+interface ItemFieldHintMeta {
+  hint?: string
+  hintDisplay?: FieldHintDisplay
+  copyText?: string
+  copyLabel?: string
+}
+
+function ItemFieldLabel({
+  label,
+  hint,
+  hintDisplay,
+  copyText,
+  copyLabel,
+}: { label: string } & ItemFieldHintMeta) {
+  const mode = resolveFieldHintDisplay({ hint, hintDisplay, copyText, context: 'item' })
+  const hasPopoverContent = Boolean(hint?.trim() || copyText?.trim())
+
+  if (mode === 'popover' && hasPopoverContent) {
+    return (
+      <div className="inline-flex min-w-0 items-center gap-1.5">
+        <Label className="leading-snug [overflow-wrap:anywhere]">{label}</Label>
+        <FieldHintPopover label={label} hint={hint} copyText={copyText} copyLabel={copyLabel} />
+      </div>
+    )
+  }
+
+  return <Label className="leading-snug [overflow-wrap:anywhere]">{label}</Label>
+}
+
+function ItemFieldHint({ hint, hintDisplay, copyText, copyLabel }: ItemFieldHintMeta) {
+  if (resolveFieldHintDisplay({ hint, hintDisplay, copyText, context: 'item' }) !== 'inline') {
+    return null
+  }
+  return (
+    <RichHintContent hint={hint} copyText={copyText} copyLabel={copyLabel} variant="inline" />
+  )
+}
+
 function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEditorProps) {
   const handleFieldChange = useCallback(
     (fieldName: string, fieldValue: unknown) => {
@@ -303,14 +323,25 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
 
   const renderField = (fieldName: string, fieldDef: ItemFieldDefinition) => {
     const fieldValue = value?.[fieldName]
+    const fieldLabel = fieldDef.label ?? fieldName
+    const hintMeta: ItemFieldHintMeta = {
+      hint: fieldDef.hint,
+      hintDisplay: fieldDef.hint_display,
+      copyText: fieldDef.copy_text,
+      copyLabel: fieldDef.copy_label,
+    }
     const isNumericField = fieldDef.type === 'number' || fieldDef.type === 'integer'
 
     // boolean / switch
     if (fieldDef.type === 'boolean' || fieldDef.type === 'switch') {
       return (
-        <div className="flex items-center justify-between py-1">
-          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+        <div className="flex items-start justify-between gap-3 py-1">
+          <div className="min-w-0 space-y-1">
+            <ItemFieldLabel label={fieldLabel} {...hintMeta} />
+            <ItemFieldHint {...hintMeta} />
+          </div>
           <Switch
+            className="shrink-0"
             checked={Boolean(fieldValue ?? fieldDef.default)}
             onCheckedChange={(checked) => handleFieldChange(fieldName, checked)}
             disabled={disabled}
@@ -326,10 +357,10 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
     ) {
       const numValue = (fieldValue as number) ?? (fieldDef.default as number) ?? fieldDef.min ?? 0
       return (
-        <div className="space-y-1">
-          <div className="flex items-center justify-between">
-            <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
-            <span className="text-muted-foreground text-xs">{numValue}</span>
+        <div className="space-y-1.5">
+          <div className="flex items-start justify-between gap-2">
+            <ItemFieldLabel label={fieldLabel} {...hintMeta} />
+            <span className="text-muted-foreground shrink-0 text-xs">{numValue}</span>
           </div>
           <Slider
             value={[numValue]}
@@ -340,6 +371,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
             disabled={disabled}
             className="py-1"
           />
+          <ItemFieldHint {...hintMeta} />
         </div>
       )
     }
@@ -353,8 +385,8 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
           : []
 
       return (
-        <div className="space-y-1">
-          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+        <div className="space-y-1.5">
+          <ItemFieldLabel label={fieldLabel} {...hintMeta} />
           {fieldDef.multiple ? (
             <MultiSelect
               options={fieldDef.choices.map((choice) => ({
@@ -385,6 +417,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
               </SelectContent>
             </Select>
           )}
+          <ItemFieldHint {...hintMeta} />
         </div>
       )
     }
@@ -392,8 +425,8 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
     // number / integer
     if (isNumericField) {
       return (
-        <div className="space-y-1">
-          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+        <div className="space-y-1.5">
+          <ItemFieldLabel label={fieldLabel} {...hintMeta} />
           <DraftNumberInput
             value={fieldValue}
             defaultValue={fieldDef.default}
@@ -406,6 +439,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
             disabled={disabled}
             className="h-8 text-sm"
           />
+          <ItemFieldHint {...hintMeta} />
         </div>
       )
     }
@@ -420,8 +454,8 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
       const itemType = fieldDef.item_type ?? 'string'
 
       return (
-        <div className="space-y-1">
-          <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+        <div className="space-y-1.5">
+          <ItemFieldLabel label={fieldLabel} {...hintMeta} />
           {itemType === 'string' ? (
             <ChipListInput
               value={selectedValues.map(String)}
@@ -441,6 +475,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
               placeholder={fieldDef.placeholder}
             />
           )}
+          <ItemFieldHint {...hintMeta} />
         </div>
       )
     }
@@ -448,8 +483,8 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
     // string (default)：内容随长度自动增高，长文本不会被截断
     const textValue = (fieldValue as string) ?? (fieldDef.default as string) ?? ''
     return (
-      <div className="space-y-1">
-        <Label className="text-muted-foreground text-xs">{fieldDef.label ?? fieldName}</Label>
+      <div className="space-y-1.5">
+        <ItemFieldLabel label={fieldLabel} {...hintMeta} />
         <Textarea
           value={textValue}
           onChange={(e) => handleFieldChange(fieldName, e.target.value)}
@@ -461,6 +496,7 @@ function ObjectItemEditor({ value, onChange, fields, disabled }: ObjectItemEdito
           )}
           className="min-h-8 resize-y py-1.5 text-sm leading-6"
         />
+        <ItemFieldHint {...hintMeta} />
       </div>
     )
   }

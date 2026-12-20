@@ -309,8 +309,9 @@ class MemoryIngestService(KernelServiceBase):
         metadata = coerce_metadata_dict(kwargs.get("metadata"))
         # 只有宿主已经确认目标人物和实际来源的自动写回参与语义去重。
         if (kwargs.get("source_type") == "person_fact" and not metadata.get("dedup_managed")
-                and metadata.get("evidence_message_ids") and len(tokens(kwargs.get("person_ids"))) == 1
                 and metadata.get("writeback_source") == "memory_flow_service"):
+            if len(tokens(kwargs.get("person_ids"))) != 1:
+                return {"success": True, "stored_ids": [], "detail": "attribution_insufficient"}
             if self._is_chat_filtered(respect_filter=kwargs.get("respect_filter", True),
                                       stream_id=kwargs.get("chat_id", ""), group_id=kwargs.get("group_id", ""),
                                       user_id=kwargs.get("user_id", "")):
@@ -325,12 +326,23 @@ class MemoryIngestService(KernelServiceBase):
         content = normalize_text(kwargs["text"])
         if not content:
             return {"success": True, "stored_ids": [], "reason": "empty_text"}
+        from ...storage.person_verification import candidate_has_sender, inspect_source
+
+        provenance = {**metadata, "chat_id": kwargs["chat_id"]}
+        state, _ = await cancellation_safe_to_thread(inspect_source, {"metadata": provenance}, person_id, content)
+        if state != "verified":
+            if state != "insufficient" or not await cancellation_safe_to_thread(candidate_has_sender, provenance, person_id):
+                return {"success": True, "stored_ids": [], "detail": f"attribution_{state}"}
         source = {"platform": str(metadata.get("platform", "")), "chat_id": kwargs["chat_id"],
                   "message_ids": sorted(set(str(value) for value in metadata["evidence_message_ids"])),
                   "observed_at": kwargs.get("timestamp")}
         source["observation_id"] = observation_id(platform=source["platform"], chat_id=source["chat_id"],
                                                    message_ids=source["message_ids"])
         external_id = f"{kwargs['external_id']}:{source['observation_id']}"
+        candidate_id = compute_hash(f"{person_id}:{external_id}:{content}")
+        if state == "insufficient":
+            await cancellation_safe_to_thread(self.metadata_store.hold_writeback_candidate, candidate_id, person_id, kwargs)
+            return {"success": True, "stored_ids": [], "candidate_id": candidate_id, "detail": "attribution_pending"}
         receipt = await cancellation_safe_to_thread(self.metadata_store.get_external_memory_ref, external_id)
         dedup = FactDeduplicator(self.metadata_store, self.embedding_manager, self._paragraph_store())
         if receipt:
@@ -341,6 +353,7 @@ class MemoryIngestService(KernelServiceBase):
                 paragraph = await cancellation_safe_to_thread(self.metadata_store.get_paragraph, receipt["paragraph_hash"])
                 if paragraph is None or paragraph.get("is_deleted"):
                     raise ValueError("人物事实来源已处理，但关联段落已删除")
+                await cancellation_safe_to_thread(self.metadata_store.finish_writeback_candidate, candidate_id)
                 return {"success": True, "stored_ids": [], "skipped_ids": [receipt["paragraph_hash"]],
                         "fact_claim_ids": saved["claim_ids"], "detail": "dedup_replayed"}
             plan = saved["dedup_plan"]
@@ -354,6 +367,7 @@ class MemoryIngestService(KernelServiceBase):
             else:
                 paragraph_hash = await cancellation_safe_to_thread(
                     self.metadata_store.add_paragraph, content=content, source=f"person_fact:{person_id}",
+                    paragraph_hash=compute_hash(f"person_fact:{person_id}:{content}"),
                     knowledge_type="factual", metadata={**metadata, "dedup_phase": "pending",
                                                         "chat_id": kwargs["chat_id"], "person_ids": [person_id]},
                 )
@@ -371,13 +385,15 @@ class MemoryIngestService(KernelServiceBase):
         if not reused:
             await cancellation_safe_to_thread(self.metadata_store.update_paragraph_metadata, paragraph_hash,
                                    {"fact_claim_ids": claim_ids, "dedup_phase": "complete"}, merge=True)
+            await cancellation_safe_to_thread(self.metadata_store.verify_written_fact, paragraph_hash, person_id, content)
             await cancellation_safe_to_thread(self.metadata_store.enqueue_episode_source_rebuild, f"person_fact:{person_id}",
                                    reason="dedup_person_fact_complete")
         await cancellation_safe_to_thread(self._persist)
         await cancellation_safe_to_thread(self.metadata_store.upsert_external_memory_ref, external_id=external_id,
                                paragraph_hash=paragraph_hash, source_type="person_fact",
                                metadata={**saved, "dedup_phase": "complete", "claim_ids": claim_ids})
-        self._enqueue_person_profile_refresh(person_id, reason="person_fact_deduplicated")
+        await cancellation_safe_to_thread(self.metadata_store.finish_writeback_candidate, candidate_id)
+        await cancellation_safe_to_thread(self._enqueue_person_profile_refresh, person_id, reason="person_fact_deduplicated")
         return {"success": True, "stored_ids": [] if reused else [paragraph_hash],
                 "skipped_ids": [paragraph_hash] if reused else [], "fact_claim_ids": claim_ids,
                 "detail": "fact_reused" if reused else "fact_added"}
@@ -467,22 +483,27 @@ class MemoryIngestService(KernelServiceBase):
                 # 幂等重放只重新分类原段落，不能用同一来源 ID 写入不同正文。
                 if paragraph is None or normalize_text(paragraph["content"]) != content:
                     raise ValueError(f"person_fact external_id={external_token} 与已保存的段落正文不一致")
-                claim_ids = self._write_person_fact_claims(
-                    paragraph_hash=paragraph_hash,
-                    content=content,
-                    person_ids=tokens(person_ids),
-                    metadata=coerce_metadata_dict(metadata),
-                    timestamp=timestamp,
-                )
-                if (metadata or {}).get("evidence_message_ids"):
-                    self.metadata_store.update_paragraph_metadata(
-                        paragraph_hash,
-                        {"evidence_message_ids": metadata["evidence_message_ids"]},
-                        merge=True,
+
+                def reverify() -> List[str]:
+                    claim_ids = self._write_person_fact_claims(
+                        paragraph_hash=paragraph_hash,
+                        content=content,
+                        person_ids=tokens(person_ids),
+                        metadata=coerce_metadata_dict(metadata),
+                        timestamp=timestamp,
                     )
-                for person_id in tokens(person_ids):
-                    self._enqueue_person_profile_refresh(person_id, reason="person_fact_reverified")
-                self._persist()
+                    if (metadata or {}).get("evidence_message_ids"):
+                        self.metadata_store.update_paragraph_metadata(
+                            paragraph_hash,
+                            {"evidence_message_ids": metadata["evidence_message_ids"]},
+                            merge=True,
+                        )
+                    for person_id in tokens(person_ids):
+                        self._enqueue_person_profile_refresh(person_id, reason="person_fact_reverified")
+                    self._persist()
+                    return claim_ids
+
+                claim_ids = await cancellation_safe_to_thread(reverify)
                 return {
                     "success": True,
                     "stored_ids": [paragraph_hash],
@@ -519,6 +540,7 @@ class MemoryIngestService(KernelServiceBase):
             content=content,
             source=source,
             metadata=paragraph_meta,
+            paragraph_hash=existing_ref["paragraph_hash"] if source_type=="person_fact" and receipt_metadata and existing_ref else None,
             knowledge_type=resolve_knowledge_type(source_type),
             time_meta=time_meta(timestamp, time_start, time_end),
         )
@@ -584,7 +606,9 @@ class MemoryIngestService(KernelServiceBase):
         await cancellation_safe_to_thread(self._persist)
         for person_id in person_tokens:
             self._mark_person_active(person_id)
-            self._enqueue_person_profile_refresh(person_id, reason=str(source_type or "ingest_text"))
+            await cancellation_safe_to_thread(
+                self._enqueue_person_profile_refresh, person_id, reason=str(source_type or "ingest_text"),
+            )
         payload = {
             "stored_ids": [paragraph_hash, *stored_relations],
             "skipped_ids": [],
@@ -613,7 +637,8 @@ class MemoryIngestService(KernelServiceBase):
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=heartbeat_interval)
             except asyncio.TimeoutError:
-                renewed = self.metadata_store.renew_episode_source_rebuild_lease(
+                renewed = await cancellation_safe_to_thread(
+                    self.metadata_store.renew_episode_source_rebuild_lease,
                     source,
                     lease_token=lease_token,
                     claimed_revision=claimed_revision,

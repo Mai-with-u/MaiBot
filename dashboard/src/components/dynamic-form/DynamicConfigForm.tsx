@@ -74,6 +74,36 @@ export function AdvancedSettingsButton({
   )
 }
 
+function SectionCollapseButton({
+  collapsed,
+  contentId,
+  onToggle,
+}: {
+  collapsed: boolean
+  contentId: string
+  onToggle: () => void
+}) {
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      className="h-7 w-7 px-0"
+      aria-label={collapsed ? '展开' : '收起'}
+      aria-controls={contentId}
+      aria-expanded={!collapsed}
+      title={collapsed ? '展开' : '收起'}
+      onClick={onToggle}
+    >
+      {collapsed ? (
+        <ChevronDown className="h-4 w-4" aria-hidden="true" />
+      ) : (
+        <ChevronUp className="h-4 w-4" aria-hidden="true" />
+      )}
+    </Button>
+  )
+}
+
 function DynamicConfigSection({
   leadingContent,
   trailingContent,
@@ -121,23 +151,11 @@ function DynamicConfigSection({
             </div>
           </div>
           {collapsible && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-7 w-7 px-0"
-              aria-label={collapsed ? '展开' : '收起'}
-              aria-controls={contentId}
-              aria-expanded={!collapsed}
-              title={collapsed ? '展开' : '收起'}
-              onClick={() => setCollapsed((current) => !current)}
-            >
-              {collapsed ? (
-                <ChevronDown className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <ChevronUp className="h-4 w-4" aria-hidden="true" />
-              )}
-            </Button>
+            <SectionCollapseButton
+              collapsed={collapsed}
+              contentId={contentId}
+              onToggle={() => setCollapsed((current) => !current)}
+            />
           )}
         </div>
       </CardHeader>
@@ -205,23 +223,11 @@ function NestedDynamicConfigSection({
           </div>
         </div>
         {collapsible && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 w-7 px-0"
-            aria-label={collapsed ? '展开' : '收起'}
-            aria-controls={contentId}
-            aria-expanded={!collapsed}
-            title={collapsed ? '展开' : '收起'}
-            onClick={() => setCollapsed((current) => !current)}
-          >
-            {collapsed ? (
-              <ChevronDown className="h-4 w-4" aria-hidden="true" />
-            ) : (
-              <ChevronUp className="h-4 w-4" aria-hidden="true" />
-            )}
-          </Button>
+          <SectionCollapseButton
+            collapsed={collapsed}
+            contentId={contentId}
+            onToggle={() => setCollapsed((current) => !current)}
+          />
         )}
       </div>
       {contentVisible && (

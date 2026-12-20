@@ -46,15 +46,16 @@ from src.llm_models.payload_content.tool_option import (
     TOOL_CALL_SOURCE_RESPONSE,
     ToolOption,
 )
-from src.llm_models.request_snapshot import (
-    attach_request_snapshot,
-    has_request_snapshot,
-    save_failed_request_snapshot,
-    serialize_response_request_snapshot,
-)
 
 from .adapter_base import await_task_with_interrupt
-from .base_client import APIResponse, GenerationTrace, ResponseRequest, UsageTuple, client_registry
+from .base_client import (
+    APIResponse,
+    GenerationTrace,
+    RequestTraceContext,
+    ResponseRequest,
+    UsageTuple,
+    client_registry,
+)
 from .openai_client import (
     OpenaiClient,
     _build_api_status_message,
@@ -65,8 +66,6 @@ from .openai_dialects import REPLYER_METADATA_EXTRA_KEYS
 
 
 RESPONSES_CLIENT_TYPE = "openai_responses"
-RESPONSES_OPERATION = "responses.create"
-RESPONSES_ENDPOINT = "/responses"
 NATIVE_TOOL_DETAIL_LIMIT = 500
 NATIVE_TOOL_DETAIL_COUNT_LIMIT = 5
 PROVIDER_ACTIVITY_ITEM_TYPES = {
@@ -345,23 +344,6 @@ def _extract_reasoning_summary(item: Any) -> List[str]:
     return summary_parts
 
 
-def _extract_reasoning_display_text(item: Any) -> List[str]:
-    """提取 reasoning item 的可展示文本，优先使用摘要并兼容明文推理块。"""
-
-    summary_parts = _extract_reasoning_summary(item)
-    if summary_parts:
-        return summary_parts
-
-    reasoning_parts: List[str] = []
-    for content_part in _get_value(item, "content", []) or []:
-        if str(_get_value(content_part, "type", "") or "") != "reasoning_text":
-            continue
-        text = _get_value(content_part, "text")
-        if isinstance(text, str) and text.strip():
-            reasoning_parts.append(text.strip())
-    return reasoning_parts
-
-
 def _normalize_native_tool_detail(value: Any) -> str:
     """将原生工具可观测字段压缩为适合日志和 WebUI 的单行摘要。"""
 
@@ -412,24 +394,6 @@ def _extract_web_search_summary(item: Any) -> NativeToolCallSummary:
     )
 
 
-def _extract_native_tool_summaries(output: Sequence[Any]) -> List[NativeToolCallSummary]:
-    """仅从本次响应 output 提取原生工具摘要，并按调用 ID 去重。"""
-
-    summaries: List[NativeToolCallSummary] = []
-    seen_call_keys: set[str] = set()
-    for index, item in enumerate(output):
-        item_type = str(_get_value(item, "type", "") or "")
-        if item_type != "web_search_call":
-            continue
-        summary = _extract_web_search_summary(item)
-        call_key = summary.call_id or f"{item_type}:{index}"
-        if call_key in seen_call_keys:
-            continue
-        seen_call_keys.add(call_key)
-        summaries.append(summary)
-    return summaries
-
-
 def _format_native_tool_log(summaries: Sequence[NativeToolCallSummary]) -> str:
     """生成一条有界的原生工具调用日志文本。"""
 
@@ -455,6 +419,9 @@ def _parse_completed_response(
 ) -> Tuple[APIResponse, UsageTuple | None]:
     """将完整 Responses 响应投影为 MaiBot APIResponse。"""
 
+    usage_record = _extract_usage_record(_get_value(response, "usage"))
+    if request.trace_context is not None and usage_record is not None:
+        request.trace_context.reported_usage = usage_record
     status = str(_get_value(response, "status", "") or "")
     if status in {"failed", "incomplete", "cancelled"}:
         details = _get_value(response, "error") or _get_value(response, "incomplete_details") or status
@@ -471,11 +438,19 @@ def _parse_completed_response(
     )
     output_items: List[ModelOutputItem] = []
     output_types: List[str] = []
+    truncation_reason = None
+    if status and status != "completed":
+        truncation_reason = f"Responses 工具调用未完整结束，status={status}"
 
     for item in output:
         item_type = str(_get_value(item, "type", "") or "")
         if item_type:
             output_types.append(item_type)
+        item_status = _get_value(item, "status")
+        if item_type in {"message", "function_call"} and item_status and item_status != "completed":
+            truncation_reason = f"Responses {item_type} 未完整结束，status={item_status}"
+        if item_type == "function_call" and truncation_reason:
+            raise RespParseException(response, truncation_reason)
         serialized_item = _serialize_response_item(item)
         replay = ProviderReplayFragment.from_payload(scope, serialized_item)
         meta = ContextItemMeta.create(
@@ -631,13 +606,15 @@ def _parse_completed_response(
             "status": status,
         },
         provider_response=_serialize_response(response),
+        truncation_reason=truncation_reason,
     )
-    return api_response, _extract_usage_record(_get_value(response, "usage"))
+    return api_response, usage_record
 
 
 async def _consume_response_stream(
     stream: AsyncStream[ResponseStreamEvent],
     interrupt_flag: asyncio.Event | None,
+    trace_context: RequestTraceContext | None = None,
 ) -> Response:
     """消费 Responses 类型化事件流并返回最终完整响应。"""
 
@@ -650,8 +627,11 @@ async def _consume_response_stream(
             event_type = str(_get_value(event, "type", "") or "")
             if event_type == "response.completed":
                 completed_response = cast(Response, _get_value(event, "response"))
-            elif event_type in {"response.failed", "response.incomplete"}:
+            elif event_type in {"response.failed", "response.incomplete", "response.cancelled"}:
                 failed_response = _get_value(event, "response")
+                usage_record = _extract_usage_record(_get_value(failed_response, "usage"))
+                if trace_context is not None and usage_record is not None:
+                    trace_context.reported_usage = usage_record
                 details = _get_value(failed_response, "error") or _get_value(
                     failed_response,
                     "incomplete_details",
@@ -675,20 +655,7 @@ class OpenAIResponsesClient(OpenaiClient):
     async def get_response(self, request: ResponseRequest) -> APIResponse:
         """执行 Responses API 请求并返回统一响应。"""
 
-        if request.stream_response_handler is not None or request.async_response_parser is not None:
-            raise RespParseException(message="openai_responses 暂不支持自定义原始流处理器或响应解析器")
-
         model_info = request.model_info
-        snapshot_provider_request: Dict[str, Any] = {
-            "base_url": self.api_provider.base_url,
-            "endpoint": RESPONSES_ENDPOINT,
-            "method": "POST",
-            "operation": RESPONSES_OPERATION,
-            "organization": self.api_provider.organization,
-            "project": self.api_provider.project,
-            "request_kwargs": {},
-        }
-
         try:
             input_items = _convert_context_items(
                 request.context_items,
@@ -720,20 +687,6 @@ class OpenAIResponsesClient(OpenaiClient):
             if store is not False:
                 raise ValueError("openai_responses 当前固定使用 store=false")
 
-            snapshot_provider_request["request_kwargs"] = {
-                "extra_body": extra_body or None,
-                "extra_headers": request_overrides.extra_headers or None,
-                "extra_query": request_overrides.extra_query or None,
-                "input": input_items,
-                "max_output_tokens": max_output_tokens,
-                "model": model_info.model_identifier,
-                "store": store,
-                "stream": bool(model_info.force_stream_mode),
-                "temperature": temperature,
-                "text": text_config,
-                "tools": tools,
-            }
-
             request_task = asyncio.create_task(
                 self.client.responses.create(
                     model=model_info.model_identifier,
@@ -754,6 +707,7 @@ class OpenAIResponsesClient(OpenaiClient):
                 completed_response = await _consume_response_stream(
                     cast(AsyncStream[ResponseStreamEvent], raw_response),
                     request.interrupt_flag,
+                    request.trace_context,
                 )
             else:
                 completed_response = cast(Response, raw_response)
@@ -772,8 +726,6 @@ class OpenAIResponsesClient(OpenaiClient):
                     f"response={response.raw_data.get('response_id', '')} "
                     f"calls={_format_native_tool_log(response.native_tool_calls)}"
                 )
-            if usage_record is not None:
-                response.usage = self._build_usage_record(model_info, usage_record)
             response.wire_protocol = "responses"
             response.request_wire_payload = {
                 "extra_body": extra_body or None,
@@ -781,50 +733,11 @@ class OpenAIResponsesClient(OpenaiClient):
                 "text": text_config,
                 "tools": tools,
             }
-            return response
-        except (EmptyResponseException, RespParseException) as exc:
-            await asyncio.to_thread(self._attach_failure_snapshot, exc, request, snapshot_provider_request)
-            raise
+            return self._attach_usage_record(response, model_info, usage_record)
         except APIConnectionError as exc:
-            wrapped_error = NetworkConnectionError(str(exc))
-            await asyncio.to_thread(
-                self._attach_failure_snapshot, wrapped_error, request, snapshot_provider_request, original_error=exc
-            )
-            raise wrapped_error from exc
+            raise NetworkConnectionError(str(exc)) from exc
         except APIStatusError as exc:
-            wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
-            await asyncio.to_thread(
-                self._attach_failure_snapshot, wrapped_error, request, snapshot_provider_request, original_error=exc
-            )
-            raise wrapped_error from exc
-        except ReqAbortException:
-            raise
-        except Exception as exc:
-            if not has_request_snapshot(exc):
-                await asyncio.to_thread(self._attach_failure_snapshot, exc, request, snapshot_provider_request)
-            raise
-
-    def _attach_failure_snapshot(
-        self,
-        error: Exception,
-        request: ResponseRequest,
-        provider_request: Dict[str, Any],
-        *,
-        original_error: Exception | None = None,
-    ) -> None:
-        """为 Responses 请求异常附加与现有客户端一致的失败快照。"""
-
-        snapshot_path = save_failed_request_snapshot(
-            api_provider=self.api_provider,
-            client_type=RESPONSES_CLIENT_TYPE,
-            error=original_error or error,
-            internal_request=serialize_response_request_snapshot(request),
-            model_info=request.model_info,
-            operation=RESPONSES_OPERATION,
-            provider_request=provider_request,
-            trace_context=request.trace_context,
-        )
-        attach_request_snapshot(error, snapshot_path)
+            raise RespNotOkException(exc.status_code, _build_api_status_message(exc)) from exc
 
 
 client_registry.register_client_class(RESPONSES_CLIENT_TYPE)(OpenAIResponsesClient)

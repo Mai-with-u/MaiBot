@@ -9,6 +9,7 @@ from src.platform_io.drivers.legacy_driver import LegacyPlatformDriver
 from src.platform_io.drivers.plugin_driver import PluginPlatformDriver
 from src.plugin_runtime import avatar_provider
 from src.plugin_runtime.host.api_registry import APIRegistry
+from src.plugin_runtime.protocol.errors import ErrorCode, RPCError
 
 
 @pytest.fixture
@@ -83,20 +84,44 @@ async def test_routes_to_matching_adapter_and_rejects_ambiguous_default(provider
 @pytest.mark.asyncio
 async def test_provider_failure_is_not_reported_as_absent(provider):
     add_adapter(provider, "adapter", "1")
-    provider[2].return_value = SimpleNamespace(error={"message": "connection failed"}, payload={})
+    provider[2].side_effect = RPCError(ErrorCode.E_UNKNOWN, "connection failed")
     with pytest.raises(RuntimeError, match="connection failed"):
         await avatar_provider.query_adapter_avatar("custom", "person", "user", account_id="1")
 
 
 @pytest.mark.asyncio
 async def test_legacy_send_driver_does_not_hide_account_scoped_avatar_provider(provider):
-    broker = provider[0]
-    add_adapter(provider, "adapter", "1")
+    broker, registry, _invoke, supervisor = provider
     legacy = LegacyPlatformDriver(driver_id="legacy.send.custom", platform="custom", account_id="1")
     broker.register_driver(legacy)
-    # 模拟实际启用的旧发送链：平台级查询命中 legacy，插件只绑定账号级路由。
     broker._legacy_send_drivers["custom"] = legacy
+
+    # 仅接收的插件未绑定发送路由时，resolve_drivers 仍回退 legacy，但头像查询不能被 legacy 遮蔽。
+    receive_only = PluginPlatformDriver(
+        driver_id="receive_only",
+        platform="custom",
+        supervisor=supervisor,
+        component_name="gateway",
+        supports_send=False,
+        account_id="1",
+        scope="connection",
+        plugin_id="receive_only",
+    )
+    broker.register_driver(receive_only)
+    registry.register_api(
+        "adapter.avatar.get", "receive_only", {"public": True, "version": "1", "handler_name": "avatar"}
+    )
     assert broker.resolve_drivers(RouteKey(platform="custom")) == [legacy]
+    result = await avatar_provider.query_adapter_avatar("custom", "person", "user")
+    assert result["status"] == "available"
+    assert provider[2].await_args.kwargs["plugin_id"] == "receive_only"
+    broker.unregister_driver("receive_only")
+
+    # 存在唯一插件发送路由时，resolve_drivers 必须优先命中插件驱动而非 legacy。
+    add_adapter(provider, "adapter", "1")
+    plugin_driver = broker.driver_registry.get("adapter")
+    assert plugin_driver is not None
+    assert broker.resolve_drivers(RouteKey(platform="custom")) == [plugin_driver]
     result = await avatar_provider.query_adapter_avatar("custom", "person", "user")
     assert result["status"] == "available"
     assert provider[2].await_args.kwargs["plugin_id"] == "adapter"

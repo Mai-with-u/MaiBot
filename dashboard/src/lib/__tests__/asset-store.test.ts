@@ -1,10 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openDB, type IDBPDatabase } from 'idb'
 
 import { generateId } from '@/lib/id'
 
 import {
   addAsset,
+  closeAssetDB,
   deleteAsset,
   getAsset,
   listAssets,
@@ -29,6 +30,7 @@ type FakeDB = {
   get: ReturnType<typeof vi.fn>
   delete: ReturnType<typeof vi.fn>
   getAll: ReturnType<typeof vi.fn>
+  close: ReturnType<typeof vi.fn>
 }
 
 /** upgrade 回调实际用到的最小 db 形状（避免构造完整 IDBPDatabase） */
@@ -58,8 +60,13 @@ beforeEach(() => {
     get: vi.fn(),
     delete: vi.fn(),
     getAll: vi.fn(),
+    close: vi.fn(),
   }
   openDBMock.mockResolvedValue(fakeDB as unknown as IDBPDatabase<unknown>)
+})
+
+afterEach(async () => {
+  await closeAssetDB()
 })
 
 describe('openAssetDB', () => {
@@ -97,6 +104,38 @@ describe('openAssetDB', () => {
     })
 
     expect(createObjectStore).not.toHaveBeenCalled()
+  })
+
+  it('复用单例 dbPromise，并在 blocking / terminated / 打开失败时清理重建', async () => {
+    const first = await openAssetDB()
+    const second = await openAssetDB()
+    expect(first).toBe(second)
+    expect(openDBMock).toHaveBeenCalledTimes(1)
+
+    const hooks = openDBMock.mock.calls[0][2]
+    hooks?.blocking?.(1, 2, {} as IDBVersionChangeEvent)
+    expect(fakeDB.close).toHaveBeenCalledTimes(1)
+
+    const reopened = {
+      add: vi.fn(),
+      get: vi.fn(),
+      delete: vi.fn(),
+      getAll: vi.fn(),
+      close: vi.fn(),
+    }
+    openDBMock.mockResolvedValueOnce(reopened as unknown as IDBPDatabase<unknown>)
+    await expect(openAssetDB()).resolves.toBe(reopened)
+    expect(openDBMock).toHaveBeenCalledTimes(2)
+
+    const hooks2 = openDBMock.mock.calls[1][2]
+    hooks2?.terminated?.()
+
+    openDBMock.mockRejectedValueOnce(new Error('打开失败'))
+    await expect(openAssetDB()).rejects.toThrow('打开失败')
+
+    openDBMock.mockResolvedValueOnce(fakeDB as unknown as IDBPDatabase<unknown>)
+    await expect(openAssetDB()).resolves.toBe(fakeDB)
+    expect(openDBMock).toHaveBeenCalledTimes(4)
   })
 })
 

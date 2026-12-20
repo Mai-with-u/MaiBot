@@ -12,11 +12,6 @@ from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from src.config.model_configs import APIProvider, ModelInfo, ReasoningParseMode, ToolArgumentParseMode
 from src.llm_models.exceptions import RespParseException
 from src.llm_models.model_client.base_client import EmbeddingRequest, ImageEmbeddingRequest
-from src.llm_models.model_client.image_embedding_protocols import (
-    _NATIVE_EMBEDDING_PROTOCOLS,
-    NativeEmbeddingProtocolSpec,
-    register_native_embedding_protocol,
-)
 from src.llm_models.model_client.openai_client import (
     OpenaiClient,
     _OpenAIStreamAccumulator,
@@ -121,7 +116,7 @@ async def _capture_embedding_call(
     *,
     image: bool,
     extra_params: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     captured: dict[str, Any] = {}
 
     async def fake_create(*args: Any, **kwargs: Any) -> Any:
@@ -129,14 +124,6 @@ async def _capture_embedding_call(
         captured["kwargs"] = kwargs
         raise RuntimeError("stop after capture")
 
-    def fake_save(**kwargs: Any) -> None:
-        captured["provider_request"] = kwargs["provider_request"]
-        return None
-
-    monkeypatch.setattr(
-        "src.llm_models.model_client.openai_client.save_failed_request_snapshot",
-        fake_save,
-    )
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(500)))
     monkeypatch.setattr(
         "src.llm_models.model_client.openai_client.DefaultAsyncHttpxClient",
@@ -168,17 +155,16 @@ async def _capture_embedding_call(
             )
     assert captured["args"] == ()
     await http_client.aclose()
-    return captured["kwargs"], captured["provider_request"]["request_kwargs"]["extra_body"]
+    return captured["kwargs"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("image", [False, True])
 async def test_embedding_defaults_encoding_format_to_float(monkeypatch: pytest.MonkeyPatch, image: bool) -> None:
-    kwargs, snapshot_extra_body = await _capture_embedding_call(monkeypatch, image=image, extra_params={})
+    kwargs = await _capture_embedding_call(monkeypatch, image=image, extra_params={})
 
     assert "encoding_format" not in kwargs
     assert kwargs["extra_body"]["encoding_format"] == "float"
-    assert snapshot_extra_body["encoding_format"] == "float"
 
 
 @pytest.mark.asyncio
@@ -189,7 +175,7 @@ async def test_embedding_keeps_explicit_encoding_format_in_extra_body(
     image: bool,
     encoding_format: str,
 ) -> None:
-    kwargs, snapshot_extra_body = await _capture_embedding_call(
+    kwargs = await _capture_embedding_call(
         monkeypatch,
         image=image,
         extra_params={"encoding_format": encoding_format},
@@ -197,18 +183,17 @@ async def test_embedding_keeps_explicit_encoding_format_in_extra_body(
 
     assert "encoding_format" not in kwargs
     assert kwargs["extra_body"]["encoding_format"] == encoding_format
-    assert snapshot_extra_body["encoding_format"] == encoding_format
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("image", [False, True])
 @pytest.mark.parametrize("encoding_format", [None, "", "omit"])
-async def test_embedding_omit_encoding_format_stays_out_of_snapshot(
+async def test_embedding_omit_encoding_format_passes_sdk_omit_in_extra_body(
     monkeypatch: pytest.MonkeyPatch,
     image: bool,
     encoding_format: Any,
 ) -> None:
-    kwargs, snapshot_extra_body = await _capture_embedding_call(
+    kwargs = await _capture_embedding_call(
         monkeypatch,
         image=image,
         extra_params={"encoding_format": encoding_format},
@@ -216,9 +201,6 @@ async def test_embedding_omit_encoding_format_stays_out_of_snapshot(
 
     assert "encoding_format" not in kwargs
     assert kwargs["extra_body"]["encoding_format"] is omit
-    serialized = json.dumps(snapshot_extra_body)
-    assert "encoding_format" not in serialized
-    assert "encoding_format" not in (snapshot_extra_body or {})
 
 
 @pytest.mark.asyncio
@@ -413,30 +395,12 @@ async def test_declarative_custom_text_embedding_path_template_and_response_path
 
 
 @pytest.mark.asyncio
-async def test_protocol_registry_supports_custom_registered_spec_and_rejects_bad_options(
+async def test_embedding_protocols_reject_bad_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/custom-mm":
-            body = json.loads(request.content.decode("utf-8"))
-            assert body["text_payload"] == "注册表扩展"
-            return httpx.Response(200, json={"vec": [0.9, 0.1]})
+        del request
         return httpx.Response(200, json={"data": {"other": [1.0]}})
-
-    custom_spec = NativeEmbeddingProtocolSpec(
-        name="acme",
-        matches_base_url=lambda host, path: host == "acme.embed.test",
-        build_endpoint_url=lambda base: base.rstrip("/") + "/custom-mm",
-        build_image_payload=lambda extra, model_id, uri: ({"model": model_id, "img": uri}, {}),
-        build_text_payload=lambda extra, model_id, text: ({"model": model_id, "text_payload": text}, {}),
-        extract_embedding=lambda raw: raw["vec"],
-        extract_usage=lambda usage: None,
-    )
-    monkeypatch.setattr(
-        "src.llm_models.model_client.image_embedding_protocols._NATIVE_EMBEDDING_PROTOCOLS",
-        dict(_NATIVE_EMBEDDING_PROTOCOLS),
-    )
-    register_native_embedding_protocol(custom_spec)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         monkeypatch.setattr(
@@ -444,13 +408,6 @@ async def test_protocol_registry_supports_custom_registered_spec_and_rejects_bad
             lambda **kwargs: http_client,
         )
         client = OpenaiClient(APIProvider(name="acme", base_url="https://acme.embed.test", api_key="test-key"))
-        resp = await client.get_embedding(
-            EmbeddingRequest(
-                model_info=_embedding_model("image_embedding"),
-                embedding_input="注册表扩展",
-            )
-        )
-        assert resp.embedding == [0.9, 0.1]
 
         with pytest.raises(ValueError, match="未知的嵌入原生协议"):
             await client.get_embedding(
@@ -469,10 +426,6 @@ async def test_protocol_registry_supports_custom_registered_spec_and_rejects_bad
                 )
             )
         with pytest.raises(RespParseException):
-            monkeypatch.setattr(
-                "src.llm_models.model_client.openai_client.save_failed_request_snapshot",
-                lambda **kwargs: None,
-            )
             bad_client = OpenaiClient(
                 APIProvider(name="bad", base_url="https://acme.embed.test", api_key="test-key")
             )

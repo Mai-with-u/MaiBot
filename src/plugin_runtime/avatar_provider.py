@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional, Tuple
 from src.platform_io import RouteKey, get_platform_io_manager
 from src.platform_io.avatar import AvatarTargetType
 from src.plugin_runtime.host.component_timeout import resolve_component_rpc_timeout_ms
+from src.plugin_runtime.protocol.errors import RPCError
 
 
 def _find_public_avatar_api(runtime: Any, plugin_id: str) -> Optional[Tuple[Any, Any]]:
@@ -57,20 +58,21 @@ async def query_adapter_avatar(
     driver, (supervisor, entry) = supported[0]
     descriptor = driver.descriptor
     plugin_id = descriptor.plugin_id
-    response = await supervisor.invoke_api(
-        plugin_id=plugin_id,
-        component_name=entry.handler_name,
-        args={
-            "platform": platform,
-            "target_id": target_id,
-            "target_type": target_type,
-            "account_id": account_id or descriptor.account_id or "",
-            "scope": scope or descriptor.scope or "",
-        },
-        timeout_ms=resolve_component_rpc_timeout_ms(entry.timeout_ms),
-    )
-    if response.error:
-        raise RuntimeError(f"适配器头像查询失败: {response.error}")
+    try:
+        response = await supervisor.invoke_api(
+            plugin_id=plugin_id,
+            component_name=entry.handler_name,
+            args={
+                "platform": platform,
+                "target_id": target_id,
+                "target_type": target_type,
+                "account_id": account_id or descriptor.account_id or "",
+                "scope": scope or descriptor.scope or "",
+            },
+            timeout_ms=resolve_component_rpc_timeout_ms(entry.timeout_ms),
+        )
+    except RPCError as exc:
+        raise RuntimeError(f"适配器头像查询失败: {exc}") from exc
     payload = response.payload
     if not isinstance(payload, dict) or not payload.get("success") or not isinstance(payload.get("result"), dict):
         raise RuntimeError(f"适配器头像查询返回无效结果: {payload}")

@@ -1,22 +1,9 @@
 import type { ComponentProps } from 'react'
 
 import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '../popover'
-
-/** jsdom 未实现 Pointer Capture，Radix Popover 打开时会调用 */
-function stubPointerCapture() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-}
 
 function renderOpenPopover(contentProps: ComponentProps<typeof PopoverContent> = {}) {
   return render(
@@ -31,10 +18,6 @@ function renderOpenPopover(contentProps: ComponentProps<typeof PopoverContent> =
 }
 
 describe('Popover 包装层', () => {
-  beforeEach(() => {
-    stubPointerCapture()
-  })
-
   it('打开后渲染内容，默认 align=center、sideOffset=4，并带浮层标记', () => {
     renderOpenPopover({ className: 'extra-popover' })
 

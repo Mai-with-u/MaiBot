@@ -194,20 +194,35 @@ describe('useDetailedStatistics', () => {
     expect(result.current.loading).toBe(false)
   })
 
-  it('空消息 Error 与非 Error 失败时 error 为 null', async () => {
+  it('空消息 Error 与非 Error 失败时返回默认错误文案（不吞错）', async () => {
+    const { DEFAULT_STATISTICS_ERROR_MESSAGE } = await import('./useDetailedStatistics')
     httpMocks.get.mockRejectedValueOnce(new Error('   '))
     const emptyMessage = await renderStatisticsHook()
     await waitFor(() => expect(emptyMessage.result.current.loading).toBe(false))
-    expect(emptyMessage.result.current.error).toBeNull()
+    expect(emptyMessage.result.current.error).toBe(DEFAULT_STATISTICS_ERROR_MESSAGE)
     expect(emptyMessage.result.current.data).toBeNull()
     emptyMessage.unmount()
 
     vi.resetModules()
+    const reloaded = await import('./useDetailedStatistics')
     httpMocks.get.mockRejectedValueOnce('network down')
     const nonError = await renderStatisticsHook()
     await waitFor(() => expect(nonError.result.current.loading).toBe(false))
-    expect(nonError.result.current.error).toBeNull()
+    expect(nonError.result.current.error).toBe(reloaded.DEFAULT_STATISTICS_ERROR_MESSAGE)
     expect(nonError.result.current.data).toBeNull()
+  })
+
+  it('有缓存时后台刷新失败仍保留已有 data 并暴露 error', async () => {
+    httpMocks.get.mockResolvedValueOnce(sampleData)
+    const first = await renderStatisticsHook()
+    await waitFor(() => expect(first.result.current.data).toEqual(sampleData))
+    first.unmount()
+
+    httpMocks.get.mockRejectedValueOnce(new Error('刷新超时'))
+    const second = await renderStatisticsHook()
+    await waitFor(() => expect(second.result.current.loading).toBe(false))
+    expect(second.result.current.data).toEqual(sampleData)
+    expect(second.result.current.error).toBe('刷新超时')
   })
 
   it('缓存命中时第二次挂载立即带上已有数据', async () => {

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import time
@@ -333,14 +334,80 @@ def find_recoverable_run_id(repo: str, version: str, *, expected_commit: str = "
     raise ValueError(f"PyPI already contains maibot=={version}, but its original publishing artifact is unavailable")
 
 
+def prepare_webui_pkg(version: str, dist_dir: Path, output_dir: Path) -> None:
+    """组装 maibot-dashboard 发行包目录（供 Prepare Main Release 与 Publish WebUI Dist 共用）。"""
+    parsed_version = Version(version)
+    if str(parsed_version) != version:
+        raise ValueError(f"WebUI 版本号不符合 PEP 440 规范: {version!r}")
+    if not dist_dir.is_dir():
+        raise FileNotFoundError(f"WebUI 构建产物目录不存在: {dist_dir}")
+
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+
+    package_dir = output_dir / "maibot_dashboard"
+    package_dir.mkdir(parents=True, exist_ok=True)
+
+    (output_dir / "pyproject.toml").write_text(
+        f"""[project]
+name = "maibot-dashboard"
+version = "{version}"
+description = "MaiBot WebUI static assets"
+readme = "README.md"
+license = "GPL-3.0-only"
+requires-python = ">=3.10"
+
+[build-system]
+requires = ["setuptools>=80.9.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["maibot_dashboard"]
+exclude = ["maibot_dashboard.dist*"]
+
+[tool.setuptools.package-data]
+maibot_dashboard = ["dist/**"]
+""",
+        encoding="utf-8",
+    )
+    (output_dir / "README.md").write_text(
+        "# MaiBot WebUI Dist\n\n该包仅包含 MaiBot WebUI 的前端构建产物（dist）。\n",
+        encoding="utf-8",
+    )
+    (package_dir / "__init__.py").write_text(
+        'from .resources import get_dist_path\n\n__all__ = ["get_dist_path"]\n',
+        encoding="utf-8",
+    )
+    (package_dir / "resources.py").write_text(
+        'from pathlib import Path\n\ndef get_dist_path() -> Path:\n    return Path(__file__).parent / "dist"\n',
+        encoding="utf-8",
+    )
+    shutil.copytree(dist_dir, package_dir / "dist", symlinks=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "command",
-        choices=("prepare", "audit", "verify", "smoke", "pypi-check", "pypi-verify", "find-recovery"),
+        choices=(
+            "prepare",
+            "prepare-webui-pkg",
+            "audit",
+            "verify",
+            "smoke",
+            "pypi-check",
+            "pypi-verify",
+            "find-recovery",
+        ),
     )
     parser.add_argument("--source", type=Path, default=Path("source"))
     parser.add_argument("--directory", type=Path, default=Path("release-dist"))
+    parser.add_argument("--dist", type=Path, default=Path("dashboard/dist"))
+    parser.add_argument("--out", type=Path, default=Path(".webui_dist_pkg"))
     parser.add_argument("--version")
     parser.add_argument("--repo", default="")
     parser.add_argument("--expected-commit", default="")
@@ -351,6 +418,10 @@ def main() -> None:
         if not args.version:
             parser.error("prepare 需要 --version")
         prepare(args.source, args.directory, args.version, allow_prerelease=args.allow_prerelease)
+    elif args.command == "prepare-webui-pkg":
+        if not args.version:
+            parser.error("prepare-webui-pkg 需要 --version")
+        prepare_webui_pkg(args.version, args.dist, args.out)
     elif args.command == "audit":
         audit(args.directory, args.source)
     elif args.command == "smoke":

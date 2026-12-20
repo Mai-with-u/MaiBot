@@ -1,12 +1,14 @@
 """桌宠皮肤管理与首页卡片：读写与校验在工作线程进行，预览不修改当前皮肤。"""
 
-from typing import Any, Dict
-from zipfile import BadZipFile
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
+from typing import Any, Dict
+from zipfile import BadZipFile
+
 import asyncio
 import base64
 
+from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 from src.desktop_pet.remote_server import on_main_loop
 from src.desktop_pet.service import desktop_pet_service
@@ -16,6 +18,7 @@ from src.desktop_pet.skins import MAX_BYTES, find_skin, install_zip, list_skins
 from src.services.schedules.repository import read_schedule_items, schedules_directory
 
 router = APIRouter(prefix="/desktop-pet", tags=["desktop-pet"])
+logger = get_logger("webui")
 
 
 @router.get("/sounds/{sound}")
@@ -76,18 +79,22 @@ class ChatBody(BaseModel):
 def _todo_summary() -> Dict[str, Any]:
     """只读汇总各会话日程，本机窗口和远端客户端由主程序统一管理。"""
     items = read_schedule_items(schedules_directory())
-    preview = [{"id": item["id"], "text": item["text"], "due_at": item.get("due_at")} for item in items]
-    return {"pending": len(items), "items": preview[:TODO_PREVIEW_LIMIT]}
+    preview = [
+        {"id": item["id"], "text": item["text"], "due_at": item.get("due_at")}
+        for item in items[:TODO_PREVIEW_LIMIT]
+    ]
+    return {"pending": len(items), "items": preview}
 
 
 @router.get("/status")
-async def status():
+def status() -> Dict[str, Any]:
     state = desktop_pet_service.status()
-    try:
-        todos = await asyncio.to_thread(_todo_summary)
-    except (OSError, ValueError, KeyError, TypeError):
-        # 待办文件读不出来时卡片照常显示状态，只是没有待办数
-        todos = {"pending": 0, "items": []}
+    todos = None
+    if state["enabled"]:
+        try:
+            todos = _todo_summary()
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.exception("读取桌宠待办失败")
     return {**state, "todos": todos}
 
 

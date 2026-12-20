@@ -286,6 +286,7 @@ export function ProviderForm({
         className="max-w-[95vw] sm:[--dialog-width:50rem]"
         aria-describedby={undefined}
         data-tour="provider-dialog"
+        hideCloseButton={saving}
         preventOutsideClose={tourState.isRunning}
         confirmOnEnter
       >
@@ -723,6 +724,7 @@ export function ProviderForm({
               type="button"
               variant="outline"
               onClick={() => onOpenChange(false)}
+              disabled={saving}
               data-tour="provider-cancel-button"
             >
               取消

@@ -7,9 +7,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type TransitionEvent,
 } from 'react'
 import { useNavigate, useSearch } from '@tanstack/react-router'
-import { useQueryClient } from '@tanstack/react-query'
 import { useMotion } from '@/lib/motion'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -37,22 +37,18 @@ import {
   Wrench,
 } from 'lucide-react'
 
-import { RestartOverlay } from '@/components/restart-overlay'
+import { usePluginProgress } from '@/hooks/use-plugin-progress'
 import { useToast } from '@/hooks/use-toast'
-import { RestartProvider } from '@/lib/restart-context'
 import {
-  checkGitStatus,
-  connectPluginProgressWebSocket,
   fetchPluginList,
   getCachedPluginList,
-  getInstalledPlugins,
-  getMaimaiVersion,
   installPlugin,
+  isMarketPluginCompatible,
   isPluginCompatible,
   isPluginCompatibilityMode,
+  isVersionNewer,
   uninstallPlugin,
   updatePlugin,
-  type InstalledPlugin,
 } from '@/lib/plugin-api'
 import {
   getPluginStatsSummary,
@@ -73,10 +69,11 @@ import {
 
 import { PluginInstallDialog, type PluginInstallDialogHandle } from './PluginInstallDialog'
 import { MarketplaceTab } from './MarketplaceTab'
+import { PluginRuntimeErrors } from './PluginRuntimeErrors'
+import { usePluginRuntime } from './usePluginRuntime'
 import { filterMarketplacePlugins } from './marketplace-filter'
 import { PluginSettingsDialog } from './PluginSettingsDialog'
 import type {
-  GitStatus,
   MaimaiVersion,
   MarketplaceSortKey,
   PluginInfo,
@@ -115,6 +112,14 @@ const DEFAULT_PLUGIN_MARKET_VIEW_STATE: PluginMarketplaceViewState = {
   searchQuery: '',
   pluginTypeFilter: 'all',
   marketplaceSortBy: 'default',
+}
+
+function isReducedMotionPreferred(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
 }
 
 interface PluginMarketplacePageProps {
@@ -189,17 +194,7 @@ const readPluginMarketplaceViewState = (): PluginMarketplaceViewState => {
 
 // 插件市场页：只展示市场索引、安装状态和版本信息
 export function PluginMarketplacePage({ embedded = false }: PluginMarketplacePageProps) {
-  return (
-    <RestartProvider>
-      <PluginMarketplacePageContent embedded={embedded} />
-    </RestartProvider>
-  )
-}
-
-// 内部组件：实际内容
-function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePageProps>) {
   const navigate = useNavigate()
-  const queryClient = useQueryClient()
   const scrollViewportRef = useRef<HTMLDivElement | null>(null)
   const toolbarAnchorRef = useRef<HTMLDivElement | null>(null)
   const toolbarRef = useRef<HTMLDivElement | null>(null)
@@ -220,28 +215,21 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
   const [showCompatibleOnly, setShowCompatibleOnly] = useState(
     () => localStorage.getItem(PLUGIN_MARKET_COMPATIBLE_ONLY_KEY) !== 'false'
   )
-  const [plugins, setPlugins] = useState<PluginInfo[]>([])
+  const [marketPlugins, setMarketPlugins] = useState<PluginInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [gitStatus, setGitStatus] = useState<GitStatus | null>(null)
   const [marketplaceProgress, setMarketplaceProgress] = useState<PluginLoadProgress | null>(null)
   const [pluginProgressById, setPluginProgressById] = useState<PluginProgressById>({})
-  const [maimaiVersion, setMaimaiVersion] = useState<MaimaiVersion | null>(null)
-  const [installedPlugins, setInstalledPlugins] = useState<InstalledPlugin[]>([])
-  const syncInstalledPlugins = useCallback(
-    (installed: InstalledPlugin[]) => {
-      // 详情面板关闭后仍然挂载，刷新市场列表时也要同步它订阅的安装状态缓存。
-      queryClient.setQueryData(['plugin-installed-list'], installed)
-      setInstalledPlugins(installed)
-    },
-    [queryClient]
+  const runtime = usePluginRuntime()
+  const gitStatus = runtime.git.data ?? null
+  const maimaiVersion = runtime.version.data ?? null
+  const { data: installedPlugins, refetch: refreshInstalledPlugins } = runtime.installed
+  // 市场与详情订阅同一份安装状态，刷新失败时保留上一次成功的列表。
+  const plugins = useMemo(
+    () =>
+      installedPlugins ? mergeInstalledPluginInfo(marketPlugins, installedPlugins) : marketPlugins,
+    [marketPlugins, installedPlugins]
   )
-  // 安装、更新、卸载统一刷新，避免各自维护一份状态合并逻辑。
-  const refreshInstalledPlugins = useCallback(async () => {
-    const installed = await getInstalledPlugins({ forceRefresh: true })
-    syncInstalledPlugins(installed)
-    setPlugins((current) => mergeInstalledPluginInfo(current, installed))
-  }, [syncInstalledPlugins])
   const [pluginStats, setPluginStats] = useState<Record<string, PluginStatsData>>({})
   const [statsStatus, setStatsStatus] = useState<PluginStatsStatus>('loading')
   const [statsError, setStatsError] = useState('')
@@ -308,6 +296,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
   const [deferDetailContent, setDeferDetailContent] = useState(false)
   const previousDetailPluginIdRef = useRef(routeDetailPluginId)
   const pendingDetailNavigationRef = useRef<{ pluginId: string | null } | null>(null)
+  const slideTimerRef = useRef<number | null>(null)
   const marketplacePaneRef = useRef<HTMLDivElement>(null)
   const detailPaneRef = useRef<HTMLDivElement>(null)
   const syncDetailAddress = useCallback(
@@ -322,21 +311,51 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     },
     [embedded, navigate]
   )
+  const completeSlideTransition = useCallback(() => {
+    if (slideTimerRef.current !== null) {
+      window.clearTimeout(slideTimerRef.current)
+      slideTimerRef.current = null
+    }
+    setDeferDetailContent(false)
+    const pending = pendingDetailNavigationRef.current
+    if (pending) {
+      pendingDetailNavigationRef.current = null
+      syncDetailAddress(pending.pluginId)
+    }
+    if (detailPluginId) {
+      detailPaneRef.current?.focus({ preventScroll: true })
+    } else if (lastDetailPluginId) {
+      marketplacePaneRef.current?.focus({ preventScroll: true })
+    }
+  }, [detailPluginId, lastDetailPluginId, syncDetailAddress])
+
   const setDetailPluginId = useCallback(
     (pluginId: string | null) => {
-      // 先准备滑动状态，避免进入过程中解析文档；返回后保留最近详情以免集中销毁 DOM。
-      setDeferDetailContent(pluginId !== null && motionEnabled)
+      const wasDetailOpen = detailPluginId !== null
+      const nextDetailOpen = pluginId !== null
+      // 仅当列表 <-> 详情发生真实水平位移且未关闭/减弱动效时，才推迟详情重内容并在过渡结束后同步路由。
+      const hasSlideDisplacement =
+        wasDetailOpen !== nextDetailOpen && motionEnabled && !isReducedMotionPreferred()
+
       if (pluginId) setLastDetailPluginId(pluginId)
       setVisibleDetailPluginId(pluginId)
-      // 点击只更新当前视图，路由工作推迟到滑动结束，避免阻塞动画首帧。
-      if (!motionEnabled) syncDetailAddress(pluginId)
-      else pendingDetailNavigationRef.current = { pluginId }
+
+      if (!hasSlideDisplacement) {
+        setDeferDetailContent(false)
+        pendingDetailNavigationRef.current = null
+        syncDetailAddress(pluginId)
+        return
+      }
+
+      setDeferDetailContent(nextDetailOpen)
+      pendingDetailNavigationRef.current = { pluginId }
     },
-    [motionEnabled, syncDetailAddress]
+    [detailPluginId, motionEnabled, syncDetailAddress]
   )
 
   useLayoutEffect(() => {
     if (!motionEnabled) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setDeferDetailContent(false)
       const pending = pendingDetailNavigationRef.current
       if (pending) {
@@ -347,33 +366,43 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     if (previousDetailPluginIdRef.current === routeDetailPluginId) return
     previousDetailPluginIdRef.current = routeDetailPluginId
     if (detailPluginId === routeDetailPluginId) return
-    // 外部链接、浏览器历史仍可驱动当前视图。
+    // 外部链接、浏览器历史仍可驱动当前视图；详情间直切不发生位移，不能卡在 defer 状态。
+    const wasDetailOpen = detailPluginId !== null
+    const nextDetailOpen = routeDetailPluginId !== null
+    const hasSlideDisplacement =
+      wasDetailOpen !== nextDetailOpen && motionEnabled && !isReducedMotionPreferred()
+
     pendingDetailNavigationRef.current = null
     setVisibleDetailPluginId(routeDetailPluginId)
     if (routeDetailPluginId) setLastDetailPluginId(routeDetailPluginId)
-    setDeferDetailContent(routeDetailPluginId !== null && motionEnabled)
+    setDeferDetailContent(nextDetailOpen && hasSlideDisplacement)
   }, [detailPluginId, motionEnabled, routeDetailPluginId, syncDetailAddress])
+
+  useEffect(() => {
+    if (!deferDetailContent && pendingDetailNavigationRef.current === null) {
+      return
+    }
+    // 兜底定时器：防止无头环境或样式中断时既无 transitionend 也无 transitioncancel 导致死锁
+    slideTimerRef.current = window.setTimeout(() => {
+      slideTimerRef.current = null
+      completeSlideTransition()
+    }, 400)
+    return () => {
+      if (slideTimerRef.current !== null) {
+        window.clearTimeout(slideTimerRef.current)
+        slideTimerRef.current = null
+      }
+    }
+  }, [completeSlideTransition, deferDetailContent, detailPluginId])
 
   const handleDetail = useCallback(
     (plugin: PluginInfo) => setDetailPluginId(plugin.id),
     [setDetailPluginId]
   )
   const handleCloseDetail = useCallback(() => setDetailPluginId(null), [setDetailPluginId])
-  const handleDetailInstalledPluginsChange = useCallback(
-    (installed: InstalledPlugin[]) => {
-      syncInstalledPlugins(installed)
-      setPlugins((currentPlugins) => mergeInstalledPluginInfo(currentPlugins, installed))
-    },
-    [syncInstalledPlugins]
-  )
-  const detailInitialRuntime = useMemo(
-    () => (gitStatus && maimaiVersion ? { gitStatus, maimaiVersion, installedPlugins } : undefined),
-    [gitStatus, maimaiVersion, installedPlugins]
-  )
-
   const { toast } = useToast()
   useEffect(() => {
-    if (loading || error || !maimaiVersion || !gitStatus) return
+    if (loading || error || !runtime.installed.isSuccess || !maimaiVersion || !gitStatus) return
     const intent = readMarketInstall()
     if (!intent) return
     clearMarketInstall()
@@ -405,13 +434,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     }
     if (
       target.releases?.mode !== 'releases' &&
-      ((Number(target.manifest.manifest_version ?? 1) <= 1 && maimaiVersion.version_major >= 1) ||
-        (target.manifest.host_application &&
-          !isPluginCompatible(
-            target.manifest.host_application.min_version,
-            target.manifest.host_application.max_version,
-            maimaiVersion
-          )))
+      !isMarketPluginCompatible(target, maimaiVersion)
     ) {
       toast({
         title: '插件不兼容',
@@ -442,6 +465,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
   }, [
     loading,
     error,
+    runtime.installed.isSuccess,
     maimaiVersion,
     gitStatus,
     plugins,
@@ -555,188 +579,111 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     }
   }, [loading, plugins.length, showCompatibleOnly, maimaiVersion])
 
-  // 统一管理 WebSocket 和数据加载
+  const mountedRef = useRef(true)
   useEffect(() => {
-    let unsubscribeProgress: (() => Promise<void>) | null = null
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  usePluginProgress(
+    (progress) => {
+      if (progress.operation === 'fetch') {
+        setMarketplaceProgress(progress)
+      } else {
+        setPluginProgressById((currentProgress) => mergePluginProgress(currentProgress, progress))
+      }
+
+      // 完成状态短暂保留在对应插件卡片上，不影响其他插件的进度。
+      if (progress.stage === 'success' && progress.operation === 'fetch') {
+        setTimeout(() => {
+          if (mountedRef.current) {
+            setMarketplaceProgress(null)
+          }
+        }, 2000)
+      } else if (progress.stage === 'success' && progress.plugin_id) {
+        const completedPluginId = progress.plugin_id
+        setTimeout(() => {
+          if (mountedRef.current) {
+            setPluginProgressById((currentProgress) =>
+              clearPluginProgress(currentProgress, completedPluginId, progress)
+            )
+          }
+        }, 2000)
+      } else if (progress.stage === 'error' && progress.operation === 'fetch') {
+        setLoading(false)
+        setError(progress.error || '加载失败')
+      }
+    },
+    {
+      onError: (progressError) => {
+        console.error('WebSocket error:', progressError)
+        toast({
+          title: 'WebSocket 连接失败',
+          description: '无法实时显示加载进度',
+          variant: 'destructive',
+        })
+      },
+    }
+  )
+
+  // 管理市场数据加载
+  useEffect(() => {
     let isUnmounted = false
 
     const init = async () => {
       const cachedPluginList = getCachedPluginList()
       // 已点赞状态只影响按钮样式，不阻塞清单加载；本次会话内已产生的点赞结果优先
-      void getPluginUserStates().then((userStates) => {
-        if (!isUnmounted) {
-          setVoteOverlay((currentOverlay) => ({ ...userStates, ...currentOverlay }))
-        }
-      })
+      void getPluginUserStates()
+        .then((userStates) => {
+          if (!isUnmounted) {
+            setVoteOverlay((currentOverlay) => ({ ...userStates, ...currentOverlay }))
+          }
+        })
+        .catch((loadError) => {
+          console.warn('获取插件点赞状态失败:', loadError)
+        })
       if (cachedPluginList?.length && !isUnmounted) {
-        setPlugins(cachedPluginList)
+        setMarketPlugins(cachedPluginList)
         setPluginStats(buildPluginStatsMap(cachedPluginList))
         setStatsStatus('loading')
         setLoading(false)
         console.info('加载插件市场中：展示缓存')
       } else {
-        setPlugins([])
+        setMarketPlugins([])
         setPluginStats({})
         setStatsStatus('loading')
         setLoading(true)
       }
 
-      const progressSubscription = connectPluginProgressWebSocket(
-        (progress) => {
-          if (isUnmounted) return
-
-          if (progress.operation === 'fetch') {
-            setMarketplaceProgress(progress)
-          } else {
-            setPluginProgressById((currentProgress) =>
-              mergePluginProgress(currentProgress, progress)
-            )
-          }
-
-          // 完成状态短暂保留在对应插件卡片上，不影响其他插件的进度。
-          if (progress.stage === 'success' && progress.operation === 'fetch') {
-            setTimeout(() => {
-              if (!isUnmounted) {
-                setMarketplaceProgress(null)
-              }
-            }, 2000)
-          } else if (progress.stage === 'success' && progress.plugin_id) {
-            const completedPluginId = progress.plugin_id
-            setTimeout(() => {
-              if (!isUnmounted) {
-                setPluginProgressById((currentProgress) =>
-                  clearPluginProgress(currentProgress, completedPluginId, progress)
-                )
-              }
-            }, 2000)
-          } else if (progress.stage === 'error' && progress.operation === 'fetch') {
-            setLoading(false)
-            setError(progress.error || '加载失败')
-          }
-        },
-        (error) => {
-          console.error('WebSocket error:', error)
-          if (!isUnmounted) {
-            toast({
-              title: 'WebSocket 连接失败',
-              description: '无法实时显示加载进度',
-              variant: 'destructive',
-            })
-          }
+      // 运行状态与市场并行加载，统计请求独立呈现。
+      setError(null)
+      try {
+        const marketPlugins = await fetchPluginList()
+        if (isUnmounted) return
+        setMarketPlugins(marketPlugins)
+        void refreshStats(marketPlugins)
+      } catch (error) {
+        if (!isUnmounted) {
+          setError(error instanceof Error ? error.message : '加载插件失败')
         }
-      )
-        .then((unsubscribe) => {
-          if (isUnmounted) {
-            void unsubscribe()
-            return unsubscribe
-          }
-
-          unsubscribeProgress = unsubscribe
-          return unsubscribe
-        })
-        .catch((error) => {
-          console.error('WebSocket subscribe error:', error)
-          return null
-        })
-
-      // 并发加载互不依赖的数据，避免 Git 检查、版本读取、市场清单和本地扫描串行拖慢页面。
-      if (!isUnmounted) {
-        try {
-          if (!cachedPluginList?.length) {
-            setLoading(true)
-          }
-          setError(null)
-          // 清单与统计分开呈现；统计的读取和失败都不阻塞插件列表。
-          const [gitStatus, maimaiVersion, marketPlugins, installed] = await Promise.all([
-            checkGitStatus(),
-            getMaimaiVersion().then((version) => {
-              if (!isUnmounted) setMaimaiVersion(version)
-              return version
-            }),
-            // 获取完整清单，由列表按本机兼容窗口筛选。查询失败时统一交给外层错误处理。
-            fetchPluginList().then((marketPlugins) => {
-              if (!isUnmounted) void refreshStats(marketPlugins)
-              return marketPlugins
-            }),
-            getInstalledPlugins(),
-          ])
-          if (isUnmounted) {
-            return
-          }
-
-          setGitStatus(gitStatus)
-          if (!gitStatus.installed) {
-            toast({
-              title: 'Git 未安装',
-              description: gitStatus.error || '请先安装 Git 才能使用插件安装功能',
-              variant: 'destructive',
-            })
-          }
-
-          setMaimaiVersion(maimaiVersion)
-
-          console.info('插件市场已获取')
-          syncInstalledPlugins(installed)
-          const mergedData = mergeInstalledPluginInfo(marketPlugins, installed)
-
-          setPlugins(mergedData)
-          setLoading(false)
-        } catch (error) {
-          if (!isUnmounted) {
-            const message = error instanceof Error ? error.message : '加载插件失败'
-            setError(message)
-            toast({ title: '加载失败', description: message, variant: 'destructive' })
-          }
-        } finally {
-          if (!isUnmounted) {
-            setLoading(false)
-          }
-        }
+      } finally {
+        if (!isUnmounted) setLoading(false)
       }
-
-      void progressSubscription
     }
 
-    init()
+    void init()
 
     return () => {
       isUnmounted = true
       statsRequestRef.current += 1
-      if (unsubscribeProgress) {
-        void unsubscribeProgress()
-      }
     }
-  }, [toast, sourceRevision, syncInstalledPlugins, refreshStats])
+  }, [sourceRevision, refreshStats])
 
-  // 检查插件兼容性
-  // 规则：
-  // 发行版使用市场服务的校验结果，并识别官方摘要中需要查看详情的兼容模式插件。
-  // 分支优先使用服务端校验。没有服务端结果时，按 manifest 版本和 Host 范围判定。
+  // 检查插件兼容性：存在后端 release 结论时直接采信，否则回退离线 manifest 判定
   const checkPluginCompatibility = useCallback(
-    (plugin: PluginInfo): boolean => {
-      // 内置插件随本体发布，不使用市场中独立发行版本的兼容性限制。
-      if (plugin.builtin) return true
-      if (plugin.releases?.sync_error) return false
-      if (plugin.releases?.mode === 'releases') {
-        return Boolean(plugin.releases.recommended_version)
-      }
-      if (plugin.releases?.branch_compatible !== undefined) return plugin.releases.branch_compatible
-      if (!maimaiVersion) return true
-
-      // manifest v1 在 1.0.0+ 麦麦上不再兼容
-      const manifestVersion = plugin.manifest?.manifest_version ?? 1
-      if (manifestVersion <= 1 && maimaiVersion.version_major >= 1) {
-        return false
-      }
-
-      if (!plugin.manifest?.host_application) return true
-
-      return isPluginCompatible(
-        plugin.manifest.host_application.min_version,
-        plugin.manifest.host_application.max_version,
-        maimaiVersion
-      )
-    },
+    (plugin: PluginInfo): boolean => isMarketPluginCompatible(plugin, maimaiVersion),
     [maimaiVersion]
   )
 
@@ -750,7 +697,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       }
       if (plugin.releases?.branch_compatible === false)
         return plugin.releases.branch_reasons?.join('；') || null
-      if (!maimaiVersion) return null
+      if (!maimaiVersion) return '尚未取得麦麦版本，无法判断兼容性'
       const manifestVersion = plugin.manifest?.manifest_version ?? 1
       if (manifestVersion <= 1 && maimaiVersion.version_major >= 1) {
         return `该插件使用旧版 manifest (v${manifestVersion})，已不被麦麦 ${maimaiVersion.version} 支持`
@@ -784,24 +731,11 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         return false
       }
 
-      const installedVer = plugin.installed_version.trim()
-      const marketVer = plugin.manifest.version.trim()
-
-      if (installedVer === marketVer) return false
-
-      const installedParts = installedVer.split('.').map(Number)
-      const marketParts = marketVer.split('.').map(Number)
-
-      // 比较主版本号、次版本号、修订号
-      for (let i = 0; i < 3; i++) {
-        if ((marketParts[i] || 0) > (installedParts[i] || 0)) {
-          return true // 市场版本更新
-        } else if ((marketParts[i] || 0) < (installedParts[i] || 0)) {
-          return false // 本地版本更新
-        }
-      }
-
-      return false
+      const targetVersion =
+        plugin.releases?.mode === 'releases' && plugin.releases.recommended_version
+          ? plugin.releases.recommended_version
+          : plugin.manifest.version
+      return isVersionNewer(targetVersion, plugin.installed_version)
     },
     [checkPluginCompatibility]
   )
@@ -846,7 +780,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       }
 
       // 检查插件兼容性
-      if (maimaiVersion && !checkPluginCompatibility(plugin)) {
+      if (!checkPluginCompatibility(plugin)) {
         toast({
           title: '无法安装',
           description: getIncompatibleReason(plugin) ?? '插件与当前麦麦版本不兼容',
@@ -857,7 +791,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
 
       installDialogRef.current?.open(plugin)
     },
-    [gitStatus, maimaiVersion, checkPluginCompatibility, getIncompatibleReason, toast]
+    [gitStatus, checkPluginCompatibility, getIncompatibleReason, toast]
   )
 
   const handleLike = useCallback(
@@ -997,8 +931,6 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         total_plugins: 1,
         loaded_plugins: 1,
       })
-
-      await refreshInstalledPlugins()
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : '未知错误'
       setPluginProgress({
@@ -1016,7 +948,9 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         description: errorMessage,
         variant: 'destructive',
       })
+      return
     }
+    await refreshInstalledPlugins()
   }
 
   // 卸载插件处理
@@ -1033,15 +967,15 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
           title: '卸载成功',
           description: `${plugin.manifest.name} 已成功卸载`,
         })
-
-        await refreshInstalledPlugins()
       } catch (error) {
         toast({
           title: '卸载失败',
           description: error instanceof Error ? error.message : '未知错误',
           variant: 'destructive',
         })
+        return
       }
+      await refreshInstalledPlugins()
     },
     [refreshInstalledPlugins, toast]
   )
@@ -1063,7 +997,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       }
 
       // 不兼容的插件不允许更新
-      if (maimaiVersion && !checkPluginCompatibility(plugin)) {
+      if (!checkPluginCompatibility(plugin)) {
         toast({
           title: '无法更新',
           description: getIncompatibleReason(plugin) ?? '插件与当前麦麦版本不兼容',
@@ -1101,8 +1035,6 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
           total_plugins: 1,
           loaded_plugins: 1,
         })
-
-        await refreshInstalledPlugins()
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : '未知错误'
         setPluginProgress({
@@ -1120,11 +1052,12 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
           description: errorMessage,
           variant: 'destructive',
         })
+        return
       }
+      await refreshInstalledPlugins()
     },
     [
       gitStatus,
-      maimaiVersion,
       checkPluginCompatibility,
       getIncompatibleReason,
       toast,
@@ -1136,7 +1069,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
 
   // 筛选只做一次，计数与列表使用同一数组；点赞和进度更新不触发重新筛选。
   // 兼容性依赖宿主版本；缓存也必须通过同一筛选，不能先展示全部再删掉不兼容项。
-  const waitingForCompatibility = showCompatibleOnly && maimaiVersion === null
+  const waitingForCompatibility = showCompatibleOnly && runtime.version.isPending
   const visiblePlugins = useMemo(
     () =>
       waitingForCompatibility
@@ -1458,6 +1391,8 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
             </Card>
           )}
 
+        <PluginRuntimeErrors {...runtime} />
+
         {/* 插件卡片网格 */}
         {statsStatus === 'error' && !error && (
           <div
@@ -1486,9 +1421,9 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         ) : (
           <MarketplaceTab
             plugins={visiblePlugins}
+            installedListReady={runtime.installed.isSuccess}
             sortBy={marketplaceSortBy}
             gitStatus={gitStatus}
-            maimaiVersion={maimaiVersion}
             pluginStats={displayPluginStats}
             statsStatus={statsStatus}
             sortPluginStats={pluginStats}
@@ -1509,6 +1444,17 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     </ScrollArea>
   )
 
+  const handleSlideTransitionFinish = useCallback(
+    (event: TransitionEvent<HTMLDivElement>) => {
+      // React 19 仅对 transitionend 构造 SyntheticTransitionEvent；transitioncancel 时 propertyName 需从 nativeEvent 读取。
+      const propertyName =
+        event.propertyName ?? (event.nativeEvent as { propertyName?: string } | null)?.propertyName
+      if (event.target !== event.currentTarget || propertyName !== 'transform') return
+      completeSlideTransition()
+    },
+    [completeSlideTransition]
+  )
+
   return (
     <div className="relative h-full min-h-0 min-w-0 overflow-hidden max-lg:h-auto max-lg:overflow-x-clip max-lg:overflow-y-visible">
       <div
@@ -1518,20 +1464,8 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
             : 'flex h-full min-h-0 w-full transition-none max-lg:h-auto max-lg:items-start'
         }
         style={{ transform: detailPluginId ? 'translate3d(-100%, 0, 0)' : 'translate3d(0, 0, 0)' }}
-        onTransitionEnd={(event) => {
-          if (event.target !== event.currentTarget || event.propertyName !== 'transform') return
-          setDeferDetailContent(false)
-          const pending = pendingDetailNavigationRef.current
-          if (pending) {
-            pendingDetailNavigationRef.current = null
-            syncDetailAddress(pending.pluginId)
-          }
-          if (detailPluginId) {
-            detailPaneRef.current?.focus({ preventScroll: true })
-          } else if (lastDetailPluginId) {
-            marketplacePaneRef.current?.focus({ preventScroll: true })
-          }
-        }}
+        onTransitionEnd={handleSlideTransitionFinish}
+        onTransitionCancel={handleSlideTransitionFinish}
       >
         <div
           ref={marketplacePaneRef}
@@ -1557,9 +1491,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
               mode="panel"
               deferContent={deferDetailContent}
               onClose={handleCloseDetail}
-              onInstalledPluginsChange={handleDetailInstalledPluginsChange}
               initialPlugin={plugins.find((plugin) => plugin.id === displayedDetailPluginId)}
-              initialRuntime={detailInitialRuntime}
               pluginId={displayedDetailPluginId}
             />
           ) : null}
@@ -1583,7 +1515,6 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         onResetProgress={resetCompletedPluginProgress}
         onInstall={handleInstall}
       />
-      <RestartOverlay />
     </div>
   )
 }

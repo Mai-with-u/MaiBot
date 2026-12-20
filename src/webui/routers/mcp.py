@@ -7,12 +7,11 @@ import asyncio
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
-from src.config.official_configs import MCPServerItemConfig
-from src.mcp_module.config import MCPClientRuntimeConfig, build_mcp_server_runtime_config
-from src.mcp_module.connection import MCPConnection
-from src.mcp_module.manager import resolve_mcp_connect_timeout_seconds
-from src.mcp_module.models import build_tool_annotation
+from src.config.official_configs import MCPClientConfig, MCPServerItemConfig
 from src.mcp_module.service import get_mcp_service
+
+# 保留模块级占位，既不提前加载 MCP SDK，又兼容单测对连接的替换。
+MCPConnection: Any = None
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
 
@@ -54,10 +53,18 @@ async def test_mcp_connection(server: MCPServerItemConfig) -> MCPConnectionTestR
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=f"MCP 服务配置无效: {exc}") from exc
 
-    connection = MCPConnection(
-        build_mcp_server_runtime_config(validated_server),
-        MCPClientRuntimeConfig(),
-        discover_extended_features=False,
+    from src.mcp_module.manager import resolve_mcp_connect_timeout_seconds
+    from src.mcp_module.models import build_tool_annotation
+
+    connection_cls = MCPConnection
+    if connection_cls is None:
+        from src.mcp_module.connection import MCPConnection as _MCPConnection
+
+        connection_cls = _MCPConnection
+
+    connection = connection_cls(
+        validated_server,
+        MCPClientConfig(),
     )
     timeout_seconds = resolve_mcp_connect_timeout_seconds(
         validated_server.transport,

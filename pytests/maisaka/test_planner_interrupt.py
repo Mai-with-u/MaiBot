@@ -64,15 +64,15 @@ async def test_pending_messages_interrupt_before_planner_starts(
     if not is_group or steering:
         for _ in range(3 if is_group else 4):
             with pytest.raises(ReqAbortException):
-                await engine._run_interruptible_planner()
+                await engine._run_interruptible_planner(preselected_history=([], "test"))
         chat_loop_step.assert_not_awaited()
         if is_group:
-            assert await engine._run_interruptible_planner() == "response"
+            assert await engine._run_interruptible_planner(preselected_history=([], "test")) == "response"
             runtime._planner_interrupt.start_turn(is_group=True)
             with pytest.raises(ReqAbortException):
-                await engine._run_interruptible_planner()
+                await engine._run_interruptible_planner(preselected_history=([], "test"))
     else:
-        assert await engine._run_interruptible_planner() == "response"
+        assert await engine._run_interruptible_planner(preselected_history=([], "test")) == "response"
 
     assert runtime._planner_interrupt.request() == "idle"
     set_interrupt_flag.assert_called_with(None)

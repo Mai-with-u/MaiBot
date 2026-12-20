@@ -1,7 +1,7 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Tuple, TypeAlias, cast
+from typing import Any, Dict, List, TypeAlias, cast
 
 
 class ToolParamType(str, Enum):
@@ -14,10 +14,6 @@ class ToolParamType(str, Enum):
     BOOLEAN = "boolean"
     ARRAY = "array"
     OBJECT = "object"
-
-
-LegacyToolParameterTuple = Tuple[str, ToolParamType, str, bool, List[str] | None]
-"""旧版工具参数元组格式。"""
 
 
 def normalize_tool_param_type(raw_value: ToolParamType | str | None) -> ToolParamType:
@@ -126,24 +122,6 @@ class ToolParam:
             raise ValueError("数组参数必须提供 items_schema")
         if self.param_type == ToolParamType.OBJECT and self.properties is None:
             self.properties = {}
-
-    @classmethod
-    def from_legacy_tuple(cls, parameter: LegacyToolParameterTuple) -> "ToolParam":
-        """从旧版五元组参数定义构建工具参数。
-
-        Args:
-            parameter: 旧版参数元组。
-
-        Returns:
-            ToolParam: 规范化后的工具参数对象。
-        """
-        return cls(
-            name=parameter[0],
-            param_type=parameter[1],
-            description=parameter[2],
-            required=parameter[3],
-            enum_values=parameter[4],
-        )
 
     @classmethod
     def from_dict(
@@ -294,9 +272,6 @@ class ToolOption:
         if isinstance(raw_parameters, list):
             params: List[ToolParam] = []
             for raw_parameter in raw_parameters:
-                if isinstance(raw_parameter, tuple) and len(raw_parameter) == 5:
-                    params.append(ToolParam.from_legacy_tuple(raw_parameter))
-                    continue
                 if isinstance(raw_parameter, dict):
                     parameter_name = str(raw_parameter.get("name", "") or "").strip()
                     if not parameter_name:
@@ -353,139 +328,6 @@ class ToolOption:
             "type": "function",
             "function": function_schema,
         }
-
-
-class ToolOptionBuilder:
-    """工具定义构建器。"""
-
-    def __init__(self) -> None:
-        """初始化构建器。"""
-        self.__name: str = ""
-        self.__description: str = ""
-        self.__params: List[ToolParam] = []
-        self.__parameters_schema_override: Dict[str, Any] | None = None
-
-    def set_name(self, name: str) -> "ToolOptionBuilder":
-        """设置工具名称。
-
-        Args:
-            name: 工具名称。
-
-        Returns:
-            ToolOptionBuilder: 当前构建器实例。
-
-        Raises:
-            ValueError: 当名称为空时抛出。
-        """
-        if not name:
-            raise ValueError("工具名称不能为空")
-        self.__name = name
-        return self
-
-    def set_description(self, description: str) -> "ToolOptionBuilder":
-        """设置工具描述。
-
-        Args:
-            description: 工具描述。
-
-        Returns:
-            ToolOptionBuilder: 当前构建器实例。
-
-        Raises:
-            ValueError: 当描述为空时抛出。
-        """
-        if not description:
-            raise ValueError("工具描述不能为空")
-        self.__description = description
-        return self
-
-    def set_parameters_schema(self, schema: Dict[str, Any]) -> "ToolOptionBuilder":
-        """直接设置完整的参数对象 Schema。
-
-        Args:
-            schema: 完整的对象级 JSON Schema。
-
-        Returns:
-            ToolOptionBuilder: 当前构建器实例。
-
-        Raises:
-            ValueError: 当 schema 不是 object 类型时抛出。
-        """
-        if schema.get("type") != "object":
-            raise ValueError("工具参数 Schema 必须是 object 类型")
-        self.__parameters_schema_override = deepcopy(schema)
-        self.__params.clear()
-        return self
-
-    def add_param(
-        self,
-        name: str,
-        param_type: ToolParamType,
-        description: str,
-        required: bool = False,
-        enum_values: List[Any] | None = None,
-        *,
-        items_schema: Dict[str, Any] | None = None,
-        properties: Dict[str, Dict[str, Any]] | None = None,
-        required_properties: List[str] | None = None,
-        additional_properties: bool | Dict[str, Any] | None = None,
-        default: Any = None,
-    ) -> "ToolOptionBuilder":
-        """添加一个参数定义。
-
-        Args:
-            name: 参数名称。
-            param_type: 参数类型。
-            description: 参数描述。
-            required: 参数是否必填。
-            enum_values: 可选的枚举值列表。
-            items_schema: 数组参数的元素 Schema。
-            properties: 对象参数的属性定义。
-            required_properties: 对象参数内部的必填字段。
-            additional_properties: 对象参数是否允许额外字段。
-            default: 参数默认值。
-
-        Returns:
-            ToolOptionBuilder: 当前构建器实例。
-
-        Raises:
-            ValueError: 当构建器已经设置完整 Schema 时抛出。
-        """
-        if self.__parameters_schema_override is not None:
-            raise ValueError("已设置完整参数 Schema，不能再逐项添加参数")
-        self.__params.append(
-            ToolParam(
-                name=name,
-                param_type=param_type,
-                description=description,
-                required=required,
-                enum_values=enum_values,
-                items_schema=deepcopy(items_schema),
-                properties=deepcopy(properties),
-                required_properties=list(required_properties or []),
-                additional_properties=deepcopy(additional_properties),
-                default=deepcopy(default),
-            )
-        )
-        return self
-
-    def build(self) -> ToolOption:
-        """构建工具定义。
-
-        Returns:
-            ToolOption: 构建完成的工具定义。
-
-        Raises:
-            ValueError: 当工具名称或描述缺失时抛出。
-        """
-        if not self.__name or not self.__description:
-            raise ValueError("工具名称和描述不能为空")
-        return ToolOption(
-            name=self.__name,
-            description=self.__description,
-            params=None if not self.__params else list(self.__params),
-            parameters_schema_override=deepcopy(self.__parameters_schema_override),
-        )
 
 
 ToolDefinitionInput: TypeAlias = ToolOption | Dict[str, Any]

@@ -19,19 +19,13 @@ import { Progress } from '@/components/ui/progress'
 import type { PluginStatsStatus } from '@/lib/plugin-stats'
 
 import { PluginIcon } from './PluginIcon'
-import type {
-  GitStatus,
-  MaimaiVersion,
-  PluginInfo,
-  PluginLoadProgress,
-  PluginStatsData,
-} from './types'
+import type { GitStatus, PluginInfo, PluginLoadProgress, PluginStatsData } from './types'
 import { getPluginProgressDetail } from './types'
 
 interface PluginCardProps {
   plugin: PluginInfo
   gitStatus: GitStatus | null
-  maimaiVersion: MaimaiVersion | null
+  installedListReady: boolean
   stats: Partial<PluginStatsData> | undefined
   statsStatus?: PluginStatsStatus
   loadProgress: PluginLoadProgress | null
@@ -105,7 +99,7 @@ export const PluginCard = memo(
   function PluginCard({
     plugin,
     gitStatus,
-    maimaiVersion,
+    installedListReady,
     stats,
     statsStatus = 'ready',
     loadProgress,
@@ -409,7 +403,7 @@ export const PluginCard = memo(
                         : likeCount.toString()}
                   </span>
                 </Button>
-                {plugin.builtin ? null : plugin.installed ? (
+                {plugin.builtin || !installedListReady ? null : plugin.installed ? (
                   needsUpdate(plugin) ? (
                     <Button
                       size="icon-sm"
@@ -417,14 +411,14 @@ export const PluginCard = memo(
                       disabled={
                         !gitStatus?.installed ||
                         isPluginOperating ||
-                        (maimaiVersion !== null && !checkPluginCompatibility(plugin))
+                        !checkPluginCompatibility(plugin)
                       }
                       title={
                         !gitStatus?.installed
                           ? 'Git 未安装'
                           : isPluginOperating
                             ? '插件操作进行中'
-                            : maimaiVersion !== null && !checkPluginCompatibility(plugin)
+                            : !checkPluginCompatibility(plugin)
                               ? (getIncompatibleReason(plugin) ?? '插件与当前麦麦版本不兼容')
                               : '更新'
                       }
@@ -463,12 +457,12 @@ export const PluginCard = memo(
                     disabled={
                       !gitStatus?.installed ||
                       isAnyPluginInstalling ||
-                      (maimaiVersion !== null && !checkPluginCompatibility(plugin))
+                      !checkPluginCompatibility(plugin)
                     }
                     title={
                       !gitStatus?.installed
                         ? 'Git 未安装'
-                        : maimaiVersion !== null && !checkPluginCompatibility(plugin)
+                        : !checkPluginCompatibility(plugin)
                           ? (getIncompatibleReason(plugin) ?? '插件与当前麦麦版本不兼容')
                           : undefined
                     }

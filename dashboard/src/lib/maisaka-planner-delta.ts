@@ -21,6 +21,10 @@ const MAX_PLANNER_BASES = 128
 export class PlannerDeltaDecoder {
   private readonly bases = new Map<string, PlannerSnapshot>()
 
+  reset(): void {
+    this.bases.clear()
+  }
+
   decode(message: WsEventEnvelope): WsEventEnvelope | null {
     if (message.domain !== 'maisaka_monitor') return message
     if (message.event === 'planner.reset') {

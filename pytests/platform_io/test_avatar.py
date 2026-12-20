@@ -93,13 +93,101 @@ async def test_concurrent_requests_share_refresh_and_keys_are_isolated(service):
 
 
 @pytest.mark.asyncio
-async def test_expired_cache_failure_is_exposed(service):
-    instance, query, download = service
+async def test_expired_cache_failure_is_exposed(service, monkeypatch: pytest.MonkeyPatch):
+    instance, _query, download = service
     await instance.get_avatar("qq", "1")
     metadata_path = next(avatar.AVATAR_CACHE_ROOT.glob("remote/*.json"))
     metadata = json.loads(metadata_path.read_text())
     metadata["expires_at"] = 0
     metadata_path.write_text(json.dumps(metadata))
     download.side_effect = RuntimeError("download failed")
+    cold_instance = avatar.AvatarService()
+    monkeypatch.setattr(cold_instance, "_download", download)
     with pytest.raises(RuntimeError, match="download failed"):
-        await instance.get_avatar("qq", "1")
+        await cold_instance.get_avatar("qq", "1")
+
+
+@pytest.mark.asyncio
+async def test_cleanup_handles_bad_json_and_toctou_and_aclose_cancels_pending(
+    service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, _query, _download = service
+    remote_dir = avatar.AVATAR_CACHE_ROOT / "remote"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    bad_json = remote_dir / "corrupt.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    bad_img = remote_dir / "corrupt.png"
+    bad_img.write_bytes(b"img")
+    non_dict_json = remote_dir / "nondict.json"
+    non_dict_json.write_text("[1, 2, 3]", encoding="utf-8")
+
+    warnings: list[str] = []
+    monkeypatch.setattr(avatar.logger, "warning", warnings.append)
+
+    evicted = instance._cleanup_remote_cache()
+    assert set(evicted) == {"corrupt", "nondict"}
+    assert not bad_json.exists()
+    assert not bad_img.exists()
+    assert not non_dict_json.exists()
+    assert len(warnings) == 2
+
+    # 锁占用时非阻塞直接跳过，不阻塞也不更新清理时间戳。
+    instance._remote_cleanup_at = None
+    assert instance._cleanup_lock.acquire(blocking=False)
+    try:
+        assert instance._cleanup_remote_cache() == []
+        assert instance._remote_cleanup_at is None
+    finally:
+        instance._cleanup_lock.release()
+
+    # _read_cache 遇到不存在文件返回 None（防止清理删除引发 TOCTOU 报错）。
+    assert instance._read_cache("missing-key") is None
+
+    # aclose 先取消并等待 _pending 再关闭 client。
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    cancelled = False
+
+    async def slow_resolve(*_args, **_kwargs):
+        nonlocal cancelled
+        started.set()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return avatar.AvatarResult(status="missing", expires_at=9999999999.0)
+
+    monkeypatch.setattr(instance, "_resolve", slow_resolve)
+    fake_client = AsyncMock(is_closed=False)
+    instance._client = fake_client
+
+    req_task = asyncio.create_task(instance.get_avatar("qq", "slow-user"))
+    await started.wait()
+    await instance.aclose()
+    assert cancelled is True
+    assert not instance._pending
+    fake_client.aclose.assert_awaited_once()
+    with pytest.raises(asyncio.CancelledError):
+        await req_task
+
+
+def test_cleanup_runs_on_first_call_with_low_monotonic_uptime(service, monkeypatch: pytest.MonkeyPatch) -> None:
+    instance, _query, _download = service
+    remote_dir = avatar.AVATAR_CACHE_ROOT / "remote"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    first_bad = remote_dir / "cold_boot.json"
+    first_bad.write_text("{broken", encoding="utf-8")
+
+    monkeypatch.setattr(avatar.time, "monotonic", lambda: 10.0)
+
+    assert instance._remote_cleanup_at is None
+    assert instance._cleanup_remote_cache() == ["cold_boot"]
+    assert not first_bad.exists()
+    assert instance._remote_cleanup_at == 10.0
+
+    second_bad = remote_dir / "within_cooldown.json"
+    second_bad.write_text("{broken", encoding="utf-8")
+    assert instance._cleanup_remote_cache() == []
+    assert second_bad.exists()
+    assert instance._remote_cleanup_at == 10.0

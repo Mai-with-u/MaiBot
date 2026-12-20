@@ -136,8 +136,6 @@ async def test_registered_emoji_drops_bytes_and_save_lock_is_weak(monkeypatch, t
     emoji_path.write_bytes(payload)
     file_hash = hashlib.sha256(payload).hexdigest()
     manager = emoji_manager
-    original_emojis = list(manager.emojis)
-    original_num = manager._emoji_num
     original_index = dict(manager._emoji_by_hash)
 
     class _EmptyResult:
@@ -165,12 +163,10 @@ async def test_registered_emoji_drops_bytes_and_save_lock_is_weak(monkeypatch, t
     monkeypatch.setattr("src.emoji_system.emoji_manager.global_config.emoji.content_filtration", False)
     monkeypatch.setattr("src.emoji_system.emoji_manager.global_config.emoji.do_replace", False)
     monkeypatch.setattr("src.emoji_system.emoji_manager.global_config.emoji.max_reg_num", 10**9)
-    monkeypatch.setattr("src.emoji_system.emoji_manager.get_db_session_manual", lambda: _EmptySession())
+    monkeypatch.setattr("src.emoji_system.emoji_manager.get_db_session", lambda auto_commit=True: _EmptySession())
     monkeypatch.setattr(manager, "build_emoji_description", build_description)
     monkeypatch.setattr(manager, "_mark_emoji_vlm_processed", lambda _emoji: None)
     monkeypatch.setattr(manager, "register_emoji_to_db", lambda _emoji, replace_hash=None: "registered")
-    manager.emojis = []
-    manager._emoji_num = 0
     manager._emoji_by_hash = {}
     lock_key = f"perf-lock-{file_hash}"
     try:
@@ -180,8 +176,8 @@ async def test_registered_emoji_drops_bytes_and_save_lock_is_weak(monkeypatch, t
         assert registered is not None
         assert registered.image_bytes is None
         assert manager._emoji_by_hash[file_hash] is registered
-        manager.emojis = []
-        assert manager.get_emoji_by_hash(file_hash) is registered
+        assert manager.emojis == [registered]
+        assert manager._emoji_num == 1
 
         async def use_save_lock() -> None:
             save_lock = manager._emoji_save_locks.get(lock_key)
@@ -195,8 +191,6 @@ async def test_registered_emoji_drops_bytes_and_save_lock_is_weak(monkeypatch, t
         gc.collect()
         assert lock_key not in manager._emoji_save_locks
     finally:
-        manager.emojis = original_emojis
-        manager._emoji_num = original_num
         manager._emoji_by_hash = original_index
         manager._emoji_save_locks.pop(lock_key, None)
 
@@ -209,7 +203,7 @@ async def test_image_builds_limit_vlm_and_drop_saved_bytes(monkeypatch, tmp_path
     payload = _png_bytes((9, 8, 7))
     manager = image_module.image_manager
     monkeypatch.setattr(image_module, "IMAGE_DIR", tmp_path)
-    monkeypatch.setattr(image_module, "_is_vlm_task_configured", lambda: True)
+    monkeypatch.setattr(image_module.config_manager, "is_vlm_task_configured", lambda: True)
     monkeypatch.setattr(manager, "get_image_from_db", lambda _image_hash: None)
     monkeypatch.setattr(manager, "update_image_description", lambda _image: True)
     monkeypatch.setattr(image_module.prompt_manager, "get_prompt", lambda _name: SimpleNamespace())

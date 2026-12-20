@@ -8,7 +8,7 @@
  */
 import { ArrowLeftRight, ChevronDown, Loader2, RefreshCw, Search, UserRound } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import type { ReactNode } from 'react'
+import { memo, type ReactNode } from 'react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -39,7 +39,10 @@ export interface ProfileSearchPanelProps {
   searchModeTabs?: ReactNode
 }
 
-export function ProfileSearchPanel({ profile, searchModeTabs }: ProfileSearchPanelProps) {
+export const ProfileSearchPanel = memo(function ProfileSearchPanel({
+  profile,
+  searchModeTabs,
+}: ProfileSearchPanelProps) {
   const {
     queryMode,
     setQueryMode,
@@ -379,4 +382,4 @@ export function ProfileSearchPanel({ profile, searchModeTabs }: ProfileSearchPan
       </Dialog>
     </div>
   )
-}
+})

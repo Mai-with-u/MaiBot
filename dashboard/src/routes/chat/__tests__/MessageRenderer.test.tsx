@@ -27,6 +27,7 @@ vi.mock('react-i18next', () => ({
 }))
 
 vi.mock('@/hooks/use-toast', () => ({
+  toast: toastMock,
   useToast: () => ({ toast: toastMock }),
 }))
 

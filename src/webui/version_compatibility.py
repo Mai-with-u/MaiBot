@@ -5,6 +5,8 @@ from importlib.metadata import PackageNotFoundError, version as read_installed_v
 from pathlib import Path
 from typing import Literal
 
+from packaging.version import InvalidVersion, Version
+
 import json
 import re
 import tomllib
@@ -20,15 +22,6 @@ _DASHBOARD_REQUIREMENT_PATTERN = re.compile(
     rf"^{re.escape(DASHBOARD_PACKAGE_NAME)}\s*(?:>=|==)\s*(?P<version>[^,;\s]+)",
     re.IGNORECASE,
 )
-_VERSION_PATTERN = re.compile(
-    r"^v?"
-    r"(?P<release>\d+(?:\.\d+)*)"
-    r"(?:(?P<pre>a|b|rc)(?P<pre_number>\d+))?"
-    r"(?:\.?dev(?P<dev_number>\d+))?"
-    r"(?:\.?post(?P<post_number>\d+))?"
-    r"(?:\+[0-9a-z.-]+)?$",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -41,40 +34,11 @@ class WebUIVersionCompatibility:
     required_webui_version: str
 
 
-@dataclass(frozen=True)
-class _ParsedVersion:
-    release: tuple[int, ...]
-    phase: tuple[int, int, int, int]
-
-
-def _parse_version(version: str) -> _ParsedVersion:
-    normalized_version = version.strip()
-    match = _VERSION_PATTERN.fullmatch(normalized_version)
-    if match is None:
-        raise ValueError(f"不支持的版本号格式: {version}")
-
-    release = tuple(int(part) for part in match.group("release").split("."))
-    pre = match.group("pre")
-    pre_number = int(match.group("pre_number") or 0)
-    dev_number = match.group("dev_number")
-    post_number = match.group("post_number")
-
-    if pre is not None:
-        phase_rank = {"a": 1, "b": 2, "rc": 3}[pre.lower()]
-        phase = (
-            phase_rank,
-            pre_number,
-            0 if dev_number is not None else 1,
-            int(dev_number or 0),
-        )
-    elif dev_number is not None:
-        phase = (0, int(dev_number), 0, 0)
-    elif post_number is not None:
-        phase = (5, int(post_number), 0, 0)
-    else:
-        phase = (4, 0, 0, 0)
-
-    return _ParsedVersion(release=release, phase=phase)
+def _parse_version(version: str) -> Version:
+    try:
+        return Version(version.strip())
+    except InvalidVersion as exc:
+        raise ValueError(f"不支持的版本号格式: {version}") from exc
 
 
 def compare_versions(left: str, right: str) -> int:
@@ -82,28 +46,17 @@ def compare_versions(left: str, right: str) -> int:
 
     parsed_left = _parse_version(left)
     parsed_right = _parse_version(right)
-    release_length = max(len(parsed_left.release), len(parsed_right.release))
-    left_release = parsed_left.release + (0,) * (release_length - len(parsed_left.release))
-    right_release = parsed_right.release + (0,) * (release_length - len(parsed_right.release))
-
-    left_key = (left_release, parsed_left.phase)
-    right_key = (right_release, parsed_right.phase)
-    if left_key < right_key:
+    if parsed_left < parsed_right:
         return -1
-    if left_key > right_key:
+    if parsed_left > parsed_right:
         return 1
     return 0
 
 
-def _has_same_release(left: str, right: str) -> bool:
+def _has_same_release(left: Version, right: Version) -> bool:
     """忽略末尾的零，判断两个版本是否属于同一个正式版本序列。"""
 
-    left_release = _parse_version(left).release
-    right_release = _parse_version(right).release
-    release_length = max(len(left_release), len(right_release))
-    return left_release + (0,) * (release_length - len(left_release)) == (
-        right_release + (0,) * (release_length - len(right_release))
-    )
+    return Version(f"{left.epoch}!{left.base_version}") == Version(f"{right.epoch}!{right.base_version}")
 
 
 def read_required_webui_version(project_root: Path | None = None) -> str:
@@ -164,13 +117,14 @@ def get_webui_version_compatibility(
 
     root = project_root or PROJECT_ROOT
     required_webui_version = read_required_webui_version(root)
-    comparison = compare_versions(webui_version, required_webui_version)
+    parsed_webui = _parse_version(webui_version)
+    parsed_required = _parse_version(required_webui_version)
     # 测试版依赖用于开发迭代，不据此提示前后端版本不匹配。
-    if _parse_version(required_webui_version).phase[0] < 4:
+    if parsed_required.is_prerelease:
         status: WebUICompatibilityStatus = "compatible"
-    elif comparison < 0:
+    elif parsed_webui < parsed_required:
         status = "webui_outdated"
-    elif not _has_same_release(webui_version, required_webui_version):
+    elif not _has_same_release(parsed_webui, parsed_required):
         status = "main_program_outdated"
     else:
         status = "compatible"

@@ -242,7 +242,6 @@ interface StageStatusPanelProps {
   onFindPreviousBotMessage: () => void
   onScrollToTop: () => void
   onScrollToBottom: () => void
-  stats: MonitorStats
   status?: StageStatusInfo
   hideStatus?: boolean
 }
@@ -252,7 +251,6 @@ function StageStatusPanel({
   status,
   hideStatus = false,
   sessionId,
-  stats,
   ...navigation
 }: StageStatusPanelProps) {
   const navigate = useNavigate()
@@ -2295,21 +2293,31 @@ export const TimelineEventRenderer = memo(function TimelineEventRenderer({
   waitUntil,
   roundOpen,
   onRoundOpenChange,
+  onToggleRound,
 }: {
   roundOpen: boolean
-  onRoundOpenChange: (open: boolean) => void
+  onRoundOpenChange?: (open: boolean) => void
+  onToggleRound?: (entryId: string, open: boolean) => void
   entry: TimelineEntry
   waitUntil?: number
   messages?: Map<string, MonitorMessage>
   onJumpToMessage: (messageId: string) => void
   onOpenReasoning: (promptHtmlUri: string) => void
 }) {
+  const handleRoundOpenChange = useCallback(
+    (open: boolean) => {
+      if (onToggleRound) onToggleRound(entry.id, open)
+      else onRoundOpenChange?.(open)
+    },
+    [entry.id, onRoundOpenChange, onToggleRound]
+  )
+
   switch (entry.type) {
     case 'flow.step': {
       const data = entry.data as FlowStepEvent
       if (HIDDEN_FLOW_STEPS.has(data.step)) return null
       if (data.step === 'context.trimmed')
-        return <ContextTrimCard data={data} open={roundOpen} onOpenChange={onRoundOpenChange} />
+        return <ContextTrimCard data={data} open={roundOpen} onOpenChange={handleRoundOpenChange} />
       return (
         <FlowStepRow compact title={data.title} detail={data.detail} timestamp={data.timestamp} />
       )
@@ -2401,7 +2409,7 @@ export const TimelineEventRenderer = memo(function TimelineEventRenderer({
           }
           active={entry.type === 'planner.progress'}
           open={roundOpen}
-          onOpenChange={onRoundOpenChange}
+          onOpenChange={handleRoundOpenChange}
         >
           <PlannerFinalizedCard data={data} onOpenReasoning={onOpenReasoning} />
           <PlannerNativeToolCallsBlock data={data} />
@@ -2468,10 +2476,12 @@ function activeToolRef(toolCallId: string) {
       if (element) {
         if (current === element) return
         activeToolElements.set(toolCallId, element)
-      } else if (current) {
-        activeToolElements.delete(toolCallId)
       } else {
-        return
+        if (activeToolRefCallbacks.get(toolCallId) === callback) {
+          activeToolRefCallbacks.delete(toolCallId)
+        }
+        if (!current) return
+        activeToolElements.delete(toolCallId)
       }
       notifyActiveToolRegistry()
     }
@@ -2527,11 +2537,11 @@ function useActiveToolVisible(viewport: HTMLDivElement | null, toolCallId?: stri
 /** 距时间线顶部多近时开始拉取更早的一页 */
 const HISTORY_LOAD_THRESHOLD_PX = 200
 
-const MonitorTimeline = memo(function MonitorTimeline({
+export const MaisakaMonitor = memo(function MaisakaMonitor({
   sessionName,
   reasoningReturnTo,
   floatingToolbarContainer,
-}: MaisakaMonitorProps) {
+}: MaisakaMonitorProps = {}) {
   const navigate = useNavigate()
   const { toast } = useToast()
   const {
@@ -2540,16 +2550,17 @@ const MonitorTimeline = memo(function MonitorTimeline({
     selectedStageStatus,
     clearTimeline,
     historyLoading,
+    historyError,
     hasMoreHistory,
     loadOlderHistory,
   } = useMaisakaMonitorSession()
+  const canAutoLoadHistory = hasMoreHistory && !historyLoading && historyError === undefined
 
   // 展开状态放在虚拟列表外，屏外轮次重新挂载时仍保留用户选择。
   const [roundExpansion, setRoundExpansion] = useState<{
     all: boolean
     entries: Record<string, boolean>
   }>({ all: true, entries: {} })
-  const roundToggleRef = useRef(new Map<string, (open: boolean) => void>())
   const allRoundsExpanded = useMemo(
     () =>
       timeline
@@ -2564,19 +2575,26 @@ const MonitorTimeline = memo(function MonitorTimeline({
         .every((entry) => roundExpansion.entries[entry.id] ?? roundExpansion.all),
     [roundExpansion, timeline]
   )
-  const getRoundToggle = useCallback((entryId: string) => {
-    let toggle = roundToggleRef.current.get(entryId)
-    if (!toggle) {
-      toggle = (open: boolean) => {
-        setRoundExpansion((current) => ({
-          ...current,
-          entries: { ...current.entries, [entryId]: open },
-        }))
-      }
-      roundToggleRef.current.set(entryId, toggle)
-    }
-    return toggle
+  const handleToggleRound = useCallback((entryId: string, open: boolean) => {
+    setRoundExpansion((current) => ({
+      ...current,
+      entries: { ...current.entries, [entryId]: open },
+    }))
   }, [])
+  useEffect(() => {
+    setRoundExpansion((current) => {
+      const entryIds = Object.keys(current.entries)
+      if (entryIds.length === 0) return current
+      const liveIds = new Set(timeline.map((entry) => entry.id))
+      let changed = false
+      const nextEntries: Record<string, boolean> = {}
+      for (const id of entryIds) {
+        if (liveIds.has(id)) nextEntries[id] = current.entries[id]
+        else changed = true
+      }
+      return changed ? { ...current, entries: nextEntries } : current
+    })
+  }, [timeline])
   const scrollRef = useRef<HTMLDivElement>(null)
   const [scrollViewport, setScrollViewport] = useState<HTMLDivElement | null>(null)
   const [timelineElement, setTimelineElement] = useState<HTMLDivElement | null>(null)
@@ -2887,8 +2905,28 @@ const MonitorTimeline = memo(function MonitorTimeline({
     })
     return indexes
   }, [visibleTimelineEntries])
+  const visibleTimelineEntriesRef = useRef(visibleTimelineEntries)
+  visibleTimelineEntriesRef.current = visibleTimelineEntries
+  const messageEntryIndexesRef = useRef(messageEntryIndexes)
+  messageEntryIndexesRef.current = messageEntryIndexes
 
+  const previousMonitorMessagesRef = useRef<Map<string, MonitorMessage>>(new Map())
   const monitorMessages = useMemo(() => {
+    const prev = previousMonitorMessagesRef.current
+    let count = 0
+    let same = true
+    for (const entry of visibleTimelineEntries) {
+      if (!isMessageTimelineEntry(entry)) continue
+      const message = entry.data as MonitorMessage
+      count += 1
+      if (prev.get(message.message_id) !== message) {
+        same = false
+        break
+      }
+    }
+    if (same && count === prev.size) {
+      return prev
+    }
     const messages = new Map<string, MonitorMessage>()
     visibleTimelineEntries.forEach((entry) => {
       if (isMessageTimelineEntry(entry)) {
@@ -2896,38 +2934,36 @@ const MonitorTimeline = memo(function MonitorTimeline({
         messages.set(message.message_id, message)
       }
     })
+    previousMonitorMessagesRef.current = messages
     return messages
   }, [visibleTimelineEntries])
 
   /** 滚动到指定时间线位置，并短暂高亮该条消息（供消息跳转与“查找上条”共用） */
-  const revealTimelineMessage = useCallback(
-    (targetIndex: number, messageId: string) => {
-      setAutoScroll(false)
-      userScrollingRef.current = false
-      allowVirtualScrollRef.current = true
-      messageNavigationRef.current = messageId
-      // 动态行高无法可靠平滑定位；即时跳转让虚拟列表测量并校正实际目标，期间禁止锚点补偿抢回位置。
-      revealScrollLockRef.current = true
-      setFocusedMessageId(messageId)
-      timelineVirtualizer.scrollToIndex(targetIndex, {
-        align: 'center',
-        behavior: 'auto',
-      })
-      if (focusTimerRef.current !== null) {
-        clearTimeout(focusTimerRef.current)
-      }
-      focusTimerRef.current = setTimeout(() => {
-        setFocusedMessageId(null)
-        revealScrollLockRef.current = false
-        focusTimerRef.current = null
-      }, 1800)
-    },
-    [timelineVirtualizer]
-  )
+  const revealTimelineMessage = useCallback((targetIndex: number, messageId: string) => {
+    setAutoScroll(false)
+    userScrollingRef.current = false
+    allowVirtualScrollRef.current = true
+    messageNavigationRef.current = messageId
+    // 动态行高无法可靠平滑定位；即时跳转让虚拟列表测量并校正实际目标，期间禁止锚点补偿抢回位置。
+    revealScrollLockRef.current = true
+    setFocusedMessageId(messageId)
+    timelineVirtualizerRef.current.scrollToIndex(targetIndex, {
+      align: 'center',
+      behavior: 'auto',
+    })
+    if (focusTimerRef.current !== null) {
+      clearTimeout(focusTimerRef.current)
+    }
+    focusTimerRef.current = setTimeout(() => {
+      setFocusedMessageId(null)
+      revealScrollLockRef.current = false
+      focusTimerRef.current = null
+    }, 1800)
+  }, [])
 
   const handleJumpToMessage = useCallback(
     (messageId: string) => {
-      const targetIndex = messageEntryIndexes.get(messageId)
+      const targetIndex = messageEntryIndexesRef.current.get(messageId)
       if (targetIndex === undefined) {
         toast({
           title: '原始消息不在当前时间线',
@@ -2939,21 +2975,23 @@ const MonitorTimeline = memo(function MonitorTimeline({
 
       revealTimelineMessage(targetIndex, messageId)
     },
-    [messageEntryIndexes, revealTimelineMessage, toast]
+    [revealTimelineMessage, toast]
   )
 
   /** 向上查找当前视口上方最近一条麦麦自己发送的消息并滚动过去 */
   const handleFindPreviousBotMessage = useCallback(() => {
     const viewportTop = scrollViewport?.scrollTop ?? 0
     // 按当前滚动偏移查找首行，避免使用过期的可见范围或视口上方的预渲染行。
-    const firstVisibleIndex = timelineVirtualizer.getVirtualItemForOffset(viewportTop)?.index ?? 0
+    const firstVisibleIndex =
+      timelineVirtualizerRef.current.getVirtualItemForOffset(viewportTop)?.index ?? 0
     // 连续点击从上次命中的消息继续，不因居中显示而跳过它上方仍在视口内的消息。
     const previousTargetIndex = messageNavigationRef.current
-      ? messageEntryIndexes.get(messageNavigationRef.current)
+      ? messageEntryIndexesRef.current.get(messageNavigationRef.current)
       : undefined
+    const entries = visibleTimelineEntriesRef.current
 
     for (let index = (previousTargetIndex ?? firstVisibleIndex) - 1; index >= 0; index -= 1) {
-      const entry = visibleTimelineEntries[index]
+      const entry = entries[index]
       if (entry?.type !== 'message.sent') {
         continue
       }
@@ -2969,14 +3007,7 @@ const MonitorTimeline = memo(function MonitorTimeline({
       title: '上方没有更多麦麦发送的消息',
       description: '已经到达当前时间线里麦麦发送消息的最上方。',
     })
-  }, [
-    messageEntryIndexes,
-    revealTimelineMessage,
-    scrollViewport,
-    timelineVirtualizer,
-    toast,
-    visibleTimelineEntries,
-  ])
+  }, [revealTimelineMessage, scrollViewport, toast])
 
   const scrollToBottom = useCallback(() => {
     messageNavigationRef.current = null
@@ -3016,6 +3047,9 @@ const MonitorTimeline = memo(function MonitorTimeline({
   useLayoutEffect(() => {
     if (previousSelectedSessionRef.current !== selectedSession) {
       previousSelectedSessionRef.current = selectedSession
+      setRoundExpansion((current) =>
+        Object.keys(current.entries).length === 0 ? current : { ...current, entries: {} }
+      )
       messageNavigationRef.current = null
       userScrollingRef.current = false
       allowVirtualScrollRef.current = true
@@ -3050,21 +3084,19 @@ const MonitorTimeline = memo(function MonitorTimeline({
       if (
         !userScrollingRef.current &&
         scrollTop < HISTORY_LOAD_THRESHOLD_PX &&
-        hasMoreHistory &&
-        !historyLoading
+        canAutoLoadHistory
       ) {
         loadOlderHistory()
       }
     },
-    [hasMoreHistory, historyLoading, loadOlderHistory, scrollViewport]
+    [canAutoLoadHistory, loadOlderHistory, scrollViewport]
   )
 
   // 撑不满视口时继续加载；用户滑到顶部则等惯性结束再插入历史，避免中途改变滚动范围。
   useEffect(() => {
     if (
       !scrollViewport ||
-      !hasMoreHistory ||
-      historyLoading ||
+      !canAutoLoadHistory ||
       userScrollingRef.current ||
       revealScrollLockRef.current
     )
@@ -3075,14 +3107,7 @@ const MonitorTimeline = memo(function MonitorTimeline({
     ) {
       loadOlderHistory()
     }
-  }, [
-    scrollViewport,
-    hasMoreHistory,
-    historyLoading,
-    loadOlderHistory,
-    timelineTotalSize,
-    scrollIdleRevision,
-  ])
+  }, [scrollViewport, canAutoLoadHistory, loadOlderHistory, timelineTotalSize, scrollIdleRevision])
 
   // 统计当前会话的各事件类型计数，以及上下文构成与缓存命中情况
   const stats = useMemo(() => {
@@ -3175,7 +3200,6 @@ const MonitorTimeline = memo(function MonitorTimeline({
       onFindPreviousBotMessage={handleFindPreviousBotMessage}
       onScrollToTop={scrollToTop}
       onScrollToBottom={scrollToBottom}
-      stats={stats}
       status={
         privatePlanner && selectedStageStatus?.waitUntil !== undefined
           ? { ...selectedStageStatus, waitUntil: undefined }
@@ -3188,7 +3212,12 @@ const MonitorTimeline = memo(function MonitorTimeline({
   // 主时间线区域
   return (
     <ImageGalleryProvider images={galleryImages}>
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        className={cn(
+          'relative flex h-full min-h-0 min-w-0 flex-1 flex-col',
+          floatingToolbarContainer && 'p-0 sm:p-0'
+        )}
+      >
         {/* 时间线；手机端工具栏放进悬浮顶栏 */}
         {floatingToolbarContainer
           ? createPortal(stageStatusPanel, floatingToolbarContainer)
@@ -3243,15 +3272,27 @@ const MonitorTimeline = memo(function MonitorTimeline({
                     : undefined
                 }
               >
-                {visibleTimelineEntries.length > 0 && (
-                  // 固定高度：文案切换不改变下方条目的位置，避免加载前后视口跳动。
-                  <p className="text-muted-foreground h-7 text-center text-xs">
-                    {historyLoading
-                      ? '正在加载更早的记录…'
-                      : hasMoreHistory
-                        ? '上滑加载更早的记录'
-                        : '没有更早的记录了'}
-                  </p>
+                {/* 固定高度：文案切换不改变下方条目的位置，避免加载前后视口跳动。 */}
+                {historyError !== undefined ? (
+                  <div
+                    role="alert"
+                    className="text-destructive flex h-7 items-center justify-center gap-2 text-xs"
+                  >
+                    <span className="truncate">历史记录加载失败，{historyError}</span>
+                    <Button variant="outline" size="sm" onClick={loadOlderHistory}>
+                      重试
+                    </Button>
+                  </div>
+                ) : (
+                  visibleTimelineEntries.length > 0 && (
+                    <p className="text-muted-foreground h-7 text-center text-xs">
+                      {historyLoading
+                        ? '正在加载更早的记录…'
+                        : hasMoreHistory
+                          ? '上滑加载更早的记录'
+                          : '没有更早的记录了'}
+                    </p>
+                  )
                 )}
                 {visibleTimelineEntries.length === 0 ? (
                   <div className="text-muted-foreground flex flex-col items-center justify-center gap-3 py-20">
@@ -3270,9 +3311,10 @@ const MonitorTimeline = memo(function MonitorTimeline({
                     {virtualItems.map((virtualItem) => {
                       const entry = visibleTimelineEntries[virtualItem.index]
                       if (!entry) return null
-                      const entryData = entry.data as unknown as Record<string, unknown>
                       const entryMessageId =
-                        typeof entryData.message_id === 'string' ? entryData.message_id : undefined
+                        'message_id' in entry.data && typeof entry.data.message_id === 'string'
+                          ? entry.data.message_id
+                          : undefined
                       return (
                         <div
                           key={virtualItem.key}
@@ -3301,7 +3343,7 @@ const MonitorTimeline = memo(function MonitorTimeline({
                               messages={monitorMessages}
                               entry={entry}
                               roundOpen={roundExpansion.entries[entry.id] ?? roundExpansion.all}
-                              onRoundOpenChange={getRoundToggle(entry.id)}
+                              onToggleRound={handleToggleRound}
                               waitUntil={
                                 entry.id === latestPlannerEntry?.id ? activeWaitUntil : undefined
                               }
@@ -3352,26 +3394,5 @@ const MonitorTimeline = memo(function MonitorTimeline({
         <InspectorPanel stats={stats} sessionId={selectedSession} />
       </div>
     </ImageGalleryProvider>
-  )
-})
-
-export const MaisakaMonitor = memo(function MaisakaMonitor({
-  sessionName,
-  reasoningReturnTo,
-  floatingToolbarContainer,
-}: MaisakaMonitorProps = {}) {
-  return (
-    <div
-      className={cn(
-        'relative flex h-full min-h-0 min-w-0 flex-col',
-        floatingToolbarContainer && 'p-0 sm:p-0'
-      )}
-    >
-      <MonitorTimeline
-        sessionName={sessionName}
-        reasoningReturnTo={reasoningReturnTo}
-        floatingToolbarContainer={floatingToolbarContainer}
-      />
-    </div>
   )
 })

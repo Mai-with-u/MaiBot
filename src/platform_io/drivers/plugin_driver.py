@@ -1,6 +1,6 @@
 """提供 Platform IO 的插件消息网关驱动实现。"""
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import asyncio
 
@@ -10,6 +10,8 @@ from src.plugin_runtime.host.component_timeout import resolve_component_rpc_time
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
+    from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
+    from src.plugin_runtime.protocol.envelope import Envelope
 
 
 def _message_has_binary_media(message: "SessionMessage") -> bool:
@@ -32,19 +34,6 @@ def _message_has_binary_media(message: "SessionMessage") -> bool:
     return False
 
 
-class _GatewaySupervisorProtocol(Protocol):
-    """消息网关驱动依赖的 Supervisor 最小协议。"""
-
-    async def invoke_message_gateway(
-        self,
-        plugin_id: str,
-        component_name: str,
-        args: Optional[Dict[str, Any]] = None,
-        timeout_ms: int = 30000,
-    ) -> Any:
-        """调用插件声明的消息网关方法。"""
-
-
 class PluginPlatformDriver(PlatformIODriver):
     """面向插件消息网关链路的 Platform IO 驱动。"""
 
@@ -52,7 +41,7 @@ class PluginPlatformDriver(PlatformIODriver):
         self,
         driver_id: str,
         platform: str,
-        supervisor: _GatewaySupervisorProtocol,
+        supervisor: "PluginRunnerSupervisor",
         component_name: str,
         *,
         supports_send: bool,
@@ -75,6 +64,8 @@ class PluginPlatformDriver(PlatformIODriver):
             metadata: 可选的额外驱动元数据。
         """
 
+        driver_metadata = dict(metadata) if metadata else {}
+        driver_metadata.setdefault("gateway_name", component_name)
         descriptor = DriverDescriptor(
             driver_id=driver_id,
             kind=DriverKind.PLUGIN,
@@ -82,13 +73,13 @@ class PluginPlatformDriver(PlatformIODriver):
             account_id=account_id,
             scope=scope,
             plugin_id=plugin_id,
-            metadata=metadata or {},
+            metadata=driver_metadata,
         )
         super().__init__(descriptor)
         self._supervisor = supervisor
         self._component_name = component_name
         self._supports_send = supports_send
-        self._timeout_ms = resolve_component_rpc_timeout_ms((metadata or {}).get("timeout_ms", 0))
+        self._timeout_ms = resolve_component_rpc_timeout_ms(driver_metadata.get("timeout_ms", 0))
 
     async def send_message(
         self,
@@ -130,52 +121,42 @@ class PluginPlatformDriver(PlatformIODriver):
                 error="插件消息网关驱动缺少 plugin_id",
             )
 
-        try:
-            if _message_has_binary_media(message):
-                message_dict = await asyncio.to_thread(PluginMessageUtils._session_message_to_dict, message)
-            else:
-                message_dict = PluginMessageUtils._session_message_to_dict(message)
-            from src.files.service import disk_call, get_file_service
+        if _message_has_binary_media(message):
+            message_dict = await asyncio.to_thread(PluginMessageUtils._session_message_to_dict, message)
+        else:
+            message_dict = PluginMessageUtils._session_message_to_dict(message)
+        from src.files.service import disk_call, get_file_service
 
-            pending_segments = list(message_dict.get("raw_message", []))
-            while pending_segments:
-                segment = pending_segments.pop()
-                if segment.get("type") == "forward" and isinstance(segment.get("data"), list):
-                    for node in segment["data"]:
-                        pending_segments.extend(node.get("content", []))
-                if segment.get("type") == "file" and isinstance(segment.get("data"), dict):
-                    data = segment["data"]
-                    if data.get("file_ref"):
-                        service = get_file_service()
-                        await service.ensure(data["file_ref"], message.session_id)
-                        data["url"] = await disk_call(service.download_url, data["file_ref"], message.session_id)
-            response = await self._supervisor.invoke_message_gateway(
-                plugin_id=plugin_id,
-                component_name=self._component_name,
-                args={
-                    "message": message_dict,
-                    "route": {
-                        "platform": route_key.platform,
-                        "account_id": route_key.account_id,
-                        "scope": route_key.scope,
-                    },
-                    "metadata": metadata or {},
+        pending_segments = list(message_dict.get("raw_message", []))
+        while pending_segments:
+            segment = pending_segments.pop()
+            if segment.get("type") == "forward" and isinstance(segment.get("data"), list):
+                for node in segment["data"]:
+                    pending_segments.extend(node.get("content", []))
+            if segment.get("type") == "file" and isinstance(segment.get("data"), dict):
+                data = segment["data"]
+                if data.get("file_ref"):
+                    service = get_file_service()
+                    await service.ensure(data["file_ref"], message.session_id)
+                    data["url"] = await disk_call(service.download_url, data["file_ref"], message.session_id)
+        response = await self._supervisor.invoke_message_gateway(
+            plugin_id=plugin_id,
+            component_name=self._component_name,
+            args={
+                "message": message_dict,
+                "route": {
+                    "platform": route_key.platform,
+                    "account_id": route_key.account_id,
+                    "scope": route_key.scope,
                 },
-                timeout_ms=self._timeout_ms,
-            )
-        except Exception as exc:
-            return DeliveryReceipt(
-                internal_message_id=message.message_id,
-                route_key=route_key,
-                status=DeliveryStatus.FAILED,
-                driver_id=self.driver_id,
-                driver_kind=self.descriptor.kind,
-                error=str(exc),
-            )
+                "metadata": metadata or {},
+            },
+            timeout_ms=self._timeout_ms,
+        )
 
         return self._build_receipt(message.message_id, route_key, response)
 
-    def _build_receipt(self, internal_message_id: str, route_key: RouteKey, response: Any) -> DeliveryReceipt:
+    def _build_receipt(self, internal_message_id: str, route_key: RouteKey, response: "Envelope") -> DeliveryReceipt:
         """将网关调用响应归一化为出站回执。
 
         Args:
@@ -187,66 +168,36 @@ class PluginPlatformDriver(PlatformIODriver):
             DeliveryReceipt: 标准化后的出站回执。
         """
 
-        if getattr(response, "error", None):
-            error = response.error.get("message", "消息网关发送失败")
-            return DeliveryReceipt(
-                internal_message_id=internal_message_id,
-                route_key=route_key,
-                status=DeliveryStatus.FAILED,
-                driver_id=self.driver_id,
-                driver_kind=self.descriptor.kind,
-                error=error,
-            )
-
-        payload = getattr(response, "payload", {})
-        invoke_success = bool(payload.get("success", False)) if isinstance(payload, dict) else False
-        if not invoke_success:
-            return DeliveryReceipt(
-                internal_message_id=internal_message_id,
-                route_key=route_key,
-                status=DeliveryStatus.FAILED,
-                driver_id=self.driver_id,
-                driver_kind=self.descriptor.kind,
-                error=str(payload.get("result", "消息网关发送失败")) if isinstance(payload, dict) else "消息网关发送失败",
-            )
-
-        result = payload.get("result") if isinstance(payload, dict) else None
-        if isinstance(result, dict):
+        # RPC 调用成功仅表示网关已返回，还要检查网关自身的投递结果。
+        payload = response.payload
+        result = payload.get("result")
+        error: Optional[str] = None
+        external_message_id: Optional[str] = None
+        metadata: Dict[str, Any] = {}
+        if response.error is not None:
+            error = str(response.error.get("message", "消息网关发送失败"))
+        elif not payload.get("success"):
+            error = str(payload.get("result", "消息网关发送失败"))
+        elif result is False:
+            error = "消息网关返回 False"
+        elif isinstance(result, dict):
+            raw_metadata = result.get("metadata")
+            if isinstance(raw_metadata, dict):
+                metadata = raw_metadata
             if result.get("success") is False:
-                return DeliveryReceipt(
-                    internal_message_id=internal_message_id,
-                    route_key=route_key,
-                    status=DeliveryStatus.FAILED,
-                    driver_id=self.driver_id,
-                    driver_kind=self.descriptor.kind,
-                    error=str(result.get("error", "消息网关发送失败")),
-                    metadata=result.get("metadata", {}) if isinstance(result.get("metadata"), dict) else {},
-                )
-            external_message_id = str(result.get("external_message_id") or result.get("message_id") or "") or None
-            return DeliveryReceipt(
-                internal_message_id=internal_message_id,
-                route_key=route_key,
-                status=DeliveryStatus.SENT,
-                driver_id=self.driver_id,
-                driver_kind=self.descriptor.kind,
-                external_message_id=external_message_id,
-                metadata=result.get("metadata", {}) if isinstance(result.get("metadata"), dict) else {},
-            )
-
-        if isinstance(result, str) and result.strip():
-            return DeliveryReceipt(
-                internal_message_id=internal_message_id,
-                route_key=route_key,
-                status=DeliveryStatus.SENT,
-                driver_id=self.driver_id,
-                driver_kind=self.descriptor.kind,
-                external_message_id=result.strip(),
-            )
+                error = str(result.get("error", "消息网关发送失败"))
+            else:
+                external_message_id = str(result.get("external_message_id") or result.get("message_id") or "") or None
+        elif isinstance(result, str):
+            external_message_id = result.strip() or None
 
         return DeliveryReceipt(
             internal_message_id=internal_message_id,
             route_key=route_key,
-            status=DeliveryStatus.SENT,
+            status=DeliveryStatus.FAILED if error is not None else DeliveryStatus.SENT,
             driver_id=self.driver_id,
             driver_kind=self.descriptor.kind,
+            external_message_id=external_message_id,
+            error=error,
+            metadata=metadata,
         )

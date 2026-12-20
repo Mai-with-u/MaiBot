@@ -1,5 +1,5 @@
 import { Check, ChevronLeft, ChevronRight } from 'lucide-react'
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 
 import { EmojiThumbnail } from '@/components/emoji-thumbnail'
@@ -54,6 +54,15 @@ export function MobileEmojiGrid({
   const cancelPress = () => {
     if (pressRef.current) window.clearTimeout(pressRef.current.timer)
   }
+
+  useEffect(() => {
+    return () => {
+      if (pressRef.current) {
+        window.clearTimeout(pressRef.current.timer)
+        pressRef.current = null
+      }
+    }
+  }, [])
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLButtonElement>, id: number) => {
     if (selecting) return

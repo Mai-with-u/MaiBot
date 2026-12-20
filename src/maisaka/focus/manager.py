@@ -69,8 +69,7 @@ class FocusModeManager:
             return False
         targets = global_config.experimental.focus_chat_whitelist
         if targets and not any(
-            ChatConfigUtils.target_matches_session_with_wildcards(target, session_id, is_group_chat)
-            for target in targets
+            ChatConfigUtils.target_matches_session(target, session_id, is_group_chat) for target in targets
         ):
             return False
         return self.get_focus_scope_key(session_id) is not None
@@ -83,7 +82,7 @@ class FocusModeManager:
         groups = global_config.experimental.focus_groups
         for group in groups:
             if any(
-                ChatConfigUtils.target_matches_session_with_wildcards(target, session_id, session.is_group_session)
+                ChatConfigUtils.target_matches_session(target, session_id, session.is_group_session)
                 for target in group.targets
             ):
                 rules = [target.model_dump(mode="json") for target in group.targets]
@@ -161,14 +160,24 @@ class FocusModeManager:
             await asyncio.wrap_future(future)
             return
         for group in list(self.groups.values()):
-            if session_id in group.members:
-                runtime = group.members[session_id]
+            runtime = group.members.get(session_id)
+            if runtime is not None:
                 async with runtime._message_ingest_lock:
                     await self.detach(runtime, clear_context=True)
-            elif any(session_id in entry.session_ids for entry in group.entries):
-                await group.remove_member(session_id, clear_context=True)
-        excluded = {group._store.path for group in self.groups.values()}
-        await asyncio.to_thread(FocusCheckpointStore.purge_session, session_id, excluded)
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            for group in list(self.groups.values()):
+                if session_id in group.members:
+                    # 释放入站锁后该会话已重新接入共享组，跳过避免破坏有效归属。
+                    continue
+                if any(session_id in entry.session_ids for entry in group.entries):
+                    await group.remove_member(session_id, clear_context=True)
+                    if not group.members:
+                        await group.stop()
+                        self.groups.pop(group.scope_id, None)
+            excluded = {group._store.path for group in self.groups.values()}
+            await asyncio.to_thread(FocusCheckpointStore.purge_session, session_id, excluded)
 
     async def reconcile(self, runtime: MaisakaHeartFlowChatting) -> None:
         """在入站与配置刷新边界交接归属，避免普通循环与共享循环同时处理同一聊天。"""
@@ -194,8 +203,15 @@ class FocusModeManager:
             runtime._end_logical_turn()
             focus_group = await self.attach(runtime)
             pending.extend(runtime.message_cache[runtime._last_processed_index :])
+            existing_ids = {msg.message_id for msg in runtime._chat_history if isinstance(msg, SessionBackedMessage)}
             for message in {message.message_id: message for message in pending}.values():
-                history = await runtime._reasoning_engine._build_history_message(message)
+                history = runtime._reasoning_engine._build_history_message(message)
+                if history is not None and (
+                    not isinstance(history, SessionBackedMessage) or history.message_id not in existing_ids
+                ):
+                    runtime._reasoning_engine._insert_chat_history_message(history)
+                    if isinstance(history, SessionBackedMessage):
+                        existing_ids.add(history.message_id)
                 await focus_group.register_message(runtime, message, history)
             runtime._collect_pending_messages()
             runtime._clear_forced_turn_state()

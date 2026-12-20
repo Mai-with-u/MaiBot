@@ -193,25 +193,70 @@ describe('usePluginConfigEditor 缺口', () => {
     expect(result.current.hasChanges).toBe(true)
   })
 
-  it('切换编辑模式时 hasChanges 跟随当前草稿；无 toml 错误时改源码保持 false', async () => {
+  it('两种草稿未处理前不能切换模式或启停，撤销后可切换', async () => {
     const { result } = await renderEditor()
     act(() => result.current.handleFieldChange('general', 'name', 'dirty'))
-    expect(result.current.hasChanges).toBe(true)
-
     act(() => result.current.setEditMode('source'))
-    expect(result.current.editMode).toBe('source')
-    expect(result.current.hasChanges).toBe(false)
-    expect(result.current.hasTomlError).toBe(false)
+    expect(result.current.editMode).toBe('visual')
+    await act(() => result.current.handleToggle())
+    expect(togglePlugin).not.toHaveBeenCalled()
+    expect(result.current.config).toEqual({ general: { name: 'dirty' } })
+    expect(blockerState.lastOptions?.shouldBlockFn()).toBe(true)
 
-    act(() => result.current.handleSourceCodeChange('name = "old"\n'))
-    expect(result.current.hasTomlError).toBe(false)
+    act(() => result.current.discardChanges())
+    expect(result.current.config).toEqual({ general: { name: 'old' } })
     expect(result.current.hasChanges).toBe(false)
-
+    act(() => result.current.setEditMode('source'))
     act(() => result.current.handleSourceCodeChange('name = "src"\n'))
-    expect(result.current.hasChanges).toBe(true)
-
     act(() => result.current.setEditMode('visual'))
+    expect(result.current.editMode).toBe('source')
     expect(result.current.hasChanges).toBe(true)
+    act(() => result.current.discardChanges())
+    expect(result.current.sourceCode).toBe('name = "old"\n')
+    expect(result.current.hasChanges).toBe(false)
+  })
+
+  it('表单与源码保存后统一使用服务器返回的配置，连续编辑不会回写旧字段', async () => {
+    const { result } = await renderEditor()
+    const saved = 'name = "new"\n'
+    act(() => result.current.handleFieldChange('general', 'name', 'new'))
+    vi.mocked(getPluginConfigBundle).mockResolvedValueOnce(
+      makeBundle({ config: { general: { name: 'new' } }, rawConfig: saved })
+    )
+    await act(async () => {
+      expect(await result.current.handleSave()).toBe(true)
+    })
+    act(() => result.current.setEditMode('source'))
+    expect(result.current.sourceCode).toBe(saved)
+    const edited = saved + 'count = 7\n'
+    act(() => result.current.handleSourceCodeChange(edited))
+    vi.mocked(getPluginConfigBundle).mockResolvedValueOnce(
+      makeBundle({ config: { general: { name: 'new', count: 7 } }, rawConfig: edited })
+    )
+    await act(async () => {
+      expect(await result.current.handleSave()).toBe(true)
+    })
+    expect(updatePluginConfigRaw).toHaveBeenCalledWith('test.emoji', edited)
+    act(() => result.current.setEditMode('visual'))
+    expect(result.current.config).toEqual({ general: { name: 'new', count: 7 } })
+    expect(result.current.hasChanges).toBe(false)
+  })
+
+  it('保存成功但重新读取失败时不再展示可编辑的旧版本', async () => {
+    const { result } = await renderEditor()
+    act(() => result.current.handleFieldChange('general', 'name', 'new'))
+    vi.mocked(getPluginConfigBundle).mockRejectedValueOnce(new Error('读取失败'))
+    await act(async () => {
+      expect(await result.current.handleSave()).toBe(true)
+    })
+    expect(result.current.schema).toBeNull()
+    expect(result.current.sourceCode).toBe('')
+    expect(result.current.hasChanges).toBe(false)
+    expect(toastMock).toHaveBeenLastCalledWith({
+      title: '配置已保存，重新加载失败',
+      description: '读取失败',
+      variant: 'destructive',
+    })
   })
 
   it('可视化保存失败按 Error / 非 Error 弹出 toast，且保持未保存', async () => {

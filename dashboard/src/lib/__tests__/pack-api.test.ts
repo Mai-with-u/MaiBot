@@ -12,13 +12,7 @@ import {
   recordPackDownload,
   togglePackLike,
 } from '../pack-api'
-import type {
-  ApplyPackOptions,
-  ModelPack,
-  PackModel,
-  PackProvider,
-  PackTaskConfig,
-} from '../pack-api'
+import type { ApplyPackOptions, ModelPack, PackModel, PackProvider, PackPreview } from '../pack-api'
 
 vi.mock('@/lib/http', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/http')>()
@@ -57,17 +51,7 @@ beforeEach(() => {
 
 // ============ 测试数据工厂 ============
 
-/** 本地配置中的提供商条目（本地配置含 api_key，pack-api 未导出该类型，测试内自建） */
-interface LocalProvider extends PackProvider {
-  api_key?: string
-}
-
-/** /api/webui/config/model 返回的本地模型配置形状 */
-interface LocalConfig {
-  api_providers: LocalProvider[]
-  models: PackModel[]
-  model_task_config: Record<string, PackTaskConfig>
-}
+type LocalConfig = PackPreview['config']
 
 function makeProvider(overrides: Partial<PackProvider> = {}): PackProvider {
   return {
@@ -110,6 +94,8 @@ function makePack(overrides: Partial<ModelPack> = {}): ModelPack {
 
 function makeLocalConfig(overrides: Partial<LocalConfig> = {}): LocalConfig {
   return {
+    _shared_catalog: { revision: 'catalog-1' },
+    _task_revision: 'tasks-1',
     api_providers: [],
     models: [],
     model_task_config: {},
@@ -223,10 +209,11 @@ describe('recordPackDownload', () => {
     })
   })
 
-  it('HTTP 层失败（带 status 的 ApiError）被吞掉，不影响调用方', async () => {
-    statsPostMock.mockRejectedValue(new ApiError('记录 Pack 下载失败', { status: 500 }))
+  it('下载计数返回 HTTP 错误时让调用方保留当前下载数', async () => {
+    const error = new ApiError('记录 Pack 下载失败', { status: 500 })
+    statsPostMock.mockRejectedValue(error)
 
-    await expect(recordPackDownload('pack-1')).resolves.toBeUndefined()
+    await expect(recordPackDownload('pack-1')).rejects.toBe(error)
   })
 
   it('网络层失败（status 为 undefined 的 ApiError）继续向上抛出', async () => {
@@ -312,10 +299,11 @@ describe('detectPackConflicts', () => {
       ],
     })
 
-    const conflicts = await detectPackConflicts(pack)
+    const { conflicts } = await detectPackConflicts(pack)
 
     expect(backendGetMock).toHaveBeenCalledWith('/api/webui/config/model', {
-      errorMessage: '获取当前模型配置失败',
+      cache: 'no-store',
+      errorMessage: '获取配置失败',
     })
     expect(conflicts.existing_providers).toEqual([
       {
@@ -326,15 +314,30 @@ describe('detectPackConflicts', () => {
         ],
       },
     ])
-    expect(conflicts.new_providers).toEqual([pack.providers[1]])
+    expect(conflicts.providers_to_write).toEqual([{ provider: pack.providers[1] }])
+  })
+
+  it('同名不同 URL 的提供商标为覆盖，URL 已匹配的仍复用本地提供商', async () => {
+    const provider = makeProvider({ name: '同名商', base_url: 'https://new.example.com' })
+    const existing = makeProvider({ name: '同名商', base_url: 'https://old.example.com' })
+    const mapped = makeProvider({ name: '映射商', base_url: existing.base_url })
+    backendGetMock.mockResolvedValue({
+      success: true,
+      config: makeLocalConfig({
+        api_providers: [{ ...existing, api_key: 'secret' }],
+      }),
+    })
+
+    const { conflicts } = await detectPackConflicts(makePack({ providers: [provider, mapped] }))
+    expect(conflicts.providers_to_write).toEqual([{ provider, previous_url: existing.base_url }])
+    expect(conflicts.existing_providers[0].pack_provider).toEqual(mapped)
   })
 
   it('检测同名模型冲突，未冲突模型不进入结果', async () => {
     const localConfig = makeLocalConfig({
       models: [makeModel({ name: 'gpt-4o' })],
     })
-    // 后端直接返回配置体（无 config 包络）时按原样使用
-    backendGetMock.mockResolvedValue(localConfig)
+    backendGetMock.mockResolvedValue({ success: true, config: localConfig })
 
     const pack = makePack({
       models: [
@@ -343,32 +346,76 @@ describe('detectPackConflicts', () => {
       ],
     })
 
-    const conflicts = await detectPackConflicts(pack)
+    const { conflicts } = await detectPackConflicts(pack)
 
-    expect(conflicts.conflicting_models).toEqual([{ pack_model: 'gpt-4o', local_model: 'gpt-4o' }])
+    expect(conflicts.conflicting_models).toEqual(['gpt-4o'])
   })
 
   it('非法 URL 走小写去末尾斜杠的回退比较', async () => {
     const localConfig = makeLocalConfig({
       api_providers: [{ ...makeProvider({ name: '本地商', base_url: 'not-a-url' }), api_key: 'k' }],
     })
-    backendGetMock.mockResolvedValue(localConfig)
+    backendGetMock.mockResolvedValue({ success: true, config: localConfig })
 
     const pack = makePack({
       providers: [makeProvider({ name: '云端商', base_url: 'Not-A-URL/' })],
     })
 
-    const conflicts = await detectPackConflicts(pack)
+    const { conflicts } = await detectPackConflicts(pack)
 
     expect(conflicts.existing_providers).toHaveLength(1)
     expect(conflicts.existing_providers[0].local_providers).toEqual([
       { name: '本地商', base_url: 'not-a-url' },
     ])
-    expect(conflicts.new_providers).toEqual([])
+    expect(conflicts.providers_to_write).toEqual([])
   })
 })
 
 describe('applyPack', () => {
+  beforeEach(() => {
+    backendPostMock.mockResolvedValue({
+      success: true,
+      catalog_revision: 'catalog-2',
+      task_revision: 'tasks-2',
+    })
+  })
+
+  it('只读取一次配置，用冲突检测时的版本提交模型和分工，冲突时保留预览内容', async () => {
+    const pack = makePack({
+      models: [makeModel()],
+      task_config: { replyer: { model_list: ['gpt-4o'] } },
+    })
+    const config = makeLocalConfig({ model_task_config: undefined })
+    backendGetMock.mockResolvedValue({ success: true, config })
+    const preview = await detectPackConflicts(pack)
+    const conflict = new ApiError('目录版本已变更', { status: 409 })
+    backendPostMock.mockRejectedValue(conflict)
+    await expect(
+      applyPack(
+        pack,
+        preview.config,
+        makeApplyOptions({ apply_models: true, apply_task_config: true }),
+        {},
+        {}
+      )
+    ).rejects.toBe(conflict)
+
+    expect(backendGetMock).toHaveBeenCalledTimes(1)
+    expect(backendPostMock).toHaveBeenCalledWith('/api/webui/config/model', {
+      query: { catalog_revision: 'catalog-1' },
+      body: { models: pack.models, model_task_config: pack.task_config, _task_revision: 'tasks-1' },
+      errorMessage: '更新配置失败',
+    })
+    expect(preview.config).toEqual(makeLocalConfig({ model_task_config: undefined }))
+  })
+
+  it('没有可应用的内容时不提交配置', async () => {
+    await expect(
+      applyPack(makePack(), makeLocalConfig(), makeApplyOptions(), {}, {})
+    ).rejects.toThrow('没有可应用的配置')
+    expect(backendPostMock).not.toHaveBeenCalled()
+  })
+
   it('应用提供商：映射的跳过、新提供商带 API Key 追加、同名提供商覆盖，最后保存配置', async () => {
     const localConfig = makeLocalConfig({
       api_providers: [
@@ -382,8 +429,6 @@ describe('applyPack', () => {
         },
       ],
     })
-    backendGetMock.mockResolvedValue(localConfig)
-    backendPostMock.mockResolvedValue(new Response('{}'))
 
     const pack = makePack({
       providers: [
@@ -395,17 +440,14 @@ describe('applyPack', () => {
 
     await applyPack(
       pack,
+      localConfig,
       makeApplyOptions({ apply_providers: true }),
       { 映射商: '本地已有' },
       { 新增商: 'sk-new', 同名商: 'sk-dup' }
     )
 
-    expect(backendPostMock).toHaveBeenCalledWith('/api/webui/config/model', {
-      body: localConfig,
-      parse: 'response',
-      errorMessage: '保存配置失败',
-    })
     const savedConfig = (backendPostMock.mock.calls[0][1] as { body: LocalConfig }).body
+    expect(Object.keys(savedConfig)).toEqual(['api_providers'])
     expect(savedConfig.api_providers).toEqual([
       // 映射到已有提供商：原条目保持不变
       {
@@ -429,8 +471,6 @@ describe('applyPack', () => {
     const localConfig = makeLocalConfig({
       models: [makeModel({ name: '模型A', api_provider: '旧商' })],
     })
-    backendGetMock.mockResolvedValue(localConfig)
-    backendPostMock.mockResolvedValue(new Response('{}'))
 
     const pack = makePack({
       models: [
@@ -442,6 +482,7 @@ describe('applyPack', () => {
 
     await applyPack(
       pack,
+      localConfig,
       makeApplyOptions({ apply_models: true, selected_models: ['模型A', '模型B'] }),
       { 云端商: '本地商' },
       {}
@@ -464,8 +505,6 @@ describe('applyPack', () => {
         utils: { model_list: ['旧工具模型'] },
       },
     })
-    backendGetMock.mockResolvedValue(localConfig)
-    backendPostMock.mockResolvedValue(new Response('{}'))
 
     const pack = makePack({
       models: [makeModel({ name: '模型A' }), makeModel({ name: '模型B' })],
@@ -477,29 +516,26 @@ describe('applyPack', () => {
 
     await applyPack(
       pack,
+      localConfig,
       makeApplyOptions({ apply_task_config: true, selected_models: ['模型A'] }),
       {},
       {}
     )
 
     const savedConfig = (backendPostMock.mock.calls[0][1] as { body: LocalConfig }).body
-    // replyer 被替换，且 model_list 只保留已应用的模型A
-    expect(savedConfig.model_task_config.replyer).toEqual({
-      model_list: ['模型A'],
-      temperature: 0.7,
+    // replyer 只保留已应用的模型 A，utils 的模型全部被过滤，跳过该任务。
+    expect(savedConfig.model_task_config).toEqual({
+      replyer: { model_list: ['模型A'], temperature: 0.7 },
     })
-    // utils 的 model_list 过滤后为空，保持本地原配置不变
-    expect(savedConfig.model_task_config.utils).toEqual({ model_list: ['旧工具模型'] })
+    expect(savedConfig._task_revision).toBe('tasks-1')
   })
 
   it('任务配置 append 模式：与现有 model_list 合并去重，无现有配置的任务直接写入', async () => {
     const localConfig = makeLocalConfig({
       model_task_config: {
-        planner: { model_list: ['模型A', '本地模型'] },
+        planner: { model_list: ['模型A', '本地模型'], temperature: 0.5 },
       },
     })
-    backendGetMock.mockResolvedValue(localConfig)
-    backendPostMock.mockResolvedValue(new Response('{}'))
 
     const pack = makePack({
       models: [makeModel({ name: '模型A' }), makeModel({ name: '模型B' })],
@@ -511,18 +547,19 @@ describe('applyPack', () => {
 
     await applyPack(
       pack,
+      localConfig,
       makeApplyOptions({ apply_task_config: true, task_mode: 'append' }),
       {},
       {}
     )
 
     const savedConfig = (backendPostMock.mock.calls[0][1] as { body: LocalConfig }).body
-    // planner 合并去重：保留本地模型与原有字段，追加 Pack 中的新模型
-    expect(savedConfig.model_task_config.planner).toEqual({
-      model_list: ['模型A', '本地模型', '模型B'],
+    // planner 只提交合并去重后的模型列表，保留本地温度参数。
+    expect(savedConfig.model_task_config).toEqual({
+      planner: { model_list: ['模型A', '本地模型', '模型B'] },
+      // vlm 本地不存在，直接写入 Pack 配置
+      vlm: { model_list: ['模型A'] },
     })
-    // vlm 本地不存在，直接写入 Pack 配置
-    expect(savedConfig.model_task_config.vlm).toEqual({ model_list: ['模型A'] })
   })
 
   it('selected_tasks 只应用选中的任务，未选中任务保持本地配置', async () => {
@@ -532,8 +569,6 @@ describe('applyPack', () => {
         utils: { model_list: ['旧工具模型'] },
       },
     })
-    backendGetMock.mockResolvedValue(localConfig)
-    backendPostMock.mockResolvedValue(new Response('{}'))
 
     const pack = makePack({
       models: [makeModel({ name: '模型A' })],
@@ -545,14 +580,14 @@ describe('applyPack', () => {
 
     await applyPack(
       pack,
+      localConfig,
       makeApplyOptions({ apply_task_config: true, selected_tasks: ['replyer'] }),
       {},
       {}
     )
 
     const savedConfig = (backendPostMock.mock.calls[0][1] as { body: LocalConfig }).body
-    expect(savedConfig.model_task_config.replyer).toEqual({ model_list: ['模型A'] })
-    expect(savedConfig.model_task_config.utils).toEqual({ model_list: ['旧工具模型'] })
+    expect(savedConfig.model_task_config).toEqual({ replyer: { model_list: ['模型A'] } })
   })
 })
 

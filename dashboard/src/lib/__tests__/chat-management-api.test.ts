@@ -107,10 +107,17 @@ describe('resolveChatTargets', () => {
     })
   })
 
-  it('后端未返回 results 字段时回退为空数组', async () => {
-    postMock.mockResolvedValue({ success: true })
-
-    await expect(resolveChatTargets([])).resolves.toEqual([])
+  it('返回项不足时报告错误，不能把未查询的会话标为无效', async () => {
+    const targets = Array.from({ length: 201 }, (_, i) => ({
+      platform: 'qq',
+      item_id: String(i),
+      rule_type: 'group',
+    }))
+    postMock.mockResolvedValue({
+      success: true,
+      results: targets.slice(0, 200).map(() => ({ found: false, session: null })),
+    })
+    await expect(resolveChatTargets(targets)).rejects.toThrow('聊天流解析结果数量')
   })
 
   it('后端返回错误时向上抛出 ApiError', async () => {
@@ -136,8 +143,8 @@ describe('resolveChatTarget', () => {
     })
   })
 
-  it('结果为空时返回 found=false 且 session=null', async () => {
-    postMock.mockResolvedValue({ success: true, results: [] })
+  it('后端明确未找到时返回 found=false 且 session=null', async () => {
+    postMock.mockResolvedValue({ success: true, results: [{ found: false, session: null }] })
 
     await expect(resolveChatTarget('qq', '456', 'private')).resolves.toEqual({
       success: true,
@@ -248,10 +255,10 @@ describe('upsertChatStreamPrompt', () => {
   it('提供 index 时以 query 指定要更新的 Prompt', async () => {
     putMock.mockResolvedValue({ success: true, detail: detailStub })
 
-    await upsertChatStreamPrompt('s1', { prompt: '简短一点' }, 2)
+    await upsertChatStreamPrompt('s1', { prompt: '简短一点', revision: 'r1' }, 2)
 
     expect(putMock).toHaveBeenCalledWith('/api/chat/sessions/s1/prompts', {
-      body: { prompt: '简短一点' },
+      body: { prompt: '简短一点', revision: 'r1' },
       query: { index: 2 },
       errorMessage: '保存聊天 Prompt 失败',
     })
@@ -268,8 +275,9 @@ describe('deleteChatStreamPrompt', () => {
   it('按 index 拼接删除路径并返回最新详情', async () => {
     deleteMock.mockResolvedValue({ success: true, detail: detailStub })
 
-    await expect(deleteChatStreamPrompt('s1', 3)).resolves.toBe(detailStub)
+    await expect(deleteChatStreamPrompt('s1', 3, 'r2')).resolves.toBe(detailStub)
     expect(deleteMock).toHaveBeenCalledWith('/api/chat/sessions/s1/prompts/3', {
+      query: { revision: 'r2' },
       errorMessage: '删除聊天 Prompt 失败',
     })
   })
@@ -277,7 +285,7 @@ describe('deleteChatStreamPrompt', () => {
   it('后端未返回 detail 时抛出「聊天流详情为空」', async () => {
     deleteMock.mockResolvedValue({ success: true })
 
-    await expect(deleteChatStreamPrompt('s1', 0)).rejects.toThrow('聊天流详情为空')
+    await expect(deleteChatStreamPrompt('s1', 0, 'r2')).rejects.toThrow('聊天流详情为空')
   })
 })
 

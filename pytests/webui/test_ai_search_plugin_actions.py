@@ -22,7 +22,7 @@ def _tool_name(tool: ToolDefinitionInput) -> str:
 
 @pytest.mark.asyncio
 async def test_installed_plugin_tool_reports_redacted_runtime_load_errors(monkeypatch):
-    from src.webui.routers.plugin import management
+    from src.webui.services import plugin_config_service
 
     plugins = [
         {
@@ -39,7 +39,11 @@ async def test_installed_plugin_tool_reports_redacted_runtime_load_errors(monkey
             ("test.ready", "success", ""),
         )
     ]
-    monkeypatch.setattr(management, "get_installed_plugins", AsyncMock(return_value={"plugins": plugins}))
+    monkeypatch.setattr(
+        plugin_config_service,
+        "get_installed_plugins_payload",
+        AsyncMock(return_value={"plugins": plugins}),
+    )
 
     result = await market.AISearchMarketStore().execute("list_installed_plugins", {})
     installed = {plugin["id"]: plugin for plugin in result["plugins"]}

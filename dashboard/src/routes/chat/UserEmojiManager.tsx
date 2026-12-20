@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { useToast } from '@/hooks/use-toast'
+import { toast } from '@/hooks/use-toast'
 import {
   addUserEmoji,
   deleteUserEmoji,
@@ -28,7 +28,6 @@ interface UserEmojiManagerProps {
 
 export function UserEmojiManager({ disabled, userId, onSendEmoji }: UserEmojiManagerProps) {
   const { t } = useTranslation()
-  const { toast } = useToast()
   const inputRef = useRef<HTMLInputElement>(null)
   const [open, setOpen] = useState(false)
   const [items, setItems] = useState<DisplayUserEmoji[]>([])
@@ -59,7 +58,7 @@ export function UserEmojiManager({ disabled, userId, onSendEmoji }: UserEmojiMan
     } finally {
       setIsLoading(false)
     }
-  }, [resolveDisplayItem, t, toast, userId])
+  }, [resolveDisplayItem, t, userId])
 
   useEffect(() => {
     if (open) {

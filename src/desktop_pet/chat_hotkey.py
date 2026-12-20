@@ -2,31 +2,15 @@
 
 from concurrent.futures import Future
 from ctypes import wintypes
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import ctypes
 import sys
 import threading
 
-def _windll(name: str) -> Any:
-    if not TYPE_CHECKING or sys.platform == "win32":
-        return ctypes.WinDLL(name, use_last_error=True)
-    raise AttributeError(name)
+from .win32_utils import last_error, load_win_dll, win_error
 
-
-def _win_error(code: Optional[int] = None) -> OSError:
-    if not TYPE_CHECKING or sys.platform == "win32":
-        return ctypes.WinError() if code is None else ctypes.WinError(code)
-    raise OSError(code or 0)
-
-
-def _last_error() -> int:
-    if not TYPE_CHECKING or sys.platform == "win32":
-        return ctypes.get_last_error()
-    return 0
-
-
-user32 = _windll("user32") if sys.platform == "win32" else None
+user32 = load_win_dll("user32") if sys.platform == "win32" else None
 
 
 def _require_user32() -> Any:
@@ -78,7 +62,7 @@ class ChatHotkey:
             if thread_id is None:
                 raise RuntimeError("聊天快捷键线程尚未启动")
             if not native.PostThreadMessageW(thread_id, 0x0012, 0, 0):  # WM_QUIT
-                raise _win_error(_last_error())
+                raise win_error(last_error())
             self._thread.join()
         self._keys, self._thread = keys, thread
 
@@ -88,7 +72,7 @@ class ChatHotkey:
         # 创建线程消息队列后才通知调用方，确保立即关闭时也能收到 WM_QUIT。
         native.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
         if not native.RegisterHotKey(None, 1, modifiers | 0x4000, vk):  # MOD_NOREPEAT
-            registered.set_exception(_win_error(_last_error()))
+            registered.set_exception(win_error(last_error()))
             return
         try:
             registered.set_result(None)
@@ -96,6 +80,6 @@ class ChatHotkey:
                 if msg.message == 0x0312:  # WM_HOTKEY
                     self._pressed()
             if status == -1:
-                raise _win_error(_last_error())
+                raise win_error(last_error())
         finally:
             native.UnregisterHotKey(None, 1)

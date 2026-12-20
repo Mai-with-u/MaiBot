@@ -77,11 +77,7 @@ from .models import (
     TableSchema,
 )
 from .planner import MigrationPlanner
-from .progress import (
-    BaseMigrationProgressReporter,
-    RichMigrationProgressReporter,
-    create_rich_migration_progress_reporter,
-)
+from .progress import RichMigrationProgressReporter
 from .registry import MigrationRegistry
 from .resolver import BaseSchemaVersionDetector, SchemaVersionResolver
 from .schema import SQLiteSchemaInspector
@@ -89,12 +85,10 @@ from .version_store import SQLiteUserVersionStore
 
 __all__ = [
     "BaseSchemaVersionDetector",
-    "BaseMigrationProgressReporter",
     "build_default_migration_registry",
     "build_default_schema_version_resolver",
     "ColumnSchema",
     "create_database_migration_bootstrapper",
-    "create_rich_migration_progress_reporter",
     "DatabaseMigrationConfigurationError",
     "DatabaseMigrationError",
     "DatabaseMigrationBootstrapper",

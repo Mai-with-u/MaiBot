@@ -78,6 +78,23 @@ if (typeof window !== 'undefined') {
       writable: true,
       value: () => {},
     })
+
+    // Pointer Capture：Radix Select / Popover / DropdownMenu 等组件在测试 DOM 中依赖这三个方法
+    Object.defineProperty(Element.prototype, 'hasPointerCapture', {
+      configurable: true,
+      writable: true,
+      value: () => false,
+    })
+    Object.defineProperty(Element.prototype, 'setPointerCapture', {
+      configurable: true,
+      writable: true,
+      value: () => {},
+    })
+    Object.defineProperty(Element.prototype, 'releasePointerCapture', {
+      configurable: true,
+      writable: true,
+      value: () => {},
+    })
   }
 
   if (typeof HTMLCanvasElement !== 'undefined') {

@@ -2,7 +2,8 @@
 
 from collections import deque
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncio
 import contextlib
@@ -20,50 +21,31 @@ from .config import AgentConfig
 from .mcp_stdio_bridge import ENV_BRIDGE_TOKEN, ENV_BRIDGE_URL
 from .policy import pick_permission_option
 
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
 logger = get_logger("agent.acp")
 
 _MAX_STDERR_LINE_CHARS = 4096
-_MAX_STDERR_JSON_PARSE_CHARS = 65536
+_STDERR_READ_CHUNK_BYTES = 65536
+_MAX_STDERR_RAW_LINE_BYTES = 256 * 1024
+_STDERR_OVERSIZED_LINE_NOTICE = "[redacted stderr line: oversized line discarded]"
 _SECRET_KEY_ALT = (
     r"x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"
     r"|client[_-]?secret|secret|password|passwd|token"
 )
-_QUOTED_SECRET_KEY_ALT = rf"authorization|{_SECRET_KEY_ALT}"
-_SENSITIVE_JSON_KEY_RE = re.compile(rf"^(?:authorization|{_SECRET_KEY_ALT})$", re.IGNORECASE)
 _STDERR_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _STDERR_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=/]+", re.IGNORECASE)
-_STDERR_AUTH_HEADER_PREFIX_RE = re.compile(r"(?i)\bauthorization\s*[:=]\s*")
-_STDERR_AUTH_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,31}")
-_STDERR_AUTH_PARAM_HEAD_RE = re.compile(r"([A-Za-z0-9!#$%&'*+\-.^_`|~]+)[ \t]*=[ \t]*")
-_STDERR_AUTH_SINGLE_SCHEMES = frozenset({"basic", "bearer"})
-_STDERR_AUTH_PARAM_SCHEMES = frozenset({"digest", "aws4-hmac-sha256", "oauth", "hoba", "mutual"})
-_STDERR_AUTH_BOUNDARY_CHARS = frozenset("\r\n;]})")
-_STDERR_API_KEY_RE = re.compile(r'\bx-api-key:\s*[^\s"\']+', re.IGNORECASE)
+_STDERR_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\bauthorization\s*[:=]\s*)(?!Bearer\s+\[redacted\]|\[redacted\])(?:[A-Za-z][A-Za-z0-9._-]{0,31}[ \t]+)?[^\s\"',;}\])]+",
+)
 _STDERR_ESCAPED_D_SECRET_RE = re.compile(
-    rf'(?i)((?:\\")?(?:{_QUOTED_SECRET_KEY_ALT})(?:\\")?\s*[:=]\s*\\")((?:\\\\|\\[^"\\]|[^"\\])*)(\\"|"|$)'
+    rf'(?i)((?:\\")?(?:authorization|{_SECRET_KEY_ALT})(?:\\")?\s*[:=]\s*\\")((?:\\\\|\\[^"\\]|[^"\\])*)(\\"|"|$)'
 )
-_STDERR_ESCAPED_S_SECRET_RE = re.compile(
-    rf"(?i)((?:\\')?(?:{_QUOTED_SECRET_KEY_ALT})(?:\\')?\s*[:=]\s*\\')((?:\\\\|\\[^'\\]|[^'\\])*)(\\'|'|$)"
+_STDERR_QUOTED_D_SECRET_RE = re.compile(
+    rf'(?i)("?(?:authorization|{_SECRET_KEY_ALT})"?\s*[:=]\s*")((?:\\.|[^"\\])*)(?:"|$)'
 )
-_STDERR_QUOTED_D_SECRET_RE = re.compile(rf'(?i)("?(?:{_QUOTED_SECRET_KEY_ALT})"?\s*[:=]\s*")((?:\\.|[^"\\])*)(?:"|$)')
-_STDERR_QUOTED_S_SECRET_RE = re.compile(rf"(?i)('?(?:{_QUOTED_SECRET_KEY_ALT})'?\s*[:=]\s*')((?:\\.|[^'\\])*)(?:'|$)")
+_STDERR_QUOTED_S_SECRET_RE = re.compile(
+    rf"(?i)('?(?:authorization|{_SECRET_KEY_ALT})'?\s*[:=]\s*')((?:\\.|[^'\\])*)(?:'|$)"
+)
 _STDERR_UNQUOTED_SECRET_RE = re.compile(rf'(?i)(["\']?(?:{_SECRET_KEY_ALT})["\']?\s*[:=]\s*)([^\s"\',;}}{{&]+)')
-_STDERR_STRUCTURED_KEY_PREFIX_RE = re.compile(
-    rf'(?i)(?:\\"|["\'])?\s*(?:authorization|{_SECRET_KEY_ALT})\s*(?:\\"|["\'])?\s*[:=]\s*(?=[{{\[])'
-)
-_STDERR_ANY_QUOTED_KEY_RE = re.compile(
-    r'(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|\\"((?:\\\\.|[^"\\])*)\\")\s*[:=]\s*'
-)
-_MAX_STDERR_CONTAINER_DEPTH = 64
-_STDERR_READ_CHUNK_BYTES = 65536
-_MAX_STDERR_RAW_LINE_BYTES = 256 * 1024
-_STDERR_REDACTED_TRUNCATED_STRUCTURED = "[redacted stderr line: truncated structured credential]"
-_STDERR_OVERSIZED_LINE_NOTICE = "[redacted stderr line: oversized line discarded]"
-_STDERR_FIELD_DELIMITERS = frozenset(" \t\r\n,;]})&")
-_STDERR_SENSITIVE_HINT_RE = re.compile(rf"(?i)(?:authorization|{_SECRET_KEY_ALT})")
-_MAX_EMBEDDED_JSON_DECODES = 64
 _STDERR_SECRET_TOKEN_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|ghp_[A-Za-z0-9]+|xox[a-zA-Z]-[A-Za-z0-9-]+)\b"
 )
@@ -124,521 +106,29 @@ def _redact_stderr_url(match: re.Match[str]) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 
 
-def _decode_json_key_token(raw_token: str, *, escaped_outer: bool = False) -> Optional[str]:
-    """解码 JSON 键名（支持 \\uXXXX 转义与外层转义字符串），失败返回 None。"""
-    candidate = raw_token
-    if escaped_outer:
-        try:
-            candidate = json.loads(f'"{raw_token}"')
-        except ValueError:
-            return None
-    try:
-        decoded = json.loads(f'"{candidate}"')
-    except ValueError:
-        return candidate
-    return decoded if isinstance(decoded, str) else None
-
-
-def _scan_balanced_structured_value(text: str, start: int) -> Optional[int]:
-    """线性扫描以 '{' 或 '[' 开头的值边界；遇到截断、嵌套模糊转义或括号失配时返回 None 触发 fail-closed。"""
-    n = len(text)
-    if start >= n or text[start] not in "{[":
-        return None
-    # 优先使用标准 RFC 8259 解析器精确界定合法 JSON 对象/数组边界（彻底兼容任意嵌套引号与 \\u 转义）。
-    try:
-        _obj, end_idx = json.JSONDecoder().raw_decode(text, start)
-        return end_idx
-    except ValueError:
-        pass
-    stack: List[str] = []
-    in_quote: Optional[str] = None
-    in_escaped_quote = False
-    i = start
-    while i < n:
-        ch = text[i]
-        if in_escaped_quote:
-            if ch == "\\":
-                # 统计连续反斜杠；若紧跟引号且反斜杠数 >= 2（如 \\" 或 \\\"），说明存在多层转义嵌套，直接 fail-closed。
-                bs_end = i
-                while bs_end < n and text[bs_end] == "\\":
-                    bs_end += 1
-                bs_count = bs_end - i
-                if bs_end < n and text[bs_end] == '"':
-                    if bs_count == 1:
-                        in_escaped_quote = False
-                        i = bs_end + 1
-                        continue
-                    return None
-                i = bs_end + (1 if bs_count % 2 == 1 and bs_end < n else 0)
-                continue
-            if ch == '"':
-                return None
-            i += 1
-            continue
-        if in_quote is not None:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n and text[i + 1] == '"':
-            in_escaped_quote = True
-            i += 2
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-            i += 1
-            continue
-        if ch == "{":
-            stack.append("}")
-        elif ch == "[":
-            stack.append("]")
-        elif ch in ("}", "]"):
-            if not stack or stack[-1] != ch:
-                return None
-            stack.pop()
-            if not stack:
-                return i + 1
-        i += 1
-    return None
-
-
-def _sanitize_embedded_json_values(text: str, homes: Sequence[str], *, json_depth: int) -> str:
-    """在带日志前缀（如 'INFO {...}' 或 'payload=\"{...}\"'）的文本中用 raw_decode 规范化脱敏完整 JSON 片段与嵌套 JSON 字符串。"""
-    if json_depth >= 3 or ("{" not in text and "[" not in text):
-        return text
-    decoder = json.JSONDecoder()
-    out: List[str] = []
-    cursor = 0
-    n = len(text)
-    attempts = 0
-    while cursor < n and attempts < _MAX_EMBEDDED_JSON_DECODES:
-        brace = text.find("{", cursor)
-        bracket = text.find("[", cursor)
-        quote = text.find('"', cursor)
-        candidates = [idx for idx in (brace, bracket, quote) if idx != -1]
-        if not candidates:
-            break
-        pos = min(candidates)
-        if text[pos] == '"':
-            # 仅在独立值位置（前导为开头/空白/=/:/,/(/[/）且内部含 JSON 括号时尝试解码嵌入的 JSON 字符串字面量。
-            if pos > 0 and text[pos - 1] not in " \t=:([,":
-                out.append(text[cursor : pos + 1])
-                cursor = pos + 1
-                continue
-            attempts += 1
-            try:
-                parsed_str, end_idx = decoder.raw_decode(text, pos)
-            except ValueError:
-                out.append(text[cursor : pos + 1])
-                cursor = pos + 1
-                continue
-            if isinstance(parsed_str, str) and ("{" in parsed_str or "[" in parsed_str):
-                sanitized_inner = _sanitize_stderr_fragment(parsed_str, homes, json_depth=json_depth + 1)
-                out.append(text[cursor:pos])
-                out.append(json.dumps(sanitized_inner, ensure_ascii=False))
-                cursor = end_idx
-                continue
-            out.append(text[cursor:end_idx])
-            cursor = end_idx
-            continue
-        attempts += 1
-        try:
-            parsed, end_idx = decoder.raw_decode(text, pos)
-        except ValueError:
-            out.append(text[cursor : pos + 1])
-            cursor = pos + 1
-            continue
-        if isinstance(parsed, (dict, list)):
-            sanitized_obj = _sanitize_stderr_json_value(parsed, homes, json_depth=json_depth + 1)
-            out.append(text[cursor:pos])
-            out.append(json.dumps(sanitized_obj, ensure_ascii=False))
-            cursor = end_idx
-        else:
-            out.append(text[cursor:end_idx])
-            cursor = end_idx
-    if cursor < n:
-        tail = text[cursor:]
-        if attempts >= _MAX_EMBEDDED_JSON_DECODES and ("{" in tail or "[" in tail):
-            # 达到解析上限且尾部仍存在未校验结构片段：fail-closed 丢弃整行。
-            return _STDERR_REDACTED_TRUNCATED_STRUCTURED
-        out.append(tail)
-    return "".join(out)
-
-
-def _redact_structured_secret_values(text: str) -> str:
-    """在回退文本分支解码并规范化 JSON 键名（含首尾空白与 \\uXXXX 转义），整段遮盖敏感值；边界不明确时丢弃整行。"""
-    out: List[str] = []
-    cursor = 0
-    n = len(text)
-    decoder = json.JSONDecoder()
-    while cursor < n:
-        m_quoted = _STDERR_ANY_QUOTED_KEY_RE.search(text, cursor)
-        m_raw = _STDERR_STRUCTURED_KEY_PREFIX_RE.search(text, cursor)
-        if m_quoted is None and m_raw is None:
-            out.append(text[cursor:])
-            break
-        use_quoted = m_quoted is not None and (m_raw is None or m_quoted.start() <= m_raw.start())
-        if use_quoted and m_quoted is not None:
-            raw_d, raw_s, raw_esc = m_quoted.group(1), m_quoted.group(2), m_quoted.group(3)
-            if raw_d is not None:
-                decoded_key = _decode_json_key_token(raw_d)
-            elif raw_s is not None:
-                decoded_key = raw_s
-            else:
-                decoded_key = _decode_json_key_token(raw_esc or "", escaped_outer=True)
-            if decoded_key is None or not _SENSITIVE_JSON_KEY_RE.match(decoded_key.strip()):
-                out.append(text[cursor : m_quoted.end()])
-                cursor = m_quoted.end()
-                continue
-            val_start = m_quoted.end()
-            if val_start >= n:
-                return _STDERR_REDACTED_TRUNCATED_STRUCTURED
-            first_ch = text[val_start]
-            if first_ch in "{[":
-                val_end = _scan_balanced_structured_value(text, val_start)
-                if val_end is None:
-                    return _STDERR_REDACTED_TRUNCATED_STRUCTURED
-                out.append(text[cursor:val_start])
-                out.append('"[redacted]"')
-                cursor = val_end
-                continue
-            # 对带首尾空白或 \uXXXX 转义的敏感键后的非对象值同样按 JSON 边界或安全回退遮盖；
-            # 仅当 raw_decode 终点确为合法字段边界时才接受，避免 '123abcsecret' 只遮盖数字前缀 '123'。
-            decoded_end: Optional[int] = None
-            try:
-                _val, candidate_end = decoder.raw_decode(text, val_start)
-                if candidate_end == n or text[candidate_end] in _STDERR_FIELD_DELIMITERS:
-                    decoded_end = candidate_end
-            except ValueError:
-                decoded_end = None
-            if decoded_end is not None:
-                out.append(text[cursor:val_start])
-                out.append('"[redacted]"')
-                cursor = decoded_end
-                continue
-            if first_ch in ('"', "'") or (first_ch == "\\" and val_start + 1 < n and text[val_start + 1] == '"'):
-                return _STDERR_REDACTED_TRUNCATED_STRUCTURED
-            scalar_m = re.match(r"[^\s\"',;}{&]+", text[val_start:])
-            if scalar_m is None:
-                return _STDERR_REDACTED_TRUNCATED_STRUCTURED
-            out.append(text[cursor:val_start])
-            out.append('"[redacted]"')
-            cursor = val_start + scalar_m.end()
-            continue
-        assert m_raw is not None
-        val_start = m_raw.end()
-        val_end = _scan_balanced_structured_value(text, val_start)
-        if val_end is None:
-            return _STDERR_REDACTED_TRUNCATED_STRUCTURED
-        out.append(text[cursor:val_start])
-        out.append('"[redacted]"')
-        cursor = val_end
-    return "".join(out)
-
-
-def _is_auth_param_start(text: str, pos: int) -> bool:
-    m = _STDERR_AUTH_PARAM_HEAD_RE.match(text, pos)
-    if m is None:
-        return False
-    val_pos = m.end()
-    if val_pos >= len(text):
-        return False
-    ch = text[val_pos]
-    # 排除 base64 尾部的 '=' / '==' 填充误判（如 Basic dXNlcj1hYmM=）。
-    return ch not in ("=", " ", "\t", "\r", "\n", ",", ";", "}", "]", ")")
-
-
-def _scan_auth_param_list_end(text: str, start: int) -> int:
-    """按参数列表语法扫描认证参数段；遇到未知扩展参数继续扫描，遇未闭合引号或不确定边界时 fail-closed。"""
-    n = len(text)
-    i = start
-    matched_any = False
-    while i < n:
-        while i < n and text[i] in (" ", "\t"):
-            i += 1
-        if i >= n or text[i] in _STDERR_AUTH_BOUNDARY_CHARS:
-            break
-        m = _STDERR_AUTH_PARAM_HEAD_RE.match(text, i)
-        if m is None:
-            # 认证方案后或逗号后遇到非 key=value 片段：无法确定边界，fail-closed 遮盖至明确分隔符。
-            while i < n and text[i] not in _STDERR_AUTH_BOUNDARY_CHARS:
-                i += 1
-            return i
-        val_pos = m.end()
-        if val_pos >= n or text[val_pos] in (",", ";", "}", "]", ")", "\r", "\n"):
-            while i < n and text[i] not in _STDERR_AUTH_BOUNDARY_CHARS:
-                i += 1
-            return i
-        ch = text[val_pos]
-        if ch in ('"', "'") or (ch == "\\" and val_pos + 1 < n and text[val_pos + 1] in ('"', "'")):
-            escaped_quote = ch == "\\"
-            quote = text[val_pos + 1] if escaped_quote else ch
-            j = val_pos + (2 if escaped_quote else 1)
-            closed = False
-            while j < n:
-                if escaped_quote:
-                    if text[j] == "\\" and j + 1 < n and text[j + 1] == quote:
-                        j += 2
-                        closed = True
-                        break
-                    if text[j] == "\\" and j + 1 < n:
-                        j += 2
-                        continue
-                else:
-                    if text[j] == "\\" and j + 1 < n:
-                        j += 2
-                        continue
-                    if text[j] == quote:
-                        j += 1
-                        closed = True
-                        break
-                if text[j] in ("\r", "\n"):
-                    break
-                j += 1
-            if not closed or (j < n and text[j] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")")):
-                # 未闭合引号或引号错位（如日志截断）：fail-closed 遮盖至行尾。
-                while j < n and text[j] not in ("\r", "\n"):
-                    j += 1
-                return j
-            i = j
-        else:
-            j = val_pos
-            while j < n and text[j] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")"):
-                j += 1
-            i = j
-        matched_any = True
-        k = i
-        while k < n and text[k] in (" ", "\t"):
-            k += 1
-        if k < n and text[k] == ",":
-            i = k + 1
-            continue
-        break
-    if not matched_any:
-        while i < n and text[i] not in _STDERR_AUTH_BOUNDARY_CHARS:
-            i += 1
-    return i
-
-
-def _redact_authorization_headers(text: str) -> str:
-    """对明文 Authorization 头值脱敏：单值方案保留逗号后的诊断字段，参数型方案（含 RFC 7616 扩展参数）完整遮盖参数列表。"""
-    n = len(text)
-    out: List[str] = []
-    cursor = 0
-    while cursor < n:
-        match = _STDERR_AUTH_HEADER_PREFIX_RE.search(text, cursor)
-        if match is None:
-            out.append(text[cursor:])
-            break
-        val_start = match.end()
-        if val_start >= n:
-            out.append(text[cursor:])
-            break
-        rest = text[val_start:]
-        # 保留已由前序规则脱敏且边界清晰的字面量。
-        skip_len = 0
-        for sentinel in ("Bearer [redacted]", "[redacted]", '"[redacted]"', "'[redacted]'"):
-            if rest.startswith(sentinel):
-                end_pos = val_start + len(sentinel)
-                if end_pos == n or text[end_pos] in _STDERR_FIELD_DELIMITERS:
-                    skip_len = len(sentinel)
-                    break
-        if skip_len:
-            out.append(text[cursor : val_start + skip_len])
-            cursor = val_start + skip_len
-            continue
-        if text[val_start] in _STDERR_FIELD_DELIMITERS:
-            out.append(text[cursor:val_start])
-            cursor = val_start
-            continue
-        if text[val_start] in ('"', "'"):
-            # 前序引号规则未匹配到的未闭合引号：fail-closed 至行尾。
-            val_end = val_start
-            while val_end < n and text[val_end] not in ("\r", "\n"):
-                val_end += 1
-            out.append(text[cursor:val_start])
-            out.append("[redacted]")
-            cursor = val_end
-            continue
-
-        # 读取首个 token，判断是 "<Scheme> <credentials>" 还是裸 token。
-        tok_end = val_start
-        while tok_end < n and text[tok_end] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")", '"', "'"):
-            tok_end += 1
-        first_tok = text[val_start:tok_end]
-        ws_end = tok_end
-        while ws_end < n and text[ws_end] in (" ", "\t"):
-            ws_end += 1
-
-        has_second = (
-            ws_end > tok_end
-            and ws_end < n
-            and text[ws_end] not in ("\r", "\n", ",", ";", "}", "]", ")")
-            and _STDERR_AUTH_SCHEME_RE.fullmatch(first_tok) is not None
+def sanitize_acp_stderr(text: str, *, home_dir: Optional[str] = None) -> str:
+    """对外展示或记录本地 ACP 子进程 stderr 前执行长度截断、主目录折叠与基础凭据脱敏。"""
+    cleaned = text.replace("\x00", "")
+    homes = list(
+        dict.fromkeys(
+            value
+            for value in (os.environ.get("HOME"), os.environ.get("USERPROFILE"), home_dir or str(Path.home()))
+            if isinstance(value, str) and len(value) > 1
         )
-        if has_second:
-            scheme_lower = first_tok.lower()
-            is_param_scheme = (
-                scheme_lower in _STDERR_AUTH_PARAM_SCHEMES
-                or scheme_lower.startswith("scram-")
-                or (scheme_lower not in _STDERR_AUTH_SINGLE_SCHEMES and _is_auth_param_start(text, ws_end))
-            )
-            if is_param_scheme:
-                val_end = _scan_auth_param_list_end(text, ws_end)
-            elif text[ws_end] in ('"', "'"):
-                quote = text[ws_end]
-                j = ws_end + 1
-                closed = False
-                while j < n:
-                    if text[j] == "\\" and j + 1 < n:
-                        j += 2
-                        continue
-                    if text[j] == quote:
-                        j += 1
-                        closed = True
-                        break
-                    if text[j] in ("\r", "\n"):
-                        break
-                    j += 1
-                if not closed or (j < n and text[j] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")")):
-                    while j < n and text[j] not in ("\r", "\n"):
-                        j += 1
-                val_end = j
-            else:
-                val_end = ws_end
-                while val_end < n and text[val_end] not in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")"):
-                    val_end += 1
-        else:
-            val_end = tok_end
-
-        if val_end <= val_start:
-            out.append(text[cursor : val_start + 1])
-            cursor = val_start + 1
-            continue
-        out.append(text[cursor:val_start])
-        out.append("[redacted]")
-        cursor = val_end
-    return "".join(out)
-
-
-def _sanitize_stderr_fragment(
-    text: str,
-    homes: Sequence[str],
-    *,
-    json_depth: int = 0,
-    skip_top_level_json: bool = False,
-) -> str:
-    cleaned = text
+    )
     for home in homes:
         cleaned = cleaned.replace(home, "~")
-    stripped = cleaned.lstrip()
-    if (
-        not skip_top_level_json
-        and json_depth < 3
-        and len(stripped) <= _MAX_STDERR_JSON_PARSE_CHARS
-        and stripped.startswith(("{", "["))
-    ):
-        try:
-            parsed = json.loads(cleaned)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, (dict, list)):
-            sanitized_obj = _sanitize_stderr_json_value(parsed, homes, json_depth=json_depth + 1)
-            return json.dumps(sanitized_obj, ensure_ascii=False)
-    if json_depth >= 3 and ("{" in cleaned or "[" in cleaned):
-        if (
-            _STDERR_SENSITIVE_HINT_RE.search(cleaned)
-            or _STDERR_ANY_QUOTED_KEY_RE.search(cleaned)
-            or _STDERR_STRUCTURED_KEY_PREFIX_RE.search(cleaned)
-        ):
-            # 达到嵌套 JSON 递归上限且仍包含结构化/潜在敏感内容：fail-closed 整体遮盖该片段。
-            return "[redacted]"
-    cleaned = _sanitize_embedded_json_values(cleaned, homes, json_depth=json_depth)
-    if cleaned == _STDERR_REDACTED_TRUNCATED_STRUCTURED:
-        return cleaned
-    cleaned = _redact_structured_secret_values(cleaned)
-    if cleaned == _STDERR_REDACTED_TRUNCATED_STRUCTURED:
-        return cleaned
+    if len(cleaned) > _MAX_STDERR_LINE_CHARS:
+        cleaned = cleaned[:_MAX_STDERR_LINE_CHARS] + "… [truncated]"
     cleaned = _STDERR_URL_RE.sub(_redact_stderr_url, cleaned)
     cleaned = _STDERR_ESCAPED_D_SECRET_RE.sub(r"\1[redacted]\3", cleaned)
-    cleaned = _STDERR_ESCAPED_S_SECRET_RE.sub(r"\1[redacted]\3", cleaned)
     cleaned = _STDERR_QUOTED_D_SECRET_RE.sub(r'\1[redacted]"', cleaned)
     cleaned = _STDERR_QUOTED_S_SECRET_RE.sub(r"\1[redacted]'", cleaned)
     cleaned = _STDERR_BEARER_RE.sub("Bearer [redacted]", cleaned)
-    cleaned = _redact_authorization_headers(cleaned)
-    cleaned = _STDERR_API_KEY_RE.sub("x-api-key: [redacted]", cleaned)
+    cleaned = _STDERR_AUTH_HEADER_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _STDERR_UNQUOTED_SECRET_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _STDERR_SECRET_TOKEN_RE.sub("[redacted]", cleaned)
     return cleaned
-
-
-def _sanitize_stderr_json_value(
-    value: Any,
-    homes: Sequence[str],
-    *,
-    json_depth: int,
-    container_depth: int = 0,
-) -> Any:
-    if container_depth >= _MAX_STDERR_CONTAINER_DEPTH:
-        return "[redacted]"
-    if isinstance(value, dict):
-        result: Dict[str, Any] = {}
-        for key, item in value.items():
-            if isinstance(key, str) and _SENSITIVE_JSON_KEY_RE.match(key.strip()):
-                result[key] = "[redacted]"
-            else:
-                result[key] = _sanitize_stderr_json_value(
-                    item,
-                    homes,
-                    json_depth=json_depth,
-                    container_depth=container_depth + 1,
-                )
-        return result
-    if isinstance(value, list):
-        return [
-            _sanitize_stderr_json_value(
-                item,
-                homes,
-                json_depth=json_depth,
-                container_depth=container_depth + 1,
-            )
-            for item in value
-        ]
-    if isinstance(value, str):
-        return _sanitize_stderr_fragment(value, homes, json_depth=json_depth)
-    return value
-
-
-def sanitize_acp_stderr(text: str, *, home_dir: Optional[str] = None) -> str:
-    """对外展示或记录 ACP stderr 前限长、清理控制字符、线性扫描脱敏令牌（含 JSON 转义与嵌套 JSON）并折叠主目录。"""
-    try:
-        cleaned = text.replace("\x00", "")
-        homes = list(
-            dict.fromkeys(
-                value
-                for value in (os.environ.get("HOME"), os.environ.get("USERPROFILE"), home_dir or str(Path.home()))
-                if isinstance(value, str) and len(value) > 1
-            )
-        )
-        stripped = cleaned.lstrip()
-        if len(stripped) <= _MAX_STDERR_JSON_PARSE_CHARS and stripped.startswith(("{", "[")):
-            try:
-                parsed = json.loads(cleaned)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                sanitized = json.dumps(_sanitize_stderr_json_value(parsed, homes, json_depth=1), ensure_ascii=False)
-                if len(sanitized) > _MAX_STDERR_LINE_CHARS:
-                    return sanitized[:_MAX_STDERR_LINE_CHARS] + "… [truncated]"
-                return sanitized
-        if len(cleaned) > _MAX_STDERR_LINE_CHARS:
-            cleaned = cleaned[:_MAX_STDERR_LINE_CHARS] + "… [truncated]"
-        return _sanitize_stderr_fragment(cleaned, homes, json_depth=0, skip_top_level_json=True)
-    except RecursionError:
-        return _STDERR_REDACTED_TRUNCATED_STRUCTURED
 
 
 def resolve_resume_method(capabilities: Dict[str, Any]) -> Optional[str]:
@@ -1076,15 +566,11 @@ class ACPConnection:
     ) -> None:
         self.update = update
         self.permission_handler = permission_handler
-        self.permission_can_send: Optional[Callable[[Dict[str, Any], Dict[str, Any]], bool]] = None
         self.permission_guard: Optional[Callable[[Dict[str, Any]], Callable[[Dict[str, Any]], bool]]] = None
-        self.permission_delivery_failed: Optional[Callable[[str, str], Awaitable[None]]] = None
         self.permission_delivery_failure_factory: Optional[
             Callable[[Dict[str, Any]], Optional[Callable[[str], Awaitable[None]]]]
         ] = None
-        self._permission_send_slice_timeout: float = 2.0
-        self._permission_send_total_timeout: float = 10.0
-        self._permission_send_drain_timeout: float = 2.0
+        self._permission_send_timeout: float = 10.0
         self.process: Optional[asyncio.subprocess.Process] = None
         self.stdout: Optional[asyncio.StreamReader] = None
         self.stdin: Optional[asyncio.StreamWriter] = None
@@ -1104,10 +590,6 @@ class ACPConnection:
         self._win_job: Optional[_WindowsProcessJob] = None
         self._closing: bool = False
         self._write_timeout: float = 30.0
-        self._inbound_seq: int = 0
-        self._active_update_seq: int = 0
-        self._pending_response_seq: Dict[int, int] = {}
-        self._pending_response_hooks: Dict[int, Callable[[int, Any], None]] = {}
 
     async def initialize(
         self,
@@ -1162,7 +644,7 @@ class ACPConnection:
             logger.info("外部 Agent 未声明 HTTP MCP 能力，将自动启用本机 stdio↔HTTP MCP 桥接挂载麦麦工具")
         return self.capabilities
 
-    async def open_session_with_seq(
+    async def open_session(
         self,
         cwd: str,
         mount: Dict[str, Any],
@@ -1170,8 +652,7 @@ class ACPConnection:
         timeout: Optional[float],
         *,
         resume_method: str = "resume",
-        on_response: Optional[Callable[[int, Any], None]] = None,
-    ) -> Tuple[Dict[str, Any], int]:
+    ) -> Dict[str, Any]:
         effective_mount = (
             build_mcp_server_mount(self.capabilities, mount, remote_cwd=self._remote_cwd_configured)
             if mount.get("type") == "http"
@@ -1183,41 +664,16 @@ class ACPConnection:
             method = "session/load" if resume_method == "load" else "session/resume"
         else:
             method = "session/new"
-        if (
-            type(self).request is ACPConnection.request
-            and getattr(self.request, "__func__", None) is ACPConnection.request
-        ):
-            return await self.request_with_seq(method, params, timeout, on_response=on_response)
-        return await self.request(method, params, timeout), 0
+        return await self.request(method, params, timeout)
 
-    async def open_session(
-        self,
-        cwd: str,
-        mount: Dict[str, Any],
-        session_id: Optional[str],
-        timeout: Optional[float],
-        *,
-        resume_method: str = "resume",
-    ) -> Dict[str, Any]:
-        result, _resp_seq = await self.open_session_with_seq(
-            cwd,
-            mount,
-            session_id,
-            timeout,
-            resume_method=resume_method,
-        )
-        return result
-
-    async def select_model_with_seq(
+    async def select_model(
         self,
         config: AgentConfig,
         session: Dict[str, Any],
         session_id: str,
-        *,
-        on_response: Optional[Callable[[int, Any], None]] = None,
-    ) -> Tuple[Optional[Dict[str, Any]], int]:
+    ) -> Optional[Dict[str, Any]]:
         if not config.acp_model:
-            return None, 0
+            return None
         config_options = session.get("configOptions") or []
         model_option = next(
             (
@@ -1234,28 +690,8 @@ class ACPConnection:
             "configId": model_option["id"],
             "value": config.acp_model,
         }
-        if (
-            type(self).request is ACPConnection.request
-            and getattr(self.request, "__func__", None) is ACPConnection.request
-        ):
-            result, resp_seq = await self.request_with_seq(
-                "session/set_config_option",
-                req_params,
-                config.acp_timeout,
-                on_response=on_response,
-            )
-            return (result if isinstance(result, dict) else None), resp_seq
         result = await self.request("session/set_config_option", req_params, config.acp_timeout)
-        return (result if isinstance(result, dict) else None), 0
-
-    async def select_model(
-        self,
-        config: AgentConfig,
-        session: Dict[str, Any],
-        session_id: str,
-    ) -> Optional[Dict[str, Any]]:
-        result, _resp_seq = await self.select_model_with_seq(config, session, session_id)
-        return result
+        return result if isinstance(result, dict) else None
 
     async def start(self, command: str, args: List[str], cwd: str, env: Dict[str, str]) -> None:
         process_env = {**os.environ, **env}
@@ -1380,7 +816,6 @@ class ACPConnection:
         payload: Dict[str, Any],
         *,
         timeout: Optional[float] = None,
-        drain_timeout: Optional[float] = None,
         before_write: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ) -> None:
         if self.stdin is None or self._closing:
@@ -1394,15 +829,6 @@ class ACPConnection:
             raise ACPWriteTimeoutError("ACP 写入超时")
         else:
             effective_timeout = timeout
-
-        separate_drain_budget: Optional[float] = None
-        if drain_timeout is not None:
-            if not math.isfinite(drain_timeout):
-                separate_drain_budget = self._write_timeout
-            elif drain_timeout <= 0:
-                raise ACPWriteTimeoutError("ACP 写后排空预算不足")
-            else:
-                separate_drain_budget = drain_timeout
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + effective_timeout
@@ -1420,19 +846,13 @@ class ACPConnection:
             effective_payload = before_write() if before_write is not None else payload
             if effective_payload is None:
                 return
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise ACPWriteTimeoutError("ACP 写入截止时间已到")
             data = (json.dumps(effective_payload, ensure_ascii=False) + "\n").encode("utf-8")
-            if separate_drain_budget is not None:
-                drain_remaining = separate_drain_budget
-            else:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise ACPWriteTimeoutError("ACP 写入截止时间已到")
-                drain_remaining = remaining
             self.stdin.write(data)
-            if separate_drain_budget is None:
-                drain_remaining = max(0.0, deadline - loop.time())
             try:
-                await asyncio.wait_for(self.stdin.drain(), drain_remaining)
+                await asyncio.wait_for(self.stdin.drain(), max(0.0, deadline - loop.time()))
             except asyncio.TimeoutError:
                 err = ACPWriteTimeoutError("ACP stdin 写入超时，对端可能已停止读取管道")
                 self._fail_transport(err)
@@ -1440,20 +860,11 @@ class ACPConnection:
         finally:
             self._write_lock.release()
 
-    async def request_with_seq(
-        self,
-        method: str,
-        params: Dict[str, Any],
-        timeout: Optional[float] = None,
-        *,
-        on_response: Optional[Callable[[int, Any], None]] = None,
-    ) -> Tuple[Any, int]:
+    async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         self._sequence += 1
         request_id = self._sequence
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
-        if on_response is not None:
-            self._pending_response_hooks[request_id] = on_response
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if timeout is not None else None
         try:
@@ -1469,21 +880,13 @@ class ACPConnection:
                 timeout=send_timeout,
             )
             if deadline is None:
-                result = await future
-            else:
-                remaining = max(0.0, deadline - loop.time())
-                result = await asyncio.wait_for(future, remaining)
-            return result, self._pending_response_seq.pop(request_id, 0)
+                return await future
+            remaining = max(0.0, deadline - loop.time())
+            return await asyncio.wait_for(future, remaining)
         finally:
             self._pending.pop(request_id, None)
-            self._pending_response_seq.pop(request_id, None)
-            self._pending_response_hooks.pop(request_id, None)
             if future.done() and not future.cancelled():
                 _ = future.exception()
-
-    async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
-        result, _resp_seq = await self.request_with_seq(method, params, timeout)
-        return result
 
     async def notify(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
         await self.send({"jsonrpc": "2.0", "method": method, "params": params}, timeout=timeout)
@@ -1492,7 +895,7 @@ class ACPConnection:
         try:
             text = sanitize_acp_stderr(raw_line.decode("utf-8", errors="replace").rstrip())
         except Exception:
-            text = _STDERR_REDACTED_TRUNCATED_STRUCTURED
+            text = _STDERR_OVERSIZED_LINE_NOTICE
         if text:
             self._errors.append(text)
             logger.warning("ACP stderr: %s", text)
@@ -1562,15 +965,9 @@ class ACPConnection:
                     raise ValueError("ACP stdout 包含非协议输出，请使用 ACP/stdio 模式并将日志写入 stderr") from exc
                 if message.get("jsonrpc") != "2.0":
                     raise ValueError("ACP stdout 必须仅包含 JSON-RPC 2.0 消息")
-                self._inbound_seq += 1
-                msg_seq = self._inbound_seq
                 if "method" in message:
                     if message["method"] == "session/update":
-                        self._active_update_seq = msg_seq
-                        try:
-                            await self.update(message["params"])
-                        finally:
-                            self._active_update_seq = 0
+                        await self.update(message["params"])
                     elif "id" in message:
                         # 收到权限请求当下即同步捕获回合令牌守卫与投递失败回调，杜绝 create_task 调度间隙回合已切换。
                         captured_guard: Optional[Callable[[Dict[str, Any]], bool]] = None
@@ -1596,18 +993,13 @@ class ACPConnection:
                 elif message.get("id") in self._pending:
                     req_id = message["id"]
                     future = self._pending[req_id]
-                    hook = self._pending_response_hooks.pop(req_id, None)
                     if not future.done():
-                        self._pending_response_seq[req_id] = msg_seq
                         if "error" in message:
                             future.set_exception(ACPRequestError(message["error"], auth_methods=self.auth_methods))
                         else:
-                            if hook is not None:
-                                try:
-                                    hook(msg_seq, message["result"])
-                                except Exception:
-                                    logger.warning("ACP 响应同步回调执行异常: req_id=%s", req_id, exc_info=True)
                             future.set_result(message["result"])
+                    # 让出一次事件循环，保证等待响应的调用方先于后续同批 session/update 通知按线序消费回执。
+                    await asyncio.sleep(0)
             raise ConnectionError("ACP 连接已关闭\n" + "\n".join(self._errors))
         except asyncio.CancelledError:
             raise
@@ -1631,9 +1023,6 @@ class ACPConnection:
         before_write: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
         is_permission = message["method"] == "session/request_permission"
         perm_session_id = ""
-        use_native_send = (
-            type(self).send is ACPConnection.send and getattr(self.send, "__func__", None) is ACPConnection.send
-        )
         if is_permission:
             params = message.get("params") or {}
             if isinstance(params, dict):
@@ -1653,24 +1042,15 @@ class ACPConnection:
                     if not self._closing and self.failure is None:
                         response["result"] = {"outcome": {"outcome": "cancelled"}}
                         with contextlib.suppress(Exception):
-                            if use_native_send:
-                                await self.send(response, timeout=1.0, drain_timeout=1.0)
-                            else:
-                                await self.send(response, timeout=1.0)
+                            await self.send(response, timeout=1.0)
                     return
                 except Exception:
                     logger.warning("ACP 权限审批处理异常，已按取消返回", exc_info=True)
                     response["result"] = {"outcome": {"outcome": "cancelled"}}
-                can_send = self.permission_can_send
-                if permission_guard is not None or (can_send is not None and isinstance(params, dict)):
+                if permission_guard is not None:
 
                     def _guarded_payload() -> Dict[str, Any]:
-                        allowed = (
-                            permission_guard(response["result"])
-                            if permission_guard is not None
-                            else bool(can_send is None or can_send(params, response["result"]))
-                        )
-                        if not allowed:
+                        if not permission_guard(response["result"]):
                             return {
                                 "jsonrpc": "2.0",
                                 "id": message["id"],
@@ -1691,58 +1071,23 @@ class ACPConnection:
                 await self.send(response, timeout=2.0)
             return
 
-        # 审批回执将“写锁等待预算”与“写后 drain 预算”解耦：
-        # 锁等待超时（未写字节）时在总预算内分片重试并复核写前守卫；取得写锁后独立保证完整 drain 预算，
-        # 一旦写入若发生真实写后背压超时则 _fail_transport 且绝不重发；若锁等待耗尽总预算则仅通知受影响回合中止。
-        loop = asyncio.get_running_loop()
-        slice_budget = max(0.01, self._permission_send_slice_timeout)
-        total_budget = max(slice_budget, self._permission_send_total_timeout)
-        drain_budget = self._permission_send_drain_timeout
-        deadline = loop.time() + total_budget
-        delivered = False
-        last_timeout_err: Optional[ACPWriteTimeoutError] = None
-        while not self._closing and self.failure is None:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
-            if use_native_send and (not math.isfinite(drain_budget) or drain_budget <= 0):
-                last_timeout_err = ACPWriteTimeoutError("ACP 审批回执写后排空预算不足")
-                break
-            attempt_timeout = min(slice_budget, remaining)
-            try:
-                if use_native_send:
-                    await self.send(
-                        response,
-                        timeout=attempt_timeout,
-                        drain_timeout=drain_budget,
-                        before_write=before_write,
-                    )
+        try:
+            await self.send(
+                response,
+                timeout=self._permission_send_timeout,
+                before_write=before_write,
+            )
+        except ACPWriteTimeoutError as exc:
+            if not self._closing and self.failure is None:
+                reason = "审批回执等待 ACP 写锁超时未能送达，已中止受影响回合"
+                logger.warning("%s: session=%s", reason, perm_session_id or "<unknown>")
+                if permission_delivery_failed is not None:
+                    with contextlib.suppress(Exception):
+                        await permission_delivery_failed(reason)
                 else:
-                    payload_to_send = before_write() if before_write is not None else response
-                    if payload_to_send is None:
-                        delivered = True
-                        break
-                    await self.send(payload_to_send, timeout=attempt_timeout)
-                delivered = True
-                break
-            except ACPWriteTimeoutError as exc:
-                last_timeout_err = exc
-                if self.failure is not None or self._closing:
-                    break
-            except (ConnectionError, RuntimeError, TimeoutError):
-                break
-
-        if not delivered and last_timeout_err is not None and not self._closing and self.failure is None:
-            reason = "审批回执等待 ACP 写锁超时未能送达，已中止受影响回合"
-            logger.warning("%s: session=%s", reason, perm_session_id or "<unknown>")
-            if permission_delivery_failed is not None:
-                with contextlib.suppress(Exception):
-                    await permission_delivery_failed(reason)
-            elif self.permission_delivery_failed is not None and perm_session_id:
-                with contextlib.suppress(Exception):
-                    await self.permission_delivery_failed(perm_session_id, reason)
-            else:
-                self._fail_transport(last_timeout_err)
+                    self._fail_transport(exc)
+        except (ConnectionError, RuntimeError, TimeoutError):
+            pass
 
     async def close(self, timeout: float) -> None:
         self._closing = True

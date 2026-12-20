@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import json
-import os
 import time
+
+from .atomic_io import atomic_write_text
 
 
 UNION_IDENTITIES_FILE = "union_user_ids.json"
@@ -127,13 +128,14 @@ class UnionIdentities:
                     for row in payload["bindings"]])
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump({"version": 1, "bindings": [asdict(row) for row in self.bindings.values()]}, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        atomic_write_text(
+            path,
+            json.dumps(
+                {"version": 1, "bindings": [asdict(row) for row in self.bindings.values()]},
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
 
     def updated(self, app_id: str, group_openid: str, openid: str, union_openid: str,
                 *, qq_id: Optional[str] = None, qq_source: str = "") -> "UnionIdentities":

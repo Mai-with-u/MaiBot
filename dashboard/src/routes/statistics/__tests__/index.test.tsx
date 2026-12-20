@@ -38,7 +38,10 @@ vi.mock('react-i18next', () => {
     }
     return key
   }
-  return { useTranslation: () => ({ t, i18n: i18nState }) }
+  return {
+    useTranslation: () => ({ t, i18n: i18nState }),
+    initReactI18next: { type: '3rdParty', init: () => {} },
+  }
 })
 
 vi.mock('recharts', async () => {
@@ -403,18 +406,29 @@ describe('StatisticsPage', () => {
     expect(screen.queryByText('statisticsPage.summary.requests')).not.toBeInTheDocument()
   })
 
-  it('非 Error 失败时不展示错误页也不展示数据', async () => {
+  it('非 Error 失败时展示默认错误提示且不展示数据', async () => {
+    const { DEFAULT_STATISTICS_ERROR_MESSAGE } = await import('../useDetailedStatistics')
     vi.mocked(backendApi.get).mockRejectedValue('network down')
     await renderFreshPage()
 
-    await waitFor(() => {
-      expect(
-        screen.getByRole('button', { name: 'statisticsPage.actions.refresh' })
-      ).not.toBeDisabled()
-    })
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(screen.getByText('statisticsPage.error.title')).toBeInTheDocument()
+    expect(screen.getByText(DEFAULT_STATISTICS_ERROR_MESSAGE)).toBeInTheDocument()
     expect(screen.queryByText('statisticsPage.summary.requests')).not.toBeInTheDocument()
     expect(document.querySelector('.animate-pulse')).toBeNull()
+  })
+
+  it('有缓存数据时刷新失败仍在顶部展示错误提示并保留已有看板', async () => {
+    const user = userEvent.setup()
+    await renderFreshPage()
+    await waitForPageData()
+
+    vi.mocked(backendApi.get).mockRejectedValueOnce(new Error('后台刷新失败'))
+    await user.click(screen.getByRole('button', { name: 'statisticsPage.actions.refresh' }))
+
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(screen.getByText('后台刷新失败')).toBeInTheDocument()
+    expect(screen.getByText('statisticsPage.summary.requests')).toBeInTheDocument()
   })
 
   it('首次加载且无缓存时展示骨架屏', async () => {
@@ -616,8 +630,11 @@ describe('StatisticsPage', () => {
     await user.click(seriesButton)
     expect(seriesButton).toHaveAttribute('aria-pressed', 'true')
 
-    // 展开第一张明细表的第一行查看补充字段
+    // 展开第一张明细表的第一行查看补充字段（折叠态不预挂载补充字段 DOM）
     const tables = screen.getAllByRole('table')
+    expect(
+      within(tables[0]).queryByText('statisticsPage.detail.attemptsFailures')
+    ).not.toBeInTheDocument()
     const dataRow = within(tables[0]).getAllByRole('row')[1]
     await user.click(dataRow)
     expect(

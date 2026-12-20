@@ -309,7 +309,7 @@ def test_word_list_groups_versions_and_chat_prefers_universal_meaning(storage, m
 
 def test_promotion_preserves_progress_and_rejects_scope_merges(storage, monkeypatch):
     engine, client = storage
-    monkeypatch.setattr(jargon, "require_existing_session_id", lambda value: value)
+    monkeypatch.setattr(jargon, "require_known_chat_id", lambda value, _manager: value)
     with Session(engine) as session:
         first = Jargon(content="词", meaning="甲", scope_kind="chat", scope_id="A", is_jargon=True,
                        count=14, last_inference_count=8, created_by=JargonCreatedBy.MANUAL)

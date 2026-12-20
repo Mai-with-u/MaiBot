@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { EmojiDetailDialog, EmojiEditDialog, EmojiUploadDialog } from '../EmojiDialogs'
 import { ApiError } from '@/lib/http/errors'
@@ -206,19 +206,6 @@ describe('EmojiEditDialog', () => {
   })
 })
 
-// jsdom 未实现 Pointer Capture，Radix Select 打开下拉时会调用
-function stubPointerCapture() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-}
-
 describe('EmojiDetailDialog 覆盖补全', () => {
   it('discarded 状态展示丢弃徽章', () => {
     render(
@@ -263,10 +250,6 @@ describe('EmojiDetailDialog 覆盖补全', () => {
 })
 
 describe('EmojiEditDialog 覆盖补全', () => {
-  beforeEach(() => {
-    stubPointerCapture()
-  })
-
   it('emotion 为 null 时输入框预填空字符串', () => {
     render(
       <EmojiEditDialog

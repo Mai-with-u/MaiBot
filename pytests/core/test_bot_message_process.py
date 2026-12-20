@@ -10,13 +10,9 @@ def _build_bot_stub(monkeypatch: pytest.MonkeyPatch) -> tuple[bot_module.ChatBot
     received: List[Any] = []
     errors: List[str] = []
 
-    async def fake_ensure_started() -> None:
-        return None
-
     async def fake_receive_message(message: Any) -> None:
         received.append(message)
 
-    monkeypatch.setattr(bot, "_ensure_started", fake_ensure_started)
     monkeypatch.setattr(bot, "receive_message", fake_receive_message)
     monkeypatch.setattr(bot_module.logger, "error", lambda msg, *args, **kwargs: errors.append(str(msg)))
     return bot, received, errors

@@ -1,4 +1,4 @@
-import { act, cleanup, renderHook } from '@testing-library/react'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { getBotConfigCached, getModelConfigCached } from '@/lib/config-api'
@@ -13,189 +13,72 @@ vi.mock('@/lib/config-api', () => ({
 const getBotConfigCachedMock = vi.mocked(getBotConfigCached)
 const getModelConfigCachedMock = vi.mocked(getModelConfigCached)
 
-function createDeferred<T>() {
-  let resolve: (value: T | PromiseLike<T>) => void = () => {}
-  let reject: (reason?: unknown) => void = () => {}
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise
-    reject = rejectPromise
-  })
-  return { promise, resolve, reject }
+const botConfig = { a_memorix: { plugin: { enabled: true } } }
+const modelConfig = {
+  _task_revision: 'tasks',
+  _shared_catalog: { revision: 'catalog' },
+  api_providers: [],
+  models: [],
+  model_task_config: { vlm: { model_list: ['gpt-4v'] } },
 }
 
 afterEach(() => {
   cleanup()
-  vi.clearAllMocks()
+  vi.restoreAllMocks()
 })
 
 describe('useFeatureStatus', () => {
-  it('初始功能灯均为关闭', () => {
+  it('两盏灯独立更新，不必等待另一份配置读完', async () => {
+    let resolveBot!: (value: typeof botConfig) => void
+    getBotConfigCachedMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveBot = resolve
+      })
+    )
+    getModelConfigCachedMock.mockResolvedValue(modelConfig)
     const { result } = renderHook(() => useFeatureStatus())
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: false,
-      visualEnabled: false,
-    })
+    expect(result.current).toEqual({ memory: 'mixed', visual: 'mixed' })
+    await waitFor(() => expect(result.current).toEqual({ memory: 'mixed', visual: 'on' }))
+    await act(async () => resolveBot(botConfig))
+    expect(result.current).toEqual({ memory: 'on', visual: 'on' })
   })
 
-  it('从嵌套 config 解析记忆与视觉开启', async () => {
-    getBotConfigCachedMock.mockResolvedValue({
-      config: { a_memorix: { plugin: { enabled: true } } },
-    })
+  it('明确关闭记忆且没有有效视觉模型时显示关闭', async () => {
+    getBotConfigCachedMock.mockResolvedValue({ a_memorix: { plugin: { enabled: false } } })
     getModelConfigCachedMock.mockResolvedValue({
-      config: { model_task_config: { vlm: { model_list: ['gpt-4v'] } } },
+      ...modelConfig,
+      model_task_config: { vlm: { model_list: ['', '  '] } },
     })
     const { result } = renderHook(() => useFeatureStatus())
-
-    await act(async () => {
-      await result.current.fetchFeatureStatus()
-    })
-
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: true,
-      visualEnabled: true,
-    })
+    await waitFor(() => expect(result.current).toEqual({ memory: 'off', visual: 'off' }))
   })
 
-  it('兼容未包一层 config 的主配置与模型配置', async () => {
-    getBotConfigCachedMock.mockResolvedValue({
-      a_memorix: { plugin: { enabled: true } },
-    })
-    getModelConfigCachedMock.mockResolvedValue({
-      model_task_config: { vlm: { model_list: ['internvl'] } },
-    })
+  it('模型配置失败时仍显示读取成功的记忆状态', async () => {
+    const error = new Error('模型配置不可用')
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    getBotConfigCachedMock.mockResolvedValue(botConfig)
+    getModelConfigCachedMock.mockRejectedValue(error)
     const { result } = renderHook(() => useFeatureStatus())
-
-    await act(async () => {
-      await result.current.fetchFeatureStatus()
-    })
-
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: true,
-      visualEnabled: true,
-    })
+    await waitFor(() => expect(result.current).toEqual({ memory: 'on', visual: 'error' }))
+    expect(log).toHaveBeenCalledWith('读取视觉启用状态失败', error)
   })
 
-  it('记忆开关必须严格为 true，空或空白视觉模型不算启用', async () => {
-    getBotConfigCachedMock.mockResolvedValue({
-      a_memorix: { plugin: { enabled: 'true' } },
-    })
-    getModelConfigCachedMock.mockResolvedValue({
-      model_task_config: { vlm: { model_list: ['', '  ', null] } },
-    } as never)
-    const { result } = renderHook(() => useFeatureStatus())
-
-    await act(async () => {
-      await result.current.fetchFeatureStatus()
-    })
-
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: false,
-      visualEnabled: false,
-    })
-  })
-
-  it('vlm.model_list 非数组时视觉保持关闭', async () => {
-    getBotConfigCachedMock.mockResolvedValue({
-      a_memorix: { plugin: { enabled: true } },
-    })
-    getModelConfigCachedMock.mockResolvedValue({
-      model_task_config: { vlm: { model_list: 'gpt-4v' } },
-    } as never)
-    const { result } = renderHook(() => useFeatureStatus())
-
-    await act(async () => {
-      await result.current.fetchFeatureStatus()
-    })
-
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: true,
-      visualEnabled: false,
-    })
-  })
-
-  it('模型配置失败时仍可根据主配置开启记忆，视觉关闭', async () => {
-    getBotConfigCachedMock.mockResolvedValue({
-      a_memorix: { plugin: { enabled: true } },
-    })
-    getModelConfigCachedMock.mockRejectedValue(new Error('模型配置不可用'))
-    const { result } = renderHook(() => useFeatureStatus())
-
-    await act(async () => {
-      await result.current.fetchFeatureStatus()
-    })
-
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: true,
-      visualEnabled: false,
-    })
-  })
-
-  it('主配置失败时保持默认关闭，不读取模型结果', async () => {
+  it('主配置失败时仍显示读取成功的视觉状态', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
     getBotConfigCachedMock.mockRejectedValue(new Error('主配置不可用'))
-    getModelConfigCachedMock.mockResolvedValue({
-      model_task_config: { vlm: { model_list: ['gpt-4v'] } },
-    })
+    getModelConfigCachedMock.mockResolvedValue(modelConfig)
     const { result } = renderHook(() => useFeatureStatus())
-
-    await act(async () => {
-      await result.current.fetchFeatureStatus()
-    })
-
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: false,
-      visualEnabled: false,
-    })
+    await waitFor(() => expect(result.current).toEqual({ memory: 'error', visual: 'on' }))
   })
 
-  it('配置字段缺失时保持关闭', async () => {
+  it('缺失字段和格式错误均显示异常', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
     getBotConfigCachedMock.mockResolvedValue({})
-    getModelConfigCachedMock.mockResolvedValue({})
-    const { result } = renderHook(() => useFeatureStatus())
-
-    await act(async () => {
-      await result.current.fetchFeatureStatus()
-    })
-
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: false,
-      visualEnabled: false,
-    })
-  })
-
-  it('解析过程抛错时回退到全部关闭', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    getBotConfigCachedMock.mockResolvedValue(null as never)
-    getModelConfigCachedMock.mockResolvedValue({})
-    const { result } = renderHook(() => useFeatureStatus())
-
-    await act(async () => {
-      await result.current.fetchFeatureStatus()
-    })
-
-    expect(result.current.featureStatus).toEqual({
-      memoryEnabled: false,
-      visualEnabled: false,
-    })
-    expect(errorSpy).toHaveBeenCalledWith('获取功能启用状态失败:', expect.any(Error))
-  })
-
-  it('卸载后完成的请求不会回写状态', async () => {
-    const botDeferred = createDeferred<Record<string, unknown>>()
-    getBotConfigCachedMock.mockReturnValue(botDeferred.promise)
     getModelConfigCachedMock.mockResolvedValue({
-      model_task_config: { vlm: { model_list: ['gpt-4v'] } },
+      ...modelConfig,
+      model_task_config: { vlm: { model_list: 'gpt-4v' } },
     })
-    const { result, unmount } = renderHook(() => useFeatureStatus())
-
-    let pending: Promise<void> = Promise.resolve()
-    act(() => {
-      pending = result.current.fetchFeatureStatus()
-    })
-    unmount()
-
-    await act(async () => {
-      botDeferred.resolve({ a_memorix: { plugin: { enabled: true } } })
-      await pending
-    })
+    const { result } = renderHook(() => useFeatureStatus())
+    await waitFor(() => expect(result.current).toEqual({ memory: 'error', visual: 'error' }))
   })
 })

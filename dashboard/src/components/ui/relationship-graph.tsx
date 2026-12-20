@@ -44,7 +44,7 @@ type RelationshipLayout = {
   sharedColumns: number
   sharedTop: number
   regionHeight: number
-  mergedRegions: Map<string, RegionRect[]>
+  regionOutlines: Map<string, string>
   groupsWithOutgoing: Set<string>
   columnEdgePaths: ColumnEdgePath[]
 }
@@ -141,30 +141,36 @@ function buildRelationshipLayout(
       : overview
         ? Math.max(viewportWidth, groupNodes.length * 280 + 32)
         : columns.length * 430
-  const mergedRegions = new Map<string, RegionRect[]>()
-  groupNodes.forEach((group, index) => {
-    const headerY = 60 + index * 104
-    const spineX = 280 + index * 16
-    const ownBands = bands.filter((band) => band.groups.some((owner) => owner.id === group.id))
-    const header = { x: 20, y: headerY, width: 244, height: 72 }
-    if (group.isGlobal) {
-      mergedRegions.set(group.id, [header])
-      return
-    }
-    const top = Math.min(headerY + 26, ...ownBands.map((band) => band.y + 12))
-    const bottom = Math.max(headerY + 42, ...ownBands.map((band) => band.y + band.height - 12))
-    mergedRegions.set(group.id, [
-      header,
-      { x: 256, y: headerY + 26, width: spineX - 248, height: 16 },
-      { x: spineX, y: top, width: 8, height: bottom - top },
-      ...ownBands.map((band) => ({
-        x: spineX,
-        y: band.y + 12,
-        width: bandX - spineX + bandColumns * 260,
-        height: band.height - 24,
-      })),
-    ])
-  })
+  const regionOutlines = new Map<string, string>()
+  if (overview && mergeShared) {
+    groupNodes.forEach((group, index) => {
+      const headerY = 60 + index * 104
+      const spineX = 280 + index * 16
+      const ownBands = bands.filter((band) => band.groups.some((owner) => owner.id === group.id))
+      const header = { x: 20, y: headerY, width: 244, height: 72 }
+      const rects: RegionRect[] = group.isGlobal
+        ? [header]
+        : [
+            header,
+            { x: 256, y: headerY + 26, width: spineX - 248, height: 16 },
+            {
+              x: spineX,
+              y: Math.min(headerY + 26, ...ownBands.map((band) => band.y + 12)),
+              width: 8,
+              height:
+                Math.max(headerY + 42, ...ownBands.map((band) => band.y + band.height - 12)) -
+                Math.min(headerY + 26, ...ownBands.map((band) => band.y + 12)),
+            },
+            ...ownBands.map((band) => ({
+              x: spineX,
+              y: band.y + 12,
+              width: bandX - spineX + bandColumns * 260,
+              height: band.height - 24,
+            })),
+          ]
+      regionOutlines.set(group.id, regionOutline(rects))
+    })
+  }
   const height =
     overview && mergeShared
       ? Math.max(bandBottom, groupNodes.length * 104 + 80)
@@ -264,7 +270,7 @@ function buildRelationshipLayout(
     sharedColumns,
     sharedTop,
     regionHeight,
-    mergedRegions,
+    regionOutlines,
     groupsWithOutgoing,
     columnEdgePaths,
   }
@@ -292,6 +298,7 @@ export function RelationshipGraph({
   const [focusedId, setFocusedId] = useState<string | null>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLDivElement>(null)
+  const zoomLabelRef = useRef<HTMLSpanElement>(null)
   const drag = useRef<{ x: number; y: number } | null>(null)
   const viewRef = useRef<Camera>({ x: 0, y: 0, scale: 1 })
   const rafRef = useRef<number | null>(null)
@@ -304,12 +311,16 @@ export function RelationshipGraph({
   const paintView = useCallback((next: Camera) => {
     const node = canvasRef.current
     if (node) node.style.transform = formatTransform(next)
+    const zoomNode = zoomLabelRef.current
+    if (zoomNode) zoomNode.textContent = `${Math.round(next.scale * 100)}%`
   }, [])
 
   const scheduleView = useCallback(
     (next: Camera) => {
       interactingRef.current = true
       viewRef.current = next
+      const zoomNode = zoomLabelRef.current
+      if (zoomNode) zoomNode.textContent = `${Math.round(next.scale * 100)}%`
       if (rafRef.current !== null) return
       let invoked = false
       const id = requestAnimationFrame(() => {
@@ -350,7 +361,10 @@ export function RelationshipGraph({
   }, [])
 
   useLayoutEffect(() => {
-    if (interactingRef.current) return
+    if (interactingRef.current) {
+      paintView(viewRef.current)
+      return
+    }
     viewRef.current = view
     paintView(view)
   }, [paintView, view])
@@ -377,7 +391,6 @@ export function RelationshipGraph({
         y: y - (y - current.y) * ratio,
       }
       scheduleView(next)
-      setView(next)
       scheduleCommit()
     }
     element.addEventListener('wheel', wheel, { passive: false })
@@ -444,7 +457,7 @@ export function RelationshipGraph({
             合并共同区
           </Label>
         )}
-        <span className="text-xs tabular-nums" aria-live="polite">
+        <span ref={zoomLabelRef} className="text-xs tabular-nums" aria-live="polite">
           {Math.round(view.scale * 100)}%
         </span>
         <Button size="xs" variant="outline" onClick={fit}>
@@ -543,7 +556,7 @@ export function RelationshipGraph({
                   <path
                     key={group.id}
                     data-group-region={group.id}
-                    d={regionOutline(model.mergedRegions.get(group.id)!)}
+                    d={model.regionOutlines.get(group.id) ?? ''}
                     fill={group.colors?.[0] ?? '#888888'}
                     fillOpacity={0.12 * (group.opacity ?? 1)}
                     stroke={group.colors?.[0] ?? '#888888'}

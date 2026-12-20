@@ -1,10 +1,11 @@
-from pathlib import Path
-
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-import zipfile
-
 from functools import partial
+from pathlib import Path
+
+import os
+import pytest
+import zipfile
 
 from src.host.registry import Registry
 from src.host.transfer_service import TransferService
@@ -102,7 +103,33 @@ def test_export_excludes_a_memorix_runtime_writer_lock(monkeypatch, tmp_path) ->
         assert "data/.a_memorix_runtime_writer.lock" not in names
 
 
-def test_cancel_export_marks_job_cancelled_immediately(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("operation", ["scandir", "resolve", "open"])
+def test_export_reports_inaccessible_entries(monkeypatch, tmp_path: Path, operation: str) -> None:
+    client = _build_client(monkeypatch, tmp_path)
+    directory = data_transfer._PROJECT_ROOT / "data" / "nested"
+    directory.mkdir()
+    source = directory / "data.db"
+    source.write_bytes(b"data")
+    owner, blocked = (os, directory) if operation == "scandir" else (Path, source)
+    original = getattr(owner, operation)
+
+    def denied(path, *args, **kwargs):
+        if path == blocked or path == str(blocked):
+            raise PermissionError(13, "access denied", str(path))
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(owner, operation, denied)
+        job_id = client.post("/data-transfer/export", json={}).json()["job_id"]
+
+    job = client.get(f"/data-transfer/jobs/{job_id}").json()
+    assert job["status"] == "failed"
+    assert str(blocked) in job["error"]
+    assert job["download_url"] is None
+    assert not list(data_transfer._TRANSFER_TEMP_DIR.iterdir())
+
+
+def test_cancel_export_requests_worker_cleanup(monkeypatch, tmp_path) -> None:
     client = _build_client(monkeypatch, tmp_path)
     job = data_transfer._new_job("export")
     job.status = "running"
@@ -111,8 +138,8 @@ def test_cancel_export_marks_job_cancelled_immediately(monkeypatch, tmp_path) ->
     response = client.post(f"/data-transfer/export/{job.job_id}/cancel")
 
     assert response.status_code == 200
-    assert response.json()["status"] == "cancelled"
-    assert response.json()["message"] == "导出已取消"
+    assert response.json()["status"] == "running"
+    assert response.json()["message"] == "正在取消导出"
     assert data_transfer._jobs[job.job_id].cancel_requested is True
 
 
@@ -161,9 +188,73 @@ def test_import_writes_only_selected_parts(monkeypatch, tmp_path) -> None:
         )
 
     assert response.status_code == 200
-    job_id = response.json()["job_id"]
+    payload = response.json()
+    assert payload["kind"] == "import"
+    assert payload["status"] == "pending"
+    assert payload["progress"] == 0
+    job_id = payload["job_id"]
     status_response = client.get(f"/data-transfer/jobs/{job_id}")
     assert status_response.status_code == 200
     assert status_response.json()["status"] == "completed"
     assert (project_root / "config" / "imported.toml").read_text(encoding="utf-8") == "value = 1"
     assert not (project_root / "logs" / "imported.log").exists()
+
+
+def test_host_register_data_transfer_router_skips_cleanup_on_polling(monkeypatch, tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from src.host.data_transfer import register_data_transfer
+
+    bot_root = tmp_path / "bot"
+    for dirname in ("config", "data"):
+        (bot_root / dirname).mkdir(parents=True)
+    (bot_root / "config" / "bot_config.toml").write_text("[inner]\n", encoding="utf-8")
+    (bot_root / "data" / "MaiBot.db").write_text("db", encoding="utf-8")
+
+    registry = Registry(tmp_path)
+    registry.create()
+    bot = registry.add_bot("demo", bot_root, owned=True, initialization="initialized")
+    workspace = SimpleNamespace(registry=registry, host_directory=tmp_path / "host")
+
+    async def transfer_data(_bot_id, operation, *args, **_kwargs):
+        operation(*args)
+
+    maintenance = SimpleNamespace(
+        supervisor=SimpleNamespace(workspace=workspace),
+        transfer_data=transfer_data,
+    )
+
+    cleanup_calls = 0
+    original_cleanup = TransferService.cleanup_transfer_temp_files
+
+    def counting_cleanup(self: TransferService) -> int:
+        nonlocal cleanup_calls
+        cleanup_calls += 1
+        return original_cleanup(self)
+
+    monkeypatch.setattr(TransferService, "cleanup_transfer_temp_files", counting_cleanup)
+    monkeypatch.setattr("src.host.data_transfer.portable_config", lambda *_args: ([], set()))
+
+    app = FastAPI()
+    register_data_transfer(app, maintenance, lambda: None)  # type: ignore[arg-type]
+    client = TestClient(app)
+
+    base = f"/api/host/bots/{bot.bot_id}/proxy/api/webui/data-transfer"
+    assert client.get("/api/host/bots/missing/proxy/api/webui/data-transfer/exports").status_code == 404
+
+    created = client.post(f"{base}/export", json={})
+    assert created.status_code == 200
+    job_id = created.json()["job_id"]
+    after_create = cleanup_calls
+    assert after_create == 2
+
+    polled = client.get(f"{base}/jobs/{job_id}")
+    assert polled.status_code == 200
+    assert polled.json()["status"] == "completed"
+    listed = client.get(f"{base}/exports")
+    assert listed.status_code == 200 and len(listed.json()) == 1
+    assert cleanup_calls == after_create
+
+    deleted = client.delete(f"{base}/jobs/{job_id}")
+    assert deleted.status_code == 200 and deleted.json() == {"success": True}
+    assert cleanup_calls == after_create + 1

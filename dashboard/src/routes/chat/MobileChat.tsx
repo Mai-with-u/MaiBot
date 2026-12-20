@@ -10,7 +10,7 @@ import {
   UsersRound,
 } from 'lucide-react'
 import { motion } from 'motion/react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -145,19 +145,47 @@ export function MobileFloatingHeader({ children }: MobileFloatingHeaderProps) {
   )
 }
 
+const rowTimeFormatters = new Map<string, Intl.DateTimeFormat>()
+const rowDateFormatters = new Map<string, Intl.DateTimeFormat>()
+const rowRelativeDayFormatters = new Map<string, Intl.RelativeTimeFormat>()
+
+function getCachedFormatter<T>(cache: Map<string, T>, key: string, create: () => T): T {
+  let formatter = cache.get(key)
+  if (!formatter) {
+    if (cache.size >= 16) cache.clear()
+    formatter = create()
+    cache.set(key, formatter)
+  }
+  return formatter
+}
+
 /** 会话行的时间：今天显示时刻，昨天显示「昨天」，更早显示日期 */
-function formatRowTime(seconds: number | undefined, language: string): string {
+function formatRowTime(
+  seconds: number | undefined,
+  language: string,
+  startOfToday: number
+): string {
   if (!seconds) return ''
   const date = new Date(seconds * 1000)
-  const now = new Date()
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
   if (date.getTime() >= startOfToday) {
-    return new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit' }).format(date)
+    return getCachedFormatter(
+      rowTimeFormatters,
+      language,
+      () => new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit' })
+    ).format(date)
   }
   if (date.getTime() >= startOfToday - 86400_000) {
-    return new Intl.RelativeTimeFormat(language, { numeric: 'auto' }).format(-1, 'day')
+    return getCachedFormatter(
+      rowRelativeDayFormatters,
+      language,
+      () => new Intl.RelativeTimeFormat(language, { numeric: 'auto' })
+    ).format(-1, 'day')
   }
-  return new Intl.DateTimeFormat(language, { month: 'numeric', day: 'numeric' }).format(date)
+  return getCachedFormatter(
+    rowDateFormatters,
+    language,
+    () => new Intl.DateTimeFormat(language, { month: 'numeric', day: 'numeric' })
+  ).format(date)
 }
 
 interface SwipeAction {
@@ -373,7 +401,7 @@ interface MobileChatListProps {
 }
 
 /** 手机端会话列表：点按进入全屏对话页，左滑露出设置/关闭 */
-export function MobileChatList({
+export const MobileChatList = memo(function MobileChatList({
   agentEnabled = false,
   onOpenAgent,
   tabs,
@@ -393,18 +421,36 @@ export function MobileChatList({
   const [query, setQuery] = useState('')
   const language = i18n.resolvedLanguage ?? i18n.language
   const normalizedQuery = query.trim().toLowerCase()
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
 
-  const visibleTabs = tabs.filter(
-    (tab) =>
-      !normalizedQuery ||
-      getChatTabDisplayName(tab, t('chat.botNameFallback')).toLowerCase().includes(normalizedQuery)
+  const visibleTabs = useMemo(
+    () =>
+      normalizedQuery
+        ? tabs.filter((tab) =>
+            getChatTabDisplayName(tab, t('chat.botNameFallback'))
+              .toLowerCase()
+              .includes(normalizedQuery)
+          )
+        : tabs,
+    [normalizedQuery, t, tabs]
   )
-  const visibleObserved = Array.from(observedSessions.values())
-    .filter((session) => session.platform !== 'internal')
-    .sort((a, b) => b.lastActivity - a.lastActivity)
-    .filter(
-      (session) => !normalizedQuery || session.sessionName.toLowerCase().includes(normalizedQuery)
-    )
+  const sortedObserved = useMemo(
+    () =>
+      Array.from(observedSessions.values())
+        .filter((session) => session.platform !== 'internal')
+        .sort((a, b) => b.lastActivity - a.lastActivity),
+    [observedSessions]
+  )
+  const visibleObserved = useMemo(
+    () =>
+      normalizedQuery
+        ? sortedObserved.filter((session) =>
+            session.sessionName.toLowerCase().includes(normalizedQuery)
+          )
+        : sortedObserved,
+    [normalizedQuery, sortedObserved]
+  )
 
   const localSection = (
     // 与麦麦的会话固定在最上面
@@ -432,7 +478,7 @@ export function MobileChatList({
               title={displayName}
               badge={tab.type === 'virtual' ? t('chat.sidebar.virtualBadge') : undefined}
               preview={lastMessage?.content || t('chat.sidebar.emptyPreview')}
-              time={formatRowTime(lastMessage?.timestamp, language)}
+              time={formatRowTime(lastMessage?.timestamp, language, startOfToday)}
               onOpen={() => onOpenTab(tab.id)}
             />
           </SwipeRow>
@@ -491,7 +537,7 @@ export function MobileChatList({
                     : t('chat.sidebar.observedBadge')
                 }
                 preview={preview}
-                time={formatRowTime(session.lastActivity, language)}
+                time={formatRowTime(session.lastActivity, language, startOfToday)}
                 onOpen={() => onOpenObserved(session.sessionId)}
               />
             </SwipeRow>
@@ -545,7 +591,7 @@ export function MobileChatList({
       </div>
     </div>
   )
-}
+})
 
 interface MobileChatRoomBarProps {
   title: string
@@ -579,7 +625,7 @@ export function MobileChatRoomBar({
   const { t } = useTranslation()
   const avatarInputRef = useRef<HTMLInputElement>(null)
   const userAvatarUrl = useResolvedAvatarUrl(
-    userAvatar?.userAvatarVersion ? 'webui' : undefined,
+    userAvatar?.userAvatarVersion ? 'internal' : undefined,
     userAvatar?.userId,
     'user',
     userAvatar?.userAvatarVersion

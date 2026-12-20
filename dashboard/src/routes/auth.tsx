@@ -17,7 +17,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { useTheme } from '@/components/use-theme'
 
-import { checkAuthStatus, getSetupStatus } from '@/lib/auth'
+import { getAuthStatus, type SetupStatus } from '@/lib/auth'
 import { authApi } from '@/lib/http'
 import { cn } from '@/lib/utils'
 import { APP_FULL_NAME } from '@/lib/version'
@@ -92,7 +92,10 @@ function AuthRetroGears() {
   )
 }
 
-function resolvePostAuthTarget(): '/' | '/chat/embed' | '/plugins' | '/config/bot' {
+function resolvePostAuthTarget(
+  status: SetupStatus
+): '/' | '/setup' | '/chat/embed' | '/plugins' | '/config/bot' {
+  if (status.requires_custom_token || status.is_first_setup) return '/setup'
   if (typeof window === 'undefined') return '/'
   if (readPersonalityImport() !== null) return '/config/bot'
   if (readMarketInstall()) return '/plugins'
@@ -182,55 +185,41 @@ export function AuthPage() {
   }
 
   const verifyToken = useCallback(
-    async (rawToken: string): Promise<boolean> => {
+    async (rawToken: string): Promise<void> => {
       const trimmed = rawToken.trim()
       setError('')
 
       if (!trimmed) {
         setError(t('auth.tokenRequired'))
-        return false
+        return
       }
 
       setIsValidating(true)
       try {
         // 向后端发送请求验证 token（后端会设置 HttpOnly Cookie）。
         // 走 authApi：401（token 错误）透传后端信息，不触发整页跳转。
-        const data = await authApi.post<{
-          valid: boolean
-          is_first_setup?: boolean
-          requires_custom_token?: boolean
-          message?: string
-        }>('/api/webui/auth/verify', {
-          body: { token: trimmed },
-          errorMessage: t('auth.verifyFailed'),
-        })
-
-        if (data.valid) {
-          // Token 验证成功，Cookie 已由后端设置
-          // 等待一小段时间确保 Cookie 已设置
-          await new Promise((resolve) => setTimeout(resolve, 100))
-
-          // 再次检查认证状态
-          await checkAuthStatus()
-
-          // 直接使用验证响应中的 is_first_setup 字段，避免额外请求
-          if (data.requires_custom_token || data.is_first_setup) {
-            navigate({ to: '/setup' })
-          } else if (getHostRuntime().host) {
-            window.location.assign(resolvePostAuthTarget())
-          } else {
-            navigate({ to: resolvePostAuthTarget() })
+        const data = await authApi.post<SetupStatus & { valid: boolean; message?: string }>(
+          '/api/webui/auth/verify',
+          {
+            body: { token: trimmed },
+            errorMessage: t('auth.verifyFailed'),
           }
-          return true
+        )
+        if (!data.valid) {
+          console.error('Token 验证失败:', data.message)
+          setError(data.message || t('auth.verifyFailed'))
+          return
         }
 
-        console.error('Token 验证失败:', data.message)
-        setError(data.message || t('auth.verifyFailed'))
-        return false
+        const to = resolvePostAuthTarget(data)
+        if (to !== '/setup' && getHostRuntime().host) {
+          window.location.assign(to)
+        } else {
+          navigate({ to })
+        }
       } catch (err) {
         console.error('Token 验证错误:', err)
         setError(err instanceof Error ? err.message : t('auth.connFailed'))
-        return false
       } finally {
         setIsValidating(false)
       }
@@ -249,20 +238,12 @@ export function AuthPage() {
     let retryTimer: ReturnType<typeof setTimeout> | undefined
     const verifyAuth = async () => {
       try {
-        const isAuth = await checkAuthStatus(controller.signal)
+        const status = await getAuthStatus(controller.signal)
         if (controller.signal.aborted) return
-        if (isAuth) {
+        if (status.authenticated) {
           // 已登录场景下，URL 中残留的 token 也清掉，避免外泄。
           stripTokenFromUrl()
-          const setupStatus = await getSetupStatus(controller.signal)
-          if (controller.signal.aborted) return
-          if (!setupStatus) throw new Error(t('auth.connFailed'))
-          navigate({
-            to:
-              setupStatus.requires_custom_token || setupStatus.is_first_setup
-                ? '/setup'
-                : resolvePostAuthTarget(),
-          })
+          navigate({ to: resolvePostAuthTarget(status) })
           return
         }
 
@@ -292,7 +273,7 @@ export function AuthPage() {
       controller.abort()
       clearTimeout(retryTimer)
     }
-  }, [navigate, extractUrlToken, stripTokenFromUrl, verifyToken, t])
+  }, [navigate, extractUrlToken, stripTokenFromUrl, verifyToken])
 
   // 正在检查认证状态时显示加载
   if (checkingAuth) {

@@ -1,81 +1,50 @@
-/**
- * useFeatureStatus —— 功能启用状态领域 hook（页面逻辑下沉）。
- *
- * 收编 index.tsx 的 featureStatus 状态机与 fetchFeatureStatus：
- * 通过 getBotConfigCached / getModelConfigCached 解析记忆（a_memorix.plugin.enabled）
- * 与视觉（model_task_config.vlm.model_list 是否含有效模型）开关。
- */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
+import type { LightStatus } from '@/components/ui/status-light'
 import { getBotConfigCached, getModelConfigCached } from '@/lib/config-api'
 
-import type { FeatureStatus } from '../types'
+async function readMemoryEnabled() {
+  const config = await getBotConfigCached()
+  const memory = config.a_memorix as { plugin?: { enabled?: boolean } } | undefined
+  const enabled = memory?.plugin?.enabled
+  if (typeof enabled !== 'boolean') throw new Error('a_memorix.plugin.enabled 必须是布尔值')
+  return enabled
+}
 
-export function useFeatureStatus() {
-  const [featureStatus, setFeatureStatus] = useState<FeatureStatus>({
-    memoryEnabled: false,
-    visualEnabled: false,
-  })
-
-  // 使用 ref 跟踪组件是否已卸载，防止内存泄漏
-  const isMountedRef = useRef(true)
-  useEffect(() => {
-    isMountedRef.current = true
-    return () => {
-      isMountedRef.current = false
-    }
-  }, [])
-
-  const fetchFeatureStatus = useCallback(async () => {
-    try {
-      // 用 allSettled：模型配置可独立失败而不影响主配置（保留原 modelConfigResult.success 容错）
-      const [botConfigResult, modelConfigResult] = await Promise.allSettled([
-        getBotConfigCached(),
-        getModelConfigCached(),
-      ])
-
-      if (!isMountedRef.current || botConfigResult.status !== 'fulfilled') return
-
-      const botPayload = botConfigResult.value as { config?: Record<string, unknown> } & Record<
-        string,
-        unknown
-      >
-      const botConfig = (botPayload.config ?? botPayload) as Record<string, unknown>
-      const memorixConfig = (botConfig.a_memorix ?? {}) as Record<string, unknown>
-      const memorixPlugin = (memorixConfig.plugin ?? {}) as Record<string, unknown>
-
-      const modelPayload =
-        modelConfigResult.status === 'fulfilled'
-          ? (modelConfigResult.value as { config?: Record<string, unknown> } & Record<
-              string,
-              unknown
-            >)
-          : {}
-      const modelConfig = (modelPayload.config ?? modelPayload) as Record<string, unknown>
-      const taskConfig = (modelConfig.model_task_config ?? {}) as Record<string, unknown>
-      const vlmTask = (taskConfig.vlm ?? {}) as Record<string, unknown>
-      const vlmModelList = Array.isArray(vlmTask.model_list) ? vlmTask.model_list : []
-      const hasVlmModel = vlmModelList.some(
-        (modelName) => String(modelName ?? '').trim().length > 0
-      )
-
-      setFeatureStatus({
-        memoryEnabled: memorixPlugin.enabled === true,
-        visualEnabled: hasVlmModel,
-      })
-    } catch (error) {
-      console.error('获取功能启用状态失败:', error)
-      if (isMountedRef.current) {
-        setFeatureStatus({
-          memoryEnabled: false,
-          visualEnabled: false,
-        })
-      }
-    }
-  }, [])
-
-  return {
-    featureStatus,
-    fetchFeatureStatus,
+async function readVisualEnabled() {
+  const config = await getModelConfigCached()
+  const tasks = config.model_task_config as { vlm?: { model_list?: string[] } } | undefined
+  const models = tasks?.vlm?.model_list
+  if (!Array.isArray(models) || models.some((name) => typeof name !== 'string')) {
+    throw new Error('model_task_config.vlm.model_list 必须是模型名称列表')
   }
+  return models.some((name) => name.trim().length > 0)
+}
+
+function useFeatureLight(name: string, read: () => Promise<boolean>): LightStatus {
+  const [status, setStatus] = useState<LightStatus>('mixed')
+  useEffect(() => {
+    let cancelled = false
+    read().then(
+      (enabled) => {
+        if (!cancelled) setStatus(enabled ? 'on' : 'off')
+      },
+      (error) => {
+        if (cancelled) return
+        console.error(`读取${name}启用状态失败`, error)
+        setStatus('error')
+      }
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [name, read])
+  return status
+}
+
+/** 记忆和视觉分别读取主配置与模型配置，独立显示加载、失败和开关状态。 */
+export function useFeatureStatus() {
+  const memory = useFeatureLight('记忆', readMemoryEnabled)
+  const visual = useFeatureLight('视觉', readVisualEnabled)
+  return { memory, visual }
 }

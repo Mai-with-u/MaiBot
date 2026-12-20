@@ -3,16 +3,15 @@
  *
  * 收编导入任务队列相关的服务端状态与交互：
  * - 任务列表（tasks）与导入设置（settings）走 useQuery，仅在导入面板激活时拉取（enabled: active）；
- * - 轮询刷新任务进度
- *   （refetchInterval = active ? importPollInterval : false）；
- * - 选中任务详情与分块分页仍以本地 state + 命令式加载维持（依赖用户选择，不适合纯查询缓存）；
+ * - 轮询刷新任务进度：仅在面板激活且存在活跃（运行中/排队中）任务时启用；
+ * - 选中任务详情与分块走受 active && detailOpen && selectedImportTaskId 门控的声明式 useQuery；
  * - 队列读失败用 importErrorText 局部呈现，取消/重试写失败仍走全局 toast。
  *
  * 与 useImportForm 共享 settings 查询（同 queryKey 由 React Query 去重），表单侧负责默认值 seed 与别名联动。
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { useToast } from '@/hooks/use-toast'
 import {
@@ -22,11 +21,11 @@ import {
   getMemoryImportTaskChunks,
   getMemoryImportTasks,
   retryMemoryImportTask,
-  type MemoryImportChunkListPayload,
   type MemoryImportChunkPayload,
   type MemoryImportFilePayload,
   type MemoryImportRetrySummary,
   type MemoryImportSettings,
+  type MemoryImportTaskListPayload,
   type MemoryImportTaskPayload,
 } from '@/lib/memory-api'
 
@@ -35,6 +34,8 @@ import { IMPORT_CHUNK_PAGE_SIZE, QUEUED_IMPORT_STATUS, RUNNING_IMPORT_STATUS } f
 export interface UseImportQueueOptions {
   /** 导入面板是否激活；非激活时不拉取、不轮询 */
   active: boolean
+  /** 任务详情弹窗是否打开；关闭时不拉取详情与分块（默认 true 以兼容仅测队列 hook 的调用方） */
+  detailOpen?: boolean
   /** 重试时构建 overrides 的回调，由表单 hook 提供当前公共参数（拆分前 retry 直接读表单参数） */
   buildRetryOverrides?: () => Record<string, unknown>
 }
@@ -70,11 +71,18 @@ export interface UseImportQueueResult {
   invalidate: () => void
 }
 
+function isImportTaskActive(task: MemoryImportTaskPayload): boolean {
+  const status = String(task.status ?? '').trim()
+  return RUNNING_IMPORT_STATUS.has(status) || QUEUED_IMPORT_STATUS.has(status)
+}
+
 export function useImportQueue({
   active,
+  detailOpen = true,
   buildRetryOverrides,
 }: UseImportQueueOptions): UseImportQueueResult {
   const { toast } = useToast()
+  const queryClient = useQueryClient()
 
   // 导入设置：仅用于派生轮询间隔；与 useImportForm 共享同一查询缓存
   const settingsQuery = useQuery({
@@ -88,152 +96,302 @@ export function useImportQueue({
     [importSettings.poll_interval_ms]
   )
 
-  // 导入任务列表：在面板激活期间轮询刷新任务进度。
+  const cachedTasksData = queryClient.getQueryData<MemoryImportTaskListPayload>([
+    'memory-import',
+    'tasks',
+  ])
+  const hasCachedActiveTasks = (cachedTasksData?.items ?? []).some(isImportTaskActive)
+
+  // 导入任务列表：队列存在活跃任务时按 poll_interval_ms 轮询；空闲时仅在窗口聚焦/页面重现时自动补刷外部任务。
   const tasksQuery = useQuery({
     queryKey: ['memory-import', 'tasks'],
     queryFn: () => getMemoryImportTasks(20),
     enabled: active,
-    refetchInterval: active ? importPollInterval : false,
+    refetchInterval: active && hasCachedActiveTasks ? importPollInterval : false,
+    refetchOnWindowFocus: active ? 'always' : false,
   })
+  const { refetch: refetchTasks } = tasksQuery
   const importTasks = useMemo(() => tasksQuery.data?.items ?? [], [tasksQuery.data?.items])
 
+  useEffect(() => {
+    if (!active || typeof document === 'undefined') {
+      return
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refetchTasks()
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }, [active, refetchTasks])
+
   const invalidate = useCallback(() => {
-    void tasksQuery.refetch()
-  }, [tasksQuery])
+    void refetchTasks()
+  }, [refetchTasks])
 
   // 队列读失败：局部 importErrorText 呈现（沿用原 refreshImportQueue 的错误文案语义）
   const [importErrorText, setImportErrorText] = useState('')
-
   const [selectedImportTaskId, setSelectedImportTaskId] = useState('')
-  const [selectedImportTask, setSelectedImportTask] = useState<MemoryImportTaskPayload | null>(null)
-  const [selectedImportTaskLoading, setSelectedImportTaskLoading] = useState(false)
   const [selectedImportFileId, setSelectedImportFileId] = useState('')
   const [importChunkOffset, setImportChunkOffset] = useState(0)
-  const [importChunksPayload, setImportChunksPayload] =
-    useState<MemoryImportChunkListPayload | null>(null)
-  const [importChunksLoading, setImportChunksLoading] = useState(false)
 
-  // 任务列表查询失败时同步到局部错误文案
+  const silentDetailToastRef = useRef(false)
+  const lastHandledDetailErrorAtRef = useRef(0)
+  const lastHandledChunksErrorAtRef = useRef(0)
+  const detailOpenRef = useRef(detailOpen)
+  detailOpenRef.current = detailOpen
+  const pendingDetailInvalidateTaskIdRef = useRef('')
+  const lastActiveTaskRef = useRef<{ taskId: string; active: boolean } | null>(null)
+
+  // 选中任务摘要与活跃态：统一列表摘要与详情的活跃状态判定，避免任一侧切终态后详情冻结或分块继续轮询
+  const selectedImportTaskSummary = useMemo(() => {
+    if (!selectedImportTaskId) {
+      return null
+    }
+    return importTasks.find((task) => task.task_id === selectedImportTaskId) ?? null
+  }, [importTasks, selectedImportTaskId])
+
+  const detailEnabled = active && detailOpen && Boolean(selectedImportTaskId)
+  const selectedTaskSummaryActive = selectedImportTaskSummary
+    ? isImportTaskActive(selectedImportTaskSummary)
+    : false
+  const cachedDetailTask = selectedImportTaskId
+    ? queryClient.getQueryData<MemoryImportTaskPayload>([
+        'memory-import',
+        'task',
+        selectedImportTaskId,
+      ])
+    : undefined
+  const selectedTaskDetailActive = cachedDetailTask
+    ? isImportTaskActive(cachedDetailTask)
+    : selectedTaskSummaryActive
+  const selectedTaskActive =
+    selectedImportTaskSummary && cachedDetailTask
+      ? selectedTaskSummaryActive && selectedTaskDetailActive
+      : selectedTaskSummaryActive || selectedTaskDetailActive
+
+  const detailQuery = useQuery({
+    queryKey: ['memory-import', 'task', selectedImportTaskId],
+    queryFn: async () => {
+      const payload = await getMemoryImportTask(selectedImportTaskId, false)
+      if (!payload.success || !payload.task) {
+        throw new Error(payload.error || '任务不存在')
+      }
+      return payload.task
+    },
+    enabled: detailEnabled,
+    refetchInterval: detailEnabled && selectedTaskActive ? importPollInterval : false,
+  })
+  const { refetch: refetchDetail } = detailQuery
+
+  const selectedImportTask = detailEnabled ? (detailQuery.data ?? null) : null
+  const selectedImportFiles = useMemo(() => {
+    return Array.isArray(selectedImportTask?.files) ? selectedImportTask.files : []
+  }, [selectedImportTask?.files])
+
+  const effectiveImportFileId = useMemo(() => {
+    if (!detailEnabled || selectedImportFiles.length === 0) {
+      return ''
+    }
+    if (
+      selectedImportFileId &&
+      selectedImportFiles.some((file) => file.file_id === selectedImportFileId)
+    ) {
+      return selectedImportFileId
+    }
+    return String(selectedImportFiles[0]?.file_id ?? '')
+  }, [detailEnabled, selectedImportFileId, selectedImportFiles])
+
+  const chunksEnabled = detailEnabled && Boolean(effectiveImportFileId)
+
+  const chunksQuery = useQuery({
+    queryKey: [
+      'memory-import',
+      'task-chunks',
+      selectedImportTaskId,
+      effectiveImportFileId,
+      importChunkOffset,
+      IMPORT_CHUNK_PAGE_SIZE,
+    ],
+    queryFn: async () => {
+      const payload = await getMemoryImportTaskChunks(
+        selectedImportTaskId,
+        effectiveImportFileId,
+        importChunkOffset,
+        IMPORT_CHUNK_PAGE_SIZE
+      )
+      if (!payload.success) {
+        throw new Error(payload.error || '加载分块详情失败')
+      }
+      return payload
+    },
+    enabled: chunksEnabled,
+    refetchInterval: chunksEnabled && selectedTaskActive ? importPollInterval : false,
+  })
+  const { refetch: refetchChunks } = chunksQuery
+
+  // 选中任务由活跃态进入终态时，强制对详情与分块做最后一次补拉，保证弹窗与分块停在最终状态
+  useEffect(() => {
+    if (!active || !selectedImportTaskId) {
+      lastActiveTaskRef.current = null
+      return
+    }
+    const previous = lastActiveTaskRef.current
+    lastActiveTaskRef.current = { taskId: selectedImportTaskId, active: selectedTaskActive }
+    if (previous?.taskId !== selectedImportTaskId || !previous.active || selectedTaskActive) {
+      return
+    }
+    if (detailEnabled) {
+      void refetchDetail()
+      if (chunksEnabled) {
+        void refetchChunks()
+      }
+    }
+    if (selectedTaskSummaryActive) {
+      void refetchTasks()
+    }
+  }, [
+    active,
+    chunksEnabled,
+    detailEnabled,
+    refetchChunks,
+    refetchDetail,
+    refetchTasks,
+    selectedImportTaskId,
+    selectedTaskActive,
+    selectedTaskSummaryActive,
+  ])
+
+  // 当通过 openTaskDetail 打开已选中的任务详情弹窗时，在 detailOpen 真正生效后刷新缓存
+  useEffect(() => {
+    if (!active || !detailOpen || !selectedImportTaskId) {
+      return
+    }
+    if (pendingDetailInvalidateTaskIdRef.current !== selectedImportTaskId) {
+      return
+    }
+    pendingDetailInvalidateTaskIdRef.current = ''
+    const detailState = queryClient.getQueryState(['memory-import', 'task', selectedImportTaskId])
+    if (detailState && detailState.dataUpdatedAt > 0) {
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', selectedImportTaskId] }),
+        queryClient.invalidateQueries({
+          queryKey: ['memory-import', 'task-chunks', selectedImportTaskId],
+        }),
+      ])
+    }
+  }, [active, detailOpen, queryClient, selectedImportTaskId])
+
+  // 任务列表查询失败时同步到局部错误文案；恢复成功后清除
   const tasksError = tasksQuery.error
   useEffect(() => {
     if (tasksError) {
       setImportErrorText(tasksError instanceof Error ? tasksError.message : '刷新导入任务失败')
+      return
     }
-  }, [tasksError])
+    if (tasksQuery.isSuccess && !detailQuery.error && !chunksQuery.error) {
+      setImportErrorText('')
+    }
+  }, [chunksQuery.error, detailQuery.error, tasksError, tasksQuery.isSuccess])
 
-  const loadImportChunks = useCallback(
-    async (taskId: string, fileId: string, offset: number = 0, silent: boolean = false) => {
-      if (!taskId || !fileId) {
-        setImportChunksPayload(null)
-        return
-      }
-      try {
-        setImportChunksLoading(true)
-        const payload = await getMemoryImportTaskChunks(
-          taskId,
-          fileId,
-          offset,
-          IMPORT_CHUNK_PAGE_SIZE
-        )
-        if (!payload.success) {
-          throw new Error(payload.error || '加载分块详情失败')
-        }
-        setImportChunksPayload(payload)
-        setImportErrorText('')
-      } catch (error) {
-        const message = error instanceof Error ? error.message : '加载分块详情失败'
-        setImportChunksPayload(null)
-        setImportErrorText(message)
-        if (!silent) {
-          toast({
-            title: '加载分块详情失败',
-            description: message,
-            variant: 'destructive',
-          })
-        }
-      } finally {
-        setImportChunksLoading(false)
-      }
-    },
-    [toast]
-  )
+  // 详情查询失败时同步错误文案并按需提示 toast
+  useEffect(() => {
+    if (!detailEnabled || !detailQuery.error || detailQuery.errorUpdatedAt === 0) {
+      return
+    }
+    if (lastHandledDetailErrorAtRef.current === detailQuery.errorUpdatedAt) {
+      return
+    }
+    lastHandledDetailErrorAtRef.current = detailQuery.errorUpdatedAt
+    const message =
+      detailQuery.error instanceof Error ? detailQuery.error.message : '加载导入任务详情失败'
+    setImportErrorText(message)
+    if (!silentDetailToastRef.current) {
+      toast({
+        title: '加载导入任务详情失败',
+        description: message,
+        variant: 'destructive',
+      })
+    }
+  }, [detailEnabled, detailQuery.error, detailQuery.errorUpdatedAt, toast])
 
-  const loadImportTaskDetail = useCallback(
-    async (taskId: string, silent: boolean = false) => {
-      if (!taskId) {
-        setSelectedImportTask(null)
+  // 分块查询失败时同步错误文案并按需提示 toast
+  useEffect(() => {
+    if (!chunksEnabled || !chunksQuery.error || chunksQuery.errorUpdatedAt === 0) {
+      return
+    }
+    if (lastHandledChunksErrorAtRef.current === chunksQuery.errorUpdatedAt) {
+      return
+    }
+    lastHandledChunksErrorAtRef.current = chunksQuery.errorUpdatedAt
+    const message =
+      chunksQuery.error instanceof Error ? chunksQuery.error.message : '加载分块详情失败'
+    setImportErrorText(message)
+    if (!silentDetailToastRef.current) {
+      toast({
+        title: '加载分块详情失败',
+        description: message,
+        variant: 'destructive',
+      })
+    }
+  }, [chunksEnabled, chunksQuery.error, chunksQuery.errorUpdatedAt, toast])
+
+  // 任务加载后若未选中任务则自动选第一个；选中任务已不在列表则切到第一项或清空
+  useEffect(() => {
+    if (!active || !tasksQuery.isFetched) {
+      return
+    }
+    if (importTasks.length <= 0) {
+      if (selectedImportTaskId) {
+        setSelectedImportTaskId('')
         setSelectedImportFileId('')
-        setImportChunksPayload(null)
-        return
+        setImportChunkOffset(0)
       }
-      try {
-        if (!silent) {
-          setSelectedImportTaskLoading(true)
-        }
-        const payload = await getMemoryImportTask(taskId, false)
-        if (!payload.success || !payload.task) {
-          throw new Error(payload.error || '任务不存在')
-        }
-        const task = payload.task
-        setSelectedImportTask(task)
-        setImportErrorText('')
-        const files = Array.isArray(task.files) ? task.files : []
-        const keepCurrentFile = files.some((file) => file.file_id === selectedImportFileId)
-        const nextFileId = keepCurrentFile ? selectedImportFileId : String(files[0]?.file_id ?? '')
-        const nextOffset = keepCurrentFile ? importChunkOffset : 0
-        if (!keepCurrentFile) {
-          setImportChunkOffset(0)
-        }
-        setSelectedImportFileId(nextFileId)
-        if (nextFileId) {
-          await loadImportChunks(taskId, nextFileId, nextOffset, silent)
-        } else {
-          setImportChunksPayload(null)
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : '加载导入任务详情失败'
-        setSelectedImportTask(null)
-        setSelectedImportFileId('')
-        setImportChunksPayload(null)
-        setImportErrorText(message)
-        if (!silent) {
-          toast({
-            title: '加载导入任务详情失败',
-            description: message,
-            variant: 'destructive',
-          })
-        }
-      } finally {
-        if (!silent) {
-          setSelectedImportTaskLoading(false)
-        }
-      }
-    },
-    [importChunkOffset, loadImportChunks, selectedImportFileId, toast]
-  )
+      return
+    }
+    if (!selectedImportTaskId || !importTasks.some((task) => task.task_id === selectedImportTaskId)) {
+      silentDetailToastRef.current = false
+      setSelectedImportTaskId(importTasks[0].task_id)
+      setSelectedImportFileId('')
+      setImportChunkOffset(0)
+    }
+  }, [active, importTasks, selectedImportTaskId, tasksQuery.isFetched])
 
-  // 命令式刷新队列：触发任务列表查询重拉，并维护选中任务（沿用原 refreshImportQueue 语义）
+  // 命令式刷新队列：触发任务列表查询重拉，并在弹窗打开时同步刷新当前任务详情与分块
   const refreshImportQueue = useCallback(
     async (silent: boolean = false) => {
       try {
-        const result = await tasksQuery.refetch({ throwOnError: true })
+        const result = await refetchTasks({ throwOnError: true })
         const nextTasks = result.data?.items ?? []
         setImportErrorText('')
 
         if (nextTasks.length <= 0) {
           setSelectedImportTaskId('')
-          setSelectedImportTask(null)
           setSelectedImportFileId('')
-          setImportChunksPayload(null)
+          setImportChunkOffset(0)
           return
         }
 
-        setSelectedImportTaskId((currentTaskId) => {
-          if (!currentTaskId || !nextTasks.some((item) => item.task_id === currentTaskId)) {
-            return nextTasks[0].task_id
+        const nextTaskId =
+          !selectedImportTaskId || !nextTasks.some((item) => item.task_id === selectedImportTaskId)
+            ? nextTasks[0].task_id
+            : selectedImportTaskId
+
+        if (nextTaskId !== selectedImportTaskId) {
+          silentDetailToastRef.current = silent
+          setSelectedImportTaskId(nextTaskId)
+          setSelectedImportFileId('')
+          setImportChunkOffset(0)
+        } else if (active && detailOpen) {
+          silentDetailToastRef.current = silent
+          await refetchDetail()
+          if (effectiveImportFileId) {
+            await refetchChunks()
           }
-          return currentTaskId
-        })
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : '刷新导入任务失败'
         setImportErrorText(message)
@@ -246,27 +404,52 @@ export function useImportQueue({
         }
       }
     },
-    [tasksQuery, toast]
+    [
+      active,
+      detailOpen,
+      effectiveImportFileId,
+      refetchChunks,
+      refetchDetail,
+      refetchTasks,
+      selectedImportTaskId,
+      toast,
+    ]
   )
 
   const afterCreated = useCallback(
     async (taskId: string) => {
+      silentDetailToastRef.current = true
       await refreshImportQueue(true)
       if (taskId) {
         setSelectedImportTaskId(taskId)
-        await loadImportTaskDetail(taskId, true)
+        setSelectedImportFileId('')
+        setImportChunkOffset(0)
+        await queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', taskId] })
       }
     },
-    [loadImportTaskDetail, refreshImportQueue]
+    [queryClient, refreshImportQueue]
   )
 
   const selectImportTask = useCallback(
     async (taskId: string) => {
+      silentDetailToastRef.current = false
       setSelectedImportTaskId(taskId)
+      setSelectedImportFileId('')
       setImportChunkOffset(0)
-      await loadImportTaskDetail(taskId)
+      if (active && taskId && taskId === selectedImportTaskId) {
+        if (detailOpenRef.current) {
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', taskId] }),
+            queryClient.invalidateQueries({
+              queryKey: ['memory-import', 'task-chunks', taskId],
+            }),
+          ])
+        } else {
+          pendingDetailInvalidateTaskIdRef.current = taskId
+        }
+      }
     },
-    [loadImportTaskDetail]
+    [active, queryClient, selectedImportTaskId]
   )
 
   const selectImportFile = useCallback(
@@ -274,16 +457,16 @@ export function useImportQueue({
       if (!selectedImportTaskId) {
         return
       }
+      silentDetailToastRef.current = false
       setSelectedImportFileId(fileId)
       setImportChunkOffset(0)
-      await loadImportChunks(selectedImportTaskId, fileId, 0)
     },
-    [loadImportChunks, selectedImportTaskId]
+    [selectedImportTaskId]
   )
 
   const moveImportChunkPage = useCallback(
     async (direction: -1 | 1) => {
-      if (!selectedImportTaskId || !selectedImportFileId) {
+      if (!selectedImportTaskId || !effectiveImportFileId) {
         return
       }
       const nextOffset =
@@ -293,10 +476,10 @@ export function useImportQueue({
       if (nextOffset === importChunkOffset) {
         return
       }
+      silentDetailToastRef.current = false
       setImportChunkOffset(nextOffset)
-      await loadImportChunks(selectedImportTaskId, selectedImportFileId, nextOffset)
     },
-    [importChunkOffset, loadImportChunks, selectedImportFileId, selectedImportTaskId]
+    [effectiveImportFileId, importChunkOffset, selectedImportTaskId]
   )
 
   const cancelSelectedImportTask = useCallback(async () => {
@@ -308,8 +491,14 @@ export function useImportQueue({
       if (!payload.success) {
         throw new Error(payload.error || '取消导入任务失败')
       }
+      silentDetailToastRef.current = true
       await refreshImportQueue(true)
-      await loadImportTaskDetail(selectedImportTaskId, true)
+      await queryClient.invalidateQueries({
+        queryKey: ['memory-import', 'task', selectedImportTaskId],
+      })
+      await queryClient.invalidateQueries({
+        queryKey: ['memory-import', 'task-chunks', selectedImportTaskId],
+      })
       toast({
         title: '已请求取消任务',
         description: `任务 ${selectedImportTaskId.slice(0, 12)} 正在取消`,
@@ -323,7 +512,7 @@ export function useImportQueue({
         variant: 'destructive',
       })
     }
-  }, [loadImportTaskDetail, refreshImportQueue, selectedImportTaskId, toast])
+  }, [queryClient, refreshImportQueue, selectedImportTaskId, toast])
 
   const retrySelectedImportTask = useCallback(async () => {
     if (!selectedImportTaskId) {
@@ -337,12 +526,20 @@ export function useImportQueue({
         throw new Error(payload.error || '重试失败项失败')
       }
       const nextTaskId = String(payload.task?.task_id ?? '')
+      silentDetailToastRef.current = true
       await refreshImportQueue(true)
       if (nextTaskId) {
         setSelectedImportTaskId(nextTaskId)
-        await loadImportTaskDetail(nextTaskId, true)
+        setSelectedImportFileId('')
+        setImportChunkOffset(0)
+        await queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', nextTaskId] })
       } else {
-        await loadImportTaskDetail(selectedImportTaskId, true)
+        await queryClient.invalidateQueries({
+          queryKey: ['memory-import', 'task', selectedImportTaskId],
+        })
+        await queryClient.invalidateQueries({
+          queryKey: ['memory-import', 'task-chunks', selectedImportTaskId],
+        })
       }
       toast({
         title: '重试任务已创建',
@@ -359,37 +556,7 @@ export function useImportQueue({
         variant: 'destructive',
       })
     }
-  }, [buildRetryOverrides, loadImportTaskDetail, refreshImportQueue, selectedImportTaskId, toast])
-
-  // 任务加载后若未选中任务则自动选第一个；选中任务被删除则切到第一个（沿用原 effect 6-7 语义）
-  useEffect(() => {
-    if (!active) {
-      return
-    }
-    if (!selectedImportTaskId && importTasks.length > 0) {
-      void selectImportTask(importTasks[0].task_id)
-    }
-  }, [active, importTasks, selectImportTask, selectedImportTaskId])
-
-  useEffect(() => {
-    if (!active) {
-      return
-    }
-    if (!selectedImportTaskId) {
-      setSelectedImportTask(null)
-      setSelectedImportFileId('')
-      setImportChunksPayload(null)
-      return
-    }
-    if (
-      !importTasks.some((task) => task.task_id === selectedImportTaskId) &&
-      importTasks.length > 0
-    ) {
-      void selectImportTask(importTasks[0].task_id)
-      return
-    }
-    void loadImportTaskDetail(selectedImportTaskId, true)
-  }, [active, importTasks, loadImportTaskDetail, selectImportTask, selectedImportTaskId])
+  }, [buildRetryOverrides, queryClient, refreshImportQueue, selectedImportTaskId, toast])
 
   // 派生：任务分组、选中任务的衍生信息、分块分页
   const runningImportTasks = useMemo(
@@ -409,55 +576,78 @@ export function useImportQueue({
     [importTasks]
   )
 
-  const selectedImportTaskSummary = useMemo(() => {
-    if (!selectedImportTaskId) {
-      return null
-    }
-    return importTasks.find((task) => task.task_id === selectedImportTaskId) ?? null
-  }, [importTasks, selectedImportTaskId])
-
-  const selectedImportFiles = useMemo(() => {
-    return Array.isArray(selectedImportTask?.files) ? selectedImportTask.files : []
-  }, [selectedImportTask?.files])
-
   const selectedImportChunks = useMemo(() => {
-    return Array.isArray(importChunksPayload?.items) ? importChunksPayload.items : []
-  }, [importChunksPayload?.items])
+    return chunksEnabled && Array.isArray(chunksQuery.data?.items) ? chunksQuery.data.items : []
+  }, [chunksEnabled, chunksQuery.data?.items])
 
-  const selectedImportTaskResolved = selectedImportTask ?? selectedImportTaskSummary
+  const selectedImportTaskResolved = selectedImportTaskId
+    ? (selectedImportTask ?? selectedImportTaskSummary)
+    : null
   const selectedImportTaskErrorText = String(selectedImportTaskResolved?.error ?? '').trim()
   const selectedImportRetrySummary = selectedImportTaskResolved?.retry_summary
 
-  const importChunkTotal = Number(importChunksPayload?.total ?? 0)
+  const importChunkTotal = chunksEnabled ? Number(chunksQuery.data?.total ?? 0) : 0
   const canImportChunkPrev = importChunkOffset > 0
   const canImportChunkNext = importChunkOffset + IMPORT_CHUNK_PAGE_SIZE < importChunkTotal
+  const selectedImportTaskLoading = detailEnabled && detailQuery.isLoading
+  const importChunksLoading = chunksEnabled && chunksQuery.isLoading
 
-  return {
-    refreshImportQueue,
-    runningImportTasks,
-    queuedImportTasks,
-    recentImportTasks,
-    selectedImportTaskId,
-    selectImportTask,
-    importPollInterval,
-    importErrorText,
-    cancelSelectedImportTask,
-    retrySelectedImportTask,
-    selectedImportTaskLoading,
-    selectedImportTaskResolved,
-    selectedImportRetrySummary,
-    selectedImportTaskErrorText,
-    selectedImportFiles,
-    selectedImportFileId,
-    selectImportFile,
-    importChunkTotal,
-    importChunkOffset,
-    moveImportChunkPage,
-    canImportChunkPrev,
-    canImportChunkNext,
-    importChunksLoading,
-    selectedImportChunks,
-    afterCreated,
-    invalidate,
-  }
+  return useMemo(
+    () => ({
+      refreshImportQueue,
+      runningImportTasks,
+      queuedImportTasks,
+      recentImportTasks,
+      selectedImportTaskId,
+      selectImportTask,
+      importPollInterval,
+      importErrorText,
+      cancelSelectedImportTask,
+      retrySelectedImportTask,
+      selectedImportTaskLoading,
+      selectedImportTaskResolved,
+      selectedImportRetrySummary,
+      selectedImportTaskErrorText,
+      selectedImportFiles,
+      selectedImportFileId: effectiveImportFileId,
+      selectImportFile,
+      importChunkTotal,
+      importChunkOffset,
+      moveImportChunkPage,
+      canImportChunkPrev,
+      canImportChunkNext,
+      importChunksLoading,
+      selectedImportChunks,
+      afterCreated,
+      invalidate,
+    }),
+    [
+      afterCreated,
+      canImportChunkNext,
+      canImportChunkPrev,
+      cancelSelectedImportTask,
+      effectiveImportFileId,
+      importChunkOffset,
+      importChunkTotal,
+      importChunksLoading,
+      importErrorText,
+      importPollInterval,
+      invalidate,
+      moveImportChunkPage,
+      queuedImportTasks,
+      recentImportTasks,
+      refreshImportQueue,
+      retrySelectedImportTask,
+      runningImportTasks,
+      selectImportFile,
+      selectImportTask,
+      selectedImportChunks,
+      selectedImportFiles,
+      selectedImportRetrySummary,
+      selectedImportTaskErrorText,
+      selectedImportTaskId,
+      selectedImportTaskLoading,
+      selectedImportTaskResolved,
+    ]
+  )
 }

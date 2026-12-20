@@ -1,38 +1,17 @@
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Optional, Set, Tuple, Union
 from pydantic import BaseModel, Field
 
 import logging
 import pytest
 import sys
 
-# -------------------------------------------------------------
-# 测试环境准备：补全 AttrDocBase 依赖
-# -------------------------------------------------------------
-
 PROJECT_ROOT: Path = Path(__file__).parent.parent.parent.absolute().resolve()
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src" / "config"))
 
-from src.config.config_base import ConfigBase  # noqa: E402
+from src.config.config_base import AttributeData, ConfigBase  # noqa: E402
 import src.config.config_base as config_base_module  # noqa: E402
-
-
-class AttrDocBase:
-    """用于测试的轻量级 AttrDocBase 替身"""
-
-    def __post_init__(self) -> None:
-        # 被 ConfigBase.model_post_init 调用
-        self.__post_init_called__ = True
-
-
-# 打补丁，让 ConfigBase 使用测试替身
-@pytest.fixture(autouse=True)
-def patch_attrdoc_post_init():
-    orig = config_base_module.AttrDocBase.__post_init__
-    config_base_module.AttrDocBase.__post_init__ = AttrDocBase.__post_init__  # type: ignore
-    yield
-    config_base_module.AttrDocBase.__post_init__ = orig
 
 
 config_base_module.logger = logging.getLogger("config_base_test_logger")
@@ -120,7 +99,7 @@ class TestConfigBase:
         for field_name in expected_fields:
             assert field_name in type(instance).model_fields
             _ = getattr(instance, field_name)
-        assert getattr(instance, "__post_init_called__", False) is True
+        assert set(type(instance).model_fields.keys()) == expected_fields
 
     # ---------------------------------------------------------
     # _get_real_type
@@ -339,7 +318,7 @@ class TestConfigBase:
         # 同样不通过字段定义来触发 model_post_init，只测试 _validate_dict_type 本身。
 
         class Dummy(ConfigBase):
-            _validate_any: bool = True
+            _validate_any: ClassVar[bool] = True
 
         dummy = Dummy()
         field_name = "mapping"
@@ -358,7 +337,7 @@ class TestConfigBase:
     # ---------------------------------------------------------
     def test_discourage_any_usage_raises_when_validate_any_true(self, caplog):
         class Sample(ConfigBase):
-            _validate_any: bool = True
+            _validate_any: ClassVar[bool] = True
 
         instance = Sample()
 
@@ -370,7 +349,7 @@ class TestConfigBase:
 
     def test_discourage_any_usage_logs_when_validate_any_false(self, caplog):
         class Sample(ConfigBase):
-            _validate_any: bool = False
+            _validate_any: ClassVar[bool] = False
 
         instance = Sample()
 
@@ -385,8 +364,8 @@ class TestConfigBase:
 
     def test_discourage_any_usage_suppressed_warning(self, caplog):
         class Sample(ConfigBase):
-            _validate_any: bool = False
-            suppress_any_warning: bool = True
+            _validate_any: ClassVar[bool] = False
+            suppress_any_warning: ClassVar[bool] = True
 
         instance = Sample()
 
@@ -468,15 +447,15 @@ class TestConfigBase:
             "__annotations__": {"f": field_annotation},
             "f": Field(default=None),
         }
-        model_cls = type("DynamicModel" + test_id.replace("-", "_"), (ConfigBase,), attrs)
 
         if expect_error:
-            # Act / Assert
+            # Act / Assert: 字段注解在子类定义阶段即校验失败
             with pytest.raises(TypeError) as exc_info:
-                model_cls()
+                type("DynamicModel" + test_id.replace("-", "_"), (ConfigBase,), attrs)
             assert error_fragment in str(exc_info.value)
         else:
             # Act
+            model_cls = type("DynamicModel" + test_id.replace("-", "_"), (ConfigBase,), attrs)
             instance = model_cls()
 
             # Assert
@@ -502,23 +481,64 @@ class TestConfigBase:
         class CustomGeneric(BaseModel):
             pass
 
-        class Sample(ConfigBase):
-            f: CustomGeneric = Field(default_factory=CustomGeneric)
-
         # Arrange / Act / Assert
         with pytest.raises(TypeError) as exc_info:
-            Sample()
+            class Sample(ConfigBase):
+                f: CustomGeneric = Field(default_factory=CustomGeneric)
         assert "仅允许使用list, set, dict三种泛型类型注解" in str(exc_info.value)
 
     # ---------------------------------------------------------
-    # super().model_post_init 和 AttrDocBase.__post_init__ 调用
+    # ClassVar 隔离、独立 field_docs 与 from_dict 不改入参
     # ---------------------------------------------------------
-    def test_super_model_post_init_and_attrdoc_post_init_called(self):
-        class Sample(ConfigBase):
-            value: int = 1
+    def test_classvar_metadata_isolation_and_non_mutating_from_dict(self):
+        class FirstCfg(ConfigBase):
+            alpha: int = 1
+            """字段 alpha"""
 
-        # Act
-        instance = Sample()
+        class SecondCfg(ConfigBase):
+            beta: str = "x"
+            """字段 beta"""
+            child: FirstCfg = Field(default_factory=FirstCfg)
 
-        # Assert
-        assert getattr(instance, "__post_init_called__", False) is True
+        # ClassVar 元数据不应进入 model_fields 或 model_dump
+        for meta_field in ("field_docs", "_validate_any", "suppress_any_warning"):
+            assert meta_field not in FirstCfg.model_fields
+            assert meta_field not in SecondCfg.model_fields
+        assert FirstCfg().model_dump() == {"alpha": 1}
+
+        # 每个子类持有独立的 field_docs 字典
+        assert FirstCfg.field_docs == {"alpha": "字段 alpha"}
+        assert SecondCfg.field_docs == {"beta": "字段 beta"}
+        assert FirstCfg.field_docs is not SecondCfg.field_docs
+        assert FirstCfg.field_docs is not config_base_module.AttrDocBase.field_docs
+
+        # from_dict 不原地修改入参字典（含嵌套字典）
+        raw_input = {"beta": "hello", "extra_top": 123, "child": {"alpha": 42, "extra_nested": True}}
+        attrs = AttributeData()
+        parsed = SecondCfg.from_dict(attrs, raw_input)
+        assert parsed.beta == "hello"
+        assert parsed.child.alpha == 42
+        assert sorted(attrs.redundant_attributes) == ["extra_nested", "extra_top"]
+        assert raw_input == {"beta": "hello", "extra_top": 123, "child": {"alpha": 42, "extra_nested": True}}
+
+    def test_dead_field_docs_cache_and_proxy_indexing_removed(self):
+        import src.config.config as config_module
+
+        assert not hasattr(config_base_module, "_FIELD_DOCS_CACHE")
+        assert not hasattr(config_module, "_IndexedConfig")
+        assert "__getitem__" not in config_module._ConfigProxy.__dict__
+
+        class Probe(ConfigBase):
+            item: int = 1
+            """字段 item"""
+
+        docs = Probe.get_class_field_docs()
+        assert docs == {"item": "字段 item"}
+        assert docs is not Probe.field_docs
+
+        with pytest.raises(AttributeError, match="Methods are not allowed"):
+            class BadProbe(ConfigBase):
+                item: int = 1
+
+                def extra(self) -> None:
+                    return None

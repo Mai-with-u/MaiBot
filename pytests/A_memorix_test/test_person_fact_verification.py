@@ -12,56 +12,7 @@ from src.A_memorix.core.runtime.services.profile_admin_service import MemoryProf
 from src.A_memorix.core.storage.metadata_store import MetadataStore
 from src.A_memorix.core.utils.person_profile_service import PersonProfileService
 from src.A_memorix.core.utils.profile_text import build_profile_injection_text, build_structured_profile_text
-from src.services import person_fact_reverification, person_fact_verifier
-
-
-def _message(message_id: str, user_id: str, text: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        message_id=message_id,
-        platform="test",
-        user_id=user_id,
-        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=user_id)),
-        processed_plain_text=text,
-    )
-
-
-def test_direct_person_fact_requires_same_sender_stream_and_quote(monkeypatch: pytest.MonkeyPatch) -> None:
-    messages = {"m1": _message("m1", "alice", "我喜欢猫。"), "m2": _message("m2", "bob", "我喜欢猫。")}
-    monkeypatch.setattr(person_fact_verifier, "get_person_id", lambda platform, user_id: f"{platform}:{user_id}")
-    monkeypatch.setattr(
-        person_fact_verifier,
-        "find_messages",
-        lambda **kwargs: (
-            [messages[kwargs["message_id"]]]
-            if kwargs["session_id"] == "stream-1" and kwargs["message_id"] in messages
-            else []
-        ),
-    )
-
-    common = dict(fact="她喜欢猫。", evidence_quote="我喜欢猫。", person_id="test:alice", person_name="Alice")
-    assert person_fact_verifier.verify_direct_person_fact(**common, evidence_message_id="m1", session_id="stream-1")
-    assert not person_fact_verifier.verify_direct_person_fact(**common, evidence_message_id="m2", session_id="stream-1")
-    assert not person_fact_verifier.verify_direct_person_fact(**common, evidence_message_id="m1", session_id="stream-2")
-    assert not person_fact_verifier.verify_direct_person_fact(
-        **{**common, "evidence_quote": "我喜欢狗。"}, evidence_message_id="m1", session_id="stream-1"
-    )
-    assert not person_fact_verifier.verify_direct_person_fact(
-        **{**common, "fact": "她喜欢狗。"}, evidence_message_id="m1", session_id="stream-1"
-    )
-    assert not person_fact_verifier.verify_direct_person_fact(
-        **{**common, "evidence_quote": "我朋友喜欢猫。", "fact": "她朋友喜欢猫。"},
-        evidence_message_id="m1",
-        session_id="stream-1",
-    )
-    messages["m1"].processed_plain_text = "朋友转述说：我喜欢猫。"
-    assert not person_fact_verifier.verify_direct_person_fact(**common, evidence_message_id="m1", session_id="stream-1")
-    for text in ("我喜欢猫吗？", "我喜欢猫。才怪", "我喜欢猫，但现在不喜欢了。"):
-        messages["m1"].processed_plain_text = text
-        assert not person_fact_verifier.verify_direct_person_fact(
-            **{**common, "evidence_quote": "我喜欢猫"}, evidence_message_id="m1", session_id="stream-1"
-        )
-    monkeypatch.setattr(person_fact_verifier, "is_bot_self", lambda platform, user_id: True)
-    assert not person_fact_verifier.verify_direct_person_fact(**common, evidence_message_id="m1", session_id="stream-1")
+from src.services import person_fact_reverification
 
 
 def test_verified_repeat_promotes_existing_uncertain_claim(tmp_path: Path) -> None:
@@ -145,7 +96,17 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
                 metadata=metadata,
                 timestamp=None,
             )
-        service = MemoryProfileAdminService(cast(SDKMemoryKernel, SimpleNamespace(metadata_store=store)))
+        profiles = PersonProfileService(metadata_store=store)
+        monkeypatch.setattr(profiles, "_verified_profile_evidence", lambda pid, limit: [{"content": "她收藏藏品256。"}])
+        service = MemoryProfileAdminService(
+            cast(
+                SDKMemoryKernel,
+                SimpleNamespace(
+                    metadata_store=store,
+                    person_profile_service=profiles,
+                ),
+            )
+        )
         candidates = service._uncertain_profile_candidates("test:alice", "你还收藏藏品256吗")
         assert candidates["uncertain_fact_count"] == 257
         assert any("藏品256" in item["text"] for item in candidates["uncertain_candidates"])
@@ -159,7 +120,7 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
                 SDKMemoryKernel,
                 SimpleNamespace(
                     metadata_store=store,
-                    person_profile_service=PersonProfileService(metadata_store=store),
+                    person_profile_service=profiles,
                     initialize=initialize,
                 ),
             )
@@ -173,14 +134,17 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
 
         host = SimpleNamespace(get_runtime_data_dir=lambda: tmp_path)
         monkeypatch.setattr(person_fact_reverification, "a_memorix_host_service", host)
-        monkeypatch.setattr(person_fact_verifier, "get_person_id", lambda platform, user_id: f"{platform}:{user_id}")
 
-        def find_messages(**kwargs: Any) -> list[SimpleNamespace]:
-            if kwargs["session_id"] == "stream-1" and kwargs["message_id"] == "m-256":
-                return [_message("m-256", "alice", "我收藏藏品256。")]
-            return []
+        def inspect(row, pid, fact):
+            if (
+                pid == "test:alice"
+                and row["metadata"]["evidence_message_ids"] == ["m-256"]
+                and fact == "她收藏藏品256。"
+            ):
+                return "verified", "m-256"
+            return "insufficient", ""
 
-        monkeypatch.setattr(person_fact_verifier, "find_messages", find_messages)
+        monkeypatch.setattr(person_fact_reverification, "inspect_source", inspect)
 
         async def fact_admin(*, action: str, **kwargs: Any) -> Dict[str, Any]:
             claim_id = str(kwargs["claim_id"])
@@ -207,9 +171,9 @@ async def test_257_uncertain_facts_remain_searchable_and_historical_recheck_is_i
             promoted += result["promoted"]
             if not result["has_more"]:
                 break
-        assert promoted == 257
-        assert len(store.list_current_person_fact_claims("test:alice", limit=300)) == 257
-        assert len(store.list_uncertain_person_fact_claims("test:alice")) == 0
+        assert promoted == 1
+        assert len(store.list_current_person_fact_claims("test:alice", limit=300)) == 1
+        assert store.count_uncertain_person_fact_claims("test:alice") == 256
         assert (await person_fact_reverification.reclassify_historical_person_facts("", limit=300))["promoted"] == 0
     finally:
         store.close()

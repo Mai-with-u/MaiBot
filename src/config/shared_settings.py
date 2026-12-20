@@ -16,7 +16,7 @@ RETENTION_PATHS = {"images": ("visual", "image_cache_cleanup"), "emoji": ("emoji
 
 def shared_settings_path() -> Optional[Path]:
     catalog = os.environ.get("MAIBOT_SHARED_MODEL_CATALOG")
-    return Path(catalog).parent / "config.toml" if catalog else None
+    return (Path(catalog).parent / "config.toml").resolve() if catalog else None
 
 
 def validate_retention(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -85,12 +85,13 @@ def read_shared_webui() -> Optional[Dict[str, Any]]:
         return validate_shared_webui(tomllib.load(stream)["webui"])
 
 
-def merge_shared_settings(local: Dict[str, Any]) -> Dict[str, Any]:
-    path = shared_settings_path()
-    if path is None:
-        return copy.deepcopy(local)
-    with path.open("rb") as stream:
-        shared = tomllib.load(stream)
+def merge_shared_settings(local: Dict[str, Any], shared: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if shared is None:
+        path = shared_settings_path()
+        if path is None:
+            return copy.deepcopy(local)
+        with path.open("rb") as stream:
+            shared = tomllib.load(stream)
     result = merge_retention(local, validate_retention(shared["retention"]))
     result.setdefault("webui", {}).update(validate_shared_webui(shared["webui"]))
     return result

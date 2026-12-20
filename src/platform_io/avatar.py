@@ -11,13 +11,17 @@ from uuid import uuid4
 
 import asyncio
 import json
+import threading
 import time
 
 from httpx import AsyncClient
 from PIL import Image
 
 from src.common.http_client import get_shared_ssl_context_async
+from src.common.logger import get_logger
 from src.common.paths import get_instance_root
+
+logger = get_logger("platform_io.avatar")
 
 AvatarTargetType = Literal["user", "group"]
 AvatarStatus = Literal["available", "unsupported", "missing"]
@@ -59,10 +63,11 @@ class AvatarService:
 
     def __init__(self) -> None:
         self._pending: Dict[str, asyncio.Task[AvatarResult]] = {}
-        self._metadata: OrderedDict[str, Tuple[Tuple[int, int], AvatarResult]] = OrderedDict()
+        self._metadata: OrderedDict[str, AvatarResult] = OrderedDict()
         self._client: Optional[AsyncClient] = None
         self._client_lock = asyncio.Lock()
-        self._remote_cleanup_at = 0.0
+        self._cleanup_lock = threading.Lock()
+        self._remote_cleanup_at: Optional[float] = None
 
     async def get_avatar(
         self,
@@ -95,7 +100,8 @@ class AvatarService:
         return await asyncio.shield(pending)
 
     def _finish(self, key: str, task: asyncio.Task[AvatarResult]) -> None:
-        self._pending.pop(key, None)
+        if self._pending.get(key) is task:
+            self._pending.pop(key, None)
         # 请求取消后后台刷新仍会完成，取出异常以免产生未处理任务警告。
         if not task.cancelled():
             task.exception()
@@ -103,9 +109,20 @@ class AvatarService:
     @staticmethod
     def _read_cache(key: str) -> Optional[AvatarResult]:
         metadata_path = AVATAR_CACHE_ROOT / "remote" / f"{key}.json"
-        if not metadata_path.is_file():
+        try:
+            raw_text = metadata_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return None
-        data = json.loads(metadata_path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(raw_text)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            logger.warning(f"读取头像缓存元数据失败，已删除损坏条目: path={metadata_path} error={exc}")
+            AvatarService._unlink_cached_avatar(metadata_path)
+            return None
+        if not isinstance(data, dict):
+            logger.warning(f"头像缓存元数据格式非法，已删除损坏条目: path={metadata_path}")
+            AvatarService._unlink_cached_avatar(metadata_path)
+            return None
         if data["expires_at"] <= time.time():
             return None
         status = data["status"]
@@ -151,31 +168,16 @@ class AvatarService:
         if result.expires_at <= time.time():
             self._metadata.pop(key, None)
             return
-        metadata_path = AVATAR_CACHE_ROOT / "remote" / f"{key}.json"
-        try:
-            info = metadata_path.stat()
-        except FileNotFoundError:
-            return
-        self._metadata[key] = ((info.st_mtime_ns, info.st_size), result)
+        self._metadata[key] = result
         self._metadata.move_to_end(key)
         while len(self._metadata) > _METADATA_LIMIT:
             self._metadata.popitem(last=False)
 
     def _remembered(self, key: str) -> Optional[AvatarResult]:
-        cached = self._metadata.get(key)
-        if cached is None:
+        result = self._metadata.get(key)
+        if result is None:
             return None
-        signature, result = cached
         if result.expires_at <= time.time():
-            self._metadata.pop(key, None)
-            return None
-        metadata_path = AVATAR_CACHE_ROOT / "remote" / f"{key}.json"
-        try:
-            info = metadata_path.stat()
-        except FileNotFoundError:
-            self._metadata.pop(key, None)
-            return None
-        if (info.st_mtime_ns, info.st_size) != signature:
             self._metadata.pop(key, None)
             return None
         self._metadata.move_to_end(key)
@@ -198,6 +200,11 @@ class AvatarService:
             return client
 
     async def aclose(self) -> None:
+        while self._pending:
+            pending_tasks = list(self._pending.values())
+            for task in pending_tasks:
+                task.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
         async with self._client_lock:
             client = self._client
             self._client = None
@@ -220,31 +227,62 @@ class AvatarService:
             raise ValueError("头像图片为空")
         return bytes(image_bytes)
 
-    def _cleanup_remote_cache(self) -> None:
-        now_mono = time.monotonic()
-        if now_mono - self._remote_cleanup_at < _REMOTE_CLEANUP_SECONDS:
-            return
-        self._remote_cleanup_at = now_mono
-        cache_dir = AVATAR_CACHE_ROOT / "remote"
-        if not cache_dir.is_dir():
-            return
-        now = time.time()
-        expired: List[Path] = []
-        fresh: List[Tuple[float, Path]] = []
-        for metadata_path in cache_dir.glob("*.json"):
-            data = json.loads(metadata_path.read_text(encoding="utf-8"))
-            expires_at = data.get("expires_at")
-            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or expires_at <= now:
-                expired.append(metadata_path)
-                continue
-            fresh.append((metadata_path.stat().st_mtime, metadata_path))
-        for metadata_path in expired:
-            self._unlink_cached_avatar(metadata_path)
-        if len(fresh) > _REMOTE_FILE_LIMIT:
-            fresh.sort()
-            overflow = fresh[: len(fresh) - _REMOTE_FILE_LIMIT]
-            for _mtime, metadata_path in overflow:
+    def _cleanup_remote_cache(self) -> List[str]:
+        last_cleanup_at = self._remote_cleanup_at
+        if last_cleanup_at is not None and time.monotonic() - last_cleanup_at < _REMOTE_CLEANUP_SECONDS:
+            return []
+        if not self._cleanup_lock.acquire(blocking=False):
+            return []
+        try:
+            last_cleanup_at = self._remote_cleanup_at
+            if last_cleanup_at is not None and time.monotonic() - last_cleanup_at < _REMOTE_CLEANUP_SECONDS:
+                return []
+            cache_dir = AVATAR_CACHE_ROOT / "remote"
+            if not cache_dir.is_dir():
+                self._remote_cleanup_at = time.monotonic()
+                return []
+            now = time.time()
+            expired: List[Path] = []
+            fresh: List[Tuple[float, Path]] = []
+            for metadata_path in cache_dir.glob("*.json"):
+                try:
+                    raw_text = metadata_path.read_text(encoding="utf-8")
+                    stat_mtime = metadata_path.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                except UnicodeDecodeError as exc:
+                    logger.warning(f"头像缓存元数据编码损坏，将淘汰清理: path={metadata_path} error={exc}")
+                    expired.append(metadata_path)
+                    continue
+                try:
+                    data = json.loads(raw_text)
+                except json.JSONDecodeError as exc:
+                    logger.warning(f"头像缓存元数据 JSON 损坏，将淘汰清理: path={metadata_path} error={exc}")
+                    expired.append(metadata_path)
+                    continue
+                if not isinstance(data, dict):
+                    logger.warning(f"头像缓存元数据不是 JSON 对象，将淘汰清理: path={metadata_path}")
+                    expired.append(metadata_path)
+                    continue
+                expires_at = data.get("expires_at")
+                if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or expires_at <= now:
+                    expired.append(metadata_path)
+                    continue
+                fresh.append((stat_mtime, metadata_path))
+            evicted_keys: List[str] = []
+            for metadata_path in expired:
                 self._unlink_cached_avatar(metadata_path)
+                evicted_keys.append(metadata_path.stem)
+            if len(fresh) > _REMOTE_FILE_LIMIT:
+                fresh.sort()
+                overflow = fresh[: len(fresh) - _REMOTE_FILE_LIMIT]
+                for _mtime, metadata_path in overflow:
+                    self._unlink_cached_avatar(metadata_path)
+                    evicted_keys.append(metadata_path.stem)
+            self._remote_cleanup_at = time.monotonic()
+            return evicted_keys
+        finally:
+            self._cleanup_lock.release()
 
     @staticmethod
     def _unlink_cached_avatar(metadata_path: Path) -> None:
@@ -293,13 +331,15 @@ class AvatarService:
             suffix = await asyncio.to_thread(self._image_suffix, image_bytes)
             path = AVATAR_CACHE_ROOT / "remote" / f"{key}{suffix}"
         result = AvatarResult(status=status, url=url, path=path, expires_at=time.time() + ttl)
-        await asyncio.to_thread(self._store_cache, key, result, image_bytes)
+        evicted_keys = await asyncio.to_thread(self._store_cache, key, result, image_bytes)
+        for evicted_key in evicted_keys:
+            self._metadata.pop(evicted_key, None)
         self._remember(key, result)
         return result
 
-    def _store_cache(self, key: str, result: AvatarResult, image_bytes: Optional[bytes]) -> None:
+    def _store_cache(self, key: str, result: AvatarResult, image_bytes: Optional[bytes]) -> List[str]:
         self._write_cache(key, result, image_bytes)
-        self._cleanup_remote_cache()
+        return self._cleanup_remote_cache()
 
 
 avatar_service = AvatarService()

@@ -1,14 +1,14 @@
 """MCP 连接建立超时与失败诊断日志测试。"""
 
+from types import SimpleNamespace
 from typing import Any, List
 from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import pytest
 
-from src.config.official_configs import MCPServerItemConfig
+from src.config.official_configs import MCPClientConfig, MCPServerItemConfig
 from src.mcp_module import manager as mcp_manager_module
-from src.mcp_module.config import MCPClientRuntimeConfig, MCPServerRuntimeConfig
 from src.mcp_module.manager import MCPManager, resolve_mcp_connect_timeout_seconds
 from src.webui.routers import mcp as mcp_router
 
@@ -55,19 +55,14 @@ async def test_mcp_manager_connect_all_uses_read_timeout_for_stdio_and_logs_warn
     class _FakeConnection:
         def __init__(
             self,
-            config: MCPServerRuntimeConfig,
-            _client_config: MCPClientRuntimeConfig,
+            config: MCPServerItemConfig,
+            _client_config: MCPClientConfig,
             _host_callbacks: Any,
-            *,
-            discover_extended_features: bool = True,
         ) -> None:
-            del discover_extended_features
             self.config = config
             self.last_error = ""
             self.tools: tuple[Any, ...] = ()
-            self.prompts: tuple[Any, ...] = ()
-            self.resources: tuple[Any, ...] = ()
-            self.resource_templates: tuple[Any, ...] = ()
+            self._lifecycle_task = None
 
         async def connect(self) -> bool:
             return False
@@ -85,8 +80,8 @@ async def test_mcp_manager_connect_all_uses_read_timeout_for_stdio_and_logs_warn
     monkeypatch.setattr(mcp_manager_module.asyncio, "wait_for", fake_wait_for)
     monkeypatch.setattr(mcp_manager_module, "logger", Mock(warning=warnings.append))
 
-    manager = MCPManager(MCPClientRuntimeConfig())
-    stdio_config = MCPServerRuntimeConfig(
+    manager = MCPManager(MCPClientConfig())
+    stdio_config = MCPServerItemConfig(
         name="slow_stdio",
         transport="stdio",
         command="uvx",
@@ -112,12 +107,10 @@ async def test_mcp_connection_endpoint_honors_stdio_read_timeout(
     class _FakeConnection:
         def __init__(
             self,
-            config: MCPServerRuntimeConfig,
-            _client_config: MCPClientRuntimeConfig,
-            *,
-            discover_extended_features: bool = False,
+            config: MCPServerItemConfig,
+            _client_config: MCPClientConfig,
         ) -> None:
-            del config, discover_extended_features
+            del config
             self.last_error = ""
             self.protocol_version = "2025-03-26"
             self.tools: tuple[Any, ...] = ()
@@ -146,3 +139,70 @@ async def test_mcp_connection_endpoint_honors_stdio_read_timeout(
     assert observed_timeouts == [240.0]
     assert result.success is True
     assert result.protocol_version == "2025-03-26"
+
+
+@pytest.mark.asyncio
+async def test_mcp_manager_invalidates_tool_specs_cache_on_disconnect_and_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool_obj = SimpleNamespace(
+        name="ping",
+        description="ping",
+        inputSchema={"type": "object", "properties": {}},
+    )
+
+    class _FakeConnection:
+        def __init__(
+            self,
+            config: MCPServerItemConfig,
+            _client_config: MCPClientConfig,
+            _host_callbacks: Any,
+        ) -> None:
+            self.config = config
+            self.last_error = ""
+            self.tools = [tool_obj]
+            self.session: Any = object()
+            self._lifecycle_task: asyncio.Task[None] | None = asyncio.create_task(asyncio.sleep(60))
+
+        async def connect(self) -> bool:
+            return True
+
+        async def close(self) -> None:
+            self.session = None
+            self.tools = []
+            if self._lifecycle_task is not None and not self._lifecycle_task.done():
+                self._lifecycle_task.cancel()
+                try:
+                    await self._lifecycle_task
+                except asyncio.CancelledError:
+                    pass
+
+    monkeypatch.setattr(mcp_manager_module, "MCPConnection", _FakeConnection)
+
+    manager = MCPManager(MCPClientConfig())
+    server = MCPServerItemConfig(name="demo", transport="stdio", command="uvx")
+    await manager._connect_all([server])
+
+    first = manager.get_tool_specs()
+    assert len(first) == 1
+    assert first[0].name == "ping"
+    assert manager._cached_tool_specs is not None
+    cached_ref = manager._cached_tool_specs
+    second = manager.get_tool_specs()
+    assert second == first
+    assert manager._cached_tool_specs is cached_ref
+
+    # 模拟连接断开并触发失效回调
+    connection = manager._connections["demo"]
+    connection.tools = []
+    assert connection._lifecycle_task is not None
+    connection._lifecycle_task.cancel()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert manager._cached_tool_specs is None
+    assert manager.get_tool_specs() == []
+
+    await manager.close()
+    assert manager._cached_tool_specs is None
+    assert manager.get_tool_specs() == []

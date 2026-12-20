@@ -160,4 +160,77 @@ describe('pluginProgressClient', () => {
     expect(normal).toHaveBeenCalledTimes(1)
     expect(consoleErrorSpy).toHaveBeenCalledWith('插件进度监听器执行失败:', expect.any(Error))
   })
+
+  it('支持按 pluginId 与 operations 过滤进度事件', async () => {
+    const client = await loadClient()
+    const filtered = vi.fn()
+    const allEvents = vi.fn()
+    await client.subscribe(filtered, { pluginId: 'plugin-a', operations: ['update', 'uninstall'] })
+    await client.subscribe(allEvents)
+
+    const wrongPlugin = { ...createProgress('plugin-b'), operation: 'update' as const }
+    const wrongOp = createProgress('plugin-a') // operation: 'install'
+    const matched = { ...createProgress('plugin-a'), operation: 'update' as const }
+
+    eventListener?.({ op: 'event', domain: 'plugin_progress', event: 'progress', data: { progress: wrongPlugin } })
+    eventListener?.({ op: 'event', domain: 'plugin_progress', event: 'progress', data: { progress: wrongOp } })
+    eventListener?.({ op: 'event', domain: 'plugin_progress', event: 'progress', data: { progress: matched } })
+
+    expect(filtered).toHaveBeenCalledTimes(1)
+    expect(filtered).toHaveBeenCalledWith(matched)
+    expect(allEvents).toHaveBeenCalledTimes(3)
+  })
+
+  it('并发 subscribe 复用同一个底层 subscribePromise，不重复订阅，重复调用 cleanup 幂等', async () => {
+    let resolveSub!: (value: Record<string, unknown>) => void
+    wsMocks.subscribe.mockReturnValueOnce(
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveSub = resolve
+      })
+    )
+    const client = await loadClient()
+
+    const p1 = client.subscribe(vi.fn())
+    const p2 = client.subscribe(vi.fn())
+    expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
+
+    resolveSub({})
+    const [unsub1, unsub2] = await Promise.all([p1, p2])
+
+    await unsub1()
+    await unsub1()
+    expect(wsMocks.unsubscribe).not.toHaveBeenCalled()
+
+    await unsub2()
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('在途 subscribe 期间若本地监听全部失效，完成后立即退订不滞留服务端订阅', async () => {
+    let resolveSub!: (value: Record<string, unknown>) => void
+    wsMocks.subscribe.mockReturnValueOnce(
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveSub = resolve
+      })
+    )
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const client = await loadClient()
+
+    const throwing = vi.fn(() => {
+      throw new Error('boom')
+    })
+    const subPromise = client.subscribe(throwing)
+    eventListener?.({
+      op: 'event',
+      domain: 'plugin_progress',
+      event: 'progress',
+      data: { progress: createProgress('plugin-x') },
+    })
+
+    resolveSub({})
+    await subPromise
+
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(wsMocks.unsubscribe).toHaveBeenCalledWith('plugin_progress', 'main')
+    consoleErrorSpy.mockRestore()
+  })
 })

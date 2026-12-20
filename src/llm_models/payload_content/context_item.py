@@ -151,6 +151,7 @@ class ProviderReplayFragment:
     scope: ProviderScope
     payload_json: bytes
     payload_sha256: str
+    prefix_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not self.payload_json:
@@ -158,12 +159,20 @@ class ProviderReplayFragment:
         actual_sha256 = sha256(self.payload_json).hexdigest()
         if actual_sha256 != self.payload_sha256:
             raise ValueError("Provider replay payload 校验失败")
+        if self.prefix_sha256 is not None and not self.prefix_sha256.strip():
+            raise ValueError("Provider replay prefix_sha256 不能为空字符串")
         materialized = json.loads(self.payload_json.decode("utf-8"))
         if not isinstance(materialized, dict):
             raise ValueError("Provider replay payload 必须是 JSON object")
 
     @classmethod
-    def from_payload(cls, scope: ProviderScope, payload: Mapping[str, Any]) -> "ProviderReplayFragment":
+    def from_payload(
+        cls,
+        scope: ProviderScope,
+        payload: Mapping[str, Any],
+        *,
+        prefix_sha256: str | None = None,
+    ) -> "ProviderReplayFragment":
         """从 Provider Item 字典创建不可变回放片段。"""
 
         payload_json = _canonical_json_bytes(dict(payload))
@@ -171,6 +180,7 @@ class ProviderReplayFragment:
             scope=scope,
             payload_json=payload_json,
             payload_sha256=sha256(payload_json).hexdigest(),
+            prefix_sha256=prefix_sha256,
         )
 
     def materialize(self) -> Dict[str, Any]:

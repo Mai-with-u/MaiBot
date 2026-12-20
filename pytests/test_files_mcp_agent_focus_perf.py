@@ -21,7 +21,7 @@ import anyio
 import pytest
 
 from src.agent.history import AgentHistory
-from src.common.data_models.message_component_data_model import ImageComponent, MessageSequence
+from src.common.data_models.message_component_data_model import EmojiComponent, ImageComponent, MessageSequence
 from src.files.config import FilesConfig
 from src.files.http import download_transfer
 from src.files.models import FileAsset, FileBinding, FileParse
@@ -101,7 +101,7 @@ def test_filestore_streams_without_per_chunk_commit_and_download_slot_stays_free
     aborted = store.begin_upload("session-1", "partial.bin")
     store.append(aborted.file_ref, aborted.transfer_id, b"partial")
     handle = store._transfers[aborted.transfer_id].handle
-    store.abort(aborted.file_ref, aborted.transfer_id)
+    store.fail(aborted.file_ref, aborted.transfer_id, "文件传输已取消")
     assert handle.closed
     assert aborted.transfer_id not in store._transfers
 
@@ -293,3 +293,48 @@ def test_focus_checkpoint_writes_image_refs_and_reads_legacy_base64(tmp_path):
     part = restored["entries"][0].messages[0].item.parts[0]
     assert isinstance(part, ContextImagePart)
     assert part.image_base64 == tiny_encoded
+
+
+def test_focus_checkpoint_skips_pil_transcode_and_skips_noop_purge(tmp_path, monkeypatch):
+    from src.maisaka.context import messages as context_messages
+
+    image = _png(64, 64)
+    emoji = _png(32, 32)
+    monkeypatch.setattr(
+        context_messages,
+        "_guess_image_format",
+        lambda *_args, **_kwargs: pytest.fail("checkpoint save must not decode image bytes"),
+    )
+    monkeypatch.setattr(
+        context_messages,
+        "_encode_image_for_context",
+        lambda *_args, **_kwargs: pytest.fail("checkpoint save must not transcode image bytes"),
+    )
+    comp_img = ImageComponent(binary_hash="", content="diagram", binary_data=image)
+    comp_emoji = EmojiComponent(binary_hash="", content="[笑]", binary_data=emoji)
+    message = ContentContextMessage(
+        raw_message=MessageSequence([comp_img, comp_emoji]),
+        visible_text="diagram [笑]",
+        timestamp=datetime(2026, 12, 6, 0, 0, 0),
+        source_kind="user",
+    )
+    store = FocusCheckpointStore("scope-fast", tmp_path)
+    store.save([FocusContextEntry([message], {"session-keep"}, 1)], _checkpoint_state())
+    archived = store.path.read_text(encoding="utf-8")
+    assert hashlib.sha256(image).hexdigest() in archived
+    assert hashlib.sha256(emoji).hexdigest() in archived
+
+    write_calls = 0
+    original_write = FocusCheckpointStore._write
+
+    def counted_write(self, payload):
+        nonlocal write_calls
+        write_calls += 1
+        original_write(self, payload)
+
+    monkeypatch.setattr(FocusCheckpointStore, "_write", counted_write)
+    FocusCheckpointStore.purge_session("unrelated-session", set(), root=tmp_path)
+    assert write_calls == 0
+
+    FocusCheckpointStore.purge_session("session-keep", set(), root=tmp_path)
+    assert write_calls == 1

@@ -203,22 +203,33 @@ class PluginLoader:
         return candidates, duplicate_candidates
 
     def _discover_single_candidate(self, plugin_dir: Path) -> Optional[Tuple[str, PluginCandidate]]:
-        """发现并校验单个插件目录。"""
+        """发现并校验单个插件目录，单次读取 ``_manifest.json`` 复用原始字典。"""
         plugin_path = plugin_dir / "plugin.py"
-        if not plugin_path.exists():
+        if not plugin_path.is_file():
             return None
+
+        manifest_data, read_error = self._read_raw_manifest(plugin_dir)
+        raw_plugin_type = self._extract_raw_plugin_type(manifest_data)
 
         # 两个 Runner 会扫描同一个第三方插件目录。完整校验前先按原始类型分流，
         # 避免不属于当前 Runner 的插件因 Manifest 错误而被重复记录和输出。
-        if not self._plugin_type_matches_filter_before_validation(plugin_dir):
+        if not self._raw_plugin_type_matches_filter(plugin_dir, raw_plugin_type):
             return None
 
-        manifest = self._manifest_validator.load_from_plugin_path(plugin_dir)
+        if manifest_data is None:
+            logger.error(f"插件 {plugin_dir.name} manifest 校验失败，但 manifest 未声明 id，无法按插件 ID 上报: {read_error}")
+            return None
+
+        raw_plugin_id = str(manifest_data.get("id") or "").strip() or None
+        manifest = self._manifest_validator.parse_manifest(
+            manifest_data,
+            source=raw_plugin_id or str(plugin_dir),
+            skip_runtime_validation=is_plugin_disabled(plugin_dir),
+        )
         if manifest is None:
             errors = "; ".join(self._manifest_validator.errors)
-            plugin_id = self._read_manifest_id_for_failure(plugin_dir)
-            if plugin_id is not None:
-                self._failed_plugins[plugin_id] = f"manifest 校验失败: {errors}"
+            if raw_plugin_id is not None:
+                self._failed_plugins[raw_plugin_id] = f"manifest 校验失败: {errors}"
             else:
                 logger.error(f"插件 {plugin_dir.name} manifest 校验失败，但 manifest 未声明 id，无法按插件 ID 上报: {errors}")
             return None
@@ -233,39 +244,42 @@ class PluginLoader:
 
         return plugin_id, (plugin_dir, manifest, plugin_path)
 
-    def _plugin_type_matches_filter_before_validation(self, plugin_dir: Path) -> bool:
+    def _raw_plugin_type_matches_filter(self, plugin_dir: Path, raw_plugin_type: str) -> bool:
         """在完整 Manifest 校验前，使用原始类型字段判断插件是否属于当前 Runner。"""
-
         if not self._plugin_type_filter:
             return True
 
-        resolved_plugin_dir = plugin_dir.resolve()
-        if self._plugin_type_filter == "trusted_or_adapter" and any(
-            self._path_is_relative_to(resolved_plugin_dir, trusted_dir) for trusted_dir in self._trusted_plugin_dirs
-        ):
-            return True
-
-        plugin_type = self._read_raw_plugin_type(plugin_dir)
-        if self._plugin_type_filter == "not_adapter":
-            return plugin_type != "adapter"
         if self._plugin_type_filter == "trusted_or_adapter":
-            return plugin_type == "adapter"
-        return plugin_type == self._plugin_type_filter
+            resolved_plugin_dir = plugin_dir.resolve()
+            if any(resolved_plugin_dir.is_relative_to(trusted_dir) for trusted_dir in self._trusted_plugin_dirs):
+                return True
+            return raw_plugin_type == "adapter"
+
+        if self._plugin_type_filter == "not_adapter":
+            return raw_plugin_type != "adapter"
+        return raw_plugin_type == self._plugin_type_filter
 
     @staticmethod
-    def _read_raw_plugin_type(plugin_dir: Path) -> str:
-        """轻量读取插件类型；缺省或清单不可解析时按 extension 分流。"""
-
+    def _read_raw_manifest(plugin_dir: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """单次读取并解析插件 ``_manifest.json`` 原始字典。"""
         manifest_path = plugin_dir / "_manifest.json"
+        if not manifest_path.is_file():
+            return None, "缺少 _manifest.json"
         try:
-            with open(manifest_path, "r", encoding="utf-8") as file_obj:
+            with manifest_path.open("r", encoding="utf-8") as file_obj:
                 manifest_data = json.load(file_obj)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return "extension"
+        except Exception as exc:
+            return None, f"manifest 解析失败: {exc}"
 
         if not isinstance(manifest_data, dict):
-            return "extension"
+            return None, "manifest 顶层必须为 JSON 对象"
+        return manifest_data, None
 
+    @staticmethod
+    def _extract_raw_plugin_type(manifest_data: Optional[Dict[str, Any]]) -> str:
+        """从原始 Manifest 字典中提取插件类型；缺省或不可解析时按 extension 分流。"""
+        if not isinstance(manifest_data, dict):
+            return "extension"
         raw_plugin_type = manifest_data.get("plugin_type", manifest_data.get("type", "extension"))
         return str(raw_plugin_type or "extension").strip().lower() or "extension"
 
@@ -281,36 +295,11 @@ class PluginLoader:
 
         if self._plugin_type_filter == "trusted_or_adapter":
             resolved_plugin_dir = plugin_dir.resolve()
-            if any(self._path_is_relative_to(resolved_plugin_dir, trusted_dir) for trusted_dir in self._trusted_plugin_dirs):
+            if any(resolved_plugin_dir.is_relative_to(trusted_dir) for trusted_dir in self._trusted_plugin_dirs):
                 return True
             return plugin_type == "adapter"
 
         return plugin_type == self._plugin_type_filter
-
-    @staticmethod
-    def _path_is_relative_to(path: Path, parent: Path) -> bool:
-        try:
-            path.relative_to(parent)
-        except ValueError:
-            return False
-        return True
-
-    def _read_manifest_id_for_failure(self, plugin_dir: Path) -> Optional[str]:
-        """manifest 校验失败时仍按原始插件 ID 记录失败原因。"""
-        manifest_path = plugin_dir / "_manifest.json"
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as file_obj:
-                manifest_data = json.load(file_obj)
-        except Exception as exc:
-            logger.warning(f"读取插件 {plugin_dir.name} manifest ID 失败，无法按插件 ID 上报失败原因: {exc}")
-            return None
-
-        if isinstance(manifest_data, dict):
-            plugin_id = str(manifest_data.get("id") or "").strip()
-            if plugin_id:
-                return plugin_id
-
-        return None
 
     def _record_duplicate_candidates(self, duplicate_candidates: Dict[str, List[Path]]) -> None:
         """记录重复插件 ID 错误。"""

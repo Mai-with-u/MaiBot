@@ -138,11 +138,11 @@ describe('ModelTable 缺口', () => {
       modelTestResults: new Map<string, ModelTestResult>(),
       searchQuery: '',
     }
-    const { rerender } = render(<ModelTable {...props} selectedModels={new Set([0])} />)
+    const { rerender } = render(<ModelTable {...props} selectedModels={new Set(['alpha'])} />)
 
     expect(screen.getAllByRole('checkbox')[0]).not.toBeChecked()
 
-    rerender(<ModelTable {...props} selectedModels={new Set([0, 1])} />)
+    rerender(<ModelTable {...props} selectedModels={new Set(['alpha', 'beta'])} />)
     expect(screen.getAllByRole('checkbox')[0]).toBeChecked()
 
     await user.click(screen.getAllByRole('checkbox')[0])

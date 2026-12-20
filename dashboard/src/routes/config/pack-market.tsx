@@ -5,7 +5,7 @@ import { DataPagination } from '@/components/ui/data-pagination'
  * 浏览、搜索、应用模型配置 Pack
  */
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import {
   Package,
@@ -59,6 +59,8 @@ const SORT_OPTIONS = [
   { value: 'likes', label: '最受欢迎', icon: Heart },
 ] as const
 
+const LIKE_CHECK_CONCURRENCY = 4
+
 type SortBy = (typeof SORT_OPTIONS)[number]['value']
 
 export default function PackMarketPage() {
@@ -91,26 +93,38 @@ export default function PackMarketPage() {
   const total = list.total
   const loading = list.isPending
 
-  // 点赞状态：随当前页 Pack 旁路加载，以 id 列表为键，避免列表重取但 id 不变时重复检查
-  const packIdsKey = packs.map((pack) => pack.id).join(',')
+  // 点赞状态：随当前页 Pack 旁路加载，受限并发并在切页/卸载时中止
+  const packIdsKey = packs.map((pack) => pack.id).join('\0')
+  const packIds = useMemo(() => (packIdsKey ? packIdsKey.split('\0') : []), [packIdsKey])
   useEffect(() => {
+    if (packIds.length === 0) return
+
     let cancelled = false
     async function loadLikes() {
       const likedSet = new Set<string>()
-      for (const pack of packs) {
-        const liked = await checkPackLike(pack.id, userId)
-        if (liked) likedSet.add(pack.id)
+      for (let i = 0; i < packIds.length && !cancelled; i += LIKE_CHECK_CONCURRENCY) {
+        const batch = packIds.slice(i, i + LIKE_CHECK_CONCURRENCY)
+        const results = await Promise.allSettled(
+          batch.map(async (id) => ({ id, liked: await checkPackLike(id, userId) }))
+        )
+        if (cancelled) return
+        for (const result of results) {
+          if (result.status === 'fulfilled' && result.value.liked) {
+            likedSet.add(result.value.id)
+          } else if (result.status === 'rejected') {
+            console.error('检查 Pack 点赞状态失败:', result.reason)
+          }
+        }
       }
       if (!cancelled) {
         setLikedPacks(likedSet)
       }
     }
-    loadLikes()
+    void loadLikes()
     return () => {
       cancelled = true
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [packIdsKey, userId])
+  }, [packIds, userId])
 
   // 点赞
   const handleLike = async (packId: string) => {

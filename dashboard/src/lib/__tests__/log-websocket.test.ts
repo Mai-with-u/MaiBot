@@ -16,6 +16,7 @@ const settingsState = vi.hoisted(() => ({
 }))
 const wsMocks = vi.hoisted(() => ({
   addEventListener: vi.fn(),
+  getStatus: vi.fn(() => 'connected' as 'idle' | 'connecting' | 'connected'),
   onConnectionChange: vi.fn(),
   onReconnect: vi.fn(),
   subscribe: vi.fn(),
@@ -64,7 +65,20 @@ async function flushMicrotasks(): Promise<void> {
 describe('LogWebSocketManager', () => {
   let connectionListener: ((connected: boolean) => void) | null
   let eventListener: ((message: TestWsEvent) => void) | null
-  let reconnectListener: (() => void) | null
+  let reconnectListener: ((failed: { domain: string; topic: string }[]) => void) | null
+
+  function emitTransportConnection(connected: boolean) {
+    wsMocks.getStatus.mockReturnValue(connected ? 'connected' : 'idle')
+    connectionListener?.(connected)
+  }
+
+  function observeConnection(manager: LogWebSocketManager) {
+    let connected = false
+    const stop = manager.onConnectionChange((next) => {
+      connected = next
+    })
+    return { get: () => connected, stop }
+  }
 
   beforeEach(() => {
     vi.useFakeTimers()
@@ -74,16 +88,17 @@ describe('LogWebSocketManager', () => {
     reconnectListener = null
     settingsState.logCacheSize = 3
     authMocks.checkAuthStatus.mockResolvedValue(true)
+    wsMocks.getStatus.mockReturnValue('connected')
     wsMocks.addEventListener.mockImplementation((listener: (message: TestWsEvent) => void) => {
       eventListener = listener
       return vi.fn()
     })
     wsMocks.onConnectionChange.mockImplementation((listener: (connected: boolean) => void) => {
       connectionListener = listener
-      listener(true)
+      listener(wsMocks.getStatus() === 'connected')
       return vi.fn()
     })
-    wsMocks.onReconnect.mockImplementation((listener: () => void) => {
+    wsMocks.onReconnect.mockImplementation((listener: typeof reconnectListener) => {
       reconnectListener = listener
       return vi.fn()
     })
@@ -124,44 +139,47 @@ describe('LogWebSocketManager', () => {
     expect(wsMocks.unsubscribe).toHaveBeenCalledWith('logs', 'main')
   })
 
-  it('订阅收尾期间重新出现消费者时会重新订阅', async () => {
+  it('订阅确认后仍无人监听时只退订一次，退订期间可重新订阅', async () => {
     const firstSubscribe = createDeferred<Record<string, unknown>>()
     const firstUnsubscribe = createDeferred<Record<string, unknown>>()
     wsMocks.subscribe.mockImplementationOnce(() => firstSubscribe.promise).mockResolvedValue({})
     wsMocks.unsubscribe.mockImplementationOnce(() => firstUnsubscribe.promise).mockResolvedValue({})
 
     const manager = new LogWebSocketManager()
+    const conn = observeConnection(manager)
     const stopFirstListener = manager.onLog(vi.fn())
     const firstConnect = manager.connect()
     await flushMicrotasks()
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
 
     stopFirstListener()
+    expect(wsMocks.unsubscribe).not.toHaveBeenCalled()
     firstSubscribe.resolve({})
-    await flushMicrotasks()
-    // disconnect 先撤销底层期望订阅；迟到的 subscribe ACK 到达后再确认撤销一次。
-    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(2)
+    await firstConnect
+    expect(wsMocks.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(conn.get()).toBe(false)
 
     const stopSecondListener = manager.onLog(vi.fn())
     firstUnsubscribe.resolve({})
-    await firstConnect
-    await flushMicrotasks()
+    await manager.connect()
 
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
+    expect(conn.get()).toBe(true)
     stopSecondListener()
+    conn.stop()
   })
 
-  it('订阅 ACK 失败时清理底层登记并重试', async () => {
+  it('在线时订阅 ACK 失败不会再发送冗余退订并自动重试', async () => {
     const failedSubscribe = createDeferred<Record<string, unknown>>()
     wsMocks.subscribe.mockImplementationOnce(() => failedSubscribe.promise).mockResolvedValue({})
 
     const manager = new LogWebSocketManager()
     const stopListening = manager.onLog(vi.fn())
     await flushMicrotasks()
-    failedSubscribe.reject(new Error('连接中断'))
+    failedSubscribe.reject(new Error('订阅超时'))
     await flushMicrotasks()
 
-    expect(wsMocks.unsubscribe).toHaveBeenCalledWith('logs', 'main')
+    expect(wsMocks.unsubscribe).not.toHaveBeenCalled()
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
 
     await vi.advanceTimersByTimeAsync(3000)
@@ -171,17 +189,39 @@ describe('LogWebSocketManager', () => {
     stopListening()
   })
 
-  it('底层重连后显式确认日志订阅', async () => {
+  it('底层已确认的日志订阅不再重复读取快照', async () => {
     const manager = new LogWebSocketManager()
+    const conn = observeConnection(manager)
     const stopListening = manager.onLog(vi.fn())
     await manager.connect()
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
 
-    reconnectListener?.()
+    emitTransportConnection(false)
+    emitTransportConnection(true)
+    expect(conn.get()).toBe(false)
+    reconnectListener?.([{ domain: 'plugin_runtime', topic: 'main' }])
     await flushMicrotasks()
-    expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
+    expect(conn.get()).toBe(true)
+    expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
+    expect(authMocks.checkAuthStatus).toHaveBeenCalledTimes(1)
 
     stopListening()
+    conn.stop()
+  })
+
+  it('只有日志订阅恢复失败时才补订', async () => {
+    const manager = new LogWebSocketManager()
+    const conn = observeConnection(manager)
+    const stopListening = manager.onLog(vi.fn())
+    await manager.connect()
+    emitTransportConnection(false)
+    emitTransportConnection(true)
+    reconnectListener?.([{ domain: 'logs', topic: 'main' }])
+    await flushMicrotasks()
+    expect(wsMocks.subscribe).toHaveBeenCalledTimes(2)
+    expect(conn.get()).toBe(true)
+    stopListening()
+    conn.stop()
   })
 
   it('snapshot 用数组条目替换缓存，非数组条目清空；忽略非 logs 域和缺少 entry 的事件', async () => {
@@ -304,7 +344,7 @@ describe('LogWebSocketManager', () => {
 
     manager.disconnect()
     wsMocks.subscribe.mockClear()
-    connectionListener?.(true)
+    emitTransportConnection(true)
     await flushMicrotasks()
     expect(wsMocks.subscribe).toHaveBeenCalledTimes(1)
 
@@ -318,7 +358,7 @@ describe('LogWebSocketManager', () => {
     stopListening()
     wsMocks.subscribe.mockClear()
 
-    reconnectListener?.()
+    reconnectListener?.([])
     await flushMicrotasks()
     expect(wsMocks.subscribe).not.toHaveBeenCalled()
   })
@@ -326,21 +366,23 @@ describe('LogWebSocketManager', () => {
   it('onConnectionChange 立即回传当前状态，退订后不再接收后续变化', async () => {
     const manager = new LogWebSocketManager()
     const callback = vi.fn()
+    const observer = observeConnection(manager)
     const stopStatus = manager.onConnectionChange(callback)
     expect(callback).toHaveBeenCalledWith(false)
-    expect(manager.getConnectionStatus()).toBe(false)
+    expect(observer.get()).toBe(false)
 
     const stopListening = manager.onLog(vi.fn())
     await manager.connect()
     expect(callback).toHaveBeenCalledWith(true)
-    expect(manager.getConnectionStatus()).toBe(true)
+    expect(observer.get()).toBe(true)
 
     stopStatus()
     manager.disconnect()
     expect(callback).toHaveBeenCalledTimes(2)
-    expect(manager.getConnectionStatus()).toBe(false)
+    expect(observer.get()).toBe(false)
 
     stopListening()
+    observer.stop()
   })
 
   it('clearLogs 立即通知空列表并取消尚未触发的批量通知', async () => {

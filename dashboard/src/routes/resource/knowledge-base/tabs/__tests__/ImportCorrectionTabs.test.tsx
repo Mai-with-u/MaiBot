@@ -5,7 +5,7 @@ import type { ReactElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest'
 
 import { Tabs } from '@/components/ui/tabs'
 import type {
@@ -39,18 +39,6 @@ function pageUpdater(
 ): (current: number) => number {
   return (setter as unknown as Mock).mock.calls[callIndex][0] as (current: number) => number
 }
-
-beforeEach(() => {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-})
 
 function makeChat(
   overrides: Partial<MemoryImportChatTargetPayload> = {}

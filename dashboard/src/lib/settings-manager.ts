@@ -3,16 +3,13 @@
  * 统一管理所有前端 localStorage 设置
  */
 
-import { DEFAULT_ACCENT_COLOR_HSL } from './theme/palette'
+import { DEFAULT_ACCENT_COLOR_HSL, isValidHSLString, normalizeAccentColor } from './theme/palette'
+import { THEME_STORAGE_KEYS } from './theme/storage'
 
-// 所有设置的 key 定义
+// 主题键由 theme/storage 维护
 export const STORAGE_KEYS = {
   // 外观设置
-  /** @deprecated 使用新的主题系统 — 见 @/lib/theme/storage.ts 的 THEME_STORAGE_KEYS.MODE */
-  THEME: 'maibot-ui-theme',
-  /** @deprecated 使用新的主题系统 — 见 @/lib/theme/storage.ts 的 THEME_STORAGE_KEYS.ACCENT */
-  ACCENT_COLOR: 'accent-color',
-  ENABLE_ANIMATIONS: 'maibot-animations',
+  ENABLE_ANIMATIONS: 'enable-animations',
   ENABLE_AVATAR_FETCH: 'maibot-enable-avatar-fetch',
 
   // 调试设置
@@ -29,7 +26,6 @@ export const STORAGE_KEYS = {
   LOG_FONT_SIZE: 'maibot-log-font-size',
   LOG_LINE_SPACING: 'maibot-log-line-spacing',
   LOG_COLUMN_WIDTH_EXTRA: 'maibot-log-column-width-extra',
-  DATA_SYNC_INTERVAL: 'maibot-data-sync-interval',
   WS_RECONNECT_INTERVAL: 'maibot-ws-reconnect-interval',
   WS_MAX_RECONNECT_ATTEMPTS: 'maibot-ws-max-reconnect-attempts',
 
@@ -79,7 +75,6 @@ export const DEFAULT_SETTINGS = {
   logFontSize: 'xs' as 'xs' | 'sm' | 'base',
   logLineSpacing: 4,
   logColumnWidthExtra: 48,
-  dataSyncInterval: 30, // 秒
   wsReconnectInterval: 3000, // 毫秒
   wsMaxReconnectAttempts: 10,
 }
@@ -88,7 +83,7 @@ export const DEFAULT_SETTINGS = {
 export type Settings = typeof DEFAULT_SETTINGS
 
 // 可导出的设置（不包含敏感信息）
-export type ExportableSettings = Omit<Settings, never> & {
+export type ExportableSettings = Settings & {
   completedTours?: string[]
 }
 
@@ -101,6 +96,10 @@ export function getSetting<K extends keyof Settings>(key: K): Settings[K] {
 
   if (stored === null) {
     return DEFAULT_SETTINGS[key]
+  }
+
+  if (key === 'accentColor') {
+    return normalizeAccentColor(stored) as Settings[K]
   }
 
   // 根据默认值类型进行转换
@@ -123,12 +122,13 @@ export function getSetting<K extends keyof Settings>(key: K): Settings[K] {
  */
 export function setSetting<K extends keyof Settings>(key: K, value: Settings[K]): void {
   const storageKey = getStorageKey(key)
-  localStorage.setItem(storageKey, String(value))
+  const stored = key === 'accentColor' ? normalizeAccentColor(String(value)) : value
+  localStorage.setItem(storageKey, String(stored))
 
   // 触发自定义事件，通知其他组件设置已更新
   window.dispatchEvent(
     new CustomEvent('maibot-settings-change', {
-      detail: { key, value },
+      detail: { key, value: stored },
     })
   )
 }
@@ -153,7 +153,6 @@ export function getAllSettings(): Settings {
     logFontSize: getSetting('logFontSize'),
     logLineSpacing: getSetting('logLineSpacing'),
     logColumnWidthExtra: getSetting('logColumnWidthExtra'),
-    dataSyncInterval: getSetting('dataSyncInterval'),
     wsReconnectInterval: getSetting('wsReconnectInterval'),
     wsMaxReconnectAttempts: getSetting('wsMaxReconnectAttempts'),
   }
@@ -209,6 +208,13 @@ export function importSettings(settings: Partial<ExportableSettings>): {
         if (settingKey === 'theme' && !['light', 'dark', 'system'].includes(value as string)) {
           skipped.push(key)
           continue
+        }
+        if (settingKey === 'accentColor') {
+          const color = (value as string).trim()
+          if (!isValidHSLString(color) && !/^#(?:[0-9a-f]{3}){1,2}$/i.test(color)) {
+            skipped.push(key)
+            continue
+          }
         }
         if (settingKey === 'logFontSize' && !['xs', 'sm', 'base'].includes(value as string)) {
           skipped.push(key)
@@ -312,15 +318,19 @@ export function resetAllNotificationStates(): number {
  * 清除所有本地缓存
  * 注意：认证信息现在存储在 HttpOnly Cookie 中，不受此函数影响
  */
-export function clearLocalCache(): { clearedKeys: string[]; preservedKeys: string[] } {
+export function clearLocalCache(): { clearedKeys: string[] } {
   const clearedKeys: string[] = []
-  const preservedKeys: string[] = []
 
   // 遍历所有 localStorage 项
   const keysToRemove: string[] = []
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i)
-    if (key && (key.startsWith('maibot') || key.startsWith('accent-color'))) {
+    if (
+      key &&
+      (key.startsWith('maibot') ||
+        key.startsWith('accent-color') ||
+        key === STORAGE_KEYS.ENABLE_ANIMATIONS)
+    ) {
       keysToRemove.push(key)
     }
   }
@@ -331,7 +341,7 @@ export function clearLocalCache(): { clearedKeys: string[]; preservedKeys: strin
     clearedKeys.push(key)
   }
 
-  return { clearedKeys, preservedKeys }
+  return { clearedKeys }
 }
 
 /**
@@ -379,8 +389,8 @@ export function formatBytes(bytes: number): string {
 // 内部辅助函数：获取 localStorage key
 function getStorageKey(settingKey: keyof Settings): string {
   const keyMap: Record<keyof Settings, string> = {
-    theme: STORAGE_KEYS.THEME,
-    accentColor: STORAGE_KEYS.ACCENT_COLOR,
+    theme: THEME_STORAGE_KEYS.MODE,
+    accentColor: THEME_STORAGE_KEYS.ACCENT,
     enableAnimations: STORAGE_KEYS.ENABLE_ANIMATIONS,
     enableAvatarFetch: STORAGE_KEYS.ENABLE_AVATAR_FETCH,
     alwaysShowUpdateNotice: STORAGE_KEYS.ALWAYS_SHOW_UPDATE_NOTICE,
@@ -394,7 +404,6 @@ function getStorageKey(settingKey: keyof Settings): string {
     logFontSize: STORAGE_KEYS.LOG_FONT_SIZE,
     logLineSpacing: STORAGE_KEYS.LOG_LINE_SPACING,
     logColumnWidthExtra: STORAGE_KEYS.LOG_COLUMN_WIDTH_EXTRA,
-    dataSyncInterval: STORAGE_KEYS.DATA_SYNC_INTERVAL,
     wsReconnectInterval: STORAGE_KEYS.WS_RECONNECT_INTERVAL,
     wsMaxReconnectAttempts: STORAGE_KEYS.WS_MAX_RECONNECT_ATTEMPTS,
   }

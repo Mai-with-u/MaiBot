@@ -19,8 +19,8 @@ def empty_state() -> Dict[str, Any]:
         "account_id": "",
         "base_url": "https://ilinkai.weixin.qq.com",
         "cursor": "",
-        "contexts": {},
-        "seen": [],
+        "contexts": OrderedDict(),
+        "seen": OrderedDict(),
     }
 
 
@@ -70,7 +70,6 @@ class Store:
             self.state["contexts"].popitem(last=False)
 
     def remember_context(self, user: str, token: str) -> None:
-        self.ensure_runtime_collections()
         contexts = self.state["contexts"]
         contexts[user] = token
         contexts.move_to_end(user)
@@ -78,11 +77,9 @@ class Store:
             contexts.popitem(last=False)
 
     def has_seen(self, key: str) -> bool:
-        self.ensure_runtime_collections()
         return key in self.state["seen"]
 
     def mark_seen(self, key: str) -> None:
-        self.ensure_runtime_collections()
         seen = self.state["seen"]
         seen[key] = None
         seen.move_to_end(key)

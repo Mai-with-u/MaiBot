@@ -539,3 +539,19 @@ async def test_business_result_fields_are_opaque_to_the_gateway(supervisor):
     supervisor.invoke_api.return_value = SimpleNamespace(error=None, payload={"success": True, "result": result})
     response = await routes._invoke("test.plugin", "overview", "queries", "summary", routes.Invocation())
     assert response == {"success": True, "result": result}
+
+
+@pytest.mark.asyncio
+async def test_invoke_logs_traceback_before_502_on_unexpected_exception(supervisor, monkeypatch):
+    from unittest.mock import Mock
+
+    logger = Mock()
+    monkeypatch.setattr(routes, "logger", logger)
+    supervisor.invoke_api.side_effect = RuntimeError("unexpected rpc failure")
+
+    with pytest.raises(HTTPException) as error:
+        await routes._invoke("test.plugin", "overview", "queries", "summary", routes.Invocation())
+
+    assert error.value.status_code == 502
+    assert error.value.detail == "插件运行时调用失败，请查看插件日志"
+    logger.exception.assert_called_once()

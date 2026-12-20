@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { memo, useMemo, useRef, useState } from 'react'
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -56,12 +56,13 @@ import {
   IMPORT_INPUT_MODE_OPTIONS,
   IMPORT_KIND_OPTIONS,
 } from '../constants'
-import { CONVERTED_IMPORT_ALIAS, LPMM_IMPORT_ALIAS, RAW_IMPORT_ALIAS } from '../hooks/useImportForm'
+import { CONVERTED_IMPORT_ALIAS, LPMM_IMPORT_ALIAS, RAW_IMPORT_ALIAS, useImportForm } from '../hooks/useImportForm'
 import type {
   ImportContentCategory,
   UnifiedImportMode,
   UseImportFormResult,
 } from '../hooks/useImportForm'
+import { useImportQueue } from '../hooks/useImportQueue'
 import type { UseImportQueueResult } from '../hooks/useImportQueue'
 import {
   formatImportTime,
@@ -218,11 +219,28 @@ function filterChatTargets(
 }
 
 export interface ImportTabProps {
-  queue: UseImportQueueResult
-  form: UseImportFormResult
+  active?: boolean
+  queue?: UseImportQueueResult
+  form?: UseImportFormResult
 }
 
-export function ImportTab({ queue, form }: ImportTabProps) {
+interface ImportTabBodyProps {
+  queue: UseImportQueueResult
+  form: UseImportFormResult
+  transferMode: 'import' | 'bundle' | 'fact'
+  setTransferMode: (value: 'import' | 'bundle' | 'fact') => void
+  taskDetailOpen: boolean
+  setTaskDetailOpen: (open: boolean) => void
+}
+
+const ImportTabContent = memo(function ImportTabContent({
+  queue,
+  form,
+  transferMode,
+  setTransferMode,
+  taskDetailOpen,
+  setTaskDetailOpen,
+}: ImportTabBodyProps) {
   const uploadInputRef = useRef<HTMLInputElement>(null)
   const {
     refreshImportQueue,
@@ -301,14 +319,22 @@ export function ImportTab({ queue, form }: ImportTabProps) {
   } = form
   const [chatTargetQuery, setChatTargetQuery] = useState('')
   const [importParametersOpen, setImportParametersOpen] = useState(false)
-  const [transferMode, setTransferMode] = useState<'import' | 'bundle' | 'fact'>('import')
-  const [taskDetailOpen, setTaskDetailOpen] = useState(false)
   const [factEditorOpen, setFactEditorOpen] = useState(false)
 
   // 点队列卡片即选中该任务并打开详情弹窗（详情不再常驻页面）
   const openTaskDetail = (taskId: string) => {
+    const isAlreadySelected = taskId === selectedImportTaskId
     setTaskDetailOpen(true)
     void selectImportTask(taskId)
+    if (isAlreadySelected) {
+      const detailState = queryClient.getQueryState(['memory-import', 'task', taskId])
+      if (detailState && detailState.dataUpdatedAt > 0) {
+        void Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['memory-import', 'task', taskId] }),
+          queryClient.invalidateQueries({ queryKey: ['memory-import', 'task-chunks', taskId] }),
+        ])
+      }
+    }
   }
   const queryClient = useQueryClient()
   const { toast } = useToast()
@@ -1219,4 +1245,60 @@ export function ImportTab({ queue, form }: ImportTabProps) {
       />
     </TabsContent>
   )
+})
+
+function StandaloneImportTab({
+  queue,
+  form,
+}: {
+  queue: UseImportQueueResult
+  form: UseImportFormResult
+}) {
+  const [transferMode, setTransferMode] = useState<'import' | 'bundle' | 'fact'>('import')
+  const [taskDetailOpen, setTaskDetailOpen] = useState(false)
+
+  return (
+    <ImportTabContent
+      queue={queue}
+      form={form}
+      transferMode={transferMode}
+      setTransferMode={setTransferMode}
+      taskDetailOpen={taskDetailOpen}
+      setTaskDetailOpen={setTaskDetailOpen}
+    />
+  )
 }
+
+function ConnectedImportTab({ active = true }: { active?: boolean }) {
+  const [transferMode, setTransferMode] = useState<'import' | 'bundle' | 'fact'>('import')
+  const [taskDetailOpen, setTaskDetailOpen] = useState(false)
+
+  const queue = useImportQueue({
+    active,
+    detailOpen: taskDetailOpen && transferMode === 'import',
+    // 重试沿用表单当前公共参数作 overrides（拆分前 retry 直接读这些 state）
+    buildRetryOverrides: () => form.buildCommonImportPayload(),
+  })
+  const form = useImportForm({
+    active,
+    onCreated: (taskId) => queue.afterCreated(taskId),
+  })
+
+  return (
+    <ImportTabContent
+      queue={queue}
+      form={form}
+      transferMode={transferMode}
+      setTransferMode={setTransferMode}
+      taskDetailOpen={taskDetailOpen}
+      setTaskDetailOpen={setTaskDetailOpen}
+    />
+  )
+}
+
+export const ImportTab = memo(function ImportTab({ active = true, queue, form }: ImportTabProps) {
+  if (queue && form) {
+    return <StandaloneImportTab queue={queue} form={form} />
+  }
+  return <ConnectedImportTab active={active} />
+})

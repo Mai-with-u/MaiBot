@@ -117,9 +117,6 @@ def normalize_prompt_category(category: str | None) -> str | None:
 
 
 def is_strict_prompt_i18n_mode() -> bool:
-    if os.getenv("PYTEST_CURRENT_TEST"):
-        return True
-
     return any(os.getenv(env_key, "").strip().lower() in STRICT_ENV_VALUES for env_key in STRICT_ENV_KEYS)
 
 
@@ -376,15 +373,11 @@ def _format_prompt_template(name: str, template: str, **kwargs: object) -> str:
     except KeyError as exc:
         missing_placeholder = exc.args[0]
         error = KeyError(t("prompt.missing_placeholder", name=name, placeholder=missing_placeholder))
-        if is_strict_prompt_i18n_mode():
-            raise error from exc
         logger.error(f"{error}")
-        return template
+        raise error from exc
     except Exception as exc:
         logger.error(t("prompt.format_failed", name=name, error=exc))
-        if is_strict_prompt_i18n_mode():
-            raise
-        return template
+        raise
 
 
 def load_prompt(

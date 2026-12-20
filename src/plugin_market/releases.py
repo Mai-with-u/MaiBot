@@ -45,26 +45,38 @@ class _ReleaseIndexEnvelope(BaseModel):
     plugins: List[Any]
 
 
-def manifest_compatibility(manifest: Dict[str, Any]) -> List[str]:
-    validator = ManifestValidator(
+def build_manifest_validator() -> ManifestValidator:
+    """构造可复用的轻量级 Manifest 兼容性校验器。"""
+    return ManifestValidator(
         validate_python_package_dependencies=False, log_errors=False, log_compat_warnings=False
     )
-    validator.parse_manifest(manifest)
-    return list(validator.errors)
 
 
-def release_compatibility(release: PluginRelease) -> List[str]:
-    reasons = manifest_compatibility(release.manifest)
+def manifest_compatibility(
+    manifest: Dict[str, Any], *, validator: Optional[ManifestValidator] = None
+) -> List[str]:
+    active_validator = validator or build_manifest_validator()
+    active_validator.parse_manifest(manifest)
+    return list(active_validator.errors)
+
+
+def release_compatibility(
+    release: PluginRelease, *, validator: Optional[ManifestValidator] = None
+) -> List[str]:
+    reasons = manifest_compatibility(release.manifest, validator=validator)
     if release.yanked:
         reasons.append("该版本已撤回")
     return reasons
 
 
-def describe_entry(entry: PluginReleaseEntry) -> Dict[str, Any]:
+def describe_entry(
+    entry: PluginReleaseEntry, *, validator: Optional[ManifestValidator] = None
+) -> Dict[str, Any]:
+    active_validator = validator or build_manifest_validator()
     versions = []
     recommended = None
     for release in sorted(entry.versions, key=lambda item: Version(item.version), reverse=True):
-        reasons = release_compatibility(release)
+        reasons = release_compatibility(release, validator=active_validator)
         if entry.sync_error:
             reasons.append(f"版本同步失败：{entry.sync_error}")
         versions.append({**release.model_dump(), "compatible": not reasons, "reasons": reasons})

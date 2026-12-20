@@ -11,7 +11,6 @@ import { InstallDialog } from '../InstallDialog'
 vi.mock('@/lib/plugin-api', () => ({
   checkGitStatus: vi.fn(),
   checkPluginInstalled: vi.fn(),
-  connectPluginProgressWebSocket: vi.fn(),
   fetchPluginList: vi.fn(),
   getCachedPluginList: vi.fn(),
   getInstalledPluginVersion: vi.fn(),

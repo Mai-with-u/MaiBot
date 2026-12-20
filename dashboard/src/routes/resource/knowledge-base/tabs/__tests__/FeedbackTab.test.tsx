@@ -3,7 +3,7 @@
  */
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest'
 
 import { Tabs } from '@/components/ui/tabs'
 import type {
@@ -28,18 +28,6 @@ function pageUpdater(
 ): (current: number) => number {
   return (setter as unknown as Mock).mock.calls[callIndex][0] as (current: number) => number
 }
-
-beforeEach(() => {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-})
 
 const OLD_TRIPLET = { subject: 'Alice', predicate: '认识', object: 'Bob' }
 const NEW_TRIPLET = { subject: 'Alice', predicate: '是', object: '同事' }

@@ -103,12 +103,15 @@ class PluginDependencyPipeline:
         self,
         plugin_dirs: Iterable[Path],
         initial_blocked_plugin_reasons: Optional[Dict[str, str]] = None,
+        *,
+        manifests: Optional[Dict[str, PluginManifest]] = None,
     ) -> DependencyPipelineResult:
         """检查 Worker 的加载条件，缺失依赖交给宿主准备。
 
         Args:
             plugin_dirs: 需要扫描的插件根目录集合。
             initial_blocked_plugin_reasons: 依赖分析前已确定需要隔离的插件及原因。
+            manifests: 可选的已解析插件 Manifest 快照；提供时直接复用，不再重复扫盘。
 
         Returns:
             DependencyPipelineResult: 阻止加载原因与宿主正在准备的插件列表。
@@ -117,6 +120,7 @@ class PluginDependencyPipeline:
         plan = await asyncio.to_thread(
             self.build_plan, plugin_dirs,
             initial_blocked_plugin_reasons=initial_blocked_plugin_reasons,
+            manifests=manifests,
         )
         if not plan.install_requirements:
             return DependencyPipelineResult(
@@ -148,30 +152,33 @@ class PluginDependencyPipeline:
         self,
         plugin_dirs: Iterable[Path],
         initial_blocked_plugin_reasons: Optional[Dict[str, str]] = None,
+        *,
+        manifests: Optional[Dict[str, PluginManifest]] = None,
     ) -> DependencyPipelinePlan:
         """构建依赖分析计划。
 
         Args:
             plugin_dirs: 需要扫描的插件根目录集合。
             initial_blocked_plugin_reasons: 依赖分析前已确定需要隔离的插件及原因。
+            manifests: 可选的已解析插件 Manifest 快照；提供时直接复用，不再重复扫盘。
 
         Returns:
             DependencyPipelinePlan: 分析后的阻止加载列表与安装计划。
         """
 
-        manifests = self._collect_manifests(plugin_dirs)
+        resolved_manifests = manifests if manifests is not None else self._collect_manifests(plugin_dirs)
         blocked_plugin_reasons = {
             str(plugin_id or "").strip(): str(reason or "").strip()
             for plugin_id, reason in (initial_blocked_plugin_reasons or {}).items()
             if str(plugin_id or "").strip() and str(reason or "").strip()
         }
-        for plugin_id, reason in self._detect_host_conflicts(manifests).items():
+        for plugin_id, reason in self._detect_host_conflicts(resolved_manifests).items():
             self._append_block_reason(blocked_plugin_reasons, plugin_id, reason)
-        plugin_conflict_reasons = self._detect_plugin_conflicts(manifests, blocked_plugin_reasons)
+        plugin_conflict_reasons = self._detect_plugin_conflicts(resolved_manifests, blocked_plugin_reasons)
         for plugin_id, reason in plugin_conflict_reasons.items():
             self._append_block_reason(blocked_plugin_reasons, plugin_id, reason)
 
-        install_requirements = self._buildinstall_requirements(manifests, blocked_plugin_reasons)
+        install_requirements = self._buildinstall_requirements(resolved_manifests, blocked_plugin_reasons)
         return DependencyPipelinePlan(
             blocked_plugin_reasons=blocked_plugin_reasons,
             install_requirements=install_requirements,

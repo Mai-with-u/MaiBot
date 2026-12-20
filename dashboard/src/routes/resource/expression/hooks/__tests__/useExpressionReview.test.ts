@@ -5,7 +5,7 @@
  * 批量空集短路、全成功 / 部分失败 / 全失败汇总，
  * 以及 Promise.allSettled 之后回调抛错落入 catch 的路径。
  */
-import { renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { updateExpressionReviewStatus } from '@/lib/expression-api'
@@ -198,6 +198,47 @@ describe('useExpressionReview 批量切换', () => {
       description: '刷新失败',
       variant: 'destructive',
     })
+  })
+
+  it('批量审核限制最大并发为 4 且维护 isBatchPending 状态', async () => {
+    let activeCount = 0
+    let maxConcurrent = 0
+    const pendingResolvers: Array<() => void> = []
+    vi.mocked(updateExpressionReviewStatus).mockImplementation(async (id) => {
+      activeCount += 1
+      maxConcurrent = Math.max(maxConcurrent, activeCount)
+      await new Promise<void>((resolve) => {
+        pendingResolvers.push(() => {
+          activeCount -= 1
+          resolve()
+        })
+      })
+      return makeExpression({ id })
+    })
+    const { result, onChanged } = setupHook()
+
+    let batchPromise!: Promise<void>
+    act(() => {
+      batchPromise = result.current.batchReviewStatus([1, 2, 3, 4, 5, 6, 7], true)
+    })
+
+    await waitFor(() => expect(result.current.isBatchPending).toBe(true))
+    expect(updateExpressionReviewStatus).toHaveBeenCalledTimes(4)
+    expect(maxConcurrent).toBe(4)
+
+    await act(async () => {
+      while (pendingResolvers.length > 0) {
+        const currentBatch = pendingResolvers.splice(0, pendingResolvers.length)
+        currentBatch.forEach((resolveItem) => resolveItem())
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+      await batchPromise
+    })
+
+    expect(updateExpressionReviewStatus).toHaveBeenCalledTimes(7)
+    expect(maxConcurrent).toBe(4)
+    expect(result.current.isBatchPending).toBe(false)
+    expect(onChanged).toHaveBeenCalledTimes(1)
   })
 
   it('刷新回调抛非 Error 时使用批量失败兜底文案', async () => {

@@ -3,21 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from json import dumps, loads
 from pathlib import Path
 from typing import Any, cast
 
-from rich.console import Console
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    ProgressColumn,
-    Task,
-    TimeElapsedColumn,
-    TimeRemainingColumn,
-)
-from rich.text import Text
 from sqlalchemy import text
 from sqlalchemy.sql.dml import UpdateBase
 
@@ -26,6 +14,8 @@ import asyncio
 from src.common.database.database import get_db_session
 from src.common.logger import get_logger
 from src.common.utils.image_path import PROJECT_ROOT, serialize_stored_image_path
+
+from .maintenance_task_store import load_maintenance_task_state, save_maintenance_task_state
 
 logger = get_logger("image_path_maintenance_service")
 
@@ -37,15 +27,7 @@ _STATUS_RUNNING = "running"
 _STATUS_DONE = "done"
 _BATCH_SIZE = 100
 _PROGRESS_LOG_INTERVAL = 1000
-
-
-class ImagePathMaintenanceSpeedColumn(ProgressColumn):
-    """渲染图片路径规整速度。"""
-
-    def render(self, task: Task) -> Text:
-        if task.speed is None or task.speed <= 0:
-            return Text("-- 条/s")
-        return Text(f"{task.speed:.2f} 条/s")
+_STAT_KEYS = ("scanned_records", "converted_records", "discarded_records")
 
 
 @dataclass(frozen=True)
@@ -75,68 +57,21 @@ class ImagePathMaintenanceBatchResult:
     total_discarded_records: int = 0
 
 
-def _load_stats(raw_stats: Any) -> dict[str, int]:
-    if not isinstance(raw_stats, str) or not raw_stats.strip():
-        return {
-            "scanned_records": 0,
-            "converted_records": 0,
-            "discarded_records": 0,
-        }
-    try:
-        stats = loads(raw_stats)
-    except Exception:
-        return {
-            "scanned_records": 0,
-            "converted_records": 0,
-            "discarded_records": 0,
-        }
-    if not isinstance(stats, dict):
-        return {
-            "scanned_records": 0,
-            "converted_records": 0,
-            "discarded_records": 0,
-        }
-    return {
-        "scanned_records": int(stats.get("scanned_records") or 0),
-        "converted_records": int(stats.get("converted_records") or 0),
-        "discarded_records": int(stats.get("discarded_records") or 0),
-    }
-
-
-def _dump_stats(scanned_records: int, converted_records: int, discarded_records: int) -> str:
-    return dumps(
-        {
-            "scanned_records": scanned_records,
-            "converted_records": converted_records,
-            "discarded_records": discarded_records,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-
-
 def _get_state(session: Any) -> ImagePathMaintenanceState:
-    row = session.exec(
-        text(
-            """
-            SELECT phase, status, cursor_id, stats_json
-            FROM one_time_maintenance_tasks
-            WHERE task_name = :task_name
-            """
-        ),
-        params={"task_name": _TASK_NAME},
-    ).first()
-    if row is None:
-        return ImagePathMaintenanceState(phase=_PHASE_NORMALIZE, status=_STATUS_PENDING)
-
-    stats = _load_stats(row[3])
+    record = load_maintenance_task_state(
+        session,
+        _TASK_NAME,
+        default_phase=_PHASE_NORMALIZE,
+        default_status=_STATUS_PENDING,
+        stat_keys=_STAT_KEYS,
+    )
     return ImagePathMaintenanceState(
-        phase=str(row[0] or _PHASE_NORMALIZE),
-        status=str(row[1] or _STATUS_PENDING),
-        cursor_id=int(row[2] or 0),
-        scanned_records=stats["scanned_records"],
-        converted_records=stats["converted_records"],
-        discarded_records=stats["discarded_records"],
+        phase=record.phase,
+        status=record.status,
+        cursor_id=record.cursor_id,
+        scanned_records=record.stats["scanned_records"],
+        converted_records=record.stats["converted_records"],
+        discarded_records=record.stats["discarded_records"],
     )
 
 
@@ -151,40 +86,18 @@ def _save_state(
     discarded_records: int,
     completed: bool = False,
 ) -> None:
-    session.exec(
-        text(
-            """
-            INSERT INTO one_time_maintenance_tasks (
-                task_name, phase, status, cursor_id, stats_json,
-                last_error, completed_at, updated_at
-            )
-            VALUES (
-                :task_name, :phase, :status, :cursor_id, :stats_json,
-                NULL,
-                CASE WHEN :completed = 1 THEN CURRENT_TIMESTAMP ELSE NULL END,
-                CURRENT_TIMESTAMP
-            )
-            ON CONFLICT(task_name) DO UPDATE SET
-                phase = excluded.phase,
-                status = excluded.status,
-                cursor_id = excluded.cursor_id,
-                stats_json = excluded.stats_json,
-                last_error = NULL,
-                completed_at = CASE
-                    WHEN :completed = 1 THEN CURRENT_TIMESTAMP
-                    ELSE one_time_maintenance_tasks.completed_at
-                END,
-                updated_at = excluded.updated_at
-            """
-        ),
-        params={
-            "task_name": _TASK_NAME,
-            "phase": phase,
-            "status": status,
-            "cursor_id": cursor_id,
-            "stats_json": _dump_stats(scanned_records, converted_records, discarded_records),
-            "completed": 1 if completed else 0,
+    save_maintenance_task_state(
+        session,
+        _TASK_NAME,
+        phase=phase,
+        status=status,
+        cursor_id=cursor_id,
+        stats={
+            "scanned_records": scanned_records,
+            "converted_records": converted_records,
+            "discarded_records": discarded_records,
         },
+        completed=completed,
     )
 
 
@@ -396,63 +309,41 @@ async def run_image_path_maintenance_background() -> None:
         f"已检查 {initial_state.scanned_records} 条，转换 {initial_state.converted_records} 条，"
         f"丢弃 {initial_state.discarded_records} 条，剩余约 {remaining_records} 条，批量大小 {_BATCH_SIZE}"
     )
-    console = Console()
-    progress_disabled = not console.is_terminal
-    with Progress(
-        "{task.description}",
-        BarColumn(),
-        MofNCompleteColumn(),
-        ImagePathMaintenanceSpeedColumn(),
-        TimeElapsedColumn(),
-        TimeRemainingColumn(),
-        console=console,
-        transient=False,
-        disable=progress_disabled,
-        expand=True,
-    ) as progress:
-        task_id = progress.add_task("图片路径规整进度", total=max(remaining_records, 1))
-        while True:
-            try:
-                result = await asyncio.to_thread(run_image_path_maintenance_batch)
-            except asyncio.CancelledError:
-                logger.info("图片路径规整一次性维护已中断，下次启动后继续")
-                raise
-            except Exception as exc:
-                logger.warning(f"图片路径规整批次失败，将在下次启动后继续: {exc}")
-                return
+    while True:
+        try:
+            result = await asyncio.to_thread(run_image_path_maintenance_batch)
+        except asyncio.CancelledError:
+            logger.info("图片路径规整一次性维护已中断，下次启动后继续")
+            raise
+        except Exception as exc:
+            logger.warning(f"图片路径规整批次失败，将在下次启动后继续: {exc}")
+            return
 
-            if result.completed:
-                if remaining_records == 0:
-                    progress.update(task_id, completed=1)
-                total_skipped = (
-                    result.total_scanned_records
-                    - result.total_converted_records
-                    - result.total_discarded_records
-                )
-                logger.info(
-                    "图片路径规整一次性维护完成："
-                    f"累计检查 {result.total_scanned_records} 条，"
-                    f"转换 {result.total_converted_records} 条，丢弃 {result.total_discarded_records} 条，"
-                    f"跳过 {total_skipped} 条，最后处理 id={result.last_processed_id}"
-                )
-                return
+        if result.completed:
+            total_skipped = (
+                result.total_scanned_records
+                - result.total_converted_records
+                - result.total_discarded_records
+            )
+            logger.info(
+                "图片路径规整一次性维护完成："
+                f"累计检查 {result.total_scanned_records} 条，"
+                f"转换 {result.total_converted_records} 条，丢弃 {result.total_discarded_records} 条，"
+                f"跳过 {total_skipped} 条，最后处理 id={result.last_processed_id}"
+            )
+            return
 
-            progress_task = progress.tasks[task_id]
-            progressed_records = int(progress_task.completed) + result.scanned_records
-            if progress_task.total is not None and progressed_records > progress_task.total:
-                progress.update(task_id, total=progressed_records)
-            progress.update(task_id, advance=result.scanned_records)
-            if result.total_scanned_records % _PROGRESS_LOG_INTERVAL < result.scanned_records:
-                total_skipped = (
-                    result.total_scanned_records
-                    - result.total_converted_records
-                    - result.total_discarded_records
-                )
-                logger.info(
-                    "图片路径规整进行中："
-                    f"累计检查 {result.total_scanned_records} 条，"
-                    f"转换 {result.total_converted_records} 条，丢弃 {result.total_discarded_records} 条，"
-                    f"跳过 {total_skipped} 条；本批检查 {result.scanned_records} 条，"
-                    f"转换 {result.converted_records} 条，丢弃 {result.discarded_records} 条，"
-                    f"跳过 {result.skipped_records} 条，进度 id={result.last_processed_id}"
-                )
+        if result.total_scanned_records % _PROGRESS_LOG_INTERVAL < result.scanned_records:
+            total_skipped = (
+                result.total_scanned_records
+                - result.total_converted_records
+                - result.total_discarded_records
+            )
+            logger.info(
+                "图片路径规整进行中："
+                f"累计检查 {result.total_scanned_records} 条，"
+                f"转换 {result.total_converted_records} 条，丢弃 {result.total_discarded_records} 条，"
+                f"跳过 {total_skipped} 条；本批检查 {result.scanned_records} 条，"
+                f"转换 {result.converted_records} 条，丢弃 {result.discarded_records} 条，"
+                f"跳过 {result.skipped_records} 条，进度 id={result.last_processed_id}"
+            )

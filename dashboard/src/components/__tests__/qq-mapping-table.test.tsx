@@ -12,9 +12,6 @@ vi.mock('@/host/state', () => ({ useHostRuntime: () => ({ selected_bot_id: 'bot'
 vi.mock('@/lib/qq-webui', () => ({ invokeQQWebUI: vi.fn() }))
 beforeEach(() => {
   vi.clearAllMocks()
-  Element.prototype.hasPointerCapture = () => false
-  Element.prototype.setPointerCapture = () => {}
-  Element.prototype.releasePointerCapture = () => {}
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(invokeQQWebUI).mockImplementation(async (_kind, name) =>
     name === 'mappings'

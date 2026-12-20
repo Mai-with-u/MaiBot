@@ -7,7 +7,7 @@ from .config_routes import router as config_router
 from .icon_routes import router as icon_router
 from .management import router as management_router
 from .marketplace import router as marketplace_router
-from .progress import get_progress_router, update_progress
+from .progress import update_progress
 from .runtime_routes import router as runtime_router
 from .webui_extensions import router as webui_extensions_router
 from .zip_install import router as zip_install_router
@@ -24,4 +24,4 @@ router.include_router(zip_install_router)
 
 set_update_progress_callback(update_progress)
 
-__all__ = ["get_progress_router", "router"]
+__all__ = ["router"]

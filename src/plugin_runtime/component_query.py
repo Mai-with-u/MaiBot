@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Tuple, cast
 
 from src.common.logger import get_logger
@@ -329,21 +328,31 @@ class ComponentQueryService:
                 return False, "没有权限使用此插件。", True
             matched_groups = kwargs.get("matched_groups")
             plugin_config = kwargs.get("plugin_config")
-            message_info = getattr(message, "message_info", None)
-            group_info = getattr(message_info, "group_info", None)
-            user_info = getattr(message_info, "user_info", None)
             message_is_local_operator = False
+            text = ""
+            stream_id = ""
+            group_id = ""
+            platform = ""
+            user_id = ""
             if message is not None:
+                message_info = message.message_info
+                group_info = message_info.group_info
+                user_info = message_info.user_info
                 message_is_local_operator = is_local_operator(
                     message.platform,
-                    message.message_info.additional_config,
+                    message_info.additional_config,
                 )
+                text = message.processed_plain_text or ""
+                stream_id = message.session_id or ""
+                group_id = group_info.group_id if group_info is not None else ""
+                platform = message.platform or ""
+                user_id = user_info.user_id or ""
             invoke_args: Dict[str, Any] = {
-                "text": str(getattr(message, "processed_plain_text", "") or ""),
-                "stream_id": str(getattr(message, "session_id", "") or ""),
-                "group_id": str(getattr(group_info, "group_id", "") or ""),
-                "platform": str(getattr(message, "platform", "") or ""),
-                "user_id": str(getattr(user_info, "user_id", "") or ""),
+                "text": text,
+                "stream_id": stream_id,
+                "group_id": group_id,
+                "platform": platform,
+                "user_id": user_id,
                 "is_local_operator": message_is_local_operator,
                 "matched_groups": matched_groups if isinstance(matched_groups, dict) else {},
             }
@@ -466,22 +475,6 @@ class ComponentQueryService:
             )
             return command_executor, matched_groups, command_info
         return None
-
-    def get_tool_info(self, name: str) -> Optional[ToolInfo]:
-        """获取指定工具的信息。
-
-        Args:
-            name: 工具名称。
-
-        Returns:
-            Optional[ToolInfo]: 匹配到的工具信息。
-        """
-
-        matched_entry = self._get_unique_component_entry(ComponentType.TOOL, name)
-        if matched_entry is None:
-            return None
-        _supervisor, entry = matched_entry
-        return self._build_tool_info(entry)  # type: ignore[arg-type]
 
     def get_tool_executor(self, name: str) -> Optional[ToolExecutor]:
         """获取指定工具的执行器。
@@ -916,7 +909,7 @@ class ComponentQueryService:
             {
                 "name": spec.name,
                 "description": spec.description,
-                "parameters_schema": deepcopy(spec.parameters_schema),
+                "parameters_schema": spec.parameters_schema,
                 "default_timeout_ms": spec.default_timeout_ms,
                 "allow_blocking": spec.allow_blocking,
                 "allow_observe": spec.allow_observe,

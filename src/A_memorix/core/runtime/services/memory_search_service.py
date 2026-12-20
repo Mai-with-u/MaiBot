@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
+from src.A_memorix.core.utils.async_work import cancellation_safe_to_thread
+
 from src.A_memorix.core.retrieval import RetrievalScope
 from src.A_memorix.core.utils.search_execution_service import (
     SearchExecutionRequest,
@@ -23,6 +25,13 @@ class MemorySearchService(KernelServiceBase):
         和检索类型过滤。普通检索交给 ``SearchExecutionService``，Episode 与聚合
         模式保留各自的执行器，最终统一转换为 SDK 命中结构。
         """
+        if request.purpose == "knowledge":
+            from .knowledge_search_service import KnowledgeSearchService
+
+            return await KnowledgeSearchService(self._kernel).search(request)
+        if request.purpose != "memory" or request.installation_ids:
+            return {"success": False, "hits": [], "error": "invalid_purpose_or_installation_selection"}
+
         if self._is_chat_filtered(
             respect_filter=request.respect_filter,
             stream_id=request.chat_id,
@@ -41,8 +50,8 @@ class MemorySearchService(KernelServiceBase):
         limit = max(1, int(request.limit or 5))
         shared_chat_ids = tuple(str(item or "").strip() for item in request.shared_chat_ids if str(item or "").strip())
         hit_service = self._kernel._get_search_hit_service()
-        scope = type(hit_service)._resolve_retrieval_scope(
-            hit_service, request.chat_id, shared_chat_ids
+        scope = await cancellation_safe_to_thread(
+            type(hit_service)._resolve_retrieval_scope, hit_service, request.chat_id, shared_chat_ids,
         )
         supported_modes = {"search", "time", "hybrid", "episode", "aggregate"}
         if mode not in supported_modes:
@@ -66,7 +75,7 @@ class MemorySearchService(KernelServiceBase):
                 person=request.person_id or None,
                 scope=scope,
             )
-            hits = self._filter_episode_hits([self._episode_hit(row) for row in rows])
+            hits = await cancellation_safe_to_thread(self._filter_user_visible_hits, [self._episode_hit(row) for row in rows], request.person_id)
             hits = self._filter_hits_by_retrieval_scope(hits, scope)
             if request.respect_filter:
                 hits = self._filter_hits_by_retrieval_type_scope(
@@ -93,8 +102,7 @@ class MemorySearchService(KernelServiceBase):
             hits = [dict(item) for item in payload.get("mixed_results", []) if isinstance(item, dict)]
             for item in hits:
                 item.setdefault("metadata", {})
-            filtered = self._filter_hits(hits, request.person_id)
-            filtered = self._filter_user_visible_hits(filtered)
+            filtered = await cancellation_safe_to_thread(self._filter_user_visible_hits, hits, request.person_id)
             filtered = self._filter_hits_by_retrieval_scope(filtered, scope)
             if request.respect_filter:
                 filtered = self._filter_hits_by_retrieval_type_scope(
@@ -126,8 +134,7 @@ class MemorySearchService(KernelServiceBase):
             return {"summary": "", "hits": [], "filtered": True, **self._search_status_fields()}
 
         hits = [self._retrieval_result_hit(item) for item in result.results]
-        filtered = self._filter_hits(hits, request.person_id)
-        filtered = self._filter_user_visible_hits(filtered)
+        filtered = await cancellation_safe_to_thread(self._filter_user_visible_hits, hits, request.person_id)
         filtered = self._filter_hits_by_retrieval_scope(filtered, scope)
         if request.respect_filter:
             filtered = self._filter_hits_by_retrieval_type_scope(
@@ -310,8 +317,8 @@ class MemorySearchService(KernelServiceBase):
     ) -> SearchExecutionResult:
         if scope is None:
             service = self._kernel._get_search_hit_service()
-            scope = type(service)._resolve_retrieval_scope(
-                service, request.chat_id, request.shared_chat_ids
+            scope = await cancellation_safe_to_thread(
+                type(service)._resolve_retrieval_scope, service, request.chat_id, request.shared_chat_ids
             )
         return await self._search_execution_once(
             caller=caller,
@@ -342,8 +349,8 @@ class MemorySearchService(KernelServiceBase):
         assert self.episode_retriever is not None
         if scope is None:
             service = self._kernel._get_search_hit_service()
-            scope = type(service)._resolve_retrieval_scope(
-                service, chat_id, shared_chat_ids
+            scope = await cancellation_safe_to_thread(
+                type(service)._resolve_retrieval_scope, service, chat_id, shared_chat_ids
             )
         return await self.episode_retriever.query(
             query=query,

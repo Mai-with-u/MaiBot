@@ -308,16 +308,6 @@ class BotAccountService:
             session.expunge(account)
         return self._save_disabled_state(account, disabled)
 
-    def reset_cache_for_test(self) -> None:
-        """仅供测试在替换数据库后重置单例状态。"""
-
-        with self._lock:
-            self._initialized = False
-            self._enabled_accounts.clear()
-            self._disabled_accounts.clear()
-            self._observed_platforms.clear()
-            self._volatile_accounts.clear()
-
 
 bot_account_service = BotAccountService()
 

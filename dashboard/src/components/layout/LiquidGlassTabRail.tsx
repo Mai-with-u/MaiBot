@@ -2,7 +2,11 @@ import { Link } from '@tanstack/react-router'
 import { AnimatePresence, motion, useMotionValue, useSpring, useTransform } from 'motion/react'
 import { useEffect, useRef, useState } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
+import type {
+  CSSProperties,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react'
 
 import { useMotion } from '@/lib/motion'
 import { cn } from '@/lib/utils'
@@ -45,6 +49,8 @@ interface DragSession {
   lastX: number
   lastTime: number
   moved: boolean
+  railLeft: number
+  railWidth: number
   innerLeft: number
   innerWidth: number
 }
@@ -73,12 +79,12 @@ export function LiquidGlassTabRail({
   const railRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<DragSession | null>(null)
   const suppressClickRef = useRef(false)
+  const suppressClickTimerRef = useRef<number | null>(null)
   const jellyResetTimerRef = useRef<number | null>(null)
 
   const [lifted, setLifted] = useState(false)
   const [previewIndex, setPreviewIndex] = useState<number | null>(null)
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
-  const [glow, setGlow] = useState<{ x: number; visible: boolean }>({ x: 50, visible: false })
 
   const targetPosition = useMotionValue(activeIndex)
   const springPosition = useSpring(targetPosition, {
@@ -92,6 +98,7 @@ export function LiquidGlassTabRail({
     damping: motionEnabled ? 28 : 200,
     mass: 0.85,
   })
+  const glowXPercent = useMotionValue('50%')
 
   const lensXPercent = useTransform(springPosition, (position) => `${position * 100}%`)
   const lensScaleX = useTransform(springJelly, (stretch) => 1 + stretch)
@@ -108,6 +115,9 @@ export function LiquidGlassTabRail({
       if (jellyResetTimerRef.current !== null) {
         window.clearTimeout(jellyResetTimerRef.current)
       }
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current)
+      }
     }
   }, [])
 
@@ -121,10 +131,10 @@ export function LiquidGlassTabRail({
     }, 65)
   }
 
-  const updateGlowFromClientX = (clientX: number, rect: DOMRect) => {
-    if (rect.width <= 0) return
-    const percent = clamp(((clientX - rect.left) / rect.width) * 100, 0, 100)
-    setGlow({ x: percent, visible: true })
+  const updateGlowFromClientX = (clientX: number, railLeft: number, railWidth: number) => {
+    if (railWidth <= 0) return
+    const percent = clamp(((clientX - railLeft) / railWidth) * 100, 0, 100)
+    glowXPercent.set(`${percent}%`)
   }
 
   const positionFromClientX = (clientX: number, innerLeft: number, innerWidth: number) => {
@@ -157,6 +167,8 @@ export function LiquidGlassTabRail({
       lastX: event.clientX,
       lastTime: performance.now(),
       moved: false,
+      railLeft: rect.left,
+      railWidth: rect.width,
       innerLeft,
       innerWidth,
     }
@@ -170,7 +182,7 @@ export function LiquidGlassTabRail({
     setHoverIndex(null)
     setPreviewIndex(snapped)
     targetPosition.set(snapped !== activeIndex ? snapped : banded)
-    updateGlowFromClientX(event.clientX, rect)
+    updateGlowFromClientX(event.clientX, rect.left, rect.width)
   }
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -204,7 +216,7 @@ export function LiquidGlassTabRail({
         scheduleJellyRest()
       }
 
-      updateGlowFromClientX(event.clientX, rail.getBoundingClientRect())
+      updateGlowFromClientX(event.clientX, drag.railLeft, drag.railWidth)
       return
     }
 
@@ -232,15 +244,18 @@ export function LiquidGlassTabRail({
 
     setLifted(false)
     setPreviewIndex(null)
-    setGlow((current) => ({ ...current, visible: false }))
     rawJelly.set(0)
     targetPosition.set(targetIndex)
 
     if (!cancelled && targetItem) {
       if (targetItem.id !== activeId || drag.moved) {
         suppressClickRef.current = true
-        window.setTimeout(() => {
+        if (suppressClickTimerRef.current !== null) {
+          window.clearTimeout(suppressClickTimerRef.current)
+        }
+        suppressClickTimerRef.current = window.setTimeout(() => {
           suppressClickRef.current = false
+          suppressClickTimerRef.current = null
         }, 0)
       }
       if (targetItem.id !== activeId) {
@@ -287,12 +302,16 @@ export function LiquidGlassTabRail({
         data-liquid-dock-glow="true"
         className="pointer-events-none absolute inset-0 z-0 overflow-hidden rounded-full"
       >
-        <span
+        <motion.span
           className="block h-full w-full transition-opacity duration-300"
-          style={{
-            opacity: glow.visible && !collapsed ? 1 : 0,
-            background: `radial-gradient(128px circle at ${glow.x}% 50%, var(--m-glass-press-glow), transparent 72%)`,
-          }}
+          style={
+            {
+              opacity: lifted && !collapsed ? 1 : 0,
+              '--liquid-glow-x': glowXPercent,
+              background:
+                'radial-gradient(128px circle at var(--liquid-glow-x, 50%) 50%, var(--m-glass-press-glow), transparent 72%)',
+            } as CSSProperties
+          }
         />
       </span>
 

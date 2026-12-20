@@ -14,7 +14,6 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useToast } from '@/hooks/use-toast'
 import { backendApi } from '@/lib/http'
-import { getInstalledPlugins } from '@/lib/plugin-api'
 
 interface ZipInstallDialogProps {
   open: boolean
@@ -50,13 +49,13 @@ export function ZipInstallDialog({ open, onOpenChange, onInstalled }: ZipInstall
       toast({ title: '安装成功', description: result.message })
       onOpenChange(false)
       resetForm()
-      await getInstalledPlugins({ forceRefresh: true })
-      await onInstalled()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '从 ZIP 安装插件失败')
+      return
     } finally {
       setInstalling(false)
     }
+    await onInstalled()
   }
 
   return (

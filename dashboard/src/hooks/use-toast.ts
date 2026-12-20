@@ -122,15 +122,30 @@ export const reducer = (state: State, action: Action): State => {
   }
 }
 
-const listeners: Array<(state: State) => void> = []
+const listeners = new Set<() => void>()
 
 let memoryState: State = { toasts: [] }
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+function getSnapshot(): State {
+  return memoryState
+}
 
 function dispatch(action: Action) {
   memoryState = reducer(memoryState, action)
   listeners.forEach((listener) => {
-    listener(memoryState)
+    listener()
   })
+}
+
+function dismiss(toastId?: string) {
+  dispatch({ type: 'DISMISS_TOAST', toastId })
 }
 
 type Toast = Omit<ToasterToast, 'id'>
@@ -143,7 +158,7 @@ function toast({ ...props }: Toast) {
       type: 'UPDATE_TOAST',
       toast: { ...props, id },
     })
-  const dismiss = () => dispatch({ type: 'DISMISS_TOAST', toastId: id })
+  const dismissSelf = () => dispatch({ type: 'DISMISS_TOAST', toastId: id })
 
   dispatch({
     type: 'ADD_TOAST',
@@ -152,36 +167,31 @@ function toast({ ...props }: Toast) {
       id,
       open: true,
       onOpenChange: (open) => {
-        if (!open) dismiss()
+        if (!open) dismissSelf()
       },
     },
   })
 
   return {
     id: id,
-    dismiss,
+    dismiss: dismissSelf,
     update,
   }
 }
 
-function useToast() {
-  const [state, setState] = React.useState<State>(memoryState)
+/** 仅供 Toaster 订阅实时 toast 列表；只需触发提示的组件应直接导入 `toast`。 */
+function useToasts(): State {
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
 
-  React.useEffect(() => {
-    listeners.push(setState)
-    return () => {
-      const index = listeners.indexOf(setState)
-      if (index > -1) {
-        listeners.splice(index, 1)
-      }
-    }
-  }, [state])
+function useToast() {
+  const state = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   return {
     ...state,
     toast,
-    dismiss: (toastId?: string) => dispatch({ type: 'DISMISS_TOAST', toastId }),
+    dismiss,
   }
 }
 
-export { useToast, toast }
+export { useToast, useToasts, toast }

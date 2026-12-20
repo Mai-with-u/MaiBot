@@ -35,9 +35,6 @@ def test_app_conditions_import_on_non_windows_and_win32_path_skips_powershell(mo
         module_file = module.__file__
         assert module_file is not None
         assert _module_level_win32_loads(Path(module_file)) == []
-    app_file = app_conditions.__file__
-    assert app_file is not None
-    assert "powershell" not in Path(app_file).read_text(encoding="utf-8")
 
     spawned = []
 
@@ -94,7 +91,7 @@ def test_app_conditions_import_on_non_windows_and_win32_path_skips_powershell(mo
     assert spawned == []
 
 
-def test_ext_create_region_packs_rgndata_and_releases_hrgn_on_failure() -> None:
+def test_ext_create_region_packs_rgndata_and_releases_hrgn_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     blob = pet_window.pack_rgndata([(1, 2, 4, 6), (0, 10, 10, 16)])
     assert struct.unpack_from("<IIII", blob, 0) == (32, 1, 2, 32)
     assert len(blob) == 32 + 2 * 16
@@ -132,19 +129,25 @@ def test_ext_create_region_packs_rgndata_and_releases_hrgn_on_failure() -> None:
     css: List[List[float]] = [[1.0, 2.0, 3.0, 4.0, 0.0], [0.0, 10.0, 10.0, 6.0, 0.0]]
     expected = pet_window.pack_rgndata([(1, 2, 4, 6), (0, 10, 10, 16)])
     rejected = Gdi()
+    monkeypatch.setattr(pet_window, "user32", Reject())
+    monkeypatch.setattr(pet_window, "gdi32", rejected)
     with pytest.raises(OSError, match="region rejected"):
-        pet_window.apply_region(5, css, 1, native_user32=Reject(), native_gdi32=rejected)
+        pet_window.apply_region(5, css, 1)
     assert rejected.deleted == [77]
     assert rejected.blob == expected
 
     failed = Gdi()
     single: List[List[float]] = [[1.0, 2.0, 3.0, 4.0, 0.0]]
+    monkeypatch.setattr(pet_window, "user32", Fail())
+    monkeypatch.setattr(pet_window, "gdi32", failed)
     with pytest.raises(OSError):
-        pet_window.apply_region(5, single, 1, native_user32=Fail(), native_gdi32=failed)
+        pet_window.apply_region(5, single, 1)
     assert failed.deleted == [77]
 
     kept = Gdi()
-    pet_window.apply_region(5, single, 1, native_user32=Ok(), native_gdi32=kept)
+    monkeypatch.setattr(pet_window, "user32", Ok())
+    monkeypatch.setattr(pet_window, "gdi32", kept)
+    pet_window.apply_region(5, single, 1)
     assert kept.deleted == []
 
 

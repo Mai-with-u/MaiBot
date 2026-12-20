@@ -1,4 +1,4 @@
-import { backendApi } from '@/lib/http'
+import { ApiError, backendApi } from '@/lib/http'
 
 export type ChatStreamType = 'group' | 'private'
 
@@ -99,6 +99,7 @@ export interface ChatPromptDetail {
   base_prompt_title: string
   base_prompt: string
   chat_prompts: ChatPromptRule[]
+  revision: string
 }
 
 export interface ChatPromptRule {
@@ -231,11 +232,7 @@ interface ChatStreamDetailResponse {
   detail?: ChatStreamDetail
 }
 
-interface ChatTargetResolveResponse {
-  success: boolean
-  found: boolean
-  session?: ChatStream | null
-}
+type ChatTargetResolution = { found: true; session: ChatStream } | { found: false; session: null }
 
 export interface ChatTargetResolveRequest {
   platform: string
@@ -245,10 +242,7 @@ export interface ChatTargetResolveRequest {
 
 interface ChatTargetsResolveResponse {
   success: boolean
-  results: Array<{
-    found: boolean
-    session?: ChatStream | null
-  }>
+  results: ChatTargetResolution[]
 }
 
 export interface ChatStreamDeleteItem {
@@ -285,6 +279,7 @@ interface UpdateLearningPayload {
 
 interface UpdateChatPromptPayload {
   prompt: string
+  revision?: string
 }
 
 interface UpdateAdapterPolicyPayload {
@@ -335,7 +330,7 @@ export async function resolveChatTarget(
   platform: string,
   itemId: string,
   ruleType: ChatStreamType | string
-): Promise<ChatTargetResolveResponse> {
+): Promise<ChatTargetResolution & { success: boolean }> {
   const [result] = await resolveChatTargets([
     {
       platform,
@@ -343,7 +338,7 @@ export async function resolveChatTarget(
       rule_type: ruleType,
     },
   ])
-  return { success: true, found: Boolean(result?.found), session: result?.session ?? null }
+  return { success: true, ...result }
 }
 
 export async function resolveChatTargets(
@@ -353,7 +348,10 @@ export async function resolveChatTargets(
     body: { targets },
     errorMessage: '解析聊天流失败',
   })
-  return result.results ?? []
+  if (result.results?.length !== targets.length) {
+    throw new ApiError('聊天流解析结果数量与请求不一致')
+  }
+  return result.results
 }
 
 export async function getChatStreamDetail(sessionId: string): Promise<ChatStreamDetail> {
@@ -457,11 +455,13 @@ export async function upsertChatStreamPrompt(
 
 export async function deleteChatStreamPrompt(
   sessionId: string,
-  index: number
+  index: number,
+  revision: string
 ): Promise<ChatStreamDetail> {
   const result = await backendApi.delete<ChatStreamDetailResponse>(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/prompts/${index}`,
     {
+      query: { revision },
       errorMessage: '删除聊天 Prompt 失败',
     }
   )

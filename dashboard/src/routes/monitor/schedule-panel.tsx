@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { useMemo, useState } from 'react'
 
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -36,59 +37,21 @@ function formatDate(timestamp: number): string {
 
 /** 所有聊天流的事项快照，仅在展开时读取并定时刷新。 */
 export function ScheduleInspectorView({ sessionId }: { sessionId: string | null }) {
-  const [items, setItems] = useState<ScheduleItem[] | null>(null)
   const [includeCompleted, setIncludeCompleted] = useState(false)
   const [query, setQuery] = useState('')
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    const controller = new AbortController()
-    let inFlight = false
-    let timer = 0
-    const load = async () => {
-      if (document.visibilityState !== 'visible' || inFlight) return
-      inFlight = true
-      try {
-        const result = await backendApi.get<{ items: ScheduleItem[] }>('/api/webui/schedules', {
-          query: { include_completed: includeCompleted },
-          signal: controller.signal,
-        })
-        if (!controller.signal.aborted) {
-          setItems(result.items)
-          setError(null)
-        }
-      } catch (cause) {
-        if (!controller.signal.aborted) {
-          setError(cause instanceof Error ? cause.message : '读取事项失败')
-        }
-      } finally {
-        inFlight = false
-      }
-    }
-    const stop = () => {
-      if (!timer) return
-      window.clearInterval(timer)
-      timer = 0
-    }
-    const start = () => {
-      if (document.visibilityState !== 'visible' || timer) return
-      void load()
-      timer = window.setInterval(() => void load(), 3000)
-    }
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') start()
-      else stop()
-    }
-    setItems(null)
-    setError(null)
-    start()
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      controller.abort()
-      stop()
-      document.removeEventListener('visibilitychange', onVisibility)
-    }
-  }, [includeCompleted])
+  const { data, error, isPending } = useQuery({
+    queryKey: ['monitor', 'schedules', includeCompleted],
+    queryFn: ({ signal }) =>
+      backendApi.get<{ items: ScheduleItem[] }>('/api/webui/schedules', {
+        query: { include_completed: includeCompleted },
+        signal,
+      }),
+    enabled: () => document.visibilityState === 'visible',
+    refetchInterval: 3000,
+    refetchOnWindowFocus: 'always',
+    gcTime: 0,
+  })
+  const items = data?.items
 
   const visibleItems = useMemo(() => {
     const normalized = query.trim().toLowerCase()
@@ -131,12 +94,12 @@ export function ScheduleInspectorView({ sessionId }: { sessionId: string | null 
         </label>
       </div>
       {error && (
-        <InspectorRow className="text-destructive break-words">读取事项失败：{error}</InspectorRow>
+        <InspectorRow className="text-destructive break-words">
+          读取事项失败：{error.message}
+        </InspectorRow>
       )}
-      {!error && items === null && (
-        <InspectorRow className="text-muted-foreground">正在读取…</InspectorRow>
-      )}
-      {items !== null && (
+      {isPending && <InspectorRow className="text-muted-foreground">正在读取…</InspectorRow>}
+      {items && (
         <>
           {sessionId && (
             <ScheduleSection

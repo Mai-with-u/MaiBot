@@ -11,6 +11,8 @@ import { getConfigWidgets, invokeConfigWidget } from '@/lib/plugin-api/config'
 import { unifiedWsClient } from '@/lib/unified-ws'
 import { cn } from '@/lib/utils'
 
+const MAX_TIMEOUT_MS = 2_147_483_647
+
 /** 运行时数据独立于配置草稿；离开页面后不保留登录二维码。 */
 export function ConfigWidgetsPanel({ pluginId }: { pluginId: string }) {
   const queryClient = useQueryClient()
@@ -45,24 +47,77 @@ export function ConfigWidgetsPanel({ pluginId }: { pluginId: string }) {
     retry: false,
   })
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
+    if (snapshot.isError || !snapshot.data) return
+    const current = Date.now()
+    const { widgets, states } = snapshot.data
+    const deadlines: number[] = []
+    let hasStaleExpiry = false
+
+    for (const widget of widgets) {
+      const state = states[widget.id]
+      if (!state?.visible || state.expires_at == null) continue
+      const deadline = state.expires_at * 1000
+      if (deadline > current) {
+        deadlines.push(deadline)
+      } else if (now < deadline) {
+        hasStaleExpiry = true
+      }
+    }
+
+    const timers: number[] = []
+    if (hasStaleExpiry) {
+      timers.push(window.setTimeout(() => setNow(current), 0))
+    }
+    if (deadlines.length > 0) {
+      const delay = Math.min(MAX_TIMEOUT_MS, Math.max(0, Math.min(...deadlines) - current + 10))
+      timers.push(window.setTimeout(() => setNow(Date.now()), delay))
+    }
+
+    return () => {
+      for (const timer of timers) {
+        window.clearTimeout(timer)
+      }
+    }
+  }, [snapshot.data, snapshot.isError, now])
+
   useEffect(() => {
+    const subscriberToken = Symbol(`ConfigWidgetsPanel:${pluginId}`)
+    let cancelled = false
+    let subscribed = false
     const stopStatus = unifiedWsClient.onConnectionChange(setWsConnected)
     const stopEvents = unifiedWsClient.addEventListener((message) => {
       if (message.domain === 'plugin_runtime' && message.topic === 'main') {
         void queryClient.invalidateQueries({ queryKey: ['plugin-config-widgets', pluginId] })
       }
     })
-    // 插件列表页已经订阅同一 topic。再订一次只为补上控件面板更早挂载的窗口。
-    // 不退订：unsubscribe 会拆掉这条连接上列表仍在使用的 plugin_runtime/main。
-    void unifiedWsClient.subscribe('plugin_runtime', 'main').catch((error: unknown) => {
-      console.error('订阅插件运行状态失败:', error)
-    })
+    void unifiedWsClient
+      .subscribe('plugin_runtime', 'main', undefined, subscriberToken)
+      .then(() => {
+        subscribed = true
+        if (cancelled) {
+          subscribed = false
+          void unifiedWsClient
+            .unsubscribe('plugin_runtime', 'main', subscriberToken)
+            .catch((error: unknown) => {
+              console.error('退订插件运行状态失败:', error)
+            })
+        }
+      })
+      .catch((error: unknown) => {
+        console.error('订阅插件运行状态失败:', error)
+      })
     return () => {
+      cancelled = true
       stopStatus()
       stopEvents()
+      if (subscribed) {
+        subscribed = false
+        void unifiedWsClient
+          .unsubscribe('plugin_runtime', 'main', subscriberToken)
+          .catch((error: unknown) => {
+            console.error('退订插件运行状态失败:', error)
+          })
+      }
     }
   }, [pluginId, queryClient])
   const error = action.error ?? snapshot.error

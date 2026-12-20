@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -20,14 +20,20 @@ vi.mock('@/components/CodeEditor', () => ({
     value,
     onChange,
     readOnly,
+    lineClassNames,
+    rangeClassNames,
   }: {
     value: string
     onChange?: (value: string) => void
     readOnly?: boolean
+    lineClassNames?: Record<number, string>
+    rangeClassNames?: unknown[]
   }) => (
     <textarea
       aria-label={readOnly ? '只读编辑器' : '可编辑编辑器'}
       data-testid={readOnly ? 'readonly-code-editor' : 'editable-code-editor'}
+      data-line-diff-count={Object.keys(lineClassNames ?? {}).length}
+      data-range-diff-count={rangeClassNames?.length ?? 0}
       readOnly={readOnly}
       value={value}
       onChange={(event) => onChange?.(event.target.value)}
@@ -170,17 +176,6 @@ function setEditorValue(value: string) {
 }
 
 beforeEach(() => {
-  // Radix Select 在 jsdom 里会读 pointer capture，未实现时 pointerdown 直接抛错
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-
   vi.mocked(promptApi.getPromptCatalog).mockResolvedValue(catalog)
   vi.mocked(promptApi.getPromptFile).mockImplementation((_, filename) =>
     Promise.resolve(makePromptContent(filename, `${filename} current`))
@@ -1121,5 +1116,98 @@ describe('PromptManagementPage', () => {
     expect(screen.getByText('请选择提示词')).toBeVisible()
     await user.click(japaneseFile)
     await screen.findByDisplayValue('jp.prompt current')
+  })
+
+  it('切换语言不重复请求目录，卸载后过期目录请求失败不弹提示', async () => {
+    const initialCatalog = makeCatalog(undefined, {
+      languages: ['zh-CN', 'en'],
+      files: {
+        'zh-CN': catalog.files['zh-CN'],
+        en: [makeFileInfo({ name: 'en.prompt', display_name: 'English Prompt', size: 20 })],
+      },
+    })
+    const pendingRefresh = deferred<PromptCatalog>()
+    vi.mocked(promptApi.getPromptCatalog)
+      .mockResolvedValueOnce(initialCatalog)
+      .mockReturnValueOnce(pendingRefresh.promise)
+
+    const { user, unmount } = await renderReady()
+    expect(promptApi.getPromptCatalog).toHaveBeenCalledTimes(1)
+
+    await chooseComboboxOption(user, 0, 'en')
+    await screen.findByRole('button', { name: /English Prompt/ })
+    expect(promptApi.getPromptCatalog).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(promptApi.getPromptCatalog).toHaveBeenCalledTimes(2))
+
+    unmount()
+    await act(async () => {
+      pendingRefresh.reject(new Error('late catalog failure'))
+      await pendingRefresh.promise.catch(() => {})
+    })
+    expect(toastMock).not.toHaveBeenCalled()
+  })
+
+  it('超长单行对比默认会退化收敛且退出对比清空默认内容', async () => {
+    const longDefault = 'a'.repeat(300)
+    const longEdited = 'b'.repeat(300)
+    vi.mocked(promptApi.getDefaultPromptFile).mockResolvedValue(
+      makePromptContent('first.prompt', longDefault)
+    )
+    const { user } = await renderReady('first.prompt current')
+    setEditorValue(longEdited)
+
+    await user.click(screen.getByRole('button', { name: /对比默认/ }))
+    await screen.findByText('退出对比')
+    expect(screen.getByText(/修改 1/)).toBeInTheDocument()
+    expect(screen.getByTestId('readonly-code-editor')).toHaveValue(longDefault)
+
+    await user.click(screen.getByRole('button', { name: /退出对比/ }))
+    expect(screen.queryByTestId('readonly-code-editor')).not.toBeInTheDocument()
+    expect(screen.queryByText(/新增/)).not.toBeInTheDocument()
+  })
+
+  it('超过 250_000 格的行级 diff 降级分支会跳过相同行，不将未改行误报为修改', async () => {
+    const defaultLines = Array.from({ length: 520 }, (_, i) => `line-${i}`)
+    const currentLines = [...defaultLines]
+    currentLines[0] = 'changed-first'
+    currentLines[519] = 'changed-last'
+
+    vi.mocked(promptApi.getDefaultPromptFile).mockResolvedValue(
+      makePromptContent('first.prompt', defaultLines.join('\n'))
+    )
+    const { user } = await renderReady('first.prompt current')
+    setEditorValue(currentLines.join('\n'))
+
+    await user.click(screen.getByRole('button', { name: /对比默认/ }))
+    await screen.findByText('退出对比')
+    expect(screen.getByText(/修改 2/)).toBeInTheDocument()
+  })
+
+  it('超长单行仅局部修改时仍保留行内字符高亮', async () => {
+    const prefix = '上下文背景信息_'.repeat(160) // > 1280 chars
+    const suffix = '_结尾约束规则'.repeat(40)
+    const defaultText = `${prefix}旧参数值${suffix}`
+    const currentText = `${prefix}新参数值${suffix}`
+
+    vi.mocked(promptApi.getDefaultPromptFile).mockResolvedValue(
+      makePromptContent('first.prompt', defaultText)
+    )
+    const { user } = await renderReady('first.prompt current')
+    setEditorValue(currentText)
+
+    await user.click(screen.getByRole('button', { name: /对比默认/ }))
+    await screen.findByText('退出对比')
+    expect(screen.getByText(/修改 1/)).toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(
+        Number(screen.getByTestId('readonly-code-editor').getAttribute('data-range-diff-count'))
+      ).toBeGreaterThan(0)
+      expect(
+        Number(screen.getByTestId('editable-code-editor').getAttribute('data-range-diff-count'))
+      ).toBeGreaterThan(0)
+    })
   })
 })

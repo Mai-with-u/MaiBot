@@ -12,6 +12,7 @@ from src.common.logger import get_logger
 from src.common.paths import resolve_plugin_config_path
 from src.config.file_watcher import FileChange, FileWatcher
 from src.plugin_runtime.runner.manifest_validator import is_reserved_plugin_directory
+from src.plugin_runtime.runner.plugin_enabled import parse_plugin_enabled
 
 logger = get_logger("plugin_runtime.catalog")
 RECEIPT_NAME = ".maibot-release.json"
@@ -34,6 +35,7 @@ class PluginCatalogEntry:
     enabled: Optional[bool]
     metadata_error: str
     release: Optional[Dict[str, Any]]
+    has_entrypoint: bool = True
 
     @property
     def group_name(self) -> str:
@@ -86,13 +88,8 @@ def _read_entry(path: Path, root: Path, builtin: bool) -> Optional[PluginCatalog
             with config_path.open("rb") as handle:
                 config = tomllib.load(handle)
             section = config.get("plugin", {})
-            if isinstance(section, dict):
-                value = section.get("enabled", True)
-                enabled = (
-                    value.strip().lower() not in {"false", "0", "no", "off", "disabled"}
-                    if isinstance(value, str)
-                    else bool(value)
-                )
+            if isinstance(section, dict) and "enabled" in section:
+                enabled = parse_plugin_enabled(section["enabled"])
     except (OSError, ValueError) as exc:
         enabled = None
         errors.append(f"读取插件 {plugin_id} 启用配置失败：{exc}")
@@ -106,7 +103,8 @@ def _read_entry(path: Path, root: Path, builtin: bool) -> Optional[PluginCatalog
             release = receipt
     except (OSError, ValueError) as exc:
         errors.append(f"读取插件 {plugin_id} 安装记录失败：{exc}")
-    return PluginCatalogEntry(plugin_id, path, manifest, builtin, enabled, "; ".join(errors), release)
+    has_entrypoint = (path / "plugin.py").is_file()
+    return PluginCatalogEntry(plugin_id, path, manifest, builtin, enabled, "; ".join(errors), release, has_entrypoint)
 
 
 class PluginCatalog:
@@ -121,8 +119,34 @@ class PluginCatalog:
         self._initialized = False
         self._refresh_error: Optional[Exception] = None
         self._watcher: Optional[FileWatcher] = None
+        self._watcher_subscription_id: Optional[str] = None
+        self._watched_paths: Tuple[Path, ...] = ()
         self._pending_paths: Set[Path] = set()
         self._refresh_task: Optional[asyncio.Task[None]] = None
+
+    @property
+    def watcher(self) -> Optional[FileWatcher]:
+        """返回目录索引持有的共享文件监视器实例。"""
+        return self._watcher
+
+    @property
+    def watched_paths(self) -> Tuple[Path, ...]:
+        """返回当前文件监视器已覆盖的监听根路径。"""
+        return self._watched_paths
+
+    @property
+    def is_initialized(self) -> bool:
+        """返回目录索引是否已完成初始化且当前无刷新异常。"""
+        return self._initialized and self._refresh_error is None
+
+    def entries_for_roots(self, plugin_dirs: Sequence[Path]) -> Optional[Tuple[PluginCatalogEntry, ...]]:
+        """当目录索引已覆盖给定插件根目录时，返回对应的内存快照；否则返回 ``None``。"""
+        if not self.is_initialized or not self._roots:
+            return None
+        requested_roots = {Path(path).resolve() for path in plugin_dirs}
+        if not requested_roots.issubset(self._roots):
+            return None
+        return tuple(entry for entry in self._entries.values() if entry.path.parent in requested_roots)
 
     @property
     def entries(self) -> Tuple[PluginCatalogEntry, ...]:
@@ -132,20 +156,37 @@ class PluginCatalog:
             raise RuntimeError("插件目录索引尚未初始化")
         return tuple(self._entries.values())
 
-    async def start(self, builtin_dirs: Sequence[Path], plugin_dirs: Sequence[Path]) -> None:
+    async def start(
+        self,
+        builtin_dirs: Sequence[Path],
+        plugin_dirs: Sequence[Path],
+        extra_watch_paths: Sequence[Path] = (),
+    ) -> None:
         """先接管元数据事件再扫描，配置热更新仍由运行时在加载结束后订阅。"""
         self._roots = {path.resolve(): True for path in builtin_dirs}
         self._roots.update({path.resolve(): False for path in plugin_dirs})
         if self._watcher is None and self._roots:
-            self._watcher = FileWatcher(self._roots, debounce_ms=600)
-            self._watcher.subscribe(self._handle_changes)
+            watch_paths = tuple(dict.fromkeys([*self._roots.keys(), *(Path(p).resolve() for p in extra_watch_paths)]))
+            self._watcher = FileWatcher(
+                watch_paths,
+                debounce_ms=600,
+                callback_timeout_s=15.0,
+                callback_failure_threshold=3,
+                callback_cooldown_s=30.0,
+            )
+            self._watched_paths = watch_paths
+            self._watcher_subscription_id = self._watcher.subscribe(self._handle_changes, paths=list(self._roots))
             await self._watcher.start()
         await self.refresh()
 
     async def stop(self) -> None:
         if self._watcher is not None:
+            if self._watcher_subscription_id is not None:
+                self._watcher.unsubscribe(self._watcher_subscription_id)
+                self._watcher_subscription_id = None
             await self._watcher.stop()
             self._watcher = None
+            self._watched_paths = ()
         if self._refresh_task is not None:
             self._refresh_task.cancel()
             await asyncio.gather(self._refresh_task, return_exceptions=True)

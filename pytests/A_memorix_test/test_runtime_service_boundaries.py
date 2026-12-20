@@ -921,7 +921,7 @@ def test_dual_manifest_recover_uses_kernel_patched_recovery_boundaries(
 
         def load(self, **kwargs: Any) -> None:
             self.loaded = True
-            self.valid_hashes = list(kwargs["v1_valid_hashes"])
+            self.valid_hashes = list(kwargs["v1_valid_hashes"]())
 
     kernel = SDKMemoryKernel(plugin_root=Path.cwd(), config={})
     kernel.metadata_store = object()  # type: ignore[assignment]
@@ -2426,6 +2426,7 @@ async def test_background_start_uses_kernel_patched_task_registration(
         "vector_index_training",
         "memory_maintenance",
         "storage_cleanup",
+        "person_fact_verification",
         "person_profile_refresh",
         "person_profile_refresh_queue",
         "feedback_correction",

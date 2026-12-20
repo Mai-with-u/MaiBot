@@ -23,6 +23,7 @@ class HTTPServer:
         self._server: Optional[IpcHTTPServer] = None
         self._watchdog_task: Optional["asyncio.Task[None]"] = None
         self._serve_task: Optional[asyncio.Task] = None
+        self._shutdown_requested = False
 
     @property
     def started(self) -> bool:
@@ -36,12 +37,17 @@ class HTTPServer:
 
         self._serve_task = asyncio.current_task()
         try:
+            if self._shutdown_requested:
+                return
             # 必须在本循环内设置：anyio 的线程池上限按事件循环保存。
             logger.debug(f"同步路由端点并发上限: {limit_sync_endpoint_concurrency()}")
             # 看门狗同样必须挂在本循环上，才能检测 HTTP 服务卡顿。
             self._watchdog_task = start_watchdog("http")
             config = Config(app=self.app, log_config=None, access_log=False, ws_max_size=104_857_600, timeout_graceful_shutdown=3)
             self._server = IpcHTTPServer(config, self.endpoint)
+            if self._shutdown_requested:
+                self._server.should_exit = True
+                return
             logger.info("Bot HTTP 服务已在宿主通道上启动；WebUI 请使用宿主地址访问")
             await self._server.serve()
         finally:
@@ -54,6 +60,7 @@ class HTTPServer:
 
     def request_shutdown(self) -> None:
         """由监听循环执行退出请求，清理由 serve 唯一负责。"""
+        self._shutdown_requested = True
         if self._server is not None:
             self._server.should_exit = True
 
@@ -66,8 +73,10 @@ class ThreadedHTTPServer:
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: HTTPServer | None = None
+        self._state_lock = threading.Lock()
         self._startup_event = threading.Event()
         self._startup_error: BaseException | None = None
+        self._shutdown_requested = False
 
     @property
     def is_running(self) -> bool:
@@ -78,8 +87,10 @@ class ThreadedHTTPServer:
         """启动 HTTP 专用线程。"""
         if self.is_running:
             return
-        self._startup_error = None
-        self._startup_event.clear()
+        with self._state_lock:
+            self._startup_error = None
+            self._shutdown_requested = False
+            self._startup_event.clear()
         self._thread = threading.Thread(target=self._run, name="maibot-http", daemon=True)
         self._thread.start()
 
@@ -101,12 +112,30 @@ class ThreadedHTTPServer:
     def _run(self) -> None:
         # Windows 的默认事件循环是 Proactor，Named Pipe 服务端依赖它。
         loop = asyncio.new_event_loop()
-        self._loop = loop
+        with self._state_lock:
+            self._loop = loop
+            shutdown_requested = self._shutdown_requested
         asyncio.set_event_loop(loop)
         try:
-            self._server = HTTPServer(self.endpoint)
-            self._startup_event.set()
-            loop.run_until_complete(self._server.start())
+            if shutdown_requested:
+                return
+            server = HTTPServer(self.endpoint)
+            with self._state_lock:
+                self._server = server
+                if self._shutdown_requested:
+                    server.request_shutdown()
+                    return
+
+            def _mark_loop_running() -> None:
+                # 在事件循环真正运行后再置启动就绪，避免 shutdown 在启动窗口漏发退出信号。
+                with self._state_lock:
+                    pending_shutdown = self._shutdown_requested
+                    self._startup_event.set()
+                if pending_shutdown:
+                    server.request_shutdown()
+
+            loop.call_soon(_mark_loop_running)
+            loop.run_until_complete(server.start())
         except Exception as exc:
             self._startup_error = exc
             logger.error(f"HTTP 独立线程运行失败: {exc}", exc_info=True)
@@ -123,28 +152,38 @@ class ThreadedHTTPServer:
                 logger.debug(f"清理 HTTP 线程事件循环时出现异常: {exc}")
             finally:
                 loop.close()
-                self._server = None
-                self._loop = None
+                with self._state_lock:
+                    self._server = None
+                    self._loop = None
 
     async def shutdown(self, timeout: float = 5.0) -> None:
         """关闭 HTTP 专用线程。"""
         thread = self._thread
         if thread is None:
             return
-        if not self._startup_event.is_set():
+        with self._state_lock:
+            self._shutdown_requested = True
+            startup_ready = self._startup_event.is_set()
+        if not startup_ready:
             await asyncio.to_thread(self._startup_event.wait, timeout)
-        loop = self._loop
-        server = self._server
+        with self._state_lock:
+            loop = self._loop
+            server = self._server
         if loop is not None and server is not None and loop.is_running():
             # 在线程内发退出信号；在线程外 join，避免监听任务结束时取消正在等待它的 shutdown 协程。
-            loop.call_soon_threadsafe(server.request_shutdown)
+            try:
+                loop.call_soon_threadsafe(server.request_shutdown)
+            except RuntimeError:
+                pass
         if thread.is_alive():
             await asyncio.to_thread(thread.join, timeout)
         if thread.is_alive():
             logger.warning("HTTP 线程未能在超时时间内退出")
         else:
             logger.info("HTTP 线程已关闭")
-            self._thread = None
+            with self._state_lock:
+                if self._thread is thread:
+                    self._thread = None
 
 
 _threaded_http_server: ThreadedHTTPServer | None = None

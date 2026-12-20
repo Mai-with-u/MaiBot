@@ -45,6 +45,9 @@ def _write_project_files(
         ("1.6.0.dev11", "1.6.0.dev10", 1),
         ("1.6.0", "1.6.0.dev10", 1),
         ("1.6.0a1.dev1", "1.6.0a1", -1),
+        ("1.6.0a1", "1.6.0a1.post1", -1),
+        ("1.10.12-rc.1", "1.10.12rc1", 0),
+        ("1.10.12-rc.1", "1.10.12", -1),
         ("1.6", "1.6.0", 0),
         ("2.0.0", "1.99.99", 1),
     ],
@@ -116,3 +119,9 @@ def test_read_required_webui_version_rejects_missing_dependency(tmp_path: Path) 
 
     with pytest.raises(ValueError, match="maibot-dashboard"):
         read_required_webui_version(tmp_path)
+
+
+def test_compare_versions_accepts_hyphen_prerelease_and_rejects_invalid() -> None:
+    assert compare_versions("1.10.12-rc.1", "1.10.11") == 1
+    with pytest.raises(ValueError, match="不支持的版本号格式"):
+        compare_versions("not-a-version", "1.0.0")

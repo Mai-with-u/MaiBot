@@ -4,7 +4,7 @@
  * 只 mock 请求层（reasoning-process-api / config-api）、路由、toast 与头像开关，
  * 用真实组件树锁定类型卡片、筛选搜索、复制导出、清空、重放 Items 与结构化预览。
  */
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -48,9 +48,6 @@ vi.mock('@/lib/config-api', () => ({
 }))
 
 vi.mock('@/lib/reasoning-process-api', () => ({
-  listRelatedReasoningRecords: vi.fn(),
-  findReasoningToolCallRecords: vi.fn(),
-  findReasoningToolCallSource: vi.fn(),
   listReasoningPromptFiles: vi.fn(),
   listReasoningPromptStages: vi.fn(),
   clearReasoningPromptStage: vi.fn(),
@@ -408,6 +405,8 @@ function makeFileContent(
     completion_tokens: 5,
     total_tokens: 15,
     message_avatars: {},
+    related_records: [],
+    related_error: null,
     ...extra,
   }
 }
@@ -423,9 +422,6 @@ function lastFilesQuery() {
 }
 
 function installDefaultApiMocks() {
-  vi.mocked(reasoningApi.findReasoningToolCallRecords).mockResolvedValue({ records: [] })
-  vi.mocked(reasoningApi.listRelatedReasoningRecords).mockResolvedValue({ records: [] })
-  vi.mocked(reasoningApi.findReasoningToolCallSource).mockResolvedValue({ record: null })
   vi.mocked(reasoningApi.listReasoningPromptStages).mockResolvedValue({
     stages: defaultStages,
     stage_infos: defaultStageInfos,
@@ -517,7 +513,10 @@ function installDefaultApiMocks() {
   })
   vi.mocked(configApi.getModelConfig).mockResolvedValue({
     models: [{ name: 'gpt-test' }, { name: 'other-model' }],
-  } as never)
+    api_providers: [],
+    _shared_catalog: { revision: 'catalog' },
+    _task_revision: 'tasks',
+  })
   vi.mocked(resolveApiPath).mockImplementation(async (path: string) => `resolved:${path}`)
   useAvatarFetchEnabledMock.mockReturnValue(false)
 }
@@ -554,15 +553,6 @@ async function selectRecord(preview: string) {
 }
 
 beforeEach(() => {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
   setLocationSearch()
   installDefaultApiMocks()
 })
@@ -641,18 +631,23 @@ describe('ReasoningProcessPage 类型列表', () => {
 
 describe('ReasoningProcessPage 浏览筛选与分页', () => {
   it('关联步骤标记当前记录，并能跳到同轮次回复器', async () => {
-    vi.mocked(reasoningApi.listRelatedReasoningRecords).mockResolvedValue({
-      records: [
-        { call_id: '', stage: 'planner', session: plannerItem.session_id, stem: plannerItem.stem },
-        { call_id: '', stage: 'replyer', session: replyerItem.session_id, stem: replyerItem.stem },
-        { call_id: '', stage: 'memory_heuristic', session: plannerItem.session_id, stem: '100' },
-      ],
-    })
+    const records = [
+      { call_id: '', stage: 'planner', session: plannerItem.session_id, stem: plannerItem.stem },
+      { call_id: '', stage: 'replyer', session: replyerItem.session_id, stem: replyerItem.stem },
+      { call_id: '', stage: 'memory_heuristic', session: plannerItem.session_id, stem: '100' },
+    ]
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockImplementation(
+      async (path, includeRelated) =>
+        makeFileContent(path, defaultStructuredJson, {
+          related_records: includeRelated ? records : [],
+        })
+    )
     const user = userEvent.setup()
     renderPage()
     await enterStage(user, 'planner')
     await selectRecord('晚饭计划')
     const card = await screen.findByRole('region', { name: '关联步骤' })
+    expect(reasoningApi.getReasoningPromptFile).toHaveBeenCalledWith(plannerItem.json_path, true)
     expect(await within(card).findByRole('button', { name: /规划器 · 当前/ })).toBeDisabled()
     expect(within(card).getByRole('button', { name: /记忆拉取/ })).toBeInTheDocument()
     await user.click(within(card).getByRole('button', { name: /回复器/ }))
@@ -665,6 +660,19 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
         })
       )
     })
+  })
+
+  it('关联索引读取失败时仍可查看和重放主记录', async () => {
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockImplementation(async (path) =>
+      makeFileContent(path, defaultStructuredJson, { related_error: '关联索引读取失败' })
+    )
+    const user = userEvent.setup()
+    renderPage()
+    await enterStage(user, 'planner')
+    await selectRecord('晚饭计划')
+    expect(await screen.findByText('关联索引读取失败')).toBeInTheDocument()
+    expect(screen.queryByText('尚无其他关联记录')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重放' })).toBeEnabled()
   })
 
   it('进入阶段后渲染记录元数据、行为点与回复器预览', async () => {
@@ -705,14 +713,19 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     expect(screen.getByText('输入 8 Token')).toBeInTheDocument()
   })
 
-  it('动作过滤与搜索会重置到第一页并带入查询参数', async () => {
+  it('动作过滤与搜索均防抖后重置到第一页并带入查询参数', async () => {
     renderPage()
     await enterStage(userEvent.setup(), 'planner')
     await screen.findByText('晚饭计划')
 
+    const callsBeforeAction = vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.length
     fireEvent.change(screen.getByPlaceholderText('动作过滤'), {
       target: { value: '午饭' },
     })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(
+      vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls.slice(callsBeforeAction)
+    ).toHaveLength(0)
     await waitFor(() => {
       expect(lastFilesQuery()).toMatchObject({ action: '午饭', search: '', page: 1 })
     })
@@ -778,7 +791,7 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     expect(await screen.findByText('加载推理过程失败')).toBeInTheDocument()
   })
 
-  it('后端 selected_session 会覆盖自动会话并触发二次拉取', async () => {
+  it('后端 selected_session 回写选中会话但不自激二次拉取，手动刷新才带上已解析会话', async () => {
     const user = userEvent.setup()
     vi.mocked(reasoningApi.listReasoningPromptFiles).mockImplementation(async (params) =>
       makeListResponse({
@@ -788,7 +801,14 @@ describe('ReasoningProcessPage 浏览筛选与分页', () => {
     )
     renderPage()
     await enterStage(user, 'planner')
+    await screen.findByText('晚饭计划')
+
+    expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
+    expect(lastFilesQuery()).toMatchObject({ session: 'auto' })
+
+    await user.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
+      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(2)
       expect(lastFilesQuery()).toMatchObject({ session: 'sess-1' })
     })
   })
@@ -879,26 +899,36 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     })
   })
 
-  it('无 text_path 时用结构化文本复制', async () => {
-    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
-    vi.mocked(reasoningApi.listReasoningPromptFiles).mockResolvedValue(
-      makeListResponse({
-        items: [makeItem({ text_path: null, display_title: '无文本晚饭', stem: 'stem-notxt' })],
+  it.each([null, '/data/planner/missing.txt'])(
+    '文本路径为 %s 时用结构化正文复制',
+    async (textPath) => {
+      const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+      vi.mocked(reasoningApi.listReasoningPromptFiles).mockResolvedValue(
+        makeListResponse({
+          items: [
+            makeItem({ text_path: textPath, display_title: '无文本晚饭', stem: 'stem-notxt' }),
+          ],
+        })
+      )
+      vi.mocked(reasoningApi.getReasoningPromptFile).mockImplementation(async (path) => {
+        if (path === textPath) throw new Error('文本文件已清理')
+        return makeFileContent(path, defaultStructuredJson)
       })
-    )
-    const user = userEvent.setup()
-    renderPage()
-    await enterStage(user, 'planner')
-    await selectRecord('无文本晚饭')
+      const user = userEvent.setup()
+      renderPage()
+      await enterStage(user, 'planner')
+      await selectRecord('无文本晚饭')
+      if (textPath) expect(await screen.findByRole('alert')).toHaveTextContent('文本文件已清理')
 
-    await user.click(screen.getByRole('button', { name: '复制' }))
-    await waitFor(() => {
-      expect(writeText).toHaveBeenCalled()
-    })
-    const copied = writeText.mock.calls[0][0]
-    expect(copied).toContain('[请求 Items]')
-    expect(copied).toContain('UserMessageItem')
-  })
+      await user.click(screen.getByRole('button', { name: '复制' }))
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalled()
+      })
+      const copied = writeText.mock.calls[0][0]
+      expect(copied).toContain('[请求 Items]')
+      expect(copied).toContain('UserMessageItem')
+    }
+  )
 
   it('默认抹去昵称导出 JSON，并清洗文件名', async () => {
     const createObjectUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:reasoning')
@@ -949,7 +979,7 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     })
   })
 
-  it('关闭抹去昵称后保留原名；无效 JSON 导出失败', async () => {
+  it('关闭抹去昵称后保留原名', async () => {
     const createObjectUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:raw')
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     const user = userEvent.setup()
@@ -967,27 +997,21 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
       title: '已导出推理过程',
       description: '已保留原始昵称',
     })
-    cleanup()
-    toastMock.mockClear()
+  })
 
+  it('JSON 损坏时展示读取错误，禁用复制、导出和重放', async () => {
+    const user = userEvent.setup()
     vi.mocked(reasoningApi.listReasoningPromptFiles).mockResolvedValue(
       makeListResponse({ items: [invalidJsonItem] })
     )
     renderPage()
     await enterStage(user, 'planner')
     await selectRecord('坏 JSON')
-    expect(await screen.findByText('没有结构化内容')).toBeInTheDocument()
-
-    await user.click(await screen.findByRole('button', { name: '导出' }))
-    await user.click(await screen.findByRole('button', { name: '下载 JSON' }))
-    await waitFor(() => {
-      expect(toastMock).toHaveBeenCalledWith({
-        title: '导出失败',
-        description: expect.any(String),
-        variant: 'destructive',
-      })
-    })
-  }, 30_000)
+    expect(await screen.findByRole('alert')).toHaveTextContent('读取结构化内容失败')
+    expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '导出' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '重放' })).toBeDisabled()
+  })
 
   it('纯文本 / 纯 HTML / HTML 预览分支，以及文本读取失败', async () => {
     const user = userEvent.setup()
@@ -1004,7 +1028,8 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     await enterStage(user, 'planner')
 
     await user.click(await screen.findByRole('button', { name: /纯文本记录/ }))
-    expect(await screen.findByText('文本损坏')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('文本损坏')
+    expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
     expect(screen.getByRole('tab', { name: /文本/ })).toBeInTheDocument()
     expect(screen.queryByRole('tab', { name: /结构化/ })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '导出' })).toBeDisabled()
@@ -1018,7 +1043,7 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     expect(screen.getByRole('tab', { name: /HTML/ })).toBeInTheDocument()
   })
 
-  it('开启头像拉取时解析 avatar_url；结构化读取失败回写到文本区', async () => {
+  it('开启头像拉取时解析 avatar_url', async () => {
     useAvatarFetchEnabledMock.mockReturnValue(true)
     const user = userEvent.setup()
     renderPage()
@@ -1028,24 +1053,25 @@ describe('ReasoningProcessPage 复制导出与预览', () => {
     await waitFor(() => {
       expect(resolveApiPath).toHaveBeenCalledWith('/avatar/zhang.png')
     })
-    cleanup()
+  })
 
+  it('结构化读取失败时显示接口错误，复制按钮不可用', async () => {
+    const user = userEvent.setup()
     vi.mocked(reasoningApi.listReasoningPromptFiles).mockResolvedValue(
       makeListResponse({
         items: [makeItem({ text_path: null, display_title: 'JSON 失败' })],
       })
     )
-    vi.mocked(reasoningApi.getReasoningPromptFile).mockRejectedValue('broken')
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockRejectedValue(new Error('快照事件文件损坏'))
     renderPage()
     await enterStage(user, 'planner')
     await user.click(await screen.findByRole('button', { name: /JSON 失败/ }))
-    // json 失败时结构化页显示空态；错误文案写入 textContent，复制时会用到
-    expect(await screen.findByText('没有结构化内容')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('快照事件文件损坏')
+    expect(screen.queryByText('尚无其他关联记录')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
     const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
     await user.click(screen.getByRole('button', { name: '复制' }))
-    await waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith('读取结构化内容失败')
-    })
+    expect(writeText).not.toHaveBeenCalled()
   })
 })
 
@@ -1146,6 +1172,8 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     renderPage()
     await enterStage(user, 'planner')
     await selectRecord('晚饭计划')
+    expect(screen.queryByText('重放推理请求')).not.toBeInTheDocument()
+    expect(configApi.getModelConfig).not.toHaveBeenCalled()
 
     await user.click(screen.getByRole('button', { name: '重放' }))
     expect(await screen.findByText('编辑重放 Items')).toBeInTheDocument()
@@ -1173,6 +1201,34 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     expect(screen.getByRole('button', { name: '重放' })).toBeInTheDocument()
   })
 
+  it('刷新同一记录保留重放编辑、参数与结果，切换记录后重新初始化', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    await enterStage(user, 'planner')
+    await selectRecord('晚饭计划')
+    await user.click(screen.getByRole('button', { name: '重放' }))
+    fireEvent.change(await screen.findByDisplayValue('系统提示'), { target: { value: '保留草稿' } })
+    fireEvent.change(screen.getByLabelText('温度'), { target: { value: '0.9' } })
+    await user.click(screen.getByRole('button', { name: '执行重放' }))
+    await screen.findByText('#1 完成')
+
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockClear()
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(reasoningApi.getReasoningPromptFile).toHaveBeenCalledWith(plannerItem.json_path, true)
+    })
+    expect(screen.getByDisplayValue('保留草稿')).toBeInTheDocument()
+    expect(screen.getByLabelText('温度')).toHaveValue(0.9)
+    expect(screen.getByText('#1 完成')).toBeInTheDocument()
+    expect(configApi.getModelConfig).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: /午饭计划/ }))
+    expect(await screen.findByDisplayValue('系统提示')).toBeInTheDocument()
+    expect(screen.getByLabelText('温度')).toHaveValue(null)
+    expect(screen.queryByText('#1 完成')).not.toBeInTheDocument()
+    expect(configApi.getModelConfig).toHaveBeenCalledTimes(2)
+  })
+
   it('离开浏览会关闭重放面板', async () => {
     const user = userEvent.setup()
     renderPage()
@@ -1186,7 +1242,7 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     expect(screen.queryByText('编辑重放 Items')).not.toBeInTheDocument()
   })
 
-  it('LLM 异常记录展示状态、摘要与无效时间原文', async () => {
+  it('LLM 异常记录展示状态（含 completed 语义色）、摘要与单份时间线', async () => {
     const user = userEvent.setup()
     renderPage()
     await user.click(await screen.findByRole('button', { name: /分组/ }))
@@ -1200,6 +1256,20 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     expect(screen.getByText('reply')).toBeInTheDocument()
     expect(screen.getByText('not-a-date')).toBeInTheDocument()
     expect(screen.getAllByText('gpt-error').length).toBeGreaterThan(0)
+    expect(screen.getAllByRole('region', { name: 'Generation Attempt 时间线' })).toHaveLength(1)
+
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockResolvedValueOnce(
+      makeFileContent(
+        '/data/llm_error/completed.json',
+        JSON.stringify({
+          ...llmErrorPayload,
+          metadata: { ...llmErrorPayload.metadata, status: 'completed' },
+        })
+      )
+    )
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    const completedBadge = await screen.findByText('请求成功')
+    expect(completedBadge.className).toContain('emerald')
   })
 
   it('黑话含义推断多 JSON 会合并推断阶段，空阶段名回退 stage_N', async () => {
@@ -1209,20 +1279,40 @@ describe('ReasoningProcessPage 重放 Items 与特殊预览', () => {
     await selectRecord('离谱黑话')
 
     expect(await screen.findByText('#1 初轮推断')).toBeInTheDocument()
+    expect(reasoningApi.getReasoningPromptFile).toHaveBeenCalledWith(jargonItem.json_path, true)
+    expect(reasoningApi.getReasoningPromptFile).toHaveBeenCalledWith(
+      '/data/jargon/jargon-b.json',
+      false
+    )
     expect(screen.getByText('#2 stage_2')).toBeInTheDocument()
     expect(screen.getByText('这是什么梗')).toBeInTheDocument()
     expect(screen.getByText('再推断一次')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '重放' })).toBeDisabled()
   })
+
+  it('黑话记录中一个文件损坏时，禁止将其余片段当完整记录导出', async () => {
+    vi.mocked(reasoningApi.getReasoningPromptFile).mockImplementation(async (path) =>
+      makeFileContent(path, path.endsWith('jargon-a.json') ? JSON.stringify(jargonPayloadA) : '{')
+    )
+    const user = userEvent.setup()
+    renderPage()
+    await enterStage(user, 'jargon_learning_update')
+    await selectRecord('离谱黑话')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('读取结构化内容失败')
+    expect(screen.getByRole('button', { name: '导出' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '复制' })).toBeDisabled()
+  })
 })
 
 describe('ReasoningProcessPage 深链与嵌入', () => {
-  it('stage/session/stem 深链自动进入浏览并选中记录', async () => {
+  it('stage/session/stem 深链自动进入浏览并选中记录，且不自激二次拉取', async () => {
+    const user = userEvent.setup()
     setLocationSearch('stage=planner&session=sess-1&stem=stem-dinner')
     renderPage()
 
     await waitFor(() => {
-      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalled()
+      expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
     })
     expect(vi.mocked(reasoningApi.listReasoningPromptFiles).mock.calls[0][0]).toMatchObject({
       stage: 'planner',
@@ -1230,6 +1320,9 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
       targetStem: 'stem-dinner',
     })
     expect((await screen.findAllByText(/规划器\/测试群\/晚饭计划/)).length).toBeGreaterThan(0)
+    expect(reasoningApi.listReasoningPromptFiles).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
       expect(lastFilesQuery()).toMatchObject({ targetStem: '' })
     })
@@ -1273,9 +1366,8 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
   })
 
   it('嵌入模式把搜索、分组、导入和刷新放进日志页工具行，浏览时在侧栏提供会话筛选', async () => {
-    const onToolbarContentVisibleChange = vi.fn()
     const user = userEvent.setup()
-    renderPage({ onToolbarContentVisibleChange }, { toolbar: true })
+    renderPage({}, { toolbar: true })
 
     const toolbar = document.getElementById('rp-toolbar') as HTMLElement
     await waitFor(() => {
@@ -1288,7 +1380,9 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
 
     await enterStage(user, 'planner')
     await screen.findByText('晚饭计划')
-    expect(onToolbarContentVisibleChange).toHaveBeenCalledWith(true)
+    // 浏览阶段工具栏收口到侧栏，不再在日志页顶部重复渲染
+    expect(toolbar.childElementCount).toBe(0)
+    expect(document.querySelector('[data-reasoning-panel-toolbar="true"]')).not.toBeNull()
 
     const sessionTrigger = screen.getByText('自动选择最近会话')
     await user.click(sessionTrigger)
@@ -1313,5 +1407,110 @@ describe('ReasoningProcessPage 深链与嵌入', () => {
 
     await user.click(screen.getByRole('tab', { name: /HTML/ }))
     expect(await screen.findByText('没有 HTML 预览')).toBeInTheDocument()
+  })
+
+  it('快速连续切换 sess-1 -> sess-2 -> sess-1 时不会将 loading 死锁为 true', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>((r) => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+    const user = userEvent.setup()
+    let pendingSess2 = createDeferred<ReasoningPromptListResponse>()
+    let pendingReturnSess1 = createDeferred<ReasoningPromptListResponse>()
+    let phase: 'init' | 's1' | 's2' | 'back-s1' = 'init'
+
+    vi.mocked(reasoningApi.listReasoningPromptFiles).mockImplementation(async (params) => {
+      if (phase === 'init') {
+        return makeListResponse({
+          selected_session: 'sess-1',
+          items: [plannerItem],
+        })
+      }
+      if (params.session === 'sess-2' && phase === 's2') {
+        return pendingSess2.promise
+      }
+      if (params.session === 'sess-1' && phase === 'back-s1') {
+        return pendingReturnSess1.promise
+      }
+      return makeListResponse({
+        selected_session: params.session ?? 'sess-1',
+        items: params.session === 'sess-2' ? [plannerAltItem] : [plannerItem],
+      })
+    })
+
+    renderPage({}, { toolbar: true })
+    await enterStage(user, 'planner')
+    await screen.findByText('晚饭计划')
+    const panelToolbar = document.querySelector('[data-reasoning-panel-toolbar="true"]') as HTMLElement
+    expect(panelToolbar).not.toBeNull()
+    await waitFor(() => {
+      expect(within(panelToolbar).getByRole('button', { name: '刷新' })).not.toBeDisabled()
+    })
+
+    const sessionTrigger = screen.getAllByRole('combobox')[0]
+
+    // 先切换到 sess-2（保持 pending），再立刻切回 sess-1
+    phase = 's2'
+    await user.click(sessionTrigger)
+    await user.click(await screen.findByRole('option', { name: /备用群/ }))
+    await waitFor(() => {
+      expect(lastFilesQuery()).toMatchObject({ session: 'sess-2' })
+    })
+
+    phase = 'back-s1'
+    await user.click(sessionTrigger)
+    await user.click(await screen.findByRole('option', { name: /测试群/ }))
+
+    // 切回 sess-1 时可能立即触发请求，或复用尚未被覆盖的签名，无论哪种情况最终都不允许 loading 死锁
+    await act(async () => {
+      pendingSess2.resolve(
+        makeListResponse({
+          selected_session: 'sess-2',
+          items: [plannerAltItem],
+        })
+      )
+      pendingReturnSess1.resolve(
+        makeListResponse({
+          selected_session: 'sess-1',
+          items: [plannerItem],
+        })
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(within(panelToolbar).getByRole('button', { name: '刷新' })).not.toBeDisabled()
+    })
+
+    // 再进行一轮快速 sess-1 -> sess-2 -> sess-1，并模拟 sess-2 请求在返回 sess-1 后被中断
+    pendingSess2 = createDeferred<ReasoningPromptListResponse>()
+    pendingReturnSess1 = createDeferred<ReasoningPromptListResponse>()
+    phase = 's2'
+    await user.click(sessionTrigger)
+    await user.click(await screen.findByRole('option', { name: /备用群/ }))
+
+    phase = 'back-s1'
+    await user.click(sessionTrigger)
+    await user.click(await screen.findByRole('option', { name: /测试群/ }))
+
+    await act(async () => {
+      pendingReturnSess1.resolve(
+        makeListResponse({
+          selected_session: 'sess-1',
+          items: [plannerItem],
+        })
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(within(panelToolbar).getByRole('button', { name: '刷新' })).not.toBeDisabled()
+      expect(lastFilesQuery()).toMatchObject({ session: 'sess-1' })
+    })
   })
 })
