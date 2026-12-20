@@ -17,6 +17,7 @@ from src.common.data_models.mai_message_data_model import GroupInfo, MessageInfo
 from src.common.data_models.message_component_data_model import EmojiComponent, ImageComponent, MessageSequence
 from src.common.database.database_model import Images, ImageType
 from src.emoji_system import emoji_manager as emoji_manager_module
+from src.maisaka import reasoning_engine
 from src.maisaka.chat_loop_service import ChatResponse
 from src.maisaka.context.history import build_prefixed_message_sequence, build_session_message_visible_text
 from src.maisaka.context.messages import LLMContextMessage, SessionBackedMessage
@@ -86,6 +87,11 @@ def _make_fake_member(session_id: str, initial_history: List[LLMContextMessage])
     member = SimpleNamespace(
         session_id=session_id,
         session_name="测试群",
+        log_prefix="[测试]",
+        _max_context_size=10,
+        _cycle_counter=1,
+        _consecutive_wait_count=0,
+        _chat_loop_service=Mock(select_llm_context_messages=lambda history, **kwargs: (list(history), "test")),
         chat_stream=SimpleNamespace(is_group_session=True, platform="qq", group_id="g1"),
         _running=True,
         _STATE_STOP="stop",
@@ -97,6 +103,48 @@ def _make_fake_member(session_id: str, initial_history: List[LLMContextMessage])
         _reasoning_engine=engine,
     )
     return cast(MaisakaHeartFlowChatting, member)
+
+
+@pytest.mark.parametrize("visual,ready", [(False, True), (False, False), (True, True)])
+@pytest.mark.asyncio
+async def test_planner_refreshes_late_image_after_context_preparation(
+    monkeypatch: pytest.MonkeyPatch, visual: bool, ready: bool,
+) -> None:
+    message, placeholder = _build_image_session_message("session", "late")
+    member = _make_fake_member("session", [])
+    engine = reasoning_engine.MaisakaReasoningEngine(member)
+    records: dict[str, _ImageRecordView] = {}
+
+    async def ingest():
+        member._chat_history.append(placeholder)
+        return [message]
+
+    async def prepare(**kwargs):
+        if kwargs["source_messages"] and ready:
+            records["late"] = _ImageRecordView("一张照片", True, False)
+        return []
+
+    monkeypatch.setattr(reasoning_engine, "resolve_enable_visual_planner", lambda: visual)
+    monkeypatch.setattr(reasoning_engine, "log_pending_image_recognition_before_text_planner", Mock())
+    monkeypatch.setattr(reasoning_engine.global_config.debug, "save_maisaka_reasoning", False)
+    load = Mock(return_value=records)
+    monkeypatch.setattr(refresher_module, "_load_image_record_views", load)
+    engine._build_history_message = member._reasoning_engine._build_history_message
+    engine._ingest_pending_messages = AsyncMock(side_effect=ingest)
+    engine._build_action_tool_definitions = AsyncMock(return_value=([], ""))
+    engine._refresh_jargon_reference_message = AsyncMock(return_value=None)
+    engine._build_planner_injected_user_messages = AsyncMock(side_effect=prepare)
+    engine._emit_flow_step = AsyncMock()
+    engine._run_interruptible_planner = AsyncMock()
+    await engine._run_planner_request(
+        trigger_message=SessionMessage("first", datetime.now(), "qq"), source_messages=[],
+        round_index=0, round_text="第 1 轮", state=reasoning_engine.CycleRuntimeState(),
+    )
+    (selected,), _ = engine._run_interruptible_planner.call_args.kwargs["preselected_history"]
+    assert selected is member._chat_history[0]
+    assert ("一张照片" if ready and not visual else "识别中") in selected.visible_text
+    assert load.call_count == (0 if visual else 1)
+    engine._ingest_pending_messages.assert_awaited_once()
 
 
 @pytest.mark.asyncio

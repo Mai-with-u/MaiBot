@@ -826,11 +826,17 @@ class MaisakaReasoningEngine:
             source_messages = [*source_messages, *pending_messages]
             selected_history, selection_reason = self._select_shared_planner_history()
 
+        visual_planner = resolve_enable_visual_planner()
+        if state.preparation_messages and not visual_planner:
+            # 补收后的上下文准备期间识图可能完成；只刷新一次，不再等待识图。
+            if await self._refresh_chat_history_visual_placeholders_once(self._runtime._chat_history):
+                selected_history, selection_reason = self._select_shared_planner_history()
+
         action_tool_definitions = self._limit_tools_for_forced_reply(action_tool_definitions)
         if jargon_reference_message is not None:
             self._runtime._chat_history.append(jargon_reference_message)
             selected_history = [*selected_history, jargon_reference_message]
-        if not resolve_enable_visual_planner():
+        if not visual_planner:
             await asyncio.to_thread(
                 log_pending_image_recognition_before_text_planner,
                 self._runtime._chat_history,
