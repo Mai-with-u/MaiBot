@@ -1,3 +1,5 @@
+import { memo } from 'react'
+
 import { RotateCcw } from 'lucide-react'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -37,7 +39,7 @@ export interface FeedbackTabProps {
   feedback: UseMemoryFeedbackResult
 }
 
-export function FeedbackTab({ feedback }: FeedbackTabProps) {
+export const FeedbackTab = memo(function FeedbackTab({ feedback }: FeedbackTabProps) {
   const {
     feedbackSearch,
     setFeedbackSearch,
@@ -613,4 +615,4 @@ export function FeedbackTab({ feedback }: FeedbackTabProps) {
       </div>
     </TabsContent>
   )
-}
+})

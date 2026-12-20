@@ -32,6 +32,7 @@ from src.llm_models.payload_content.context_item import (
     ContextItem,
     ContextItemBuilder,
     ContextItemMeta,
+    ContextToolCall,
     FunctionCallOutputItem,
     ModelOutputItem,
     ProviderActivityItem,
@@ -171,14 +172,15 @@ def _append_emoji_component(
         )
         return True
 
-    image_format = _guess_image_format(component.binary_data)
-    if enable_visual_message and image_format and component.binary_data:
+    if enable_visual_message and component.binary_data:
+        def encode_raw_emoji() -> Tuple[str, str]:
+            image_format = _guess_image_format(component.binary_data)
+            if not image_format:
+                raise VisualDataError(f"无法识别表情格式: {component.binary_hash}")
+            return _encode_image_for_context(component.binary_data, image_format)
+
         builder.add_text_content("[消息类型]表情包")
-        append_context_image(
-            builder,
-            lambda: _encode_image_for_context(component.binary_data, image_format),
-            replacement_text=replacement_text,
-        )
+        append_context_image(builder, encode_raw_emoji, replacement_text=replacement_text)
         return True
 
     builder.add_text_content(replacement_text)
@@ -206,13 +208,14 @@ def _append_image_component(
         append_context_image(builder, encode_stored_image, replacement_text=replacement_text)
         return True
 
-    image_format = _guess_image_format(component.binary_data)
-    if enable_visual_message and image_format and component.binary_data:
-        append_context_image(
-            builder,
-            lambda: _encode_image_for_context(component.binary_data, image_format, max_image_side),
-            replacement_text=replacement_text,
-        )
+    if enable_visual_message and component.binary_data:
+        def encode_raw_image() -> Tuple[str, str]:
+            image_format = _guess_image_format(component.binary_data)
+            if not image_format:
+                raise VisualDataError(f"无法识别图片格式: {component.binary_hash}")
+            return _encode_image_for_context(component.binary_data, image_format, max_image_side)
+
+        append_context_image(builder, encode_raw_image, replacement_text=replacement_text)
         return True
 
     if normalized_content:
@@ -221,14 +224,6 @@ def _append_image_component(
 
     builder.add_text_content("[图片，识别中.....]")
     return True
-
-
-def _append_reply_component(builder: ContextItemBuilder, component: ReplyComponent) -> bool:
-    """回复关系已放入消息元信息，不再作为正文内容追加。"""
-
-    del builder
-    del component
-    return False
 
 
 def _render_at_component_text(component: AtComponent) -> str:
@@ -472,25 +467,18 @@ def _normalize_inline_text(text: str) -> str:
 
 
 def _build_item_from_sequence(
-    role: RoleType,
     message_sequence: MessageSequence,
     fallback_text: str,
     *,
     enable_visual_message: bool = True,
     limit_emoji_size: bool = False,
     max_image_side: Optional[int] = None,
-    tool_call_id: Optional[str] = None,
-    tool_name: Optional[str] = None,
     meta: ContextItemMeta | None = None,
 ) -> Optional[ContextItem]:
     """根据消息片段构造统一 Context Item。"""
-    builder = ContextItemBuilder().set_role(role)
+    builder = ContextItemBuilder().set_role(RoleType.User)
     if meta is not None:
         builder.set_meta(meta)
-    if role == RoleType.Tool and tool_call_id:
-        builder.add_tool_call(tool_call_id)
-    if role == RoleType.Tool and tool_name:
-        builder.set_tool_name(tool_name)
 
     has_content = False
     for component in message_sequence.components:
@@ -537,10 +525,6 @@ def _build_item_from_sequence(
 
         if isinstance(component, AtComponent):
             has_content = _append_at_component(builder, component) or has_content
-            continue
-
-        if isinstance(component, ReplyComponent):
-            has_content = _append_reply_component(builder, component) or has_content
             continue
 
     if not has_content and fallback_text.strip():
@@ -642,7 +626,6 @@ class ContentContextMessage(LLMContextMessage):
         max_image_side: Optional[int] = None,
     ) -> ContextItem | None:
         return _build_item_from_sequence(
-            RoleType.User,
             self.raw_message,
             self.processed_plain_text,
             enable_visual_message=enable_visual_message,
@@ -749,7 +732,6 @@ class ComplexSessionMessage(SessionBackedMessage):
         del enable_visual_message, limit_emoji_size, max_image_side
         message_sequence = MessageSequence([TextComponent(self.prompt_text)])
         return _build_item_from_sequence(
-            RoleType.User,
             message_sequence,
             self.prompt_text,
             meta=ContextItemMeta.create(item_id=self.context_item_id, timestamp=self.timestamp),
@@ -813,7 +795,6 @@ class ReferenceMessage(LLMContextMessage):
         del enable_visual_message
         message_sequence = MessageSequence([TextComponent(self.processed_plain_text)])
         return _build_item_from_sequence(
-            RoleType.User,
             message_sequence,
             self.processed_plain_text,
             meta=ContextItemMeta.create(item_id=self.context_item_id, timestamp=self.timestamp),
@@ -852,6 +833,12 @@ class ModelOutputContextMessage(LLMContextMessage):
         return get_item_text(self.output_item)
 
     @property
+    def tool_call_refs(self) -> list[ContextToolCall]:
+        """返回免参数解码的工具调用引用列表。"""
+
+        return list(get_response_tool_calls((self.output_item,)))
+
+    @property
     def tool_calls(self) -> list[ToolCall]:
         return [
             ToolCall(
@@ -860,7 +847,7 @@ class ModelOutputContextMessage(LLMContextMessage):
                 args=tool_call.materialize_args(),
                 extra_content=tool_call.materialize_extra_content(),
             )
-            for tool_call in get_response_tool_calls((self.output_item,))
+            for tool_call in self.tool_call_refs
         ]
 
     @property
@@ -969,3 +956,42 @@ def build_context_items_from_history_entry(
     else:
         item = context_message.to_context_item(enable_visual_message=enable_visual_message)
     return (item,) if item is not None else ()
+
+
+def has_llm_context_content(
+    messages: LLMContextMessage | Sequence[LLMContextMessage],
+) -> bool:
+    """判断消息能否进入模型上下文。只检查文本和组件类型，不解码图片。"""
+
+    if isinstance(messages, LLMContextMessage):
+        return _message_has_llm_context_content(messages)
+    return any(_message_has_llm_context_content(message) for message in messages)
+
+
+def _message_has_llm_context_content(message: LLMContextMessage) -> bool:
+    if isinstance(message, ComplexSessionMessage):
+        return bool(message.prompt_text.strip())
+    if isinstance(message, (ModelOutputContextMessage, ToolResultMessage)):
+        return True
+    if isinstance(message, ReferenceMessage):
+        return bool(message.processed_plain_text.strip())
+    if isinstance(message, ContentContextMessage):
+        return _sequence_has_llm_context_content(message.raw_message, message.processed_plain_text)
+    return bool(message.processed_plain_text.strip())
+
+
+def _sequence_has_llm_context_content(message_sequence: MessageSequence, fallback_text: str) -> bool:
+    for component in message_sequence.components:
+        if isinstance(component, TextComponent):
+            if component.text.strip():
+                return True
+            continue
+        if isinstance(component, (EmojiComponent, ImageComponent, VoiceComponent, FileComponent)):
+            return True
+        if isinstance(component, AtComponent):
+            target_name = (
+                component.target_user_cardname or component.target_user_nickname or component.target_user_id
+            )
+            if f"@{target_name}".strip():
+                return True
+    return bool(fallback_text.strip())

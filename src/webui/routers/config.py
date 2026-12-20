@@ -4,7 +4,7 @@
 
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Any, Dict, List, Literal, Tuple, Union, get_args, get_origin
+from typing import Annotated, Any, Dict, List, Literal, Mapping, Tuple, Union, get_args, get_origin
 
 from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -31,15 +31,31 @@ from src.common.prompt_i18n import (
 )
 from src.common.paths import resource_path
 from src.common.runtime_loop import run_on_main_loop
-from src.config.config import CONFIG_DIR, MODEL_CONFIG_VERSION, Config, ModelConfig, PROJECT_ROOT, config_manager
+from src.config.config import (
+    CONFIG_DIR,
+    MODEL_CONFIG_VERSION,
+    PROJECT_ROOT,
+    Config,
+    ModelConfig,
+    config_manager,
+    validate_model_references,
+)
 from src.config.config_base import AttributeData, ConfigBase
+from src.config.config_utils import BOT_CONFIG_WRITE_LOCK
 from src.config.shared_settings import shared_settings_path, strip_shared_settings
 from src.config.shared_models import (
+    CATALOG_SECTIONS,
     catalog_revision,
     merge_catalog,
     missing_references,
     model_config_warnings,
+    model_reference_changes,
+    parse_catalog,
+    read_catalog,
+    read_catalog_bytes,
     shared_models_path,
+    task_revision,
+    update_task_references,
 )
 from src.config.config_upgrade_hooks import apply_config_upgrade_hooks
 from src.config.model_configs import (
@@ -70,7 +86,13 @@ from src.config.official_configs import (
     WebUIConfig,
 )
 from src.webui.config_schema import ConfigSchemaGenerator
-from src.webui.utils.toml_utils import _update_toml_doc, save_toml_with_format
+from src.webui.utils.toml_utils import (
+    BOT_CONFIG_SKIP_PATHS,
+    _update_toml_doc,
+    config_revision,
+    edit_bot_config,
+    save_toml_with_format,
+)
 
 logger = get_logger("webui")
 _MODEL_CONFIG_LOCK = Lock()
@@ -79,7 +101,12 @@ _MODEL_CONFIG_LOCK = Lock()
 ConfigBody = Annotated[Dict[str, Any], Body()]
 SectionBody = Annotated[Any, Body()]
 RawContentBody = Annotated[str, Body(embed=True)]
-PathBody = Annotated[Dict[str, str], Body()]
+
+HOT_RELOAD_SECTIONS = {"desktop_pet", "emoji"}
+_HOT_RELOAD_ERROR_DETAILS: Dict[str, str] = {
+    "desktop_pet": "桌宠配置已保存，但运行时热重载失败，请检查日志",
+    "emoji": "表情包设置已保存，但运行时重载失败，请检查日志",
+}
 
 router = APIRouter(prefix="/config", tags=["config"])
 compat_router = APIRouter(prefix="/api/config", tags=["config-compat"])
@@ -243,7 +270,35 @@ def _get_cached_schema(cache_key: str, config_class: type[ConfigBase], include_n
     if schema is None:
         schema = ConfigSchemaGenerator.generate_config_schema(config_class, include_nested=include_nested)
         _SCHEMA_CACHE[cache_key] = schema
-    return copy.deepcopy(schema)
+    return schema
+
+
+def _collect_schema_replace_paths(
+    schema: Mapping[str, Any],
+    prefix: Tuple[str, ...] = (),
+) -> Tuple[Tuple[str, ...], ...]:
+    """从配置 Schema 中收集动态字典映射路径，使保存时同步删除已移除键。"""
+    nested = schema.get("nested")
+    nested_map = nested if isinstance(nested, Mapping) else {}
+    paths: List[Tuple[str, ...]] = []
+    for field in schema.get("fields", ()):
+        if not isinstance(field, Mapping):
+            continue
+        field_name = field.get("name")
+        if not isinstance(field_name, str) or not field_name:
+            continue
+        field_type = field.get("type")
+        if field_name in nested_map:
+            if field_type == "object":
+                paths.extend(_collect_schema_replace_paths(nested_map[field_name], (*prefix, field_name)))
+        elif field_type == "object":
+            paths.append((*prefix, field_name))
+    return tuple(paths)
+
+
+def _get_dynamic_mapping_paths(cache_key: str, config_class: type[ConfigBase]) -> frozenset[Tuple[str, ...]]:
+    """获取指定配置类的动态字典映射路径集合。"""
+    return frozenset(_collect_schema_replace_paths(_get_cached_schema(cache_key, config_class)))
 
 
 def _safe_prompt_path(language: str, filename: str) -> Path:
@@ -436,16 +491,10 @@ def _write_model_version_manifest(manifest: Dict[str, Any]) -> None:
     write_private(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2))
 
 
-def _get_active_model_config_label() -> str:
-    manifest = _read_model_version_manifest()
-    active_label = manifest.get("active_label")
-    return active_label.strip() if isinstance(active_label, str) and active_label.strip() else "默认配置"
-
-
-def _model_version_metadata_by_id() -> Dict[str, Dict[str, Any]]:
+def _model_version_metadata_by_id(manifest: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return {
-        str(version.get("id")): version
-        for version in _read_model_version_manifest().get("versions", [])
+        version["id"]: version
+        for version in manifest["versions"]
         if isinstance(version.get("id"), str)
     }
 
@@ -502,40 +551,25 @@ def _default_model_config_version_label() -> str:
     return f"分工方案 {time.strftime('%Y-%m-%d %H:%M:%S')}"
 
 
-def _default_model_config_archive_label() -> str:
-    return _get_active_model_config_label()
-
-
-def _read_model_config_version_inner_version(config_path: Path) -> str | None:
-    try:
-        with config_path.open("r", encoding="utf-8") as handle:
-            config_data = tomlkit.load(handle)
-    except Exception:
-        return None
-
-    inner_table = config_data.get("inner")
-    if not isinstance(inner_table, dict):
-        return None
-    inner_version = inner_table.get("version")
-    return inner_version if isinstance(inner_version, str) else None
+def _validate_model_config_version(data: Dict[str, Any], catalog: Dict[str, Any] | None = None) -> None:
+    """旧副本先按同一升级钩子校验，切换后的实际写回由配置加载链路完成。"""
+    data = _coerce_config_numeric_values(data, ModelConfig)
+    upgraded = apply_config_upgrade_hooks(data, "model_config.toml", data["inner"]["version"], MODEL_CONFIG_VERSION)
+    config = ModelConfig.from_dict(AttributeData(), merge_catalog(upgraded.data, catalog))
+    validate_model_references(config)
 
 
 def _read_validated_model_config(config_path: Path, *, activating: bool = False) -> str:
-    """读取并校验同一份模型配置，供展示、复制或切换。"""
+    """读取并校验即将复制或切换的模型配置，保留原文及换行格式。"""
 
     try:
         content = config_path.read_bytes().decode("utf-8")
-        config_data = tomlkit.parse(content)
+        config_data = tomlkit.parse(content).unwrap()
         if activating and shared_models_path() is not None and (
             "models" in config_data or "api_providers" in config_data or "services" in config_data.get("web", {})
         ):
             raise HTTPException(409, "旧模型配置副本尚未迁移，请重启宿主完成统一迁移后再激活")
-        plain_config_data = _coerce_config_numeric_values(_toml_to_plain_dict(config_data), ModelConfig)
-        # 旧副本先按同一升级钩子校验；切换后的实际写回由配置加载链路完成。
-        plain_config_data = apply_config_upgrade_hooks(
-            plain_config_data, "model_config.toml", plain_config_data["inner"]["version"], MODEL_CONFIG_VERSION
-        ).data
-        ModelConfig.from_dict(AttributeData(), merge_catalog(plain_config_data))
+        _validate_model_config_version(config_data)
     except HTTPException:
         raise
     except Exception as exc:
@@ -548,6 +582,7 @@ def _build_model_config_version_info(
     version_id: str,
     label: str,
     config_path: Path,
+    catalog: Dict[str, Any] | None = None,
     created_at: float | None = None,
     active: bool = False,
 ) -> ModelConfigVersionInfo:
@@ -555,13 +590,17 @@ def _build_model_config_version_info(
         raise HTTPException(status_code=404, detail="模型配置副本文件不存在")
 
     stat = config_path.stat()
-    valid = True
+    inner_version: str | None = None
     error: str | None = None
     try:
-        _read_validated_model_config(config_path)
-    except HTTPException as exc:
-        valid = False
-        error = str(exc.detail)
+        data = tomlkit.parse(config_path.read_text(encoding="utf-8")).unwrap()
+        version = data["inner"]["version"]
+        if not isinstance(version, str):
+            raise ValueError("inner.version 必须是字符串")
+        inner_version = version
+        _validate_model_config_version(data, catalog)
+    except Exception as exc:
+        error = f"模型配置副本无效: {exc}"
 
     return ModelConfigVersionInfo(
         id=version_id,
@@ -570,20 +609,19 @@ def _build_model_config_version_info(
         modified_at=stat.st_mtime,
         size=stat.st_size,
         active=active,
-        inner_config_version=_read_model_config_version_inner_version(config_path),
-        valid=valid,
+        inner_config_version=inner_version,
+        valid=error is None,
         error=error,
     )
 
 
-def _list_model_config_versions() -> List[ModelConfigVersionInfo]:
+def _list_model_config_versions(
+    manifest: Dict[str, Any], catalog: Dict[str, Any] | None
+) -> List[ModelConfigVersionInfo]:
     versions_dir = _model_config_versions_dir()
-    metadata_by_id = _model_version_metadata_by_id()
-    if not versions_dir.exists():
-        return []
-
+    metadata_by_id = _model_version_metadata_by_id(manifest)
     versions: List[ModelConfigVersionInfo] = []
-    for version_path in sorted(versions_dir.glob("*.toml"), key=lambda path: path.stat().st_mtime, reverse=True):
+    for version_path in versions_dir.glob("*.toml"):
         version_id = version_path.stem
         metadata = metadata_by_id.get(version_id, {})
         versions.append(
@@ -591,11 +629,12 @@ def _list_model_config_versions() -> List[ModelConfigVersionInfo]:
                 version_id=version_id,
                 label=str(metadata.get("label") or version_id),
                 config_path=version_path,
+                catalog=catalog,
                 created_at=metadata.get("created_at") if isinstance(metadata.get("created_at"), (int, float)) else None,
             )
         )
 
-    return versions
+    return sorted(versions, key=lambda version: version.modified_at, reverse=True)
 
 
 def _copy_model_config_to_version(source_path: Path, label: str) -> ModelConfigVersionInfo:
@@ -805,19 +844,10 @@ def _safe_maisaka_prompt_preview_path(relative_path: str) -> Path:
     return preview_path
 
 
-def _toml_to_plain_dict(obj: Any) -> Any:
-    """递归转换 tomlkit 文档/Table 为纯 Python 字典，避免 from_dict 触发 tomlkit __setitem__"""
-    if isinstance(obj, dict):
-        return {str(k): _toml_to_plain_dict(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_toml_to_plain_dict(v) for v in obj]
-    return obj
-
-
 def _coerce_numeric_value(value: Any, target_type: Any) -> Any:
     """根据配置字段类型，把旧 WebUI 可能写入的数字字符串还原为数字。"""
     if target_type is str:
-        if isinstance(value, (int, float)):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
             return str(value)
         return value
 
@@ -902,57 +932,52 @@ def get_prompt_block_instructions(language: str, filename: str = "") -> Dict[str
 def list_prompt_files():
     """列出 prompts 目录下的语言和 Prompt 文件。"""
 
-    try:
-        if not PROMPTS_DIR.exists():
-            return PromptCatalogResponse(languages=[], files={})
+    if not PROMPTS_DIR.exists():
+        return PromptCatalogResponse(languages=[], files={})
 
-        languages: List[str] = []
-        files: Dict[str, List[PromptFileInfo]] = {}
-        for language_dir in sorted(PROMPTS_DIR.iterdir(), key=lambda item: item.name):
-            if not language_dir.is_dir():
-                continue
+    languages: List[str] = []
+    files: Dict[str, List[PromptFileInfo]] = {}
+    for language_dir in sorted(PROMPTS_DIR.iterdir(), key=lambda item: item.name):
+        if not language_dir.is_dir():
+            continue
 
-            language = language_dir.name
-            prompt_template_infos = list_prompt_templates(locale=language, prompts_root=PROMPTS_DIR)
-            prompt_files: List[PromptFileInfo] = []
-            for prompt_file in sorted(iter_prompt_files(language_dir), key=lambda item: item.name):
-                custom_prompt_file = _safe_custom_prompt_path(language, prompt_file.name)
-                effective_prompt_file = custom_prompt_file if custom_prompt_file.exists() else prompt_file
-                stat = effective_prompt_file.stat()
-                template_info = prompt_template_infos.get(prompt_file.stem)
-                metadata = template_info.metadata if template_info and template_info.path == prompt_file else None
-                versions = _list_prompt_versions(language, prompt_file.name)
+        language = language_dir.name
+        prompt_template_infos = list_prompt_templates(locale=language, prompts_root=PROMPTS_DIR)
+        prompt_files: List[PromptFileInfo] = []
+        for prompt_file in sorted(iter_prompt_files(language_dir), key=lambda item: item.name):
+            custom_prompt_file = _safe_custom_prompt_path(language, prompt_file.name)
+            customized = custom_prompt_file.exists()
+            effective_prompt_file = custom_prompt_file if customized else prompt_file
+            stat = effective_prompt_file.stat()
+            template_info = prompt_template_infos.get(prompt_file.stem)
+            metadata = template_info.metadata if template_info and template_info.path == prompt_file else None
+            versions = _list_prompt_versions(language, prompt_file.name)
+            if customized:
                 default_content = prompt_file.read_text(encoding="utf-8")
-                effective_content = (
-                    custom_prompt_file.read_text(encoding="utf-8")
-                    if custom_prompt_file.exists()
-                    else default_content
+                effective_content = custom_prompt_file.read_text(encoding="utf-8")
+                validation = _build_prompt_validation(default_content, effective_content)
+            else:
+                validation = PromptValidationResult()
+            prompt_files.append(
+                PromptFileInfo(
+                    name=prompt_file.name,
+                    relative_path=prompt_file.relative_to(language_dir).as_posix(),
+                    size=stat.st_size,
+                    modified_at=stat.st_mtime,
+                    display_name=metadata.display_name if metadata else "",
+                    advanced=metadata.advanced if metadata else False,
+                    kind="instruction" if "instructions" in prompt_file.relative_to(language_dir).parts[:-1] else "main",
+                    description=metadata.description if metadata else "",
+                    customized=customized,
+                    custom_version_count=len(versions),
+                    validation=validation,
                 )
-                prompt_files.append(
-                    PromptFileInfo(
-                        name=prompt_file.name,
-                        relative_path=prompt_file.relative_to(language_dir).as_posix(),
-                        size=stat.st_size,
-                        modified_at=stat.st_mtime,
-                        display_name=metadata.display_name if metadata else "",
-                        advanced=metadata.advanced if metadata else False,
-                        kind="instruction" if "instructions" in prompt_file.relative_to(language_dir).parts[:-1] else "main",
-                        description=metadata.description if metadata else "",
-                        customized=custom_prompt_file.exists(),
-                        custom_version_count=len(versions),
-                        validation=_build_prompt_validation(default_content, effective_content),
-                    )
-                )
+            )
 
-            languages.append(language)
-            files[language] = prompt_files
+        languages.append(language)
+        files[language] = prompt_files
 
-        return PromptCatalogResponse(languages=languages, files=files)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"列出 Prompt 文件失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"列出 Prompt 文件失败: {str(e)}") from e
+    return PromptCatalogResponse(languages=languages, files=files)
 
 
 @router.get("/prompts/{language}/{filename}", response_model=PromptFileResponse)
@@ -964,25 +989,23 @@ def get_prompt_file(language: str, filename: str):
     if not prompt_path.exists() or not prompt_path.is_file():
         raise HTTPException(status_code=404, detail="Prompt 文件不存在")
 
-    try:
-        effective_prompt_path = custom_prompt_path if custom_prompt_path.exists() else prompt_path
-        content = effective_prompt_path.read_text(encoding="utf-8")
+    customized = custom_prompt_path.exists()
+    if customized:
+        content = custom_prompt_path.read_text(encoding="utf-8")
         default_content = prompt_path.read_text(encoding="utf-8")
         validation = _build_prompt_validation(default_content, content)
-        return PromptFileResponse(
-            language=language,
-            filename=filename,
-            content=content,
-            customized=custom_prompt_path.exists(),
-            active_version_id=_get_active_prompt_version_id(language, filename),
-            versions=_list_prompt_versions(language, filename),
-            validation=validation,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"读取 Prompt 文件失败: {prompt_path} {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"读取 Prompt 文件失败: {str(e)}") from e
+    else:
+        content = prompt_path.read_text(encoding="utf-8")
+        validation = PromptValidationResult()
+    return PromptFileResponse(
+        language=language,
+        filename=filename,
+        content=content,
+        customized=customized,
+        active_version_id=_get_active_prompt_version_id(language, filename),
+        versions=_list_prompt_versions(language, filename),
+        validation=validation,
+    )
 
 
 @router.get("/prompts/{language}/{filename}/default", response_model=PromptFileResponse)
@@ -993,22 +1016,16 @@ def get_default_prompt_file(language: str, filename: str):
     if not prompt_path.exists() or not prompt_path.is_file():
         raise HTTPException(status_code=404, detail="Prompt 文件不存在")
 
-    try:
-        content = prompt_path.read_text(encoding="utf-8")
-        return PromptFileResponse(
-            language=language,
-            filename=filename,
-            content=content,
-            customized=False,
-            validation=_build_prompt_validation(content, content),
-            active_version_id=_get_active_prompt_version_id(language, filename),
-            versions=_list_prompt_versions(language, filename),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"读取默认 Prompt 文件失败: {prompt_path} {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"读取默认 Prompt 文件失败: {str(e)}") from e
+    content = prompt_path.read_text(encoding="utf-8")
+    return PromptFileResponse(
+        language=language,
+        filename=filename,
+        content=content,
+        customized=False,
+        validation=PromptValidationResult(),
+        active_version_id=_get_active_prompt_version_id(language, filename),
+        versions=_list_prompt_versions(language, filename),
+    )
 
 
 @router.put("/prompts/{language}/{filename}/default", response_model=PromptFileResponse)
@@ -1187,33 +1204,27 @@ def update_prompt_file(language: str, filename: str, request: PromptUpdateReques
     if not prompt_path.exists() or not prompt_path.is_file():
         raise HTTPException(status_code=404, detail="Prompt 文件不存在")
 
-    try:
-        validation = _ensure_prompt_parameters_match(prompt_path, request.content)
-        custom_prompt_path.parent.mkdir(parents=True, exist_ok=True)
-        active_version_id = _save_prompt_version(
-            language=language,
-            filename=filename,
-            content=request.content,
-            version_id=request.version_id,
-            label=request.label,
-            create_version=request.create_version,
-        )
-        custom_prompt_path.write_text(request.content, encoding="utf-8", newline="\n")
-        clear_prompt_cache()
-        return PromptFileResponse(
-            language=language,
-            filename=filename,
-            content=request.content,
-            customized=True,
-            active_version_id=active_version_id,
-            versions=_list_prompt_versions(language, filename),
-            validation=validation,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"保存 Prompt 文件失败: {prompt_path} {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"保存 Prompt 文件失败: {str(e)}") from e
+    validation = _ensure_prompt_parameters_match(prompt_path, request.content)
+    custom_prompt_path.parent.mkdir(parents=True, exist_ok=True)
+    active_version_id = _save_prompt_version(
+        language=language,
+        filename=filename,
+        content=request.content,
+        version_id=request.version_id,
+        label=request.label,
+        create_version=request.create_version,
+    )
+    custom_prompt_path.write_text(request.content, encoding="utf-8", newline="\n")
+    clear_prompt_cache()
+    return PromptFileResponse(
+        language=language,
+        filename=filename,
+        content=request.content,
+        customized=True,
+        active_version_id=active_version_id,
+        versions=_list_prompt_versions(language, filename),
+        validation=validation,
+    )
 
 
 @router.delete("/prompts/{language}/{filename}", response_model=PromptFileResponse)
@@ -1225,25 +1236,19 @@ def reset_prompt_file(language: str, filename: str):
     if not prompt_path.exists() or not prompt_path.is_file():
         raise HTTPException(status_code=404, detail="Prompt 文件不存在")
 
-    try:
-        if custom_prompt_path.exists():
-            custom_prompt_path.unlink()
-            _set_active_prompt_version(language, filename, None)
-            clear_prompt_cache()
-        content = prompt_path.read_text(encoding="utf-8")
-        return PromptFileResponse(
-            language=language,
-            filename=filename,
-            content=content,
-            customized=False,
-            active_version_id=None,
-            versions=_list_prompt_versions(language, filename),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"恢复 Prompt 默认模板失败: {prompt_path} {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"恢复 Prompt 默认模板失败: {str(e)}") from e
+    if custom_prompt_path.exists():
+        custom_prompt_path.unlink()
+        _set_active_prompt_version(language, filename, None)
+        clear_prompt_cache()
+    content = prompt_path.read_text(encoding="utf-8")
+    return PromptFileResponse(
+        language=language,
+        filename=filename,
+        content=content,
+        customized=False,
+        active_version_id=None,
+        versions=_list_prompt_versions(language, filename),
+    )
 
 
 @router.get("/maisaka-prompt-preview", response_class=FileResponse)
@@ -1264,13 +1269,9 @@ def get_maisaka_prompt_preview(path: str = Query(..., description="logs/maisaka_
 @router.get("/schema/bot")
 def get_bot_config_schema():
     """获取麦麦主程序配置架构"""
-    try:
-        # Config 类包含所有子配置
-        schema = copy.deepcopy(_get_cached_schema("bot", Config))
-        return {"success": True, "schema": schema}
-    except Exception as e:
-        logger.error(f"获取配置架构失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取配置架构失败: {str(e)}") from e
+    # Config 类包含所有子配置
+    schema = _get_cached_schema("bot", Config)
+    return {"success": True, "schema": schema}
 
 
 @compat_router.get("/schema")
@@ -1288,12 +1289,8 @@ def get_compat_bot_config_schema_alias():
 @router.get("/schema/model")
 def get_model_config_schema():
     """获取模型配置架构（包含提供商和模型任务配置）"""
-    try:
-        schema = _get_cached_schema("model", ModelConfig)
-        return {"success": True, "schema": schema}
-    except Exception as e:
-        logger.error(f"获取模型配置架构失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取模型配置架构失败: {str(e)}") from e
+    schema = _get_cached_schema("model", ModelConfig)
+    return {"success": True, "schema": schema}
 
 
 # ===== 子配置架构获取接口 =====
@@ -1358,35 +1355,41 @@ def get_config_section_schema(section_name: str):
     if section_name not in section_map:
         raise HTTPException(status_code=404, detail=f"配置节 '{section_name}' 不存在")
 
-    try:
-        config_class = section_map[section_name]
-        schema = copy.deepcopy(_get_cached_schema(f"section:{section_name}", config_class, include_nested=False))
-        return {"success": True, "schema": schema}
-    except Exception as e:
-        logger.error(f"获取配置节架构失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取配置节架构失败: {str(e)}") from e
+    config_class = section_map[section_name]
+    schema = _get_cached_schema(f"section:{section_name}", config_class, include_nested=False)
+    return {"success": True, "schema": schema}
 
 
 # ===== 配置读取接口 =====
 
 
+def _section_revisions(document: Dict[str, Any]) -> Dict[str, str]:
+    return {name: config_revision(data) for name, data in document.items()}
+
+
+def _validate_bot_config(document: tomlkit.TOMLDocument) -> None:
+    try:
+        Config.from_dict(AttributeData(), document.unwrap())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"配置数据验证失败: {exc}") from exc
+
+
 @router.get("/bot")
 def get_bot_config():
     """获取麦麦主程序配置"""
-    try:
-        config_path = os.path.join(CONFIG_DIR, "bot_config.toml")
-        if not os.path.exists(config_path):
-            raise HTTPException(status_code=404, detail="配置文件不存在")
+    config_path = os.path.join(CONFIG_DIR, "bot_config.toml")
+    if not os.path.exists(config_path):
+        raise HTTPException(status_code=404, detail="配置文件不存在")
 
-        with open(config_path, "r", encoding="utf-8") as f:
-            config_data = tomlkit.load(f)
+    with open(config_path, "r", encoding="utf-8") as f:
+        config_data = tomlkit.load(f)
 
-        return {"success": True, "config": config_data}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"读取配置文件失败: {e}")
-        raise HTTPException(status_code=500, detail=f"读取配置文件失败: {str(e)}") from e
+    return {"success": True, "config": config_data, "revisions": _section_revisions(config_data)}
+
+
+def _local_catalog_revision(local: Dict[str, Any]) -> str:
+    """独立运行时，模型和分工存放在同一文件，按各自内容比较版本。"""
+    return config_revision({name: local.get(name) for name in (*CATALOG_SECTIONS, "web")})
 
 
 @router.get("/model")
@@ -1397,38 +1400,78 @@ def get_model_config():
         if not path.exists():
             raise HTTPException(404, "配置文件不存在")
         local = tomlkit.parse(path.read_text(encoding="utf-8")).unwrap()
-        effective = merge_catalog(local)
-        effective["_shared_catalog"] = {"revision": catalog_revision()}
+        # 目录可能由其他 Bot 同时更新，版本号必须对应返回的那份内容。
+        catalog_path = shared_models_path()
+        content = read_catalog_bytes(catalog_path)
+        catalog = parse_catalog(content) if catalog_path is not None else None
+        effective = merge_catalog(local, catalog)
+        # 空的 TOML 数组表可省略，接口始终返回完整列表。
+        for section in CATALOG_SECTIONS:
+            effective.setdefault(section, [])
+        revision = catalog_revision(content) if catalog_path is not None else _local_catalog_revision(local)
+        effective["_shared_catalog"] = {"revision": revision}
+        effective["_task_revision"] = task_revision(local)
         effective["_warnings"] = model_config_warnings(effective)
         return {"success": True, "config": effective}
 
 
-def _save_effective_model_config(data: Dict[str, Any], revision: str | None = None) -> str:
+def _save_effective_model_config(data: Dict[str, Any], revision: str | None = None) -> Tuple[str, str, List[str]]:
     with _MODEL_CONFIG_LOCK:
-        if revision is not None and revision != catalog_revision():
-            raise HTTPException(409, "公共模型配置已改变，请重新加载后再保存")
+        catalog_path = shared_models_path()
         path = Path(CONFIG_DIR) / "model_config.toml"
-        document = tomlkit.parse(path.read_text(encoding="utf-8"))
-        previous = document.unwrap()
         submitted = copy.deepcopy(data)
-        submitted.pop("_shared_catalog", None)
+        shared = submitted.pop("_shared_catalog", {})
+        expected_tasks = submitted.pop("_task_revision", None)
+        renames = submitted.pop("_model_renames", {})
+        if not isinstance(renames, dict):
+            raise ValueError("模型改名需要指定旧名称和新名称")
         submitted.pop("_warnings", None)
+        if "model_task_config" in submitted and not expected_tasks:
+            raise HTTPException(400, "缺少模型分工版本，请重新加载后保存")
+        if submitted.keys() == {"model_task_config"}:
+            # 分工按自身版本保存，模型引用由事务内的最新目录校验。
+            revision = None
+        else:
+            if revision is None and isinstance(shared, dict):
+                revision = shared.get("revision")
+            if not revision:
+                raise HTTPException(400, "缺少模型目录版本，请重新加载后保存")
         submitted = _coerce_config_numeric_values(submitted, ModelConfig)
         ModelConfig.from_dict(AttributeData(), copy.deepcopy(submitted))
-        catalog_path = shared_models_path()
         if catalog_path is not None:
-            from src.host.shared_models import save_effective_config
+            from src.host.shared_models import CatalogRevisionConflict, save_effective_config_with_warnings
 
-            return save_effective_config(catalog_path, path, submitted, revision)
-        new_errors = missing_references(submitted) - missing_references(previous)
+            try:
+                return save_effective_config_with_warnings(
+                    catalog_path, path, submitted, revision, renames=renames, expected_tasks=expected_tasks
+                )
+            except CatalogRevisionConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+        document = tomlkit.parse(path.read_text(encoding="utf-8"))
+        previous = document.unwrap()
+        if revision is not None and revision != _local_catalog_revision(previous):
+            raise HTTPException(409, "模型配置已改变，请重新加载后再保存")
+        if expected_tasks is not None and expected_tasks != task_revision(previous):
+            raise HTTPException(409, "当前 Bot 的模型分工已改变，请重新加载后保存")
+        replace_paths = _get_dynamic_mapping_paths("model", ModelConfig)
+        _update_toml_doc(
+            document,
+            submitted,
+            replace_paths=replace_paths,
+            skip_paths=BOT_CONFIG_SKIP_PATHS,
+        )
+        update_task_references(document, model_reference_changes(previous, document, renames))
+        new_errors = missing_references(document) - missing_references(previous)
         if new_errors:
             raise ValueError("；".join(sorted(new_errors)))
-        _update_toml_doc(document, submitted)
-        # 联网服务整节替换，使删除或重命名的服务及时退出配置。
-        if "web" in submitted:
-            document["web"] = submitted["web"]
-        save_toml_with_format(document, str(path))
-        return catalog_revision()
+        save_toml_with_format(
+            document,
+            str(path),
+            replace_paths=replace_paths,
+            skip_paths=BOT_CONFIG_SKIP_PATHS,
+        )
+        saved = document.unwrap()
+        return _local_catalog_revision(saved), task_revision(saved), model_config_warnings(saved)
 
 
 @router.get("/model/versions", response_model=ModelConfigVersionListResponse)
@@ -1440,15 +1483,18 @@ def list_model_config_versions():
         if not active_path.exists():
             raise HTTPException(status_code=404, detail="当前模型配置文件不存在")
 
+        manifest = _read_model_version_manifest()
+        catalog = read_catalog() if shared_models_path() is not None else None
         active_version = _build_model_config_version_info(
             version_id="active",
-            label=_get_active_model_config_label(),
+            label=manifest["active_label"],
             config_path=active_path,
+            catalog=catalog,
             active=True,
         )
         return ModelConfigVersionListResponse(
             active_version=active_version,
-            versions=_list_model_config_versions(),
+            versions=_list_model_config_versions(manifest, catalog),
         )
 
 
@@ -1498,7 +1544,10 @@ def delete_model_config_version(version_id: str):
         return {"success": True, "message": "模型配置副本已删除"}
 
 
-def _activate_model_config_version(version_id: str, request: ModelConfigVersionSwitchRequest) -> ModelConfigVersionInfo:
+def _activate_model_config_version(
+    version_id: str,
+    request: ModelConfigVersionSwitchRequest,
+) -> Tuple[ModelConfigVersionInfo, bool]:
     with _MODEL_CONFIG_LOCK:
         normalized_version_id = _safe_model_config_version_id(version_id)
         active_path = _active_model_config_path()
@@ -1508,12 +1557,13 @@ def _activate_model_config_version(version_id: str, request: ModelConfigVersionS
         if not active_path.exists():
             raise HTTPException(status_code=404, detail="当前模型配置文件不存在")
 
-        selected_metadata = _model_version_metadata_by_id().get(normalized_version_id, {})
+        manifest = _read_model_version_manifest()
+        selected_metadata = _model_version_metadata_by_id(manifest).get(normalized_version_id, {})
         selected_label = str(selected_metadata.get("label") or normalized_version_id).strip() or "默认配置"
 
         content = _read_validated_model_config(version_path, activating=True)
         if request.archive_current:
-            archive_label = request.archive_label.strip() or _default_model_config_archive_label()
+            archive_label = request.archive_label.strip() or manifest["active_label"]
             _copy_model_config_to_version(active_path, archive_label)
 
         write_private(active_path, content)
@@ -1529,16 +1579,17 @@ def _activate_model_config_version(version_id: str, request: ModelConfigVersionS
             config_path=active_path,
             active=True,
         )
+        should_reload = active_path == config_manager.model_config_path.resolve()
         logger.info(f"已切换模型配置副本: {normalized_version_id}")
-        return active_version
+        return active_version, should_reload
 
 
 @router.post("/model/versions/{version_id}/activate", response_model=ModelConfigVersionResponse)
 async def activate_model_config_version(version_id: str, request: ModelConfigVersionSwitchRequest):
     """切换当前启用的模型配置文件副本。"""
-    active_version = await asyncio.to_thread(_activate_model_config_version, version_id, request)
-    if _active_model_config_path() == config_manager.model_config_path.resolve():
-        await run_on_main_loop(config_manager.reload_config(changed_scopes=["model"]))
+    active_version, should_reload = await asyncio.to_thread(_activate_model_config_version, version_id, request)
+    if should_reload:
+        await _reload_model_config_after_save()
     return ModelConfigVersionResponse(version=active_version, message="模型配置副本已切换")
 
 
@@ -1548,120 +1599,86 @@ async def activate_model_config_version(version_id: str, request: ModelConfigVer
 @router.post("/bot")
 def update_bot_config(config_data: ConfigBody):
     """更新麦麦主程序配置"""
-    try:
-        config_data = _coerce_config_numeric_values(config_data, Config)
-        if shared_settings_path() is not None:
-            strip_shared_settings(config_data)
+    revisions = config_data.pop("_section_revisions", None)
+    config_data = _coerce_config_numeric_values(config_data, Config)
+    if shared_settings_path() is not None:
+        strip_shared_settings(config_data)
 
-        # 验证配置数据
-        try:
-            Config.from_dict(AttributeData(), copy.deepcopy(config_data))
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"配置数据验证失败: {str(e)}") from e
+    with edit_bot_config(Path(CONFIG_DIR) / "bot_config.toml") as document:
+        if revisions is not None and revisions != _section_revisions(document):
+            raise HTTPException(409, "配置已改变，请刷新后再保存")
+        _update_toml_doc(
+            document,
+            config_data,
+            replace_paths=_get_dynamic_mapping_paths("bot", Config),
+            skip_paths=BOT_CONFIG_SKIP_PATHS,
+        )
+        _validate_bot_config(document)
+        saved_revisions = _section_revisions(document)
 
-        # 保存配置文件（自动保留注释和格式）
-        config_path = os.path.join(CONFIG_DIR, "bot_config.toml")
-        save_toml_with_format(config_data, config_path)
-
-        logger.info("麦麦主程序配置已更新")
-        return {"success": True, "message": "配置已保存"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"保存配置文件失败: {e}")
-        raise HTTPException(status_code=500, detail=f"保存配置文件失败: {str(e)}") from e
+    logger.info("麦麦主程序配置已更新")
+    return {"success": True, "message": "配置已保存", "revisions": saved_revisions}
 
 
 @router.post("/model")
 async def update_model_config(config_data: ConfigBody, catalog_revision: str | None = None):
     """保存公共模型定义与当前 Bot 的任务配置。"""
     try:
-        revision = await asyncio.to_thread(_save_effective_model_config, config_data, catalog_revision)
+        revision, saved_tasks, warnings = await asyncio.to_thread(
+            _save_effective_model_config, config_data, catalog_revision
+        )
     except ValidationError as exc:
         detail = "; ".join(item["msg"] for item in exc.errors(include_input=False, include_context=False, include_url=False))
         raise HTTPException(400, f"模型配置无效：{detail}") from exc
     except (ValueError, TypeError) as exc:
         raise HTTPException(400, str(exc)) from exc
     await _reload_model_config_after_save()
-    saved = await asyncio.to_thread(get_model_config)
     return {
-        "success": True, "message": "配置已保存", "catalog_revision": revision,
-        "warnings": saved["config"]["_warnings"],
+        "success": True,
+        "message": "配置已保存",
+        "catalog_revision": revision,
+        "task_revision": saved_tasks,
+        "warnings": warnings,
     }
 
 
 # ===== 配置节更新接口 =====
 
 
-@router.post("/bot/section/desktop_pet")
-async def update_desktop_pet_config(section_data: SectionBody):
-    result = await asyncio.to_thread(update_bot_config_section, "desktop_pet", section_data)
-    if not await run_on_main_loop(
-        config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
-    ):
-        raise HTTPException(status_code=500, detail="桌宠配置已保存，但运行时热重载失败，请检查日志")
-    return result
+def _save_bot_config_section(section_name: str, section_data: Any, revision: str | None = None) -> Dict[str, Any]:
+    """在工作线程中更新麦麦主程序配置的指定节（保留注释和格式）。"""
+    patch = _coerce_config_numeric_values({section_name: section_data}, Config)
+    if shared_settings_path() is not None:
+        strip_shared_settings(patch)
+    with edit_bot_config(Path(CONFIG_DIR) / "bot_config.toml") as document:
+        if section_name not in document:
+            raise HTTPException(status_code=404, detail=f"配置节 '{section_name}' 不存在")
+        if revision is not None and revision != config_revision(document[section_name]):
+            raise HTTPException(409, f"配置节 '{section_name}' 已改变，请刷新后再保存")
 
+        # 字典递归合并，数组（如 platforms、aliases）整项替换，动态映射同步删键。
+        _update_toml_doc(
+            document,
+            patch,
+            replace_paths=_get_dynamic_mapping_paths("bot", Config),
+            skip_paths=BOT_CONFIG_SKIP_PATHS,
+        )
+        _validate_bot_config(document)
+        saved_revision = config_revision(document[section_name])
 
-@router.post("/bot/section/emoji")
-async def update_emoji_config(section_data: SectionBody):
-    result = await asyncio.to_thread(update_bot_config_section, "emoji", section_data)
-    if not await run_on_main_loop(
-        config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
-    ):
-        raise HTTPException(status_code=500, detail="表情包设置已保存，但运行时重载失败，请检查日志")
-    return result
+    logger.info(f"配置节 '{section_name}' 已更新（保留注释）")
+    return {"success": True, "message": f"配置节 '{section_name}' 已保存", "revision": saved_revision}
 
 
 @router.post("/bot/section/{section_name}")
-def update_bot_config_section(section_name: str, section_data: SectionBody):
-    """更新麦麦主程序配置的指定节（保留注释和格式）"""
-    try:
-        # 读取现有配置
-        config_path = os.path.join(CONFIG_DIR, "bot_config.toml")
-        if not os.path.exists(config_path):
-            raise HTTPException(status_code=404, detail="配置文件不存在")
-
-        with open(config_path, "r", encoding="utf-8") as f:
-            config_data = tomlkit.load(f)
-
-        # 更新指定节
-        if section_name not in config_data:
-            raise HTTPException(status_code=404, detail=f"配置节 '{section_name}' 不存在")
-
-        # 使用递归合并保留注释（对于字典类型）
-        # 对于数组类型（如 platforms, aliases），直接替换
-        if isinstance(section_data, list):
-            # 列表直接替换
-            config_data[section_name] = section_data
-        elif isinstance(section_data, dict) and isinstance(config_data[section_name], dict):
-            # 字典递归合并
-            _update_toml_doc(config_data[section_name], section_data)
-        else:
-            # 其他类型直接替换
-            config_data[section_name] = section_data
-
-        # 验证完整配置
-        try:
-            plain_config_data = _coerce_config_numeric_values(_toml_to_plain_dict(config_data), Config)
-            Config.from_dict(AttributeData(), copy.deepcopy(plain_config_data))
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"配置数据验证失败: {str(e)}") from e
-
-        config_data = plain_config_data
-        if shared_settings_path() is not None:
-            strip_shared_settings(config_data)
-
-        # 保存配置（格式化数组为多行，保留注释）
-        save_toml_with_format(config_data, config_path)
-
-        logger.info(f"配置节 '{section_name}' 已更新（保留注释）")
-        return {"success": True, "message": f"配置节 '{section_name}' 已保存"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"更新配置节失败: {e}")
-        raise HTTPException(status_code=500, detail=f"更新配置节失败: {str(e)}") from e
+async def update_bot_config_section(section_name: str, section_data: SectionBody, revision: str | None = None):
+    """更新麦麦主程序配置的指定节（保留注释和格式），并按需触发运行时热重载。"""
+    result = await asyncio.to_thread(_save_bot_config_section, section_name, section_data, revision)
+    if section_name in HOT_RELOAD_SECTIONS and not await run_on_main_loop(
+        config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
+    ):
+        raise HTTPException(status_code=500, detail=_HOT_RELOAD_ERROR_DETAILS[section_name])
+    return result
 
 
 # ===== 原始 TOML 文件操作接口 =====
@@ -1670,52 +1687,37 @@ def update_bot_config_section(section_name: str, section_data: SectionBody):
 @router.get("/bot/raw")
 def get_bot_config_raw():
     """获取麦麦主程序配置的原始 TOML 内容"""
-    try:
-        config_path = os.path.join(CONFIG_DIR, "bot_config.toml")
-        if not os.path.exists(config_path):
-            raise HTTPException(status_code=404, detail="配置文件不存在")
+    config_path = os.path.join(CONFIG_DIR, "bot_config.toml")
+    if not os.path.exists(config_path):
+        raise HTTPException(status_code=404, detail="配置文件不存在")
 
-        with open(config_path, "r", encoding="utf-8") as f:
-            raw_content = f.read()
+    with open(config_path, "r", encoding="utf-8") as f:
+        raw_content = f.read()
 
-        return {"success": True, "content": raw_content}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"读取配置文件失败: {e}")
-        raise HTTPException(status_code=500, detail=f"读取配置文件失败: {str(e)}") from e
+    return {"success": True, "content": raw_content, "revision": config_revision(raw_content)}
 
 
 @router.post("/bot/raw")
-def update_bot_config_raw(raw_content: RawContentBody):
+def update_bot_config_raw(raw_content: RawContentBody, revision: str | None = None):
     """更新麦麦主程序配置（直接保存原始 TOML 内容，会先验证格式）"""
+    # 验证 TOML 格式
     try:
-        # 验证 TOML 格式
-        try:
-            config_data = tomlkit.loads(raw_content)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"TOML 格式错误: {str(e)}") from e
+        config_data = tomlkit.loads(raw_content)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"TOML 格式错误: {str(e)}") from e
 
-        # 验证配置数据结构
-        try:
-            Config.from_dict(AttributeData(), _toml_to_plain_dict(config_data))
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"配置数据验证失败: {str(e)}") from e
-
-        # 保存配置文件
-        config_path = Path(CONFIG_DIR) / "bot_config.toml"
-        if shared_settings_path() is not None:
-            strip_shared_settings(config_data)
-            raw_content = tomlkit.dumps(config_data)
+    _validate_bot_config(config_data)
+    config_path = Path(CONFIG_DIR) / "bot_config.toml"
+    if shared_settings_path() is not None:
+        strip_shared_settings(config_data)
+        raw_content = tomlkit.dumps(config_data)
+    with BOT_CONFIG_WRITE_LOCK:
+        if revision is not None and revision != config_revision(config_path.read_text(encoding="utf-8")):
+            raise HTTPException(409, "配置文件已改变，请刷新后再保存")
         write_private(config_path, raw_content)
 
-        logger.info("麦麦主程序配置已更新（原始模式）")
-        return {"success": True, "message": "配置已保存"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"保存配置文件失败: {e}")
-        raise HTTPException(status_code=500, detail=f"保存配置文件失败: {str(e)}") from e
+    logger.info("麦麦主程序配置已更新（原始模式）")
+    return {"success": True, "message": "配置已保存", "revision": config_revision(raw_content)}
 
 
 @compat_router.get("/raw")
@@ -1725,209 +1727,6 @@ def get_compat_bot_config_raw():
 
 
 @compat_router.post("/raw")
-def update_compat_bot_config_raw(raw_content: RawContentBody):
+def update_compat_bot_config_raw(raw_content: RawContentBody, revision: str | None = None):
     """兼容旧版 /api/config/raw，写入主程序原始 TOML。"""
-    return update_bot_config_raw(raw_content)
-
-
-@router.post("/model/section/{section_name}")
-async def update_model_config_section(
-    section_name: str, section_data: SectionBody, catalog_revision: str | None = None,
-):
-    """小节编辑与整份保存共用校验、写入和重载流程。"""
-    result = await asyncio.to_thread(get_model_config)
-    config = result["config"]
-    if section_name not in ModelConfig.model_fields or section_name in {"field_docs", "suppress_any_warning"}:
-        raise HTTPException(404, f"配置节 '{section_name}' 不存在")
-    if isinstance(section_data, dict) and isinstance(config.get(section_name), dict) and section_name != "web":
-        _update_toml_doc(config[section_name], section_data)
-    else:
-        config[section_name] = section_data
-    if catalog_revision is None:
-        catalog_revision = config["_shared_catalog"]["revision"]
-    return await update_model_config(config, catalog_revision)
-
-
-# ===== 适配器配置管理接口 =====
-
-
-def _normalize_adapter_path(path: str) -> str:
-    """将路径转换为绝对路径（如果是相对路径，则相对于项目根目录）"""
-    if not path:
-        return path
-
-    # 如果已经是绝对路径，直接返回
-    if os.path.isabs(path):
-        return path
-
-    # 相对路径，转换为相对于项目根目录的绝对路径
-    return os.path.normpath(os.path.join(PROJECT_ROOT, path))
-
-
-def _get_allowed_adapter_config_roots() -> Tuple[Path, ...]:
-    project_root = Path(PROJECT_ROOT).resolve()
-    return (
-        project_root,
-        (project_root.parent / "MaiBot-Napcat-Adapter").resolve(),
-        Path("/MaiMBot/adapters-config").resolve(),
-    )
-
-
-def _resolve_safe_adapter_config_path(path: str) -> Path:
-    normalized_path = _normalize_adapter_path(path)
-    candidate_path = Path(normalized_path).expanduser().resolve()
-
-    if candidate_path.suffix.lower() != ".toml":
-        raise HTTPException(status_code=400, detail="只支持 .toml 格式的配置文件")
-
-    for allowed_root in _get_allowed_adapter_config_roots():
-        try:
-            candidate_path.relative_to(allowed_root)
-            return candidate_path
-        except ValueError:
-            continue
-
-    raise HTTPException(status_code=400, detail="适配器配置路径超出允许范围")
-
-
-def _to_relative_path(path: str) -> str:
-    """尝试将绝对路径转换为相对于项目根目录的相对路径，如果无法转换则返回原路径"""
-    if not path or not os.path.isabs(path):
-        return path
-
-    try:
-        # 尝试获取相对路径
-        rel_path = os.path.relpath(path, PROJECT_ROOT)
-        # 如果相对路径不是以 .. 开头（说明文件在项目目录内），则返回相对路径
-        if not rel_path.startswith(".."):
-            return rel_path
-    except (ValueError, TypeError):
-        # 在 Windows 上，如果路径在不同驱动器，relpath 会抛出 ValueError
-        pass
-
-    # 无法转换为相对路径，返回绝对路径
-    return path
-
-
-@router.get("/adapter-config/path")
-def get_adapter_config_path():
-    """获取保存的适配器配置文件路径"""
-    try:
-        preference = PROJECT_ROOT / "data" / "adapter_config_path.txt"
-        if not preference.is_file():
-            return {"success": True, "path": None}
-
-        adapter_config_path = preference.read_text(encoding="utf-8")
-        if not adapter_config_path:
-            return {"success": True, "path": None}
-
-        try:
-            abs_path = str(_resolve_safe_adapter_config_path(adapter_config_path))
-        except HTTPException:
-            logger.warning(f"已忽略不安全的适配器配置路径: {adapter_config_path}")
-            return {"success": True, "path": None}
-
-        # 检查文件是否存在并返回最后修改时间
-        if os.path.exists(abs_path):
-            import datetime
-
-            mtime = os.path.getmtime(abs_path)
-            last_modified = datetime.datetime.fromtimestamp(mtime).isoformat()
-            # 返回相对路径（如果可能）
-            display_path = _to_relative_path(abs_path)
-            return {"success": True, "path": display_path, "lastModified": last_modified}
-        else:
-            # 文件不存在，返回原路径
-            return {"success": True, "path": adapter_config_path, "lastModified": None}
-
-    except Exception as e:
-        logger.error(f"获取适配器配置路径失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取配置路径失败: {str(e)}") from e
-
-
-@router.post("/adapter-config/path")
-def save_adapter_config_path(data: PathBody):
-    """保存适配器配置文件路径偏好"""
-    try:
-        path = data.get("path")
-        if not path:
-            raise HTTPException(status_code=400, detail="路径不能为空")
-
-        abs_path = str(_resolve_safe_adapter_config_path(path))
-        save_path = _to_relative_path(abs_path)
-        write_private(PROJECT_ROOT / "data" / "adapter_config_path.txt", save_path)
-
-        logger.info(f"适配器配置路径已保存: {save_path}（绝对路径: {abs_path}）")
-        return {"success": True, "message": "路径已保存"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"保存适配器配置路径失败: {e}")
-        raise HTTPException(status_code=500, detail=f"保存路径失败: {str(e)}") from e
-
-
-@router.get("/adapter-config")
-def get_adapter_config(path: str):
-    """从指定路径读取适配器配置文件"""
-    try:
-        if not path:
-            raise HTTPException(status_code=400, detail="路径参数不能为空")
-
-        abs_path = str(_resolve_safe_adapter_config_path(path))
-
-        # 检查文件是否存在
-        if not os.path.exists(abs_path):
-            raise HTTPException(status_code=404, detail=f"配置文件不存在: {path}")
-
-        # 读取文件内容
-        with open(abs_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        logger.info(f"已读取适配器配置: {path} (绝对路径: {abs_path})")
-        return {"success": True, "content": content}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"读取适配器配置失败: {e}")
-        raise HTTPException(status_code=500, detail=f"读取配置失败: {str(e)}") from e
-
-
-@router.post("/adapter-config")
-def save_adapter_config(data: PathBody):
-    """保存适配器配置到指定路径"""
-    try:
-        path = data.get("path")
-        content = data.get("content")
-
-        if not path:
-            raise HTTPException(status_code=400, detail="路径不能为空")
-        if content is None:
-            raise HTTPException(status_code=400, detail="配置内容不能为空")
-
-        abs_path = str(_resolve_safe_adapter_config_path(path))
-
-        # 验证 TOML 格式
-        try:
-            tomlkit.loads(content)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"TOML 格式错误: {str(e)}") from e
-
-        # 确保目录存在
-        dir_path = os.path.dirname(abs_path)
-        if dir_path:
-            os.makedirs(dir_path, exist_ok=True)
-
-        # 保存文件
-        with open(abs_path, "w", encoding="utf-8") as f:
-            f.write(content)
-
-        logger.info(f"适配器配置已保存: {path} (绝对路径: {abs_path})")
-        return {"success": True, "message": "配置已保存"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"保存适配器配置失败: {e}")
-        raise HTTPException(status_code=500, detail=f"保存配置失败: {str(e)}") from e
+    return update_bot_config_raw(raw_content, revision)

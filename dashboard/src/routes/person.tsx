@@ -103,6 +103,16 @@ export function PersonManagementPage() {
   const [mergeTarget, setMergeTarget] = useState('')
   const [mergeLoading, setMergeLoading] = useState(false)
   const [mergeSearch, setMergeSearch] = useState('')
+  const trimmedMergeSearch = mergePreview !== null ? mergeSearch.trim() : ''
+  const [debouncedMergeSearch, setDebouncedMergeSearch] = useState('')
+  useEffect(() => {
+    const delayMs = trimmedMergeSearch ? 280 : 0
+    const timer = window.setTimeout(() => {
+      setDebouncedMergeSearch(trimmedMergeSearch)
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [trimmedMergeSearch])
+  const effectiveMergeSearch = trimmedMergeSearch ? debouncedMergeSearch : ''
   const [absoluteTime, setAbsoluteTime] = useState(false)
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
@@ -248,9 +258,9 @@ export function PersonManagementPage() {
   }
 
   const mergeSearchQuery = useQuery({
-    queryKey: ['persons', 'merge-search', mergeSearch],
-    queryFn: () => getPersonList({ search: mergeSearch.trim(), page_size: 20 }),
-    enabled: mergePreview !== null && mergeSearch.trim().length > 0,
+    queryKey: ['persons', 'merge-search', effectiveMergeSearch],
+    queryFn: ({ signal }) => getPersonList({ search: effectiveMergeSearch, page_size: 20 }, signal),
+    enabled: mergePreview !== null && effectiveMergeSearch.length > 0,
   })
 
   const addMergePerson = async (person: PersonInfo) => {

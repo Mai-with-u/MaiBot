@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import json
 import re
@@ -649,11 +649,10 @@ class MetadataEpisodeMixin:
             "failed": failed,
         }
 
-    def get_live_paragraphs_by_source(self, source: str, *, exclude_stale: bool = False) -> List[Dict[str, Any]]:
-        """获取指定 source 下所有 live paragraphs。"""
+    def _live_paragraphs_by_source(self, source: str) -> Iterator[Dict[str, Any]]:
         token = self._normalize_episode_source(source)
         if not token:
-            return []
+            return
         cursor = self._conn.cursor()
         cursor.execute(
             """
@@ -666,8 +665,24 @@ class MetadataEpisodeMixin:
             """,
             (token,),
         )
-        rows = [self._row_to_dict(row, "paragraph") for row in cursor.fetchall()]
-        rows = [value for row in rows if (value := self.project_fact_paragraph(row)) is not None]
+        try:
+            for row in cursor:
+                value = self.project_fact_paragraph(self._row_to_dict(row, "paragraph"))
+                if value is not None:
+                    yield value
+        finally:
+            cursor.close()
+
+    def has_live_paragraphs_by_source(self, source: str) -> bool:
+        rows = self._live_paragraphs_by_source(source)
+        try:
+            return next(rows, None) is not None
+        finally:
+            rows.close()
+
+    def get_live_paragraphs_by_source(self, source: str, *, exclude_stale: bool = False) -> List[Dict[str, Any]]:
+        """获取指定 source 下所有 live paragraphs。"""
+        rows = list(self._live_paragraphs_by_source(source))
         if not exclude_stale:
             return rows
         paragraph_hashes = [
@@ -1300,6 +1315,12 @@ class MetadataEpisodeMixin:
                 (
                     LOWER(COALESCE(e.participants_json, '')) LIKE ?
                     OR EXISTS (
+                        SELECT 1 FROM episode_paragraphs evidence
+                        JOIN person_fact_verification proof ON proof.paragraph_hash = evidence.paragraph_hash
+                        WHERE evidence.episode_id = e.episode_id
+                          AND proof.person_id = ? AND proof.state = 'verified'
+                    )
+                    OR EXISTS (
                         SELECT 1
                         FROM episode_paragraphs ep_person
                         JOIN paragraph_entities pe ON pe.paragraph_hash = ep_person.paragraph_hash
@@ -1310,7 +1331,7 @@ class MetadataEpisodeMixin:
                 )
                 """
             )
-            params.extend([like_person, like_person])
+            params.extend([like_person, str(person).strip(), like_person])
 
         if time_from is not None and time_to is not None:
             conditions.append(f"({effective_end} >= ? AND {effective_start} <= ?)")

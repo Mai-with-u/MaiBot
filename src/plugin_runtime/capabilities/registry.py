@@ -5,7 +5,8 @@ from src.files.capability import file_capability
 from src.plugin_runtime.host.capability_service import CapabilityImpl
 from src.plugin_runtime.upload_store import claim_upload
 
-from . import desktop_pet, internal_chat, market, media, personality, web
+from . import desktop_pet, internal_chat, market, media, personality, render, web
+from .core import RuntimeCoreCapabilityMixin
 
 if TYPE_CHECKING:
     from src.plugin_runtime.host.supervisor import PluginSupervisor
@@ -38,23 +39,25 @@ def register_capability_impls(manager: "PluginRuntimeManager", supervisor: "Plug
         """
         cap_service.register_capability(name, impl)
 
-    _register("send.text", manager._cap_send_text)
-    _register("send.emoji", manager._cap_send_emoji)
-    _register("send.image", manager._cap_send_image)
-    _register("send.forward", manager._cap_send_forward)
-    _register("send.hybrid", manager._cap_send_hybrid)
-    _register("send.command", manager._cap_send_command)
-    _register("send.custom", manager._cap_send_custom)
+    core_capabilities = RuntimeCoreCapabilityMixin()
 
-    _register("llm.generate", manager._cap_llm_generate)
-    _register("llm.generate_with_tools", manager._cap_llm_generate_with_tools)
-    _register("llm.embed", manager._cap_llm_embed)
-    _register("llm.transcribe_audio", manager._cap_llm_transcribe_audio)
-    _register("llm.get_available_models", manager._cap_llm_get_available_models)
+    _register("send.text", core_capabilities._cap_send_text)
+    _register("send.emoji", core_capabilities._cap_send_emoji)
+    _register("send.image", core_capabilities._cap_send_image)
+    _register("send.forward", core_capabilities._cap_send_forward)
+    _register("send.hybrid", core_capabilities._cap_send_hybrid)
+    _register("send.command", core_capabilities._cap_send_command)
+    _register("send.custom", core_capabilities._cap_send_custom)
 
-    _register("config.get", manager._cap_config_get)
-    _register("config.get_plugin", manager._cap_config_get_plugin)
-    _register("config.get_all", manager._cap_config_get_all)
+    _register("llm.generate", core_capabilities._cap_llm_generate)
+    _register("llm.generate_with_tools", core_capabilities._cap_llm_generate)
+    _register("llm.embed", core_capabilities._cap_llm_embed)
+    _register("llm.transcribe_audio", core_capabilities._cap_llm_transcribe_audio)
+    _register("llm.get_available_models", core_capabilities._cap_llm_get_available_models)
+
+    _register("config.get", core_capabilities._cap_config_get)
+    _register("config.get_plugin", core_capabilities._cap_config_get_plugin)
+    _register("config.get_all", core_capabilities._cap_config_get_all)
 
     _register("database.query", manager._cap_database_query)
     _register("database.save", manager._cap_database_save)
@@ -77,10 +80,10 @@ def register_capability_impls(manager: "PluginRuntimeManager", supervisor: "Plug
     _register("message.count_new", manager._cap_message_count_new)
     _register("message.build_readable", manager._cap_message_build_readable)
 
-    _register("maisaka.context.append", manager._cap_maisaka_context_append)
-    _register("maisaka.context.resolve_image", manager._cap_maisaka_context_resolve_image)
-    _register("maisaka.proactive.trigger", manager._cap_maisaka_proactive_trigger)
-    _register("maisaka.reply.generate", manager._cap_maisaka_reply_generate)
+    _register("maisaka.context.append", core_capabilities._cap_maisaka_context_append)
+    _register("maisaka.context.resolve_image", core_capabilities._cap_maisaka_context_resolve_image)
+    _register("maisaka.proactive.trigger", core_capabilities._cap_maisaka_proactive_trigger)
+    _register("maisaka.reply.generate", core_capabilities._cap_maisaka_reply_generate)
 
     _register("person.get_id", manager._cap_person_get_id)
     _register("person.get_value", manager._cap_person_get_value)
@@ -136,5 +139,5 @@ def register_capability_impls(manager: "PluginRuntimeManager", supervisor: "Plug
     _register("statistics.local.message_trend", manager._cap_statistics_local_message_trend)
     _register("statistics.local.tool_trend", manager._cap_statistics_local_tool_trend)
     _register("statistics.local.online_time_trend", manager._cap_statistics_local_online_time_trend)
-    _register("render.html2png", manager._cap_render_html2png)
+    _register("render.html2png", render.html2png)
     logger.debug("已注册全部主程序能力实现")

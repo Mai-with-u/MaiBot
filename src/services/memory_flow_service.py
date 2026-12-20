@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Awaitable, Dict, List, Optional, OrderedDict, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Dict, List, Optional, OrderedDict, Sequence, Tuple
 
 import asyncio
 import hashlib
@@ -19,17 +19,21 @@ from src.common.database.database import ROOT_PATH
 from src.common.message_repository import count_messages, find_messages
 from src.common.data_models.message_component_data_model import TextComponent
 from src.chat.utils.utils import is_bot_self
-from src.config.config import global_config
+from src.config.config import config_manager, global_config
 from src.config.image_memory import is_image_memory_enabled
 from src.person_info.person_info import Person, get_person_id, store_person_memory_from_answer
 from src.services import memory_service as memory_service_module
 from src.A_memorix.core.image.component_paths import build_chat_external_ref, iter_message_image_components
+from src.A_memorix.core.storage.person_verification import expected_statement
 from src.A_memorix.host_service import a_memorix_host_service
 from src.A_memorix.runtime_registry import get_runtime_kernel
 
 from .image_writeback_journal import ImageWritebackJournal
 from .memory_service import MemoryWriteResult, memory_service
 from .person_fact_reverification import reclassify_historical_person_facts
+
+if TYPE_CHECKING:
+    from src.chat.message_receive.message import SessionMessage
 
 logger = get_logger("memory_flow_service")
 
@@ -63,8 +67,8 @@ def _write_person_fact_reclassify_state(state_path: Path, progress: Dict[str, An
 
 @dataclass
 class PersonFactEvidence:
-    target_messages: List[Any]
-    context_messages: List[Any]
+    target_messages: List[SessionMessage]
+    context_messages: List[SessionMessage]
 
 
 class PersonFactWritebackService:
@@ -171,24 +175,18 @@ class PersonFactWritebackService:
     async def _handle_message(self, message: Any) -> None:
         if not self._enabled():
             return
-        reply_text = str(getattr(message, "processed_plain_text", "") or "").strip()
+        reply_text = (message.processed_plain_text or "").strip()
         if not reply_text:
             return
         if self._looks_ephemeral(reply_text):
             return
 
         target_person, evidence = await asyncio.to_thread(self._load_person_fact_inputs, message)
-        if not self._enabled() or target_person is None or not target_person.is_known:
-            return
-        if not evidence.target_messages:
+        if not self._enabled() or target_person is None:
             return
         user_evidence_text = self._format_user_evidence(evidence)
 
-        session_id = str(
-            getattr(message, "session_id", "") or getattr(getattr(message, "session", None), "session_id", "") or ""
-        ).strip()
-        if not session_id:
-            return
+        session_id = message.session_id.strip()
 
         # 事实值只来自用户证据；分段回复不应反复提取同一窗口。
         # 上下文正文或人物身份变化会改变键，调用失败则不写入缓存。
@@ -206,206 +204,94 @@ class PersonFactWritebackService:
         if not facts or not self._enabled():
             return
 
-        person_name = str(
-            getattr(target_person, "person_name", "") or getattr(target_person, "nickname", "") or ""
-        ).strip()
+        person_name = (target_person.person_name or target_person.nickname).strip()
         if not person_name:
             return
 
-        evidence_message_ids = [
-            str(getattr(item, "message_id", "") or "").strip()
-            for item in evidence.target_messages
-            if str(getattr(item, "message_id", "") or "").strip()
-        ]
+        evidence_message_ids = [item.message_id.strip() for item in evidence.target_messages if item.message_id.strip()]
         for item in facts:
             fact = str(item.get("fact", "") if isinstance(item, dict) else item).strip()
             if not fact:
                 continue
+            # 提取提示词使用第三人称，写入时补上已解析的目标姓名，便于阅读静默召回内容。
+            if fact.startswith(("他", "她")) and expected_statement(fact, "", target_bound=True):
+                fact = person_name + fact[1:]
             # 语义判断由提取模型完成，来源 ID 由本次实际输入的消息确定。
             # 记录完整的提取上下文，不把模型生成的消息 ID 写成真实证据。
             await store_person_memory_from_answer(
                 person_name,
                 fact,
                 session_id,
-                person_id=str(getattr(target_person, "person_id", "") or "").strip(),
+                person_id=target_person.person_id,
                 evidence_source="user_supported",
                 evidence_message_ids=evidence_message_ids,
                 fact_claim={"authority": "direct_user", "stability": "stable", "profile_section": "stable_facts"},
             )
 
-    def _load_person_fact_inputs(self, message: Any) -> tuple[Optional[Person], PersonFactEvidence]:
-        self._message_query_cache = {}
-        try:
-            target_person = self._resolve_target_person(message)
-            if target_person is None or not target_person.is_known:
-                return None, PersonFactEvidence(target_messages=[], context_messages=[])
-            return target_person, self._collect_user_evidence(message, target_person)
-        finally:
-            self._message_query_cache = None
+    def _load_person_fact_inputs(self, message: Any) -> Tuple[Optional[Person], PersonFactEvidence]:
+        """选人和取证共用当前聊天流的同一批消息。明确引用时只接受唯一匹配。"""
+        session_id = message.session_id.strip()
+        if not session_id:
+            raise ValueError("人物事实写回缺少聊天流 ID")
+        reply_to = (message.reply_to or "").strip()
+        timestamp = message.timestamp.timestamp() if isinstance(message.timestamp, datetime) else message.timestamp
+        empty = PersonFactEvidence(target_messages=[], context_messages=[])
 
-    def _query_messages(self, **kwargs: Any) -> List[Any]:
-        cache = self.__dict__.get("_message_query_cache")
-        if not isinstance(cache, dict):
-            return find_messages(**kwargs)
-        key = tuple(sorted(kwargs.items()))
-        if key not in cache:
-            try:
-                cache[key] = find_messages(**kwargs)
-            except Exception as exc:
-                cache[key] = exc
-        cached = cache[key]
-        if isinstance(cached, Exception):
-            raise cached
-        return cached
-
-    def _resolve_target_person(self, message: Any) -> Optional[Person]:
-        session = getattr(message, "session", None)
-        session_platform = str(getattr(session, "platform", "") or getattr(message, "platform", "") or "").strip()
-        session_user_id = str(getattr(session, "user_id", "") or "").strip()
-        group_id = str(getattr(session, "group_id", "") or "").strip()
-
-        if session_platform and session_user_id and not group_id:
-            if is_bot_self(session_platform, session_user_id):
-                return None
-            person_id = get_person_id(session_platform, session_user_id)
-            person = Person(person_id=person_id)
-            return person if person.is_known else None
-
-        reply_to = str(getattr(message, "reply_to", "") or "").strip()
         if reply_to:
-            try:
-                replies = self._query_messages(message_id=reply_to, limit=1)
-            except Exception as exc:
-                logger.debug(f"查询 reply_to 目标失败: {exc}")
-                replies = []
-            if replies:
-                person = self._person_from_user_message(replies[0], fallback_platform=session_platform)
-                if person is not None:
-                    return person
+            candidates = find_messages(session_id=session_id, message_id=reply_to, limit=2)
+            if len(candidates) != 1:
+                reason = "未找到引用消息" if not candidates else "引用消息 ID 不唯一"
+                logger.warning(f"跳过人物事实写回，{reason}: session_id={session_id} reply_to={reply_to}")
+                return None, empty
+        else:
+            candidates = find_messages(session_id=session_id, before_time=timestamp, limit=6, filter_bot=True)
 
-        session_id = str(getattr(message, "session_id", "") or getattr(session, "session_id", "") or "").strip()
-        timestamp = self._extract_message_timestamp(message)
-        if not session_id:
-            return None
-        try:
-            candidates = self._query_messages(
-                session_id=session_id,
-                before_time=timestamp,
-                limit=6,
-                limit_mode="latest",
-                filter_bot=True,
-            )
-        except Exception as exc:
-            logger.debug(f"查询最近用户消息目标失败: {exc}")
-            return None
-        for candidate in reversed(candidates):
-            person = self._person_from_user_message(candidate, fallback_platform=session_platform)
-            if person is not None:
-                return person
-        return None
+        users: List[Tuple[str, SessionMessage]] = []
+        for item in candidates:
+            platform = item.platform.strip()
+            user_id = item.message_info.user_info.user_id.strip()
+            if platform and user_id and not is_bot_self(platform, user_id):
+                users.append((get_person_id(platform, user_id), item))
 
-    @staticmethod
-    def _person_from_user_message(message: Any, *, fallback_platform: str = "") -> Optional[Person]:
-        platform = str(getattr(message, "platform", "") or fallback_platform or "").strip()
-        user_info = getattr(getattr(message, "message_info", None), "user_info", None)
-        user_id = str(getattr(user_info, "user_id", "") or getattr(message, "user_id", "") or "").strip()
+        if not users:
+            return None, empty
+        person = self._resolve_target_person(message, users)
+        if person is None:
+            return None, empty
 
-        if not platform or not user_id or is_bot_self(platform, user_id):
-            return None
-        person_id = get_person_id(platform, user_id)
-        person = Person(person_id=person_id)
-        return person if person.is_known else None
-
-    def _collect_user_evidence(self, message: Any, person: Person) -> PersonFactEvidence:
-        session = getattr(message, "session", None)
-        session_id = str(getattr(message, "session_id", "") or getattr(session, "session_id", "") or "").strip()
-        if not session_id:
-            return PersonFactEvidence(target_messages=[], context_messages=[])
-
-        target_messages: List[Any] = []
+        targets: List[SessionMessage] = []
         seen_ids = set()
-        timestamp = self._extract_message_timestamp(message)
-
-        reply_to = str(getattr(message, "reply_to", "") or "").strip()
-        if reply_to:
-            try:
-                replies = self._query_messages(message_id=reply_to, limit=1)
-            except Exception as exc:
-                logger.debug("查询人物事实 reply_to 证据失败: %s", exc)
-                replies = []
-            target_messages.extend(self._filter_target_user_messages(replies, person, seen_ids))
-
-        if target_messages:
-            context_messages = self._collect_context_messages(session_id=session_id, trigger_message=message, limit=8)
-            return PersonFactEvidence(target_messages=target_messages[:3], context_messages=context_messages)
-
-        try:
-            candidates = self._query_messages(
-                session_id=session_id,
-                before_time=timestamp,
-                limit=6,
-                limit_mode="latest",
-                filter_bot=True,
-            )
-        except Exception as exc:
-            logger.debug("查询人物事实近期用户证据失败: %s", exc)
-            return PersonFactEvidence(target_messages=[], context_messages=[])
-        target_messages = self._filter_target_user_messages(candidates, person, seen_ids)
-        if len(target_messages) > 3:
-            target_messages = target_messages[-3:]
-        return PersonFactEvidence(target_messages=target_messages, context_messages=candidates)
-
-    def _collect_context_messages(self, *, session_id: str, trigger_message: Any, limit: int = 8) -> List[Any]:
-        timestamp = self._extract_message_timestamp(trigger_message)
-        try:
-            return self._query_messages(
-                session_id=session_id,
-                before_time=timestamp,
-                limit=max(1, int(limit)),
-                limit_mode="latest",
-            )
-        except Exception as exc:
-            logger.debug("查询人物事实邻近上下文失败: %s", exc)
-            return []
-
-    @staticmethod
-    def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp: Any = getattr(message, "timestamp", None)
-        if isinstance(raw_timestamp, datetime):
-            return raw_timestamp.timestamp()
-        timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
-        if callable(timestamp_method):
-            try:
-                called: Any = timestamp_method()
-                return float(called)
-            except Exception:
-                return None
-        if isinstance(raw_timestamp, (int, float)):
-            return float(raw_timestamp)
-        return None
-
-    @staticmethod
-    def _filter_target_user_messages(messages: List[Any], person: Person, seen_ids: set) -> List[Any]:
-        filtered: List[Any] = []
-        target_person_id = str(getattr(person, "person_id", "") or "").strip()
-        for item in messages:
-            platform = str(getattr(item, "platform", "") or "").strip()
-            user_info = getattr(getattr(item, "message_info", None), "user_info", None)
-            user_id = str(getattr(user_info, "user_id", "") or getattr(item, "user_id", "") or "").strip()
-            if not platform or not user_id or is_bot_self(platform, user_id):
+        for person_id, item in users:
+            if person_id != person.person_id:
                 continue
-            if target_person_id and get_person_id(platform, user_id) != target_person_id:
-                continue
-            text = str(getattr(item, "processed_plain_text", "") or "").strip()
+            text = (item.processed_plain_text or "").strip()
             if not text:
                 continue
-            message_id = str(getattr(item, "message_id", "") or "").strip()
-            dedup_key = message_id or f"{platform}:{user_id}:{text}"
-            if dedup_key in seen_ids:
-                continue
-            seen_ids.add(dedup_key)
-            filtered.append(item)
-        return filtered
+            dedup_key = item.message_id.strip() or f"{person_id}:{text}"
+            if dedup_key not in seen_ids:
+                targets.append(item)
+                seen_ids.add(dedup_key)
+
+        if not targets:
+            return None, empty
+        # 短答需要保留机器人之前的提问，但上下文不能补作明确引用的证据。
+        context = find_messages(session_id=session_id, before_time=timestamp, limit=8) if reply_to else candidates
+        return person, PersonFactEvidence(target_messages=targets[-3:], context_messages=context)
+
+    @staticmethod
+    def _resolve_target_person(message: Any, users: List[Tuple[str, SessionMessage]]) -> Optional[Person]:
+        session = getattr(message, "session", None)
+        if session and not session.group_id and session.platform and session.user_id:
+            if is_bot_self(session.platform, session.user_id):
+                return None
+            person = Person(person_id=get_person_id(session.platform, session.user_id))
+            return person if person.is_known else None
+
+        for person_id, _ in reversed(users):
+            person = Person(person_id=person_id)
+            if person.is_known:
+                return person
+        return None
 
     @staticmethod
     def _format_user_evidence(evidence: PersonFactEvidence) -> str:
@@ -413,16 +299,16 @@ class PersonFactWritebackService:
         for item in evidence.target_messages[:3]:
             line = PersonFactWritebackService._format_evidence_message_line(item, include_sender=False)
             if line:
-                message_id = str(item.message_id or "").strip()
+                message_id = item.message_id.strip()
                 target_lines.append(f"- [消息ID: {message_id}] {line}" if message_id else f"- {line}")
 
         context_lines: List[str] = []
         target_references = {
-            str(item.message_id or "").strip() or id(item): str(item.message_id or "").strip() or f"第{index}条"
+            item.message_id.strip() or id(item): item.message_id.strip() or f"第{index}条"
             for index, item in enumerate(evidence.target_messages[:3], start=1)
         }
         for item in evidence.context_messages[:8]:
-            reference = target_references.get(str(item.message_id or "").strip() or id(item))
+            reference = target_references.get(item.message_id.strip() or id(item))
             # 保留对话顺序与短答的位置，但不再次发送目标用户的证据正文。
             line = (f"[目标用户发言，正文见目标证据 {reference}]" if reference is not None else
                     PersonFactWritebackService._format_evidence_message_line(item, include_sender=True))
@@ -439,27 +325,19 @@ class PersonFactWritebackService:
         return "\n\n".join(parts)
 
     @staticmethod
-    def _format_evidence_message_line(item: Any, *, include_sender: bool, mark_target: bool = False) -> str:
-        text = str(getattr(item, "processed_plain_text", "") or "").strip()
+    def _format_evidence_message_line(item: SessionMessage, *, include_sender: bool) -> str:
+        text = (item.processed_plain_text or "").strip()
         if not text:
             return ""
         if not include_sender:
             return text
 
-        user_info = getattr(getattr(item, "message_info", None), "user_info", None)
-        sender_name = str(
-            getattr(user_info, "user_cardname", "")
-            or getattr(user_info, "user_nickname", "")
-            or getattr(user_info, "user_id", "")
-            or getattr(item, "user_id", "")
-            or ""
-        ).strip()
-        prefix = f"{sender_name}: " if sender_name else ""
-        target_marker = " [目标用户发言]" if mark_target else ""
-        return f"{prefix}{text}{target_marker}"
+        user = item.message_info.user_info
+        sender_name = (user.user_cardname or user.user_nickname or user.user_id).strip()
+        return f"{sender_name}: {text}" if sender_name else text
 
     async def _extract_facts(self, person: Person, reply_text: str, user_evidence_text: str) -> List[Any]:
-        person_name = str(getattr(person, "person_name", "") or getattr(person, "nickname", "") or person.person_id)
+        person_name = person.person_name or person.nickname or person.person_id
         prompt = f"""你要从用户原始发言中提取“关于{person_name}的稳定事实”。
 
 目标人物：{person_name}
@@ -528,30 +406,6 @@ class PersonFactWritebackService:
             raise ValueError(
                 f"人物事实提取数组无有效条目 ({model_tag}raw_count={len(payload)}, preview={preview!r})"
             )
-        return items[:5]
-
-    @staticmethod
-    def _parse_fact_list(raw: str) -> List[str]:
-        text = str(raw or "").strip()
-        if not text:
-            return []
-        try:
-            payload = parse_llm_json(text, repair=True)
-        except Exception:
-            payload = None
-        if not isinstance(payload, list):
-            return []
-
-        items: List[str] = []
-        seen = set()
-        for item in payload:
-            fact = str(item or "").strip().strip("- ")
-            if not fact or len(fact) < 4:
-                continue
-            if fact in seen:
-                continue
-            seen.add(fact)
-            items.append(fact)
         return items[:5]
 
     @staticmethod
@@ -812,13 +666,6 @@ class ChatSummaryWritebackService:
         return await asyncio.to_thread(read_completed_count)
 
     @staticmethod
-    def _paragraph_created_at(paragraph: dict[str, Any]) -> float:
-        try:
-            return float(paragraph.get("created_at") or 0.0)
-        except Exception:
-            return 0.0
-
-    @staticmethod
     def _paragraph_metadata(paragraph: dict[str, Any]) -> dict[str, Any]:
         metadata = paragraph.get("metadata")
         if isinstance(metadata, dict):
@@ -845,35 +692,23 @@ class ChatSummaryWritebackService:
         return max(0, number)
 
     @staticmethod
-    def _resolve_session_id(message: Any) -> str:
-        return str(
-            getattr(message, "session_id", "") or getattr(getattr(message, "session", None), "session_id", "") or ""
-        ).strip()
+    def _resolve_session_id(message: SessionMessage) -> str:
+        return message.session_id.strip()
 
     @staticmethod
-    def _extract_session_user_id(message: Any) -> str:
-        return str(
-            getattr(getattr(message, "session", None), "user_id", "") or getattr(message, "user_id", "") or ""
-        ).strip()
+    def _extract_session_user_id(message: SessionMessage) -> str:
+        return message.message_info.user_info.user_id.strip()
 
     @staticmethod
-    def _extract_session_group_id(message: Any) -> str:
-        return str(
-            getattr(getattr(message, "session", None), "group_id", "") or getattr(message, "group_id", "") or ""
-        ).strip()
+    def _extract_session_group_id(message: SessionMessage) -> str:
+        group_info = message.message_info.group_info
+        return group_info.group_id.strip() if group_info is not None else ""
 
     @staticmethod
-    def _extract_message_timestamp(message: Any) -> float | None:
-        raw_timestamp: Any = getattr(message, "timestamp", None)
+    def _extract_message_timestamp(message: SessionMessage) -> float | None:
+        raw_timestamp = message.timestamp
         if isinstance(raw_timestamp, datetime):
             return raw_timestamp.timestamp()
-        timestamp_method: Any = raw_timestamp.timestamp if hasattr(raw_timestamp, "timestamp") else None
-        if callable(timestamp_method):
-            try:
-                called: Any = timestamp_method()
-                return float(called)
-            except Exception:
-                return None
         if isinstance(raw_timestamp, (int, float)):
             return float(raw_timestamp)
         return None
@@ -911,18 +746,44 @@ class ImageMemoryWritebackService:
         self._worker_task: Optional[asyncio.Task] = None
         self._compensation_task: Optional[asyncio.Task] = None
         self._stopping = False
+        self._start_lock: Optional[asyncio.Lock] = None
+        self._start_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_start_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._start_lock is None or self._start_lock_loop is not loop:
+            self._start_lock = asyncio.Lock()
+            self._start_lock_loop = loop
+        return self._start_lock
+
+    def _is_ready(self) -> bool:
+        return (
+            self._journal is not None
+            and self._worker_task is not None
+            and not self._worker_task.done()
+        )
+
+    async def ensure_started(self) -> None:
+        if not self._enabled() or self._stopping or self._is_ready():
+            return
+        async with self._get_start_lock():
+            if not self._enabled() or self._stopping or self._is_ready():
+                return
+            await self.start()
 
     async def start(self) -> None:
         if self._worker_task is not None and not self._worker_task.done():
             return
         if not self._enabled():
             return
+        self._stopping = False
         if self._journal is None:
             journal = await asyncio.to_thread(ImageWritebackJournal, self._journal_path)
-            if self._worker_task is not None and not self._worker_task.done():
+            if self._stopping or (self._worker_task is not None and not self._worker_task.done()):
+                if journal is not self._journal:
+                    await asyncio.to_thread(journal.close)
                 return
             self._journal = journal
-        self._stopping = False
         self._worker_task = asyncio.create_task(self._worker_loop(), name="A_Memorix.image_writeback")
         self._compensation_task = asyncio.create_task(
             self._compensation_loop(),
@@ -944,15 +805,20 @@ class ImageMemoryWritebackService:
             except asyncio.CancelledError:
                 pass
 
+        journal = self._journal
         self._journal = None
+        if journal is not None:
+            await asyncio.to_thread(journal.close)
 
     async def enqueue(self, message: Any) -> None:
         if not self._enabled() or self._stopping:
             return
         if not any(iter_message_image_components(message.raw_message.components)):
             return
-        if self._journal is None:
-            await self.start()
+        if not self._is_ready():
+            await self.ensure_started()
+        if not self._enabled() or self._stopping:
+            return
         if self._journal is None:
             raise RuntimeError("图片写回服务初始化未完成")
         await asyncio.to_thread(self._journal.enqueue, str(message.session_id), str(message.message_id))
@@ -964,12 +830,16 @@ class ImageMemoryWritebackService:
 
     def list_jobs(self, status: str = "", limit: int = 25, offset: int = 0) -> Dict[str, Any]:
         # 管理服务独立读取任务，不启动消息接收或模型调用。
-        journal = ImageWritebackJournal(self._journal_path)
-        return journal.list_jobs(status, limit, offset)
+        with ImageWritebackJournal(self._journal_path) as journal:
+            return journal.list_jobs(status, limit, offset)
 
     def retry_failed(self) -> int:
-        journal = ImageWritebackJournal(self._journal_path)
-        return journal.retry_failed()
+        with ImageWritebackJournal(self._journal_path) as journal:
+            return journal.retry_failed()
+
+    async def backfill_message(self, message: Any, *, component_paths: Optional[List[str]] = None) -> bool:
+        """公开的单条历史图片消息回填入口，按组件路径幂等写入。"""
+        return await self._handle_message(message, component_paths=component_paths)
 
     async def backfill_messages(self, messages: List[Any]) -> Dict[str, int]:
         """同步回填一批历史消息；出现外部引用保证重复执行仍然幂等。"""
@@ -1172,11 +1042,13 @@ class ImageMemoryWritebackService:
                 if not result.get("success"):
                     raise RuntimeError(str(result.get("error") or "图片记忆写入失败"))
 
-                cached_description = image_manager.get_cached_image_description(component.binary_hash)
+                cached_description = await asyncio.to_thread(
+                    image_manager.get_cached_image_description, component.binary_hash
+                )
                 description = (
                     f"[图片：{cached_description}]" if cached_description else str(component.content or "").strip()
                 )
-                if result.get("success") and description:
+                if description:
                     await memory_service.image_memory(
                         action="describe",
                         content_hash=str(result.get("content_hash") or component.binary_hash),
@@ -1200,6 +1072,15 @@ class MemoryAutomationService:
         self.chat_summary_writeback = ChatSummaryWritebackService()
         self.image_writeback = ImageMemoryWritebackService()
         self._started = False
+        self._reload_callback_registered = False
+
+    async def _on_config_reload(self, changed_scopes: Sequence[str] | None = None) -> None:
+        if not self._started:
+            return
+        normalized = {str(scope or "").strip().lower() for scope in (changed_scopes or [])}
+        if normalized and not normalized.intersection({"bot", "model"}):
+            return
+        await self.image_writeback.ensure_started()
 
     async def start(self) -> None:
         if self._started:
@@ -1207,24 +1088,26 @@ class MemoryAutomationService:
         await self.fact_writeback.start()
         await self.chat_summary_writeback.start()
         await self.image_writeback.start()
+        if not self._reload_callback_registered:
+            config_manager.register_reload_callback(self._on_config_reload)
+            self._reload_callback_registered = True
         self._started = True
 
     async def shutdown(self) -> None:
         if not self._started:
             return
+        if self._reload_callback_registered:
+            config_manager.unregister_reload_callback(self._on_config_reload)
+            self._reload_callback_registered = False
         await self.image_writeback.shutdown()
         await self.chat_summary_writeback.shutdown()
         await self.fact_writeback.shutdown()
         self._started = False
 
     async def on_incoming_message(self, message: Any) -> None:
-        if not self._started:
-            await self.start()
         await self._run_message_tasks(self._observe_sender_identity(message), self.image_writeback.enqueue(message))
 
     async def on_message_sent(self, message: Any) -> None:
-        if not self._started:
-            await self.start()
         await self._run_message_tasks(
             self._observe_sender_identity(message),
             self.fact_writeback.enqueue(message),

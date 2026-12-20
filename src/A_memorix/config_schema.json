@@ -15,6 +15,7 @@
         "title": "基础",
         "sections": [
           "plugin",
+          "storage",
           "embedding"
         ],
         "order": 1
@@ -93,6 +94,50 @@
         }
       }
     },
+    "storage": {
+      "name": "storage",
+      "title": "图快照",
+      "description": "重启后生效。",
+      "icon": null,
+      "collapsed": false,
+      "order": 2,
+      "fields": {
+        "graph_snapshot_retention": {
+          "name": "graph_snapshot_retention",
+          "type": "integer",
+          "default": 2,
+          "description": "包含当前快照，保存成功后清理旧快照。",
+          "label": "图快照保留数",
+          "ui_type": "number",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 1,
+          "hint": "包含当前快照，保存成功后清理旧快照。",
+          "min": 1,
+          "step": 1,
+          "choices": null,
+          "advanced": true
+        },
+        "graph_snapshot_tmp_max_age_hours": {
+          "name": "graph_snapshot_tmp_max_age_hours",
+          "type": "integer",
+          "default": 24,
+          "description": "启动或保存时清理超过期限的旧版临时快照。",
+          "label": "临时图快照过期小时数",
+          "ui_type": "number",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 2,
+          "hint": "启动或保存时清理超过期限的旧版临时快照。",
+          "min": 1,
+          "step": 1,
+          "choices": null,
+          "advanced": true
+        }
+      }
+    },
     "embedding": {
       "name": "embedding",
       "title": "Embedding",
@@ -116,6 +161,40 @@
           "placeholder": "auto",
           "choices": null
         },
+        "paragraph_index_cache_mib": {
+          "name": "paragraph_index_cache_mib",
+          "type": "integer",
+          "default": 0,
+          "description": "双池模式的段落 SQ8 编码缓存预算，重启生效",
+          "label": "段落索引缓存预算（MiB）",
+          "ui_type": "number",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 2,
+          "hint": "0 表示全量常驻。正值按检索范围缓存，超出预算时分块读取，慢盘上的全局检索会变慢。",
+          "min": 0,
+          "step": 1,
+          "choices": null,
+          "advanced": true
+        },
+        "graph_index_cache_mib": {
+          "name": "graph_index_cache_mib",
+          "type": "integer",
+          "default": 0,
+          "description": "双池模式的实体和关系 SQ8 编码缓存预算，重启生效",
+          "label": "图向量索引缓存预算（MiB）",
+          "ui_type": "number",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 3,
+          "hint": "0 表示全量常驻。正值限制图向量编码缓存，未缓存部分需要读盘，慢盘上群聊召回会变慢。",
+          "min": 0,
+          "step": 1,
+          "choices": null,
+          "advanced": true
+        },
         "dimension_request_mode": {
           "name": "dimension_request_mode",
           "type": "string",
@@ -126,7 +205,7 @@
           "required": false,
           "hidden": false,
           "disabled": false,
-          "order": 3,
+          "order": 4,
           "hint": "explicit 仅在显式指定 dimensions 时传递；always 总是传递；never 始终不传。",
           "choices": [
             "explicit",
@@ -145,7 +224,7 @@
           "required": false,
           "hidden": false,
           "disabled": false,
-          "order": 4,
+          "order": 5,
           "hint": "批量过大可能放大模型或网络波动。",
           "min": 1,
           "max": 1024,
@@ -162,7 +241,7 @@
           "required": false,
           "hidden": false,
           "disabled": false,
-          "order": 5,
+          "order": 6,
           "hint": "用于限制并行 embedding 请求数量。",
           "min": 1,
           "max": 128,
@@ -179,7 +258,7 @@
           "required": false,
           "hidden": false,
           "disabled": false,
-          "order": 6,
+          "order": 7,
           "hint": "适合重复写入较多的场景，默认关闭以保持路径更直观。",
           "choices": null
         }
@@ -246,6 +325,19 @@
           "disabled": false,
           "order": 1,
           "hint": "建议与 metadata-only 写入配合使用。",
+          "choices": null
+        },
+        "adaptive_scheduling": {
+          "name": "adaptive_scheduling",
+          "type": "boolean",
+          "default": false,
+          "description": "本地事件循环延迟或向量检索等锁时，自动回填每轮最多延后 5 秒领取任务。",
+          "label": "繁忙时延后自动回填",
+          "ui_type": "switch",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 5,
           "choices": null
         },
         "batch_size": {
@@ -387,6 +479,35 @@
           "order": 9,
           "hint": "允许多路候选召回并发执行。",
           "choices": null
+        },
+        "topic_index_snapshot": {
+          "name": "topic_index_snapshot",
+          "type": "boolean",
+          "default": false,
+          "description": "保存完整话题索引的数值结果，重启后校验通过时复用。",
+          "label": "复用群聊话题索引快照",
+          "ui_type": "switch",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 10,
+          "hint": "首次群聊召回会顺序校验向量文件与元数据。输入有变更时仍需全量构建，慢盘启用前应评估读取时间。",
+          "choices": null
+        },
+        "topic_build_scratch_dir": {
+          "name": "topic_build_scratch_dir",
+          "type": "string",
+          "default": "",
+          "description": "群聊话题全量构建时存放临时向量矩阵的已有目录。",
+          "label": "群聊话题构建临时目录",
+          "ui_type": "text",
+          "required": false,
+          "hidden": false,
+          "disabled": false,
+          "order": 11,
+          "hint": "留空使用内存。相对路径基于记忆数据目录。文件映射仍会占用内存，建议使用高速本地盘。",
+          "choices": null,
+          "advanced": true
         }
       }
     },

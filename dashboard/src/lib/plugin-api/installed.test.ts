@@ -175,6 +175,38 @@ describe('getInstalledPlugins', () => {
 
     await expect(getInstalledPlugins()).rejects.toThrow('已安装插件列表响应缺少有效的 plugins 数组')
   })
+
+  it('forceRefresh 并发请求乱序返回时，晚归旧响应不会覆盖新缓存', async () => {
+    const { getMock, getInstalledPlugins } = await loadInstalledModule()
+    let resolveStale!: (value: { success: boolean; plugins: InstalledPlugin[] }) => void
+    let resolveFresh!: (value: { success: boolean; plugins: InstalledPlugin[] }) => void
+    getMock
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveStale = resolve
+        })
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveFresh = resolve
+        })
+      )
+
+    const stalePlugins = [makeInstalledPlugin('old', '1.0.0')]
+    const freshPlugins = [makeInstalledPlugin('new', '2.0.0')]
+
+    const stalePromise = getInstalledPlugins()
+    const freshPromise = getInstalledPlugins({ forceRefresh: true })
+
+    resolveFresh({ success: true, plugins: freshPlugins })
+    await expect(freshPromise).resolves.toEqual(freshPlugins)
+
+    resolveStale({ success: true, plugins: stalePlugins })
+    await expect(stalePromise).resolves.toEqual(stalePlugins)
+
+    await expect(getInstalledPlugins()).resolves.toEqual(freshPlugins)
+    expect(getMock).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('checkPluginInstalled', () => {

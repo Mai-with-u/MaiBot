@@ -7,14 +7,18 @@ const apiState = vi.hoisted(() => ({
   settings: { wsMaxReconnectAttempts: 2, wsReconnectInterval: 1000 } as Record<string, number>,
   wsBaseError: null as Error | null,
   wsBaseUrl: 'ws://test-host',
+  wsBaseDeferred: null as Promise<string> | null,
 }))
 
 vi.mock('@/lib/api-base', () => ({
   getWsBaseUrl: async () => {
+    if (apiState.wsBaseDeferred) return await apiState.wsBaseDeferred
     if (apiState.wsBaseError) throw apiState.wsBaseError
     return apiState.wsBaseUrl
   },
 }))
+
+vi.mock('../auth', () => ({ checkAuthStatus: async () => true }))
 
 vi.mock('../settings-manager', () => ({
   getSetting: (key: string) => {
@@ -131,6 +135,7 @@ describe('unifiedWsClient', () => {
     apiState.settings = { wsMaxReconnectAttempts: 2, wsReconnectInterval: 1000 }
     apiState.wsBaseError = null
     apiState.wsBaseUrl = 'ws://test-host'
+    apiState.wsBaseDeferred = null
     vi.stubGlobal('WebSocket', FakeWebSocket)
     // 静音重连/心跳路径上的预期错误日志
     vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -147,12 +152,11 @@ describe('unifiedWsClient', () => {
 
   it('连接成功：URL 通过宿主 Cookie 登录，状态依次经过 connecting 与 connected', async () => {
     const client = await loadClient()
-    const statuses: string[] = []
     const connections: boolean[] = []
-    client.onStatusChange((status) => statuses.push(status))
     client.onConnectionChange((connected) => connections.push(connected))
 
     const connectPromise = client.connect()
+    expect(client.getStatus()).toBe('connecting')
     await flushMicrotasks()
 
     const socket = FakeWebSocket.instances[0]
@@ -162,20 +166,171 @@ describe('unifiedWsClient', () => {
     await connectPromise
 
     expect(client.getStatus()).toBe('connected')
-    // 注册时立即回调当前状态 idle，随后 connecting、connected
-    expect(statuses).toEqual(['idle', 'connecting', 'connected'])
+    // 注册时立即回调当前连接状态 false，随后 connecting(false)、connected(true)
     expect(connections).toEqual([false, false, true])
   })
 
   it('基址为空时 connect 抛错并回到 idle 状态', async () => {
     apiState.wsBaseUrl = ''
     const client = await loadClient()
-    const statuses: string[] = []
-    client.onStatusChange((status) => statuses.push(status))
 
     await expect(client.connect()).rejects.toThrow('无法建立统一 WebSocket 连接')
-    expect(statuses).toEqual(['idle', 'connecting', 'idle'])
+    expect(client.getStatus()).toBe('idle')
     expect(FakeWebSocket.instances).toHaveLength(0)
+  })
+
+  it('首次握手失败后补开聊天会话，后续重连不重发消息', async () => {
+    const { chatWsClient } = await import('../chat-ws-client')
+    const initial = chatWsClient.openSession('tab', { user_name: 'Alice' })
+    await flushMicrotasks()
+    FakeWebSocket.instances[0].serverClose(1006)
+    await expect(initial).rejects.toThrow('已关闭')
+
+    await vi.advanceTimersByTimeAsync(1000)
+    const socket = FakeWebSocket.instances[1]
+    socket.serverOpen()
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(1)
+    expect(socket.lastSent()).toMatchObject({
+      method: 'session.open',
+      session: 'tab',
+      data: { user_name: 'Alice', restore: true },
+    })
+    socket.serverMessage({ op: 'response', id: socket.lastSent().id, ok: true })
+    await flushMicrotasks()
+    const send = chatWsClient.sendMessage('tab', '只发一次', 'Alice')
+    await flushMicrotasks()
+    expect(socket.lastSent().method).toBe('message.send')
+    socket.serverClose(1006)
+    await expect(send).rejects.toThrow('已关闭')
+
+    await vi.advanceTimersByTimeAsync(1000)
+    const next = FakeWebSocket.instances[2]
+    next.serverOpen()
+    await flushMicrotasks()
+    expect(next.sent).toHaveLength(1)
+    expect(next.lastSent().method).toBe('session.open')
+    next.serverMessage({ op: 'response', id: next.lastSent().id, ok: true })
+  })
+
+  it('正常握手和重连均只打开一次聊天会话、订阅一次日志', async () => {
+    apiState.settings.logCacheSize = 50
+    const { chatWsClient } = await import('../chat-ws-client')
+    const { logWebSocket } = await import('../log-websocket')
+    let logConnected = false
+    const stopConn = logWebSocket.onConnectionChange((connected) => {
+      logConnected = connected
+    })
+    const opening = chatWsClient.openSession('tab', { user_name: 'Alice' })
+    const stop = logWebSocket.onLog(vi.fn())
+    await flushMicrotasks()
+    for (const index of [0, 1]) {
+      const socket = FakeWebSocket.instances[index]
+      socket.serverOpen()
+      await flushMicrotasks()
+      const requests = socket.sent.map((raw) => JSON.parse(raw) as SentEnvelope)
+      expect(requests.map((req) => req.method ?? req.op).sort()).toEqual([
+        'session.open',
+        'subscribe',
+      ])
+      expect(logConnected).toBe(false)
+      for (const req of requests) socket.serverMessage({ op: 'response', id: req.id, ok: true })
+      await flushMicrotasks()
+      expect(logConnected).toBe(true)
+      expect(socket.sent).toHaveLength(2)
+      socket.serverClose(1006)
+      await vi.advanceTimersByTimeAsync(1000)
+    }
+    await opening
+    stop()
+    stopConn()
+  })
+
+  it('日志页在订阅确认前退出又返回时复用请求，后续重连仍会恢复一次订阅', async () => {
+    apiState.settings.logCacheSize = 50
+    const { socket } = await connectAndOpen()
+    const { logWebSocket } = await import('../log-websocket')
+    let logConnected = false
+    const stopConn = logWebSocket.onConnectionChange((connected) => {
+      logConnected = connected
+    })
+    const stopFirst = logWebSocket.onLog(vi.fn())
+    await flushMicrotasks()
+    expect(socket.lastSent()).toMatchObject({ op: 'subscribe', domain: 'logs' })
+    stopFirst()
+    const stopSecond = logWebSocket.onLog(vi.fn())
+    expect(logConnected).toBe(false)
+    socket.serverMessage({ op: 'response', id: socket.lastSent().id, ok: true })
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(1)
+    expect(logConnected).toBe(true)
+
+    socket.serverClose(1006)
+    await vi.advanceTimersByTimeAsync(1000)
+    const next = FakeWebSocket.instances[1]
+    next.serverOpen()
+    await flushMicrotasks()
+    expect(logConnected).toBe(false)
+    expect(next.sent).toHaveLength(1)
+    expect(next.lastSent()).toMatchObject({ op: 'subscribe', domain: 'logs', data: { replay: 50 } })
+    next.serverMessage({ op: 'response', id: next.lastSent().id, ok: true })
+    await flushMicrotasks()
+    expect(logConnected).toBe(true)
+    stopSecond()
+    stopConn()
+  })
+
+  it('日志订阅遵守统一握手重试上限，网络恢复后重新订阅', async () => {
+    apiState.settings.logCacheSize = 50
+    apiState.settings.wsMaxReconnectAttempts = 1
+    const { logWebSocket } = await import('../log-websocket')
+    let logConnected = false
+    const stopConn = logWebSocket.onConnectionChange((connected) => {
+      logConnected = connected
+    })
+    const stop = logWebSocket.onLog(vi.fn())
+    await flushMicrotasks()
+    FakeWebSocket.instances[0].serverClose(1006)
+    await vi.advanceTimersByTimeAsync(1000)
+    FakeWebSocket.instances[1].serverClose(1006)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(logConnected).toBe(false)
+
+    window.dispatchEvent(new Event('online'))
+    await flushMicrotasks()
+    const socket = FakeWebSocket.instances[2]
+    socket.serverOpen()
+    await flushMicrotasks()
+    expect(socket.lastSent()).toMatchObject({ op: 'subscribe', domain: 'logs' })
+    socket.serverMessage({ op: 'response', id: socket.lastSent().id, ok: true })
+    await flushMicrotasks()
+    expect(logConnected).toBe(true)
+    stop()
+    stopConn()
+  })
+
+  it('重连等待前一个主题确认时，已取消的后续主题不再恢复', async () => {
+    const { client, socket } = await connectAndOpen()
+    for (const domain of ['plugin_runtime', 'logs']) {
+      const request = client.subscribe(domain, 'main')
+      await flushMicrotasks()
+      socket.serverMessage({ op: 'response', id: socket.lastSent().id, ok: true })
+      await request
+    }
+    socket.serverClose(1006)
+    await vi.advanceTimersByTimeAsync(1000)
+    const next = FakeWebSocket.instances[1]
+    next.serverOpen()
+    const first = next.lastSent()
+    expect(first).toMatchObject({ op: 'subscribe', domain: 'plugin_runtime' })
+    const stop = client.unsubscribe('logs', 'main')
+    next.serverMessage({ op: 'response', id: first.id, ok: true })
+    next.serverMessage({ op: 'response', id: next.lastSent().id, ok: true })
+    await stop
+    await flushMicrotasks()
+    expect(next.sent).toHaveLength(2)
+    expect(next.lastSent()).toMatchObject({ op: 'unsubscribe', domain: 'logs' })
   })
 
   it('call 发送 call 信封并用响应 data 解析，未知请求 ID 的响应被忽略', async () => {
@@ -253,7 +408,7 @@ describe('unifiedWsClient', () => {
     expect(FakeWebSocket.instances).toHaveLength(2)
   })
 
-  it('异常断开后按退避重连，并用最新订阅数据恢复订阅、通知重连监听器', async () => {
+  it('异常断开后按退避重连，恢复订阅并通知重连监听器', async () => {
     const { client, socket } = await connectAndOpen()
 
     // 建立订阅并等服务端 ACK
@@ -271,7 +426,6 @@ describe('unifiedWsClient', () => {
 
     const onReconnect = vi.fn()
     client.onReconnect(onReconnect)
-    client.updateSubscriptionData('logs', 'main', { level: 'ERROR' })
 
     // 服务端异常断开：状态回到 idle 并调度重连
     socket.serverClose(1006)
@@ -283,20 +437,44 @@ describe('unifiedWsClient', () => {
     nextSocket.serverOpen()
     await flushMicrotasks()
 
-    // 恢复订阅使用 updateSubscriptionData 更新后的数据
     const restorePayload = nextSocket.lastSent()
     expect(restorePayload).toMatchObject({
       op: 'subscribe',
       domain: 'logs',
       topic: 'main',
-      data: { level: 'ERROR' },
+      data: { level: 'INFO' },
     })
 
     // 订阅 ACK 返回前不通知重连监听器
     expect(onReconnect).not.toHaveBeenCalled()
     nextSocket.serverMessage({ op: 'response', id: restorePayload.id, ok: true, data: {} })
     await flushMicrotasks()
-    expect(onReconnect).toHaveBeenCalledTimes(1)
+    expect(onReconnect).toHaveBeenCalledExactlyOnceWith([])
+  })
+
+  it('subscribe 请求失败时自动回滚订阅登记，重连不会恢复幽灵订阅', async () => {
+    const { client, socket } = await connectAndOpen()
+
+    const subscribePromise = client.subscribe('maisaka_monitor', 'main', { mode: 'paged' })
+    await flushMicrotasks()
+    const payload = socket.lastSent()
+    const expectation = expect(subscribePromise).rejects.toThrow('订阅被拒绝')
+    socket.serverMessage({
+      op: 'response',
+      id: payload.id,
+      ok: false,
+      error: { message: '订阅被拒绝' },
+    })
+    await expectation
+
+    socket.serverClose(1006)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    const nextSocket = FakeWebSocket.instances[1]
+    nextSocket.serverOpen()
+    await flushMicrotasks()
+
+    expect(nextSocket.sent).toHaveLength(0)
   })
 
   it('达到最大重连次数后停止重连', async () => {
@@ -481,10 +659,95 @@ describe('unifiedWsClient', () => {
     socket.serverMessage({ op: 'response', id: payload.id, ok: true, data: { released: true } })
     await expect(unsubscribePromise).resolves.toEqual({ released: true })
 
-    socket.readyState = FakeWebSocket.CONNECTING
-    await expect(client.call({ domain: 'chat', method: 'noop' })).rejects.toThrow(
-      '统一 WebSocket 尚未连接'
-    )
+    const pendingCall = client.call({ domain: 'chat', method: 'noop' })
+    socket.readyState = FakeWebSocket.CLOSING
+    await expect(pendingCall).rejects.toThrow('统一 WebSocket 尚未连接')
+  })
+
+  it('连接处于 CLOSING 且未触发 close 时，再次 connect 会重建连接而非短路复用旧 Promise', async () => {
+    const { client, socket } = await connectAndOpen()
+    socket.readyState = FakeWebSocket.CLOSING
+
+    const reconnectPromise = client.connect()
+    await flushMicrotasks()
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    FakeWebSocket.instances[1]?.serverOpen()
+    await reconnectPromise
+    expect(client.getStatus()).toBe('connected')
+  })
+
+  it('在异步解析 WebSocket 地址窗口调用 disconnect 后，不会新建连接或安排重连', async () => {
+    let resolveUrl!: (url: string) => void
+    apiState.wsBaseDeferred = new Promise<string>((resolve) => {
+      resolveUrl = resolve
+    })
+    const client = await loadClient()
+    const connectPromise = client.connect()
+    client.disconnect()
+    resolveUrl('ws://test-host')
+
+    await expect(connectPromise).rejects.toThrow('统一 WebSocket 已手动断开')
+    expect(FakeWebSocket.instances).toHaveLength(0)
+    expect(client.getStatus()).toBe('idle')
+
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(FakeWebSocket.instances).toHaveLength(0)
+  })
+
+  it('sendRequest 在 socket.send 同步抛错时清理定时器与挂起请求', async () => {
+    const { client, socket } = await connectAndOpen()
+    socket.send = () => {
+      throw new Error('发送失败')
+    }
+
+    await expect(client.call({ domain: 'chat', method: 'broken.send' })).rejects.toThrow('发送失败')
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(client.getStatus()).toBe('connected')
+  })
+
+  it('subscribe 与 unsubscribe 对同一 topic 维护独立订阅者令牌，新订阅重发 snapshot 且最后一个退出才退订', async () => {
+    const { client, socket } = await connectAndOpen()
+    const token1 = Symbol('sub-1')
+    const token2 = Symbol('sub-2')
+
+    const sub1 = client.subscribe('plugin_runtime', 'main', undefined, token1)
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(1)
+    const subPayload1 = socket.lastSent()
+    expect(subPayload1).toMatchObject({ op: 'subscribe', domain: 'plugin_runtime', topic: 'main' })
+    socket.serverMessage({ op: 'response', id: subPayload1.id, ok: true, data: { ok: 1 } })
+    await expect(sub1).resolves.toEqual({ ok: 1 })
+
+    // 第二个订阅者加入时必须重发 subscribe，确保后端重新下发初始 snapshot
+    const sub2 = client.subscribe('plugin_runtime', 'main', undefined, token2)
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(2)
+    const subPayload2 = socket.lastSent()
+    expect(subPayload2).toMatchObject({ op: 'subscribe', domain: 'plugin_runtime', topic: 'main' })
+    socket.serverMessage({ op: 'response', id: subPayload2.id, ok: true, data: { ok: 2 } })
+    await expect(sub2).resolves.toEqual({ ok: 2 })
+
+    // token1 重复退订具有幂等性，不会扣减 token2 的订阅
+    await expect(client.unsubscribe('plugin_runtime', 'main', token1)).resolves.toBeNull()
+    await expect(client.unsubscribe('plugin_runtime', 'main', token1)).resolves.toBeNull()
+    expect(socket.sent).toHaveLength(2)
+
+    // 未带 token 的兼容退订也不能误杀已注册的 token2
+    await expect(client.unsubscribe('plugin_runtime', 'main')).resolves.toBeNull()
+    expect(socket.sent).toHaveLength(2)
+
+    // 最后一个订阅者 token2 退出才发送 unsubscribe
+    const unsubPromise = client.unsubscribe('plugin_runtime', 'main', token2)
+    await flushMicrotasks()
+    expect(socket.sent).toHaveLength(3)
+    const unsubPayload = socket.lastSent()
+    expect(unsubPayload).toMatchObject({
+      op: 'unsubscribe',
+      domain: 'plugin_runtime',
+      topic: 'main',
+    })
+    socket.serverMessage({ op: 'response', id: unsubPayload.id, ok: true, data: { released: true } })
+    await expect(unsubPromise).resolves.toEqual({ released: true })
   })
 
   it('过期 socket 的 open/message/error/close 不会改写当前连接', async () => {
@@ -508,16 +771,13 @@ describe('unifiedWsClient', () => {
     expect(FakeWebSocket.instances).toHaveLength(2)
   })
 
-  it('onStatusChange / onReconnect / onConnectionChange 退订后不再收到后续通知', async () => {
+  it('onReconnect / onConnectionChange 退订后不再收到后续通知', async () => {
     const { client, socket } = await connectAndOpen()
-    const statuses: string[] = []
     const reconnect = vi.fn()
     const connections: boolean[] = []
 
-    const stopStatus = client.onStatusChange((status) => statuses.push(status))
     const stopReconnect = client.onReconnect(reconnect)
     const stopConnection = client.onConnectionChange((connected) => connections.push(connected))
-    stopStatus()
     stopReconnect()
     stopConnection()
 
@@ -527,34 +787,8 @@ describe('unifiedWsClient', () => {
     FakeWebSocket.instances[1]?.serverOpen()
     await flushMicrotasks()
 
-    expect(statuses).toEqual(['connected'])
     expect(connections).toEqual([true])
     expect(reconnect).not.toHaveBeenCalled()
-  })
-
-  it('updateSubscriptionData 对未知订阅是空操作，已有订阅会在恢复时使用新数据', async () => {
-    const { client, socket } = await connectAndOpen()
-    client.updateSubscriptionData('missing', 'topic', { ignored: true })
-
-    const subscribePromise = client.subscribe('logs', 'main', { level: 'INFO' })
-    await flushMicrotasks()
-    const subscribePayload = socket.lastSent()
-    socket.serverMessage({ op: 'response', id: subscribePayload.id, ok: true, data: {} })
-    await subscribePromise
-
-    client.updateSubscriptionData('logs', 'main', { level: 'DEBUG' })
-    socket.serverClose(1006)
-    await vi.advanceTimersByTimeAsync(1000)
-    await flushMicrotasks()
-    const nextSocket = FakeWebSocket.instances[1]
-    nextSocket.serverOpen()
-    await flushMicrotasks()
-    expect(nextSocket.lastSent()).toMatchObject({
-      op: 'subscribe',
-      domain: 'logs',
-      topic: 'main',
-      data: { level: 'DEBUG' },
-    })
   })
 
   it('已连接时再次 connect 直接返回', async () => {
@@ -594,22 +828,13 @@ describe('unifiedWsClient', () => {
     await expectation
   })
 
-  it('事件/状态/连接/重连监听器抛错时其余监听器仍继续执行', async () => {
+  it('事件/连接/重连监听器抛错时其余监听器仍继续执行', async () => {
     const { client, socket } = await connectAndOpen()
     const healthyEvent = vi.fn()
     client.addEventListener(() => {
       throw new Error('事件监听器失败')
     })
     client.addEventListener(healthyEvent)
-
-    const statusThrow = vi.fn()
-    statusThrow.mockImplementationOnce(() => undefined)
-    statusThrow.mockImplementation(() => {
-      throw new Error('状态监听器失败')
-    })
-    const healthyStatus = vi.fn()
-    client.onStatusChange(statusThrow)
-    client.onStatusChange(healthyStatus)
 
     const connThrow = vi.fn()
     connThrow.mockImplementationOnce(() => undefined)
@@ -644,14 +869,12 @@ describe('unifiedWsClient', () => {
     nextSocket.serverMessage({ op: 'response', id: nextSocket.lastSent().id, ok: true, data: {} })
     await flushMicrotasks()
 
-    expect(healthyStatus).toHaveBeenCalled()
     expect(healthyConn).toHaveBeenCalled()
     expect(healthyReconnect).toHaveBeenCalledTimes(1)
     expect(console.error).toHaveBeenCalledWith(
       '统一 WebSocket 事件监听器执行失败:',
       expect.any(Error)
     )
-    expect(console.error).toHaveBeenCalledWith('WebSocket 状态监听器执行失败:', expect.any(Error))
     expect(console.error).toHaveBeenCalledWith('WebSocket 连接监听器执行失败:', expect.any(Error))
     expect(console.error).toHaveBeenCalledWith(
       '统一 WebSocket 重连监听器执行失败:',
@@ -659,7 +882,7 @@ describe('unifiedWsClient', () => {
     )
   })
 
-  it('恢复订阅失败只记日志仍通知重连；心跳在 socket 非 OPEN 时不发 ping', async () => {
+  it('重连监听器接收未恢复的订阅，心跳在 socket 非 OPEN 时不发 ping', async () => {
     const { client, socket } = await connectAndOpen()
     const subscribePromise = client.subscribe('logs', 'main', { replay: 1 })
     await flushMicrotasks()
@@ -681,7 +904,9 @@ describe('unifiedWsClient', () => {
       error: { message: '恢复失败' },
     })
     await flushMicrotasks()
-    expect(onReconnect).toHaveBeenCalledTimes(1)
+    expect(onReconnect).toHaveBeenCalledExactlyOnceWith([
+      { domain: 'logs', topic: 'main', data: { replay: 1 } },
+    ])
     expect(console.error).toHaveBeenCalledWith('恢复统一 WebSocket 订阅失败:', expect.any(Error))
 
     nextSocket.readyState = FakeWebSocket.CLOSED
@@ -692,11 +917,11 @@ describe('unifiedWsClient', () => {
 
   it('重复 disconnect 不会重复广播 idle；未识别 op 被忽略', async () => {
     const client = await loadClient()
-    const statuses: string[] = []
-    client.onStatusChange((status) => statuses.push(status))
+    const connections: boolean[] = []
+    client.onConnectionChange((connected) => connections.push(connected))
     client.disconnect()
     client.disconnect()
-    expect(statuses).toEqual(['idle'])
+    expect(connections).toEqual([false])
 
     const opened = await connectAndOpen()
     const received = vi.fn()

@@ -158,7 +158,8 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
                 part.image_format,
                 target_size=img_target_size,
             )
-            if image_format == part.image_format and image_base64 == part.image_base64:
+            # 重新编码可能让图片变大，只有确实缩小的图片才能用于请求体重试。
+            if len(image_base64) >= len(part.image_base64):
                 compressed_parts.append(part)
                 continue
             compressed_parts.append(ContextImagePart(image_format=image_format, image_base64=image_base64))
@@ -188,10 +189,17 @@ class LLMUsageRecorder:
 
     @staticmethod
     def _resolve_prices(model_info: ModelInfo, request_started_at: datetime) -> ModelInfo | ModelPricePeriod:
-        """按请求开始的本地时间选择一整组单价。"""
+        """按请求开始的服务器本地日期与时间选择一整组单价。"""
 
-        local_time = request_started_at.astimezone().strftime("%H:%M")
+        local_dt = request_started_at.astimezone()
+        if model_info.price_excluded_dates and local_dt.strftime("%Y-%m-%d") in model_info.price_excluded_dates:
+            return model_info
+
+        local_time = local_dt.strftime("%H:%M")
+        is_weekday = local_dt.weekday() < 5
         for period in model_info.price_periods:
+            if period.weekdays_only and not is_weekday:
+                continue
             if period.start_time < period.end_time:
                 matches = period.start_time <= local_time < period.end_time
             else:
@@ -278,8 +286,11 @@ class LLMUsageRecorder:
                 f"提示词: {model_usage.prompt_tokens}, 完成: {model_usage.completion_tokens}, "
                 f"总计: {model_usage.total_tokens}"
             )
-        except Exception as e:
-            logger.error(f"记录token使用情况失败: {str(e)}")
+        except Exception:
+            logger.exception(
+                f"保存模型用量失败，模型={model_info.name}，类型={request_type}，"
+                f"session={session_id}，总 token={model_usage.total_tokens}"
+            )
 
 
 llm_usage_recorder = LLMUsageRecorder()

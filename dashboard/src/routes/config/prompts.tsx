@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Check,
@@ -98,6 +106,17 @@ const DIFF_ADDED_CLASS = 'cm-prompt-diff-added'
 const DIFF_REMOVED_CLASS = 'cm-prompt-diff-removed'
 const DIFF_ADDED_TEXT_CLASS = 'cm-prompt-diff-added-text'
 const DIFF_REMOVED_TEXT_CLASS = 'cm-prompt-diff-removed-text'
+const MAX_INLINE_DIFF_CELLS = 250_000
+const MAX_LINE_DIFF_CELLS = 250_000
+const EMPTY_PROMPT_DIFF: PromptDiffState = {
+  defaultLineClasses: {},
+  currentLineClasses: {},
+  defaultRangeClasses: [],
+  currentRangeClasses: [],
+  added: 0,
+  removed: 0,
+  changed: 0,
+}
 
 interface PromptDiffState {
   defaultLineClasses: Record<number, string>
@@ -161,18 +180,74 @@ function addInlineDiffRanges(
   defaultRanges: PromptDiffState['defaultRangeClasses'],
   currentRanges: PromptDiffState['currentRangeClasses']
 ) {
-  const defaultChars = defaultLine.split('')
-  const currentChars = currentLine.split('')
-  const dp = Array.from({ length: defaultChars.length + 1 }, () =>
-    Array<number>(currentChars.length + 1).fill(0)
-  )
+  if (defaultLine === currentLine) return
+  const minLength = Math.min(defaultLine.length, currentLine.length)
+  let prefix = 0
+  while (prefix < minLength && defaultLine[prefix] === currentLine[prefix]) {
+    prefix += 1
+  }
+  let suffix = 0
+  while (
+    suffix < minLength - prefix &&
+    defaultLine[defaultLine.length - 1 - suffix] === currentLine[currentLine.length - 1 - suffix]
+  ) {
+    suffix += 1
+  }
+
+  const defaultMidLength = defaultLine.length - prefix - suffix
+  const currentMidLength = currentLine.length - prefix - suffix
+
+  if (defaultMidLength === 0) {
+    addPromptDiffRange(
+      currentRanges,
+      currentLineNumber,
+      prefix,
+      prefix + currentMidLength,
+      DIFF_ADDED_TEXT_CLASS
+    )
+    return
+  }
+  if (currentMidLength === 0) {
+    addPromptDiffRange(
+      defaultRanges,
+      defaultLineNumber,
+      prefix,
+      prefix + defaultMidLength,
+      DIFF_REMOVED_TEXT_CLASS
+    )
+    return
+  }
+  if (defaultMidLength * currentMidLength > MAX_INLINE_DIFF_CELLS) {
+    addPromptDiffRange(
+      defaultRanges,
+      defaultLineNumber,
+      prefix,
+      prefix + defaultMidLength,
+      DIFF_REMOVED_TEXT_CLASS
+    )
+    addPromptDiffRange(
+      currentRanges,
+      currentLineNumber,
+      prefix,
+      prefix + currentMidLength,
+      DIFF_ADDED_TEXT_CLASS
+    )
+    return
+  }
+
+  const defaultChars = defaultLine.slice(prefix, defaultLine.length - suffix).split('')
+  const currentChars = currentLine.slice(prefix, currentLine.length - suffix).split('')
+  const cols = currentChars.length + 1
+  const dp = new Int32Array((defaultChars.length + 1) * cols)
 
   for (let i = defaultChars.length - 1; i >= 0; i -= 1) {
+    const rowOffset = i * cols
+    const nextRowOffset = (i + 1) * cols
     for (let j = currentChars.length - 1; j >= 0; j -= 1) {
-      dp[i][j] =
+      dp[rowOffset + j] =
         defaultChars[i] === currentChars[j]
-          ? dp[i + 1][j + 1] + 1
-          : Math.max(dp[i + 1][j], dp[i][j + 1])
+          ? dp[nextRowOffset + j + 1] + 1
+          : Math.max(dp[nextRowOffset + j], dp[rowOffset + j + 1])
     }
   }
 
@@ -187,39 +262,71 @@ function addInlineDiffRanges(
 
     const canRemove = i < defaultChars.length
     const canAdd = j < currentChars.length
-    const removeScore = canRemove ? dp[i + 1][j] : -1
-    const addScore = canAdd ? dp[i][j + 1] : -1
+    const removeScore = canRemove ? dp[(i + 1) * cols + j] : -1
+    const addScore = canAdd ? dp[i * cols + j + 1] : -1
 
     if (canRemove && canAdd && removeScore === addScore) {
-      addPromptDiffRange(defaultRanges, defaultLineNumber, i, i + 1, DIFF_REMOVED_TEXT_CLASS)
-      addPromptDiffRange(currentRanges, currentLineNumber, j, j + 1, DIFF_ADDED_TEXT_CLASS)
+      addPromptDiffRange(
+        defaultRanges,
+        defaultLineNumber,
+        prefix + i,
+        prefix + i + 1,
+        DIFF_REMOVED_TEXT_CLASS
+      )
+      addPromptDiffRange(
+        currentRanges,
+        currentLineNumber,
+        prefix + j,
+        prefix + j + 1,
+        DIFF_ADDED_TEXT_CLASS
+      )
       i += 1
       j += 1
     } else if (canRemove && removeScore >= addScore) {
-      addPromptDiffRange(defaultRanges, defaultLineNumber, i, i + 1, DIFF_REMOVED_TEXT_CLASS)
+      addPromptDiffRange(
+        defaultRanges,
+        defaultLineNumber,
+        prefix + i,
+        prefix + i + 1,
+        DIFF_REMOVED_TEXT_CLASS
+      )
       i += 1
     } else if (canAdd) {
-      addPromptDiffRange(currentRanges, currentLineNumber, j, j + 1, DIFF_ADDED_TEXT_CLASS)
+      addPromptDiffRange(
+        currentRanges,
+        currentLineNumber,
+        prefix + j,
+        prefix + j + 1,
+        DIFF_ADDED_TEXT_CLASS
+      )
       j += 1
     }
   }
 }
 
 function buildPromptDiff(defaultContent: string, currentContent: string): PromptDiffState {
+  if (defaultContent === currentContent) {
+    return EMPTY_PROMPT_DIFF
+  }
   const defaultLines = splitPromptLines(defaultContent)
   const currentLines = splitPromptLines(currentContent)
-  const dp = Array.from({ length: defaultLines.length + 1 }, () =>
-    Array<number>(currentLines.length + 1).fill(0)
-  )
+  const minLines = Math.min(defaultLines.length, currentLines.length)
 
-  for (let i = defaultLines.length - 1; i >= 0; i -= 1) {
-    for (let j = currentLines.length - 1; j >= 0; j -= 1) {
-      dp[i][j] =
-        defaultLines[i] === currentLines[j]
-          ? dp[i + 1][j + 1] + 1
-          : Math.max(dp[i + 1][j], dp[i][j + 1])
-    }
+  let prefixLines = 0
+  while (prefixLines < minLines && defaultLines[prefixLines] === currentLines[prefixLines]) {
+    prefixLines += 1
   }
+  let suffixLines = 0
+  while (
+    suffixLines < minLines - prefixLines &&
+    defaultLines[defaultLines.length - 1 - suffixLines] ===
+      currentLines[currentLines.length - 1 - suffixLines]
+  ) {
+    suffixLines += 1
+  }
+
+  const defaultMidCount = defaultLines.length - prefixLines - suffixLines
+  const currentMidCount = currentLines.length - prefixLines - suffixLines
 
   const defaultLineClasses: Record<number, string> = {}
   const currentLineClasses: Record<number, string> = {}
@@ -228,29 +335,102 @@ function buildPromptDiff(defaultContent: string, currentContent: string): Prompt
   let added = 0
   let removed = 0
   let changed = 0
+
+  if (defaultMidCount * currentMidCount > MAX_LINE_DIFF_CELLS) {
+    const paired = Math.min(defaultMidCount, currentMidCount)
+    for (let k = 0; k < paired; k += 1) {
+      const defIdx = prefixLines + k
+      const curIdx = prefixLines + k
+      if (defaultLines[defIdx] === currentLines[curIdx]) {
+        continue
+      }
+      defaultLineClasses[defIdx + 1] = DIFF_REMOVED_CLASS
+      currentLineClasses[curIdx + 1] = DIFF_ADDED_CLASS
+      addInlineDiffRanges(
+        defaultLines[defIdx],
+        currentLines[curIdx],
+        defIdx + 1,
+        curIdx + 1,
+        defaultRangeClasses,
+        currentRangeClasses
+      )
+      changed += 1
+    }
+    for (let k = paired; k < defaultMidCount; k += 1) {
+      const defIdx = prefixLines + k
+      defaultLineClasses[defIdx + 1] = DIFF_REMOVED_CLASS
+      addPromptDiffRange(
+        defaultRangeClasses,
+        defIdx + 1,
+        0,
+        defaultLines[defIdx].length,
+        DIFF_REMOVED_TEXT_CLASS
+      )
+      removed += 1
+    }
+    for (let k = paired; k < currentMidCount; k += 1) {
+      const curIdx = prefixLines + k
+      currentLineClasses[curIdx + 1] = DIFF_ADDED_CLASS
+      addPromptDiffRange(
+        currentRangeClasses,
+        curIdx + 1,
+        0,
+        currentLines[curIdx].length,
+        DIFF_ADDED_TEXT_CLASS
+      )
+      added += 1
+    }
+    return {
+      defaultLineClasses,
+      currentLineClasses,
+      defaultRangeClasses,
+      currentRangeClasses,
+      added,
+      removed,
+      changed,
+    }
+  }
+
+  const defaultMid = defaultLines.slice(prefixLines, defaultLines.length - suffixLines)
+  const currentMid = currentLines.slice(prefixLines, currentLines.length - suffixLines)
+  const cols = currentMid.length + 1
+  const dp = new Int32Array((defaultMid.length + 1) * cols)
+
+  for (let i = defaultMid.length - 1; i >= 0; i -= 1) {
+    const rowOffset = i * cols
+    const nextRowOffset = (i + 1) * cols
+    for (let j = currentMid.length - 1; j >= 0; j -= 1) {
+      dp[rowOffset + j] =
+        defaultMid[i] === currentMid[j]
+          ? dp[nextRowOffset + j + 1] + 1
+          : Math.max(dp[nextRowOffset + j], dp[rowOffset + j + 1])
+    }
+  }
+
   let i = 0
   let j = 0
-
-  while (i < defaultLines.length || j < currentLines.length) {
-    if (i < defaultLines.length && j < currentLines.length && defaultLines[i] === currentLines[j]) {
+  while (i < defaultMid.length || j < currentMid.length) {
+    if (i < defaultMid.length && j < currentMid.length && defaultMid[i] === currentMid[j]) {
       i += 1
       j += 1
       continue
     }
 
-    const canRemove = i < defaultLines.length
-    const canAdd = j < currentLines.length
-    const removeScore = canRemove ? dp[i + 1][j] : -1
-    const addScore = canAdd ? dp[i][j + 1] : -1
+    const canRemove = i < defaultMid.length
+    const canAdd = j < currentMid.length
+    const removeScore = canRemove ? dp[(i + 1) * cols + j] : -1
+    const addScore = canAdd ? dp[i * cols + j + 1] : -1
+    const defLineNum = prefixLines + i + 1
+    const curLineNum = prefixLines + j + 1
 
     if (canRemove && canAdd && removeScore === addScore) {
-      defaultLineClasses[i + 1] = DIFF_REMOVED_CLASS
-      currentLineClasses[j + 1] = DIFF_ADDED_CLASS
+      defaultLineClasses[defLineNum] = DIFF_REMOVED_CLASS
+      currentLineClasses[curLineNum] = DIFF_ADDED_CLASS
       addInlineDiffRanges(
-        defaultLines[i],
-        currentLines[j],
-        i + 1,
-        j + 1,
+        defaultMid[i],
+        currentMid[j],
+        defLineNum,
+        curLineNum,
         defaultRangeClasses,
         currentRangeClasses
       )
@@ -258,23 +438,23 @@ function buildPromptDiff(defaultContent: string, currentContent: string): Prompt
       i += 1
       j += 1
     } else if (canRemove && removeScore >= addScore) {
-      defaultLineClasses[i + 1] = DIFF_REMOVED_CLASS
+      defaultLineClasses[defLineNum] = DIFF_REMOVED_CLASS
       addPromptDiffRange(
         defaultRangeClasses,
-        i + 1,
+        defLineNum,
         0,
-        defaultLines[i].length,
+        defaultMid[i].length,
         DIFF_REMOVED_TEXT_CLASS
       )
       removed += 1
       i += 1
     } else if (canAdd) {
-      currentLineClasses[j + 1] = DIFF_ADDED_CLASS
+      currentLineClasses[curLineNum] = DIFF_ADDED_CLASS
       addPromptDiffRange(
         currentRangeClasses,
-        j + 1,
+        curLineNum,
         0,
-        currentLines[j].length,
+        currentMid[j].length,
         DIFF_ADDED_TEXT_CLASS
       )
       added += 1
@@ -333,6 +513,10 @@ export function PromptManagementPage() {
   const [selectedVersionId, setSelectedVersionId] = useState(DEFAULT_VERSION_ID)
   const [validation, setValidation] = useState<PromptValidationResult | null>(null)
   const diffModeRef = useRef(diffMode)
+  const mountedRef = useRef(true)
+  const languageRef = useRef(language)
+  const catalogRequestIdRef = useRef(0)
+  const deferredContent = useDeferredValue(content)
 
   const hasUnsavedChanges = content !== savedContent
 
@@ -378,10 +562,10 @@ export function PromptManagementPage() {
     selectedCustomVersion && !hasUnsavedChanges && !loadingFile && !saving && !applyingVersion
   const selectedVersionStorageKey =
     language && filename ? `maibot.promptManagement.selectedVersion.${language}/${filename}` : ''
-  const diffState = useMemo(
-    () => buildPromptDiff(diffDefaultContent, content),
-    [content, diffDefaultContent]
-  )
+  const diffState = useMemo(() => {
+    if (!diffMode) return EMPTY_PROMPT_DIFF
+    return buildPromptDiff(diffDefaultContent, deferredContent)
+  }, [deferredContent, diffDefaultContent, diffMode])
 
   const applyPromptContent = useCallback(
     (
@@ -414,6 +598,17 @@ export function PromptManagementPage() {
   }, [])
 
   useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    languageRef.current = language
+  }, [language])
+
+  useEffect(() => {
     diffModeRef.current = diffMode
   }, [diffMode])
 
@@ -425,35 +620,44 @@ export function PromptManagementPage() {
   }, [filename, promptFiles, showAdvancedPrompts, sideBySideOpen])
 
   const loadCatalog = useCallback(async () => {
+    const requestId = ++catalogRequestIdRef.current
     try {
       setLoadingCatalog(true)
       const result = await queryClient.fetchQuery({
         ...promptCatalogQueryOptions,
         staleTime: 0,
       })
+      if (!mountedRef.current || requestId !== catalogRequestIdRef.current) return
       setCatalog(result)
+      const activeLanguage = languageRef.current
       const nextLanguage =
-        language && result.languages.includes(language)
-          ? language
+        activeLanguage && result.languages.includes(activeLanguage)
+          ? activeLanguage
           : result.languages.includes('zh-CN')
             ? 'zh-CN'
             : (result.languages[0] ?? '')
+      languageRef.current = nextLanguage
       setLanguage(nextLanguage)
 
       const nextFiles = nextLanguage ? (result.files[nextLanguage] ?? []) : []
       setFilename((current) =>
-        nextLanguage === language && nextFiles.some((file) => file.name === current) ? current : ''
+        nextLanguage === activeLanguage && nextFiles.some((file) => file.name === current)
+          ? current
+          : ''
       )
     } catch (error) {
+      if (!mountedRef.current || requestId !== catalogRequestIdRef.current) return
       toast({
         title: '加载 Prompt 目录失败',
         description: (error as Error).message,
         variant: 'destructive',
       })
     } finally {
-      setLoadingCatalog(false)
+      if (mountedRef.current && requestId === catalogRequestIdRef.current) {
+        setLoadingCatalog(false)
+      }
     }
-  }, [language, toast])
+  }, [toast])
 
   useEffect(() => {
     void loadCatalog()
@@ -534,6 +738,7 @@ export function PromptManagementPage() {
 
   const handleLanguageChange = (nextLanguage: string) => {
     if (!canLeaveEditor()) return
+    languageRef.current = nextLanguage
     setSideBySideOpen(false)
     setRightFilename('')
     setLanguage(nextLanguage)
@@ -689,6 +894,7 @@ export function PromptManagementPage() {
   const handleToggleDiffMode = async () => {
     if (diffMode) {
       setDiffMode(false)
+      setDiffDefaultContent('')
       return
     }
     if (!language || !filename) return
@@ -1137,6 +1343,7 @@ export function PromptManagementPage() {
                       setSideBySideOpen((current) => !current)
                       if (sideBySideOpen && selectedFile) setPromptKind(selectedFile.kind ?? 'main')
                       setDiffMode(false)
+                      setDiffDefaultContent('')
                       setRightFilename('')
                       setFocusEditing(false)
                       if (isMobileViewport) setMobileEditing(sideBySideOpen)

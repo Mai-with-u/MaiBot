@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import type { Edge, Node } from 'reactflow'
 
@@ -227,7 +227,9 @@ interface KnowledgeGraphPageProps {
   onOpenConsole?: () => void
 }
 
-export function KnowledgeGraphPage({
+const handleNoopEdgeClick = () => undefined
+
+export const KnowledgeGraphPage = memo(function KnowledgeGraphPage({
   embedded = false,
   initialParagraphHash = '',
   onOpenConsole,
@@ -259,6 +261,7 @@ export function KnowledgeGraphPage({
   const [selectedParagraphMetadata, setSelectedParagraphMetadata] =
     useState<MemoryEvidenceParagraphNodeMetadata | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
+  const [evidenceLoading, setEvidenceLoading] = useState(false)
   const [deleteDraft, setDeleteDraft] = useState<DeleteDraft | null>(null)
   const [deletePreviewLoading, setDeletePreviewLoading] = useState(false)
   const [deletePreviewError, setDeletePreviewError] = useState<string | null>(null)
@@ -270,6 +273,11 @@ export function KnowledgeGraphPage({
   > | null>(null)
   const [appliedInitialParagraphHash, setAppliedInitialParagraphHash] = useState('')
 
+  const graphRequestIdRef = useRef(0)
+  const searchRequestIdRef = useRef(0)
+  const detailRequestIdRef = useRef(0)
+  const deletePreviewRequestIdRef = useRef(0)
+
   const allRelationDetails = useMemo(
     () => mergeUniqueRelations(nodeDetail, edgeDetail),
     [edgeDetail, nodeDetail]
@@ -280,6 +288,9 @@ export function KnowledgeGraphPage({
   )
 
   const resetDetailSelections = useCallback(() => {
+    detailRequestIdRef.current += 1
+    setDetailLoading(false)
+    setEvidenceLoading(false)
     setSelectedNodeData(null)
     setSelectedEdgeData(null)
     setNodeDetail(null)
@@ -295,11 +306,24 @@ export function KnowledgeGraphPage({
   appliedSearchQueryRef.current = appliedSearchQuery
   searchFallbackModeRef.current = searchFallbackMode
 
+  useEffect(() => {
+    return () => {
+      graphRequestIdRef.current += 1
+      searchRequestIdRef.current += 1
+      detailRequestIdRef.current += 1
+      deletePreviewRequestIdRef.current += 1
+    }
+  }, [])
+
   const loadGraph = useCallback(
     async (options?: { silent?: boolean; keepSelection?: boolean }) => {
+      const requestId = ++graphRequestIdRef.current
       try {
         setLoading(true)
         const payload = await getMemoryGraph(Number(nodeLimit))
+        if (requestId !== graphRequestIdRef.current) {
+          return
+        }
         const nextGraph = toEntityGraphData(payload)
         // 检索状态走 ref：搜索不能改变 loadGraph 身份，否则会重拉整图并卸载画布。
         const query = appliedSearchQueryRef.current
@@ -319,13 +343,18 @@ export function KnowledgeGraphPage({
           })
         }
       } catch (error) {
+        if (requestId !== graphRequestIdRef.current) {
+          return
+        }
         toast({
           title: '加载失败',
           description: error instanceof Error ? error.message : '未知错误',
           variant: 'destructive',
         })
       } finally {
-        setLoading(false)
+        if (requestId === graphRequestIdRef.current) {
+          setLoading(false)
+        }
       }
     },
     [nodeLimit, resetDetailSelections, toast]
@@ -338,6 +367,8 @@ export function KnowledgeGraphPage({
   const handleSearch = useCallback(async () => {
     const nextQuery = searchInput.trim()
     if (!nextQuery) {
+      searchRequestIdRef.current += 1
+      setSearchLoading(false)
       setAppliedSearchQuery('')
       setSearchFallbackMode(false)
       setSearchResults([])
@@ -349,10 +380,14 @@ export function KnowledgeGraphPage({
       return
     }
 
+    const requestId = ++searchRequestIdRef.current
     setSearchLoading(true)
     setAppliedSearchQuery(nextQuery)
     try {
       const payload = await getMemoryGraphSearch(nextQuery, 50)
+      if (requestId !== searchRequestIdRef.current) {
+        return
+      }
       if (!payload.success) {
         throw new Error(payload.error || '图谱检索失败')
       }
@@ -365,6 +400,9 @@ export function KnowledgeGraphPage({
         description: `命中 ${payload.count ?? items.length} 条结果`,
       })
     } catch {
+      if (requestId !== searchRequestIdRef.current) {
+        return
+      }
       const filtered = filterGraphData(fullGraph, nextQuery)
       setSearchResults([])
       setSearchFallbackMode(true)
@@ -375,7 +413,9 @@ export function KnowledgeGraphPage({
         variant: 'destructive',
       })
     } finally {
-      setSearchLoading(false)
+      if (requestId === searchRequestIdRef.current) {
+        setSearchLoading(false)
+      }
     }
   }, [fullGraph, searchInput, toast])
 
@@ -400,6 +440,7 @@ export function KnowledgeGraphPage({
   )
 
   const openDeleteDialog = useCallback(async (draft: DeleteDraft) => {
+    const requestId = ++deletePreviewRequestIdRef.current
     setDeleteDraft(draft)
     setDeletePreview(null)
     setDeleteResult(null)
@@ -407,16 +448,26 @@ export function KnowledgeGraphPage({
     setDeletePreviewLoading(true)
     try {
       const preview = await previewMemoryDelete(draft.request)
+      if (requestId !== deletePreviewRequestIdRef.current) {
+        return
+      }
       setDeletePreview(preview)
     } catch (error) {
+      if (requestId !== deletePreviewRequestIdRef.current) {
+        return
+      }
       setDeletePreviewError(error instanceof Error ? error.message : '删除预览失败')
     } finally {
-      setDeletePreviewLoading(false)
+      if (requestId === deletePreviewRequestIdRef.current) {
+        setDeletePreviewLoading(false)
+      }
     }
   }, [])
 
   const closeDeleteDialog = useCallback((open: boolean) => {
     if (!open) {
+      deletePreviewRequestIdRef.current += 1
+      setDeletePreviewLoading(false)
       setDeleteDraft(null)
       setDeletePreview(null)
       setDeleteResult(null)
@@ -430,8 +481,10 @@ export function KnowledgeGraphPage({
       if (!nodeToken) {
         return
       }
+      const requestId = ++detailRequestIdRef.current
+      const locateInEvidence = Boolean(options?.locateInEvidence)
       const selected = graphData.nodes.find((item) => item.id === nodeToken)
-      if (options?.locateInEvidence) {
+      if (locateInEvidence) {
         setSelectedNodeData(null)
       } else {
         setSelectedNodeData(
@@ -452,13 +505,20 @@ export function KnowledgeGraphPage({
       setSelectedParagraphMetadata(null)
       try {
         setDetailLoading(true)
+        setEvidenceLoading(locateInEvidence)
         const detail = await getMemoryGraphNodeDetail(nodeToken)
+        if (requestId !== detailRequestIdRef.current) {
+          return
+        }
         setNodeDetail(detail)
         setEvidenceGraph(toEvidenceGraphData(detail.evidence_graph))
-        if (options?.locateInEvidence) {
+        if (locateInEvidence) {
           setViewMode('evidence')
         }
       } catch (error) {
+        if (requestId !== detailRequestIdRef.current) {
+          return
+        }
         setSelectedNodeData(null)
         setNodeDetail(null)
         setEvidenceGraph({ nodes: [], edges: [] })
@@ -469,7 +529,10 @@ export function KnowledgeGraphPage({
           variant: 'destructive',
         })
       } finally {
-        setDetailLoading(false)
+        if (requestId === detailRequestIdRef.current) {
+          setDetailLoading(false)
+          setEvidenceLoading(false)
+        }
       }
     },
     [graphData.nodes, toast]
@@ -482,6 +545,8 @@ export function KnowledgeGraphPage({
       if (!sourceToken || !targetToken) {
         return
       }
+      const requestId = ++detailRequestIdRef.current
+      const locateInEvidence = Boolean(options?.locateInEvidence)
       setSelectedNodeData(null)
       setNodeDetail(null)
       setEdgeDetail(null)
@@ -489,7 +554,7 @@ export function KnowledgeGraphPage({
       setSelectedRelationMetadata(null)
       setSelectedParagraphDetail(null)
       setSelectedParagraphMetadata(null)
-      if (options?.locateInEvidence) {
+      if (locateInEvidence) {
         setSelectedEdgeData(null)
       } else {
         const sourceNode = graphData.nodes.find((nodeItem) => nodeItem.id === sourceToken) ?? {
@@ -525,13 +590,20 @@ export function KnowledgeGraphPage({
       }
       try {
         setDetailLoading(true)
+        setEvidenceLoading(locateInEvidence)
         const detail = await getMemoryGraphEdgeDetail(sourceToken, targetToken)
+        if (requestId !== detailRequestIdRef.current) {
+          return
+        }
         setEdgeDetail(detail)
         setEvidenceGraph(toEvidenceGraphData(detail.evidence_graph))
-        if (options?.locateInEvidence) {
+        if (locateInEvidence) {
           setViewMode('evidence')
         }
       } catch (error) {
+        if (requestId !== detailRequestIdRef.current) {
+          return
+        }
         setSelectedEdgeData(null)
         setEdgeDetail(null)
         setEvidenceGraph({ nodes: [], edges: [] })
@@ -542,7 +614,10 @@ export function KnowledgeGraphPage({
           variant: 'destructive',
         })
       } finally {
-        setDetailLoading(false)
+        if (requestId === detailRequestIdRef.current) {
+          setDetailLoading(false)
+          setEvidenceLoading(false)
+        }
       }
     },
     [graphData.edges, graphData.nodes, toast]
@@ -554,6 +629,7 @@ export function KnowledgeGraphPage({
       if (!cleanHash) {
         return false
       }
+      const requestId = ++detailRequestIdRef.current
       setSelectedNodeData(null)
       setSelectedEdgeData(null)
       setNodeDetail(null)
@@ -562,7 +638,11 @@ export function KnowledgeGraphPage({
       setSelectedRelationMetadata(null)
       try {
         setDetailLoading(true)
+        setEvidenceLoading(true)
         const detail = await getMemoryGraphParagraphDetail(cleanHash)
+        if (requestId !== detailRequestIdRef.current) {
+          return false
+        }
         setEvidenceGraph(toEvidenceGraphData(detail.evidence_graph))
         setSelectedParagraphDetail(detail.paragraph)
         setSelectedParagraphMetadata({
@@ -576,6 +656,9 @@ export function KnowledgeGraphPage({
         setViewMode('evidence')
         return true
       } catch (error) {
+        if (requestId !== detailRequestIdRef.current) {
+          return false
+        }
         setEvidenceGraph({ nodes: [], edges: [] })
         setSelectedParagraphDetail(null)
         setSelectedParagraphMetadata(null)
@@ -589,7 +672,10 @@ export function KnowledgeGraphPage({
         }
         return false
       } finally {
-        setDetailLoading(false)
+        if (requestId === detailRequestIdRef.current) {
+          setDetailLoading(false)
+          setEvidenceLoading(false)
+        }
       }
     },
     [toast]
@@ -796,9 +882,14 @@ export function KnowledgeGraphPage({
           String(
             (selected.metadata as Record<string, unknown> | undefined)?.entity_name ?? ''
           ).trim() || selected.content
+        const requestId = ++detailRequestIdRef.current
+        setEvidenceLoading(false)
         try {
           setDetailLoading(true)
           const detail = await getMemoryGraphNodeDetail(entityName)
+          if (requestId !== detailRequestIdRef.current) {
+            return
+          }
           setSelectedNodeData({
             id: detail.node.id,
             type: 'entity',
@@ -808,18 +899,26 @@ export function KnowledgeGraphPage({
           setSelectedEdgeData(null)
           setNodeDetail(detail)
         } catch (error) {
+          if (requestId !== detailRequestIdRef.current) {
+            return
+          }
           toast({
             title: '加载实体详情失败',
             description: error instanceof Error ? error.message : '未知错误',
             variant: 'destructive',
           })
         } finally {
-          setDetailLoading(false)
+          if (requestId === detailRequestIdRef.current) {
+            setDetailLoading(false)
+          }
         }
         return
       }
 
       if (selected.type === 'relation') {
+        detailRequestIdRef.current += 1
+        setDetailLoading(false)
+        setEvidenceLoading(false)
         const metadata = (selected.metadata ?? {}) as MemoryEvidenceRelationNodeMetadata
         const hash = String(metadata.hash ?? '').trim()
         const relation =
@@ -832,6 +931,9 @@ export function KnowledgeGraphPage({
       }
 
       if (selected.type === 'paragraph') {
+        detailRequestIdRef.current += 1
+        setDetailLoading(false)
+        setEvidenceLoading(false)
         const metadata = (selected.metadata ?? {}) as MemoryEvidenceParagraphNodeMetadata
         const hash = String(metadata.hash ?? '').trim()
         const paragraph =
@@ -1121,6 +1223,7 @@ export function KnowledgeGraphPage({
       <div className="bg-muted/20 min-h-0 flex-1">
         {viewMode === 'entity' && graphData.nodes.length > 0 ? (
           <GraphVisualization
+            key={viewMode}
             graphData={graphData}
             loading={loading}
             onNodeClick={handleNodeClick}
@@ -1128,10 +1231,11 @@ export function KnowledgeGraphPage({
           />
         ) : viewMode === 'evidence' && activeGraph.nodes.length > 0 ? (
           <GraphVisualization
+            key={viewMode}
             graphData={activeGraph}
-            loading={detailLoading}
+            loading={evidenceLoading}
             onNodeClick={handleEvidenceNodeClick}
-            onEdgeClick={() => undefined}
+            onEdgeClick={handleNoopEdgeClick}
           />
         ) : (
           <div className="flex h-full items-center justify-center">
@@ -1222,4 +1326,4 @@ export function KnowledgeGraphPage({
       />
     </div>
   )
-}
+})

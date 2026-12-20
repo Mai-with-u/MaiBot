@@ -13,10 +13,18 @@
     <title>MaiBot Dashboard</title>
     <script>
       (function() {
-        const mode = localStorage.getItem('maibot-theme-mode') 
-          || localStorage.getItem('ui-theme')
-          || localStorage.getItem('maibot-ui-theme');
-        const theme = mode === 'system' || !mode 
+        let mode = localStorage.getItem('maibot-theme-mode');
+        // 首帧和 ThemeProvider 共用同一份模式，重置后不再读回旧值。
+        for (const key of ['ui-theme', 'maibot-ui-theme']) {
+          const previous = localStorage.getItem(key);
+          if (!['system', 'light', 'dark'].includes(previous)) continue;
+          if (!mode) {
+            mode = previous;
+            localStorage.setItem('maibot-theme-mode', mode);
+          }
+          localStorage.removeItem(key);
+        }
+        const theme = mode === 'system' || !mode
           ? window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
           : mode;
         document.documentElement.classList.add(theme);

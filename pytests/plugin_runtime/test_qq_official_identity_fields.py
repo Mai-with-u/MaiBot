@@ -141,6 +141,7 @@ async def test_official_names_take_priority_over_silent_profiles(official_fields
         logger=Mock(), gateway=gateway, paths=SimpleNamespace(data_dir=tmp_path),
     )))
     _settings(adapter).qq_official.app_id = "app"
+    adapter._account_id = "bot"
     adapter._ready = True
     adapter._inbound_ready.set()
     data = payload()

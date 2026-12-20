@@ -490,6 +490,7 @@ describe('ProfileConsole 查询流程', () => {
       })
     })
     await waitFor(() => {
+      expect(memoryApi.getMemoryProfileEvidence).toHaveBeenCalledTimes(1)
       expect(memoryApi.getMemoryProfileEvidence).toHaveBeenCalledWith({
         personId: 'p-init',
         limit: 12,
@@ -1470,5 +1471,56 @@ describe('ProfileConsole 展示边角', () => {
 
     fireEvent.click(screen.getByText('李四'))
     expect(await screen.findByDisplayValue(/"foo": "bar"/)).toBeInTheDocument()
+  })
+
+  it('慢速人物证据响应不会覆盖后续切换人物的证据', async () => {
+    vi.mocked(memoryApi.getMemoryProfiles).mockResolvedValue({
+      success: true,
+      items: [
+        makeProfile({ person_id: 'p1', person_name: '张三' }),
+        makeProfile({ person_id: 'p2', person_name: '李四' }),
+      ],
+    })
+    let resolveSlowP2!: (value: ReturnType<typeof makeEvidencePayload>) => void
+    vi.mocked(memoryApi.getMemoryProfileEvidence).mockImplementation(async ({ personId }) => {
+      if (personId === 'p2') {
+        return await new Promise((resolve) => {
+          resolveSlowP2 = resolve
+        })
+      }
+      return makeEvidencePayload(personId)
+    })
+
+    await renderManager()
+    expect(await screen.findByText('关系证据内容')).toBeInTheDocument()
+
+    // 切到李四触发慢请求，再立刻切回张三
+    fireEvent.click(screen.getByText('李四'))
+    const zhangSanRow = screen
+      .getAllByText('张三')
+      .find((element) => element.closest('[data-profile-person-row="true"]'))
+    expect(zhangSanRow).toBeDefined()
+    fireEvent.click(zhangSanRow as HTMLElement)
+
+    await waitFor(() => {
+      expect(screen.getByText('关系证据内容')).toBeInTheDocument()
+    })
+
+    await act(async () => {
+      resolveSlowP2({
+        ...makeEvidencePayload('p2'),
+        evidence: [
+          {
+            evidence_type: 'relation',
+            hash: 'h-late-p2',
+            content: '李四迟到证据',
+            deletable: false,
+          },
+        ],
+      })
+    })
+
+    expect(screen.queryByText('李四迟到证据')).not.toBeInTheDocument()
+    expect(screen.getByText('关系证据内容')).toBeInTheDocument()
   })
 })

@@ -150,6 +150,7 @@
       "sendFailed": "보내지 못했습니다",
       "todos": "할 일",
       "todosLabel": "할 일, 미완료 {{count}}개",
+      "todosLoadFailed": "할 일을 불러오지 못했습니다. 일정 파일을 확인해 주세요.",
       "todosEmpty": "미완료 할 일이 없습니다",
       "todosMore": "나머지 {{count}}개는 펫에서 확인하세요"
     },
@@ -633,7 +634,7 @@
       "scopeShared": "공유 세션",
       "concurrencyBadge": "동시 실행 {{active}}/{{max}}",
       "planTitle": "실행 계획",
-      "tokensBadge": "{{count}} tokens",
+      "tokensBadge": "{{formattedCount}} tokens",
       "permissionRequests": "승인 대기 중인 권한 요청",
       "permissionTitle": "도구 권한 승인",
       "allowOnce": "이번만 허용",
@@ -962,6 +963,7 @@
       "retroPanelDepthDesc": "오목한 표면과 그림자의 가시성을 조절합니다."
     },
     "security": {
+      "logoutFailed": "로그아웃 실패",
       "tokenManagement": "액세스 토큰 관리",
       "currentToken": "현재 액세스 토큰",
       "yourToken": "액세스 토큰",
@@ -1066,9 +1068,6 @@
       "storageItems": "{{count}}개 저장 항목",
       "logCacheSizeDesc": "로그 뷰어가 캐시할 최대 로그 수를 제어합니다. 값이 클수록 메모리를 더 사용합니다.",
       "logCacheSizeUnit": "개",
-      "dataSyncIntervalLabel": "홈 데이터 새로고침 간격",
-      "dataSyncIntervalUnit": "초",
-      "dataSyncIntervalDesc": "홈 화면 통계 데이터의 자동 새로고침 간격을 제어합니다",
       "wsReconnectLabel": "WebSocket 재연결 간격",
       "wsReconnectUnit": "초",
       "wsReconnectDesc": "로그 WebSocket 연결 해제 후 재연결 기본 간격",
@@ -1122,8 +1121,6 @@
       "exportFailedDesc": "설정을 내보낼 수 없습니다",
       "importSuccessDesc": "{{imported}}개 설정을 가져왔습니다",
       "importSkippedSuffix": ", {{skipped}}개 건너뜀",
-      "importRefreshHint": "참고",
-      "importRefreshHintDesc": "일부 설정은 페이지를 새로고침해야 완전히 적용됩니다",
       "importNoDataDesc": "가져올 유효한 설정이 없습니다",
       "importInvalidDesc": "유효하지 않은 파일 형식",
       "resetDone": "재설정 완료",

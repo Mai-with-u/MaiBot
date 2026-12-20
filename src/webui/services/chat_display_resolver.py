@@ -1,6 +1,6 @@
-"""表达、黑话和记忆管理页面共用的聊天流批量查询。
+"""聊天、推理、表达、黑话和记忆管理页面共用的聊天流批量查询与展示名解析。
 
-展示名回退文案两边不一致，留在各自路由里。这里只提供同构的批量读取、
+统一会话展示名与最新消息回退规则，同时提供同构的批量读取、
 存在性校验、共享组全局标记、空值置后排序、计数和分页偏移。
 """
 
@@ -13,8 +13,7 @@ from sqlmodel import col, select
 import json
 
 from src.common.database.database_model import ChatSession
-
-GLOBAL_SHARING_RULE: Dict[str, str] = {"platform": "*", "item_id": "*", "rule_type": "all"}
+from src.services.sharing_group_service import GLOBAL_SHARING_RULE
 
 
 def unique_session_ids(session_ids: Iterable[Optional[str]]) -> List[str]:
@@ -27,11 +26,94 @@ def display_name_from_message(message: Any) -> Optional[str]:
     """从一条消息解析群名或「xxx的私聊」。没有可用身份时返回 None。"""
 
     if message.group_id:
-        return message.group_name or f"群聊{message.group_id}"
-    private_name = (
-        message.user_cardname or message.user_nickname or (f"用户{message.user_id}" if message.user_id else None)
-    )
+        group_name = str(message.group_name or "").strip()
+        return group_name or f"群聊{message.group_id}"
+    private_name = str(
+        message.user_cardname or message.user_nickname or (f"用户{message.user_id}" if message.user_id else "")
+    ).strip()
     return f"{private_name}的私聊" if private_name else None
+
+
+def session_display_name(
+    chat_session: Any,
+    *,
+    latest_identity: Optional[Mapping[str, Optional[str]]] = None,
+    max_fallback_length: Optional[int] = None,
+) -> str:
+    """统一从会话记录与可选最新消息身份解析聊天流展示名称。
+
+    群聊会话只接受带群聊身份的消息补齐名称，避免发送侧消息缺少群信息时退化为私聊名。
+    """
+
+    if chat_session.group_id:
+        if latest_identity and str(latest_identity.get("group_id") or "").strip():
+            group_name = str(latest_identity.get("group_name") or "").strip()
+            if group_name:
+                return group_name
+        group_name = str(chat_session.group_name or "").strip()
+        if group_name:
+            return group_name
+        return f"群聊{chat_session.group_id}"
+
+    if latest_identity and not str(latest_identity.get("group_id") or "").strip():
+        private_name = str(
+            latest_identity.get("user_cardname")
+            or latest_identity.get("user_nickname")
+            or (f"用户{latest_identity.get('user_id')}" if latest_identity.get("user_id") else "")
+        ).strip()
+        if private_name:
+            return f"{private_name}的私聊"
+
+    private_name = str(
+        chat_session.user_cardname
+        or chat_session.user_nickname
+        or (f"用户{chat_session.user_id}" if chat_session.user_id else "")
+    ).strip()
+    if private_name:
+        return f"{private_name}的私聊"
+
+    session_id = str(chat_session.session_id or "").strip()
+    return session_id[:max_fallback_length] if max_fallback_length else session_id
+
+
+def session_needs_latest_message_name(chat_session: Any) -> bool:
+    """判断会话记录本身是否缺少可用展示名，需要回查最新消息补齐。"""
+
+    if chat_session.group_id:
+        return not str(chat_session.group_name or "").strip()
+    return not str(
+        chat_session.user_cardname
+        or chat_session.user_nickname
+        or (f"用户{chat_session.user_id}" if chat_session.user_id else "")
+    ).strip()
+
+
+def resolve_chat_display_names(
+    chat_ids: Sequence[Optional[str]],
+    chat_manager: Any,
+    db_session: Optional[Any] = None,
+) -> Dict[str, str]:
+    """批量解析聊天流显示名：优先内存会话名，其次最新消息，最后会话记录回退。"""
+
+    unique_ids = unique_session_ids(chat_ids)
+    resolved: Dict[str, str] = {}
+    pending: List[str] = []
+    for chat_id in unique_ids:
+        name = chat_manager.get_session_name(chat_id)
+        if name:
+            resolved[chat_id] = name
+        else:
+            pending.append(chat_id)
+
+    if pending and db_session is not None:
+        named = batch_latest_message_display_names(pending, db_session)
+        resolved.update(named)
+        pending = [chat_id for chat_id in pending if chat_id not in named]
+
+    for chat_id in pending:
+        session = chat_manager.get_session_by_session_id(chat_id)
+        resolved[chat_id] = session_display_name(session) if session is not None else chat_id
+    return resolved
 
 
 # 在 (session_id, timestamp) 索引末端定位最新消息。同一时间取最大的主键，

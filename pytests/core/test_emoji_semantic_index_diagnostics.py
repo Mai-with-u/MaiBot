@@ -18,7 +18,7 @@ async def test_index_emoji_logs_warning_with_response_preview_on_invalid_json(
         return "抱歉，我无法按 JSON 输出\n这是非结构化说明"
 
     monkeypatch.setattr(semantic_match, "get_emoji_tags", lambda file_hash: None)
-    monkeypatch.setattr(semantic_match, "_is_vlm_task_configured", lambda: True)
+    monkeypatch.setattr(semantic_match.config_manager, "is_vlm_task_configured", lambda: True)
     monkeypatch.setattr(semantic_match.emoji_manager, "analyze_emoji_image", fake_analyze)
     monkeypatch.setattr(semantic_match.logger, "warning", lambda msg, *args, **kwargs: warnings.append(str(msg)))
 

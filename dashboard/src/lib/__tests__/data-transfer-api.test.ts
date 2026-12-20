@@ -233,11 +233,19 @@ describe('createDataImportJob', () => {
     expect(request.sentBody!.get('import_plugins')).toBe('true')
     expect(request.sentBody!.get('import_logs')).toBe('false')
 
+    const importJob = makeJob({
+      job_id: 'import-1',
+      kind: 'import',
+      status: 'pending',
+      progress: 0,
+      message: '等待导入',
+      download_url: null,
+    })
     request.status = 200
-    request.responseText = JSON.stringify({ job_id: 'import-1', status: 'pending' })
+    request.responseText = JSON.stringify(importJob)
     request.onload!()
 
-    await expect(promise).resolves.toEqual({ job_id: 'import-1', status: 'pending' })
+    await expect(promise).resolves.toEqual(importJob)
   })
 
   it('上传进度可计算时按百分比回调，不可计算时不回调', async () => {
@@ -250,10 +258,18 @@ describe('createDataImportJob', () => {
     request.upload.onprogress!({ lengthComputable: false, loaded: 0, total: 0 } as ProgressEvent)
     expect(onUploadProgress).toHaveBeenCalledTimes(1)
 
+    const runningImportJob = makeJob({
+      job_id: 'import-2',
+      kind: 'import',
+      status: 'running',
+      progress: 10,
+      message: '导入中',
+      download_url: null,
+    })
     request.status = 200
-    request.responseText = JSON.stringify({ job_id: 'import-2', status: 'running' })
+    request.responseText = JSON.stringify(runningImportJob)
     request.onload!()
-    await expect(promise).resolves.toEqual({ job_id: 'import-2', status: 'running' })
+    await expect(promise).resolves.toEqual(runningImportJob)
   })
 
   it('后端返回错误体时用其中的 detail 文案拒绝', async () => {

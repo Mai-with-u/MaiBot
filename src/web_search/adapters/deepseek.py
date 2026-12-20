@@ -1,6 +1,6 @@
 """DeepSeek Search / Fetch API。"""
 
-from ..models import PageResult, SearchHit, SearchResult, WebSearchError
+from ..models import PageResult, SearchHit, SearchResult
 from .http import HTTPAdapter
 
 
@@ -13,8 +13,6 @@ class DeepSeekAdapter(HTTPAdapter):
         return f"{base}/tools/{action}"
 
     async def search(self, query: str, max_results: int) -> SearchResult:
-        if len(query) > 128:
-            raise WebSearchError("DeepSeek 搜索词不能超过 128 个字符，请缩短后重试")
         data = await self.post(
             self.endpoint("search"),
             {

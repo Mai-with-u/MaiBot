@@ -26,7 +26,11 @@ export interface MaisakaToolCall {
   source_label?: string
 }
 
-export interface SessionStartEvent {
+export interface BaseMonitorEvent {
+  event_id?: number
+}
+
+export interface SessionStartEvent extends BaseMonitorEvent {
   focus_session_ids?: string[]
   session_id: string
   session_name: string
@@ -37,7 +41,7 @@ export interface SessionStartEvent {
   timestamp: number
 }
 
-export interface StageStatusEvent {
+export interface StageStatusEvent extends BaseMonitorEvent {
   focus_session_ids?: string[]
   session_id: string
   session_name?: string
@@ -54,7 +58,7 @@ export interface StageStatusEvent {
   timestamp: number
 }
 
-export interface StageRemovedEvent {
+export interface StageRemovedEvent extends BaseMonitorEvent {
   session_id: string
   session_name?: string
   platform?: string
@@ -63,12 +67,12 @@ export interface StageRemovedEvent {
   timestamp: number
 }
 
-export interface StageSnapshotEvent {
+export interface StageSnapshotEvent extends BaseMonitorEvent {
   entries: StageStatusEvent[]
   timestamp: number
 }
 
-export interface FlowStepEvent {
+export interface FlowStepEvent extends BaseMonitorEvent {
   session_id: string
   run_id: string
   cycle_id: number | null
@@ -108,7 +112,7 @@ export interface FlowStepEvent {
   }
 }
 
-export interface LlmRetryEvent {
+export interface LlmRetryEvent extends BaseMonitorEvent {
   replayed?: boolean
   session_id: string
   platform?: string
@@ -124,7 +128,7 @@ export interface LlmRetryEvent {
   timestamp: number
 }
 
-export interface LlmErrorEvent {
+export interface LlmErrorEvent extends BaseMonitorEvent {
   replayed?: boolean
   session_id: string
   platform?: string
@@ -137,7 +141,7 @@ export interface LlmErrorEvent {
   timestamp: number
 }
 
-export interface MessageIngestedEvent {
+export interface MessageIngestedEvent extends BaseMonitorEvent {
   session_id: string
   speaker_name: string
   content: string
@@ -150,7 +154,7 @@ export interface MessageIngestedEvent {
   timestamp: number
 }
 
-export interface MessageSentEvent {
+export interface MessageSentEvent extends BaseMonitorEvent {
   session_id: string
   speaker_name: string
   content: string
@@ -164,7 +168,7 @@ export interface MessageSentEvent {
   timestamp: number
 }
 
-export interface MessageUpdatedEvent {
+export interface MessageUpdatedEvent extends BaseMonitorEvent {
   session_id: string
   speaker_name: string
   content: string
@@ -194,7 +198,7 @@ export interface MaisakaMessageMedia {
   index?: number
 }
 
-export interface TimingGateResultEvent {
+export interface TimingGateResultEvent extends BaseMonitorEvent {
   session_id: string
   cycle_id: number
   action: 'continue' | 'wait' | 'no_action'
@@ -207,7 +211,7 @@ export interface TimingGateResultEvent {
   timestamp: number
 }
 
-export interface PlannerRequestEvent {
+export interface PlannerRequestEvent extends BaseMonitorEvent {
   session_id: string
   cycle_id: number
   messages: MaisakaMessage[]
@@ -216,7 +220,7 @@ export interface PlannerRequestEvent {
   timestamp: number
 }
 
-export interface PlannerResponseEvent {
+export interface PlannerResponseEvent extends BaseMonitorEvent {
   session_id: string
   cycle_id: number
   content: string | null
@@ -228,7 +232,7 @@ export interface PlannerResponseEvent {
   timestamp: number
 }
 
-export interface ToolExecutionEvent {
+export interface ToolExecutionEvent extends BaseMonitorEvent {
   session_id: string
   cycle_id: number
   tool_name: string
@@ -318,7 +322,7 @@ export interface MaisakaFinalizedToolResult {
   newly_discovered_tool_names?: string[]
 }
 
-export interface PlannerFinalizedEvent {
+export interface PlannerFinalizedEvent extends BaseMonitorEvent {
   focus_scope_id?: string
   focus_session_ids?: string[]
   planner_started_at?: number | null
@@ -342,14 +346,14 @@ export interface PlannerFinalizedEvent {
   }
 }
 
-export interface ReplierRequestEvent {
+export interface ReplierRequestEvent extends BaseMonitorEvent {
   session_id: string
   messages: MaisakaMessage[]
   model_name: string
   timestamp: number
 }
 
-export interface ReplierResponseEvent {
+export interface ReplierResponseEvent extends BaseMonitorEvent {
   session_id: string
   content: string | null
   reasoning: string
@@ -365,7 +369,7 @@ export interface ReplierResponseEvent {
 // ─── 统一事件联合类型 ─────────────────────────────────────────
 
 /** 子代理任务开始；call_id 是 Planner 发起这次派发的工具调用 id */
-export interface SubagentStartedEvent {
+export interface SubagentStartedEvent extends BaseMonitorEvent {
   session_id: string
   task_id: string
   call_id: string
@@ -376,7 +380,7 @@ export interface SubagentStartedEvent {
 }
 
 /** 子代理一轮模型输出 */
-export interface SubagentRoundEvent {
+export interface SubagentRoundEvent extends BaseMonitorEvent {
   session_id: string
   task_id: string
   round_index: number
@@ -386,7 +390,7 @@ export interface SubagentRoundEvent {
 }
 
 /** 子代理内部一次工具调用的结果摘要 */
-export interface SubagentToolResultEvent {
+export interface SubagentToolResultEvent extends BaseMonitorEvent {
   session_id: string
   task_id: string
   round_index: number
@@ -401,7 +405,7 @@ export interface SubagentToolResultEvent {
 export type SubagentTaskStatus = 'running' | 'completed' | 'failed' | 'stopped'
 
 /** 子代理任务结束：完成、失败或被终止 */
-export interface SubagentFinishedEvent {
+export interface SubagentFinishedEvent extends BaseMonitorEvent {
   session_id: string
   task_id: string
   status: SubagentTaskStatus
@@ -425,13 +429,13 @@ export interface SessionSummary {
   } | null
 }
 
-export interface SessionsSnapshotEvent {
+export interface SessionsSnapshotEvent extends BaseMonitorEvent {
   sessions: SessionSummary[]
   timestamp: number
 }
 
 /** 随首页历史补发的子代理事件，只用于重建子代理面板，不进入时间线 */
-export interface SubagentHistoryEvent {
+export interface SubagentHistoryEvent extends BaseMonitorEvent {
   session_id: string
   events: { event: string; data: Record<string, unknown> }[]
 }
@@ -481,20 +485,16 @@ const HISTORY_REQUEST_TIMEOUT_MS = 30000
 
 class MaisakaMonitorClient {
   private readonly plannerDecoder = new PlannerDeltaDecoder()
-  private initialized = false
-  private listenerIdCounter = 0
-  private listeners: Map<number, MaisakaEventListener> = new Map()
-  private subscriptionActive = false
-  private subscriptionPromise: Promise<void> | null = null
-  private deferredUnsubTimer: ReturnType<typeof setTimeout> | null = null
+  private removeWsEventListener: (() => void) | null = null
+  private readonly subscribers: Map<symbol, MaisakaEventListener> = new Map()
 
-  private initialize(): void {
-    if (this.initialized) {
+  private ensureListening(): void {
+    if (this.removeWsEventListener !== null) {
       return
     }
 
-    unifiedWsClient.addEventListener((message: WsEventEnvelope) => {
-      if (message.domain !== 'maisaka_monitor') {
+    this.removeWsEventListener = unifiedWsClient.addEventListener((message: WsEventEnvelope) => {
+      if (message.domain !== 'maisaka_monitor' || this.subscribers.size === 0) {
         return
       }
 
@@ -515,83 +515,49 @@ class MaisakaMonitorClient {
         ? { type: decoded.event as MaisakaMonitorEvent['type'], data: decoded.data as never }
         : { type: 'replay.started', data: {} }
 
-      this.listeners.forEach((listener) => {
+      for (const subscriber of this.subscribers.values()) {
         try {
-          listener(event)
+          subscriber(event)
         } catch (error) {
           console.error('MaiSaka 监控事件监听器执行失败:', error)
         }
-      })
+      }
     })
-
-    this.initialized = true
   }
 
-  private getReplaySubscribeData(): Record<string, unknown> {
-    return {
-      // 订阅只同步各聊天流概要与当前阶段，时间线由 loadHistory 按聊天流分页拉取。
-      mode: 'paged',
-    }
-  }
-
-  private async ensureSubscribed(): Promise<boolean> {
-    if (this.subscriptionActive) {
-      return false
+  private stopListeningIfIdle(): void {
+    if (this.subscribers.size > 0 || this.removeWsEventListener === null) {
+      return
     }
 
-    if (this.subscriptionPromise === null) {
-      this.subscriptionPromise = unifiedWsClient
-        .subscribe('maisaka_monitor', 'main', this.getReplaySubscribeData())
-        .then(() => {
-          this.subscriptionActive = true
-        })
-        .finally(() => {
-          this.subscriptionPromise = null
-        })
-    }
-
-    await this.subscriptionPromise
-    return true
-  }
-
-  private async replayHistory(): Promise<void> {
-    await unifiedWsClient.subscribe('maisaka_monitor', 'main', this.getReplaySubscribeData())
+    this.removeWsEventListener()
+    this.removeWsEventListener = null
+    this.plannerDecoder.reset()
   }
 
   async subscribe(listener: MaisakaEventListener): Promise<() => Promise<void>> {
-    this.initialize()
-    const listenerId = ++this.listenerIdCounter
-    this.listeners.set(listenerId, listener)
-
-    // 如果有待执行的延迟退订，取消它（React StrictMode 快速卸载/重新挂载）
-    if (this.deferredUnsubTimer !== null) {
-      clearTimeout(this.deferredUnsubTimer)
-      this.deferredUnsubTimer = null
-    }
+    const subscriberToken = Symbol('maisaka-monitor')
+    this.subscribers.set(subscriberToken, listener)
+    this.ensureListening()
 
     try {
-      const createdSubscription = await this.ensureSubscribed()
-      if (!createdSubscription) {
-        await this.replayHistory()
-      }
+      // 订阅只同步各聊天流概要与当前阶段，时间线由 loadHistory 按聊天流分页拉取。
+      await unifiedWsClient.subscribe('maisaka_monitor', 'main', { mode: 'paged' }, subscriberToken)
     } catch (error) {
-      // 订阅失败时调用方拿不到退订函数，必须在这里回收监听器
-      this.listeners.delete(listenerId)
+      this.subscribers.delete(subscriberToken)
+      this.stopListeningIfIdle()
       throw error
     }
 
+    let unsubscribed = false
     return async () => {
-      this.listeners.delete(listenerId)
-      if (this.listeners.size === 0 && this.subscriptionActive) {
-        // 延迟退订：等待短暂时间再真正退订，避免 StrictMode 导致的竞态
-        this.deferredUnsubTimer = setTimeout(() => {
-          this.deferredUnsubTimer = null
-          if (this.listeners.size === 0 && this.subscriptionActive) {
-            this.subscriptionActive = false
-            void unifiedWsClient.unsubscribe('maisaka_monitor', 'main')
-          }
-        }, 200)
+      if (unsubscribed) {
+        return
       }
+      unsubscribed = true
+      this.subscribers.delete(subscriberToken)
+      this.stopListeningIfIdle()
+      await unifiedWsClient.unsubscribe('maisaka_monitor', 'main', subscriberToken)
     }
   }
 

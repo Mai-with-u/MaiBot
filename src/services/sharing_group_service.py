@@ -31,10 +31,9 @@ from src.common.database.sharing_models import (
 
 CAPABILITIES = {"expression": "表达", "jargon": "黑话", "memory": "记忆"}
 COLORS = ("#39845A", "#397FAE", "#B97132", "#9863A5", "#B45C6E", "#438E91")
-_lock = RLock()
+GLOBAL_SHARING_RULE: Dict[str, str] = {"platform": "*", "item_id": "*", "rule_type": "all"}
+_write_lock = RLock()
 _snapshot: Optional[List[Dict[str, Any]]] = None
-_config_revision = 0
-_scope_cache: Dict[Tuple[Any, ...], Tuple[Set[str], bool]] = {}
 
 
 class MemberRule(BaseModel):
@@ -77,11 +76,9 @@ def _rule_ids(rule: Dict[str, str]) -> Set[str]:
 
 
 def _load_snapshot() -> None:
-    global _snapshot, _config_revision
+    global _snapshot
     with get_db_session(auto_commit=False) as session:
         _snapshot = _read_groups(session)
-    _config_revision += 1
-    _scope_cache.clear()
 
 
 def _read_groups(session: Session) -> List[Dict[str, Any]]:
@@ -108,7 +105,7 @@ def _read_groups(session: Session) -> List[Dict[str, Any]]:
 
 def refresh() -> None:
     """外部事务更新成员关系后重新加载共享范围。"""
-    with _lock:
+    with _write_lock:
         _load_snapshot()
 
 
@@ -116,7 +113,9 @@ def initialize() -> None:
     """由宿主在线程池初始化；整个旧配置导入及完成标记一次事务提交。"""
     from src.config.config import global_config
 
-    with _lock:
+    if _snapshot is not None:
+        return
+    with _write_lock:
         if _snapshot is not None:
             return
         with get_db_session() as session:
@@ -206,7 +205,10 @@ def initialize() -> None:
 def list_groups() -> List[Dict[str, Any]]:
     """同步管理端调用，可初始化数据库；返回副本，避免调用方修改运行时快照。"""
     initialize()
-    return json.loads(json.dumps(_snapshot))
+    snapshot = _snapshot
+    if snapshot is None:
+        raise RuntimeError("相通组服务尚未初始化")
+    return json.loads(json.dumps(snapshot))
 
 
 def resolved_members(group: Dict[str, Any]) -> Set[str]:
@@ -214,8 +216,11 @@ def resolved_members(group: Dict[str, Any]) -> Set[str]:
     from src.chat.message_receive.chat_manager import chat_manager
 
     ids = set(group["resolved_ids"])
+    rules = group["rules"]
+    if not rules:
+        return ids
     for chat in tuple(chat_manager.sessions.values()):
-        for rule in group["rules"]:
+        for rule in rules:
             target = chat.group_id if chat.is_group_session else chat.user_id
             kind = "group" if chat.is_group_session else "private"
             if rule["rule_type"] not in ("all", kind):
@@ -225,15 +230,20 @@ def resolved_members(group: Dict[str, Any]) -> Set[str]:
     return ids
 
 
-def _compute_scope(session_id: str, capability: str) -> Tuple[Set[str], bool]:
+def _compute_scope(
+    session_id: str,
+    capability: str,
+    snapshot: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Set[str], bool]:
     result = {session_id}
     global_scope = False
-    if _snapshot is None:
+    current_snapshot = _snapshot if snapshot is None else snapshot
+    if current_snapshot is None:
         raise RuntimeError("相通组服务尚未初始化")
-    for group in _snapshot:
+    for group in current_snapshot:
         if not group["enabled"] or not group["capabilities"].get(capability, False):
             continue
-        all_chats = any(rule == {"platform": "*", "item_id": "*", "rule_type": "all"} for rule in group["rules"])
+        all_chats = any(rule == GLOBAL_SHARING_RULE for rule in group["rules"])
         members = resolved_members(group)
         # 判断的是原始请求会话，不能用不断扩大的 result 判断下一组。
         if session_id in members or all_chats:
@@ -243,29 +253,16 @@ def _compute_scope(session_id: str, capability: str) -> Tuple[Set[str], bool]:
 
 
 def resolve_scope(session_id: Optional[str], capability: str) -> Tuple[Set[str], bool]:
-    result = {session_id} if session_id else set()
     if not session_id:
-        return result, False
-    from src.chat.message_receive.chat_manager import chat_manager
-
-    with _lock:
-        if _snapshot is None:
-            raise RuntimeError("相通组服务尚未初始化")
-        sessions = chat_manager.sessions
-        cache_key = (session_id, capability, _config_revision, id(sessions), len(sessions))
-        cached = _scope_cache.get(cache_key)
-        if cached is not None:
-            return set(cached[0]), cached[1]
-        computed = _compute_scope(session_id, capability)
-        stored = (set(computed[0]), computed[1])
-        _scope_cache[cache_key] = stored
-        return set(stored[0]), stored[1]
+        return set(), False
+    snapshot = _snapshot
+    return _compute_scope(session_id, capability, snapshot)
 
 
 @contextmanager
 def stable_jargon_membership() -> Iterator[None]:
     """让新线索在线程池等候正在提交的组变更，然后按已提交的成员关系归属。"""
-    with _lock:
+    with _write_lock:
         yield
 
 
@@ -275,7 +272,10 @@ def jargon_group_ids(session_id: str) -> List[str]:
         return [group for group, _ in stored_jargon_members(session.connection(), session_id)]
 
 
-def jargon_group_overlap(left: Dict[str, Any], right: Dict[str, Any]) -> Optional[str]:
+def jargon_group_overlap(
+    left: Dict[str, Any], right: Dict[str, Any], left_members: Set[str], right_members: Set[str],
+) -> Optional[str]:
+    """规则覆盖未来的聊天，已解析的成员集合用于比较当前聊天。"""
     all_chats = {"platform": "*", "item_id": "*", "rule_type": "all"}
     if all_chats in left["rules"] or all_chats in right["rules"]:
         return "覆盖所有聊天"
@@ -288,7 +288,7 @@ def jargon_group_overlap(left: Dict[str, Any], right: Dict[str, Any]) -> Optiona
                 return (
                     f"{a['platform']}/{a['item_id']}/{a['rule_type']} ↔ {b['platform']}/{b['item_id']}/{b['rule_type']}"
                 )
-    common = resolved_members(left) & resolved_members(right)
+    common = left_members & right_members
     return min(common) if common else None
 
 
@@ -350,7 +350,7 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
     from src.chat.message_receive.chat_manager import chat_manager
 
     initialize()
-    with _lock:
+    with _write_lock:
         with get_db_session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             groups = _read_groups(session)
@@ -376,7 +376,7 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
                 after = resolved_members(candidate)
                 for other in groups:
                     if other["id"] != group_id and other["enabled"] and other["capabilities"].get("jargon"):
-                        conflict = jargon_group_overlap(candidate, other)
+                        conflict = jargon_group_overlap(candidate, other, after, resolved_members(other))
                         if conflict:
                             raise ValueError(f"黑话共享范围与「{other['name']}」重叠：{conflict}")
             now = time()
@@ -444,7 +444,7 @@ def save_group(data: GroupInput, group_id: Optional[str] = None) -> Dict[str, An
 
 def delete_group(group_id: str, revision: int) -> None:
     initialize()
-    with _lock:
+    with _write_lock:
         with get_db_session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             group = session.get(SharingGroup, group_id)

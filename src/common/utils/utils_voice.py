@@ -1,4 +1,3 @@
-from rich.traceback import install
 from typing import Optional
 
 import base64
@@ -7,12 +6,17 @@ from src.common.logger import get_logger
 from src.config.config import global_config
 from src.services.llm_service import LLMServiceClient
 
-
-install(extra_lines=3)
-
 logger = get_logger("voice_utils")
 
-asr_model = LLMServiceClient(task_name="voice", request_type="audio")
+_asr_model: Optional[LLMServiceClient] = None
+
+
+def _get_asr_model() -> LLMServiceClient:
+    """按需获取语音转写模型客户端，避免模块导入期实例化服务客户端。"""
+    global _asr_model
+    if _asr_model is None:
+        _asr_model = LLMServiceClient(task_name="voice", request_type="audio")
+    return _asr_model
 
 
 async def get_voice_text(voice_bytes: bytes) -> Optional[str]:
@@ -29,12 +33,10 @@ async def get_voice_text(voice_bytes: bytes) -> Optional[str]:
         return None
     try:
         voice_base64 = base64.b64encode(voice_bytes).decode("utf-8")
-        transcription_result = await asr_model.transcribe_audio(voice_base64)
+        transcription_result = await _get_asr_model().transcribe_audio(voice_base64)
         text = transcription_result.text
         if not text:
             logger.warning("语音转文字结果为空")
-
-        # logger.debug(f"转录结果是是{text}")
 
         return text
     except Exception as e:

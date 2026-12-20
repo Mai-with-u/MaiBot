@@ -119,18 +119,6 @@ const createChatStream = (index: number, chatType: 'group' | 'private'): ChatStr
 
 describe('custom bot config hooks', () => {
   beforeAll(() => {
-    Object.defineProperty(HTMLElement.prototype, 'hasPointerCapture', {
-      configurable: true,
-      value: vi.fn(() => false),
-    })
-    Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', {
-      configurable: true,
-      value: vi.fn(),
-    })
-    Object.defineProperty(HTMLElement.prototype, 'releasePointerCapture', {
-      configurable: true,
-      value: vi.fn(),
-    })
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
       configurable: true,
       value: vi.fn(),

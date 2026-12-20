@@ -196,4 +196,33 @@ describe('createJsonFieldHook', () => {
     expect(screen.getByDisplayValue(/"a": 2/)).toBeInTheDocument()
     expect(screen.getByText('JSON 有效，修改会立即写回配置草稿。')).toBeInTheDocument()
   })
+
+  it('自身编辑回流新引用但等价的 JSON 时保留用户输入格式，外部变更才重置编辑器', () => {
+    const JsonHook = createJsonFieldHook({
+      emptyValue: {},
+      helperText: '帮助文本',
+      placeholder: '{}',
+    })
+    const onChange = vi.fn()
+    const { rerender } = render(
+      <JsonHook fieldPath="mcp.roots" onChange={onChange} schema={fieldSchema} value={{ a: 1 }} />
+    )
+
+    const formattedText = '{\n\n  "a": 1\n}'
+    const textarea = screen.getByPlaceholderText('{}') as HTMLTextAreaElement
+    fireEvent.change(textarea, { target: { value: formattedText } })
+    expect(onChange).toHaveBeenCalledWith({ a: 1 })
+
+    // 模拟父组件深拷贝后以新对象引用回流
+    rerender(
+      <JsonHook fieldPath="mcp.roots" onChange={onChange} schema={fieldSchema} value={{ a: 1 }} />
+    )
+    expect(textarea.value).toBe(formattedText)
+
+    // 真实外部值变化时恢复标准格式化同步
+    rerender(
+      <JsonHook fieldPath="mcp.roots" onChange={onChange} schema={fieldSchema} value={{ a: 9 }} />
+    )
+    expect(textarea.value).toBe(JSON.stringify({ a: 9 }, null, 2))
+  })
 })

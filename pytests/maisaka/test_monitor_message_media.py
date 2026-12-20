@@ -107,7 +107,7 @@ async def test_monitor_updates_duplicate_images_off_loop(
         if len(messages) == 2:
             updated.set()
 
-    monkeypatch.setattr(refresher, "_is_vlm_task_configured", lambda: True)
+    monkeypatch.setattr(refresher.config_manager, "is_vlm_task_configured", lambda: True)
     monkeypatch.setattr(refresher, "_MONITOR_PENDING_IMAGE_REFRESHERS", {})
     monkeypatch.setattr(refresher, "_load_image_record_views", read_images)
     monkeypatch.setattr(runtime_module, "emit_message_sent" if outgoing else "emit_message_ingested", emitted)

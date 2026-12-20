@@ -2,7 +2,7 @@ import { lazy, Suspense, type ReactNode } from 'react'
 
 import { BotUnavailable } from '@/components/bot-unavailable'
 import { RoutePendingFallback } from '@/components/route-pending-fallback'
-import { isBotIndependentPath, useHostRuntime } from '@/host/state'
+import { canOpenBotPage, useHostRuntime } from '@/host/state'
 import { useRouterState } from '@tanstack/react-router'
 
 const ObservationLayout = lazy(() =>
@@ -22,12 +22,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   const search = useRouterState({ select: (state) => state.location.searchStr })
   const commonSettings =
     pathname === '/config/bot' && new URLSearchParams(search).get('mode') === 'common'
-  const botUnavailable =
-    runtime.host &&
-    !runtime.selected_bot_running &&
-    !commonSettings &&
-    !isBotIndependentPath(pathname)
-  const content = botUnavailable ? <BotUnavailable /> : children
+  const content =
+    commonSettings || canOpenBotPage(pathname, runtime) ? children : <BotUnavailable />
 
   return (
     <Suspense fallback={<RoutePendingFallback />}>

@@ -19,7 +19,7 @@ import {
 } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
-import { scopeBotResourcePath, useHostRuntime } from '@/host/state'
+import { scopeBotResourcePath, useSelectedBotId } from '@/host/state'
 import type { PluginDisplayIcon, PluginType } from '@/types/plugin'
 
 import { getPluginType } from './types'
@@ -127,7 +127,7 @@ export function PluginIcon({
   className,
   iconClassName,
 }: PluginIconProps) {
-  useHostRuntime()
+  useSelectedBotId()
   const icon = manifest?.display?.icon
   const [failedImageSource, setFailedImageSource] = useState<string | null>(null)
   const unscopedImageSource = useMemo(

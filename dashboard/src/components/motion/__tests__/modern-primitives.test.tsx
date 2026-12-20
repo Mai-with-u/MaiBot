@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { MotionGlobalConfig } from 'motion/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { AnimationContext } from '@/lib/animation-context'
+import { setSetting } from '@/lib/settings-manager'
 import { ThemeProviderContext, type ThemeProviderState } from '@/lib/theme-context'
 import { DEFAULT_DASHBOARD_STYLE_CONFIG, type DashboardStyle } from '@/lib/theme/tokens'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -39,11 +39,10 @@ function makeThemeState(dashboardStyle: DashboardStyle): ThemeProviderState {
 }
 
 function renderWithStyle(style: DashboardStyle, ui: React.ReactNode, enableAnimations = true) {
+  setSetting('enableAnimations', enableAnimations)
   return render(
     <ThemeProviderContext.Provider value={makeThemeState(style)}>
-      <AnimationContext.Provider value={{ enableAnimations, setEnableAnimations: () => {} }}>
-        <MotionProvider>{ui}</MotionProvider>
-      </AnimationContext.Provider>
+      <MotionProvider>{ui}</MotionProvider>
     </ThemeProviderContext.Provider>
   )
 }
@@ -52,11 +51,14 @@ describe('modern theme motion UI components', () => {
   let previousSkipAnimations: boolean | undefined
 
   beforeEach(() => {
+    localStorage.clear()
     previousSkipAnimations = MotionGlobalConfig.skipAnimations
     MotionGlobalConfig.skipAnimations = false
   })
 
   afterEach(() => {
+    localStorage.clear()
+    document.documentElement.classList.remove('no-animations')
     MotionGlobalConfig.skipAnimations = previousSkipAnimations
   })
 
@@ -112,16 +114,12 @@ describe('modern theme motion UI components', () => {
 
     rerender(
       <ThemeProviderContext.Provider value={makeThemeState('future-retro')}>
-        <AnimationContext.Provider
-          value={{ enableAnimations: true, setEnableAnimations: () => {} }}
-        >
-          <MotionProvider>
-            <MotionIconSwap iconKey="moon">
-              <span data-testid="icon">moon</span>
-            </MotionIconSwap>
-            <MotionNumber value={99} />
-          </MotionProvider>
-        </AnimationContext.Provider>
+        <MotionProvider>
+          <MotionIconSwap iconKey="moon">
+            <span data-testid="icon">moon</span>
+          </MotionIconSwap>
+          <MotionNumber value={99} />
+        </MotionProvider>
       </ThemeProviderContext.Provider>
     )
 
@@ -184,7 +182,19 @@ describe('modern theme motion UI components', () => {
       fireEvent.pointerUp(button)
       expect(onComplete).not.toHaveBeenCalled()
 
-      fireEvent.pointerDown(button)
+      fireEvent.pointerDown(button, { button: 0 })
+      vi.advanceTimersByTime(500)
+      expect(onComplete).toHaveBeenCalledTimes(1)
+
+      // 禁止右键与重入覆盖，且 blur 立即取消当前长按
+      fireEvent.pointerDown(button, { button: 2 })
+      vi.advanceTimersByTime(500)
+      expect(onComplete).toHaveBeenCalledTimes(1)
+
+      fireEvent.pointerDown(button, { button: 0 })
+      vi.advanceTimersByTime(200)
+      fireEvent.keyDown(button, { key: 'Enter' })
+      fireEvent.blur(button)
       vi.advanceTimersByTime(500)
       expect(onComplete).toHaveBeenCalledTimes(1)
     } finally {

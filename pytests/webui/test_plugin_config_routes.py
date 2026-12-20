@@ -403,6 +403,36 @@ def test_invalid_config_bundle_preserves_source_and_reports_error(tmp_path, monk
         assert response.json()["detail"] == bundle["config_error"]
 
 
+@pytest.mark.parametrize(
+    "runtime_status, message, note",
+    [
+        ("pending_dependencies", "已启用，正在准备依赖", "宿主正在准备插件依赖，完成后自动恢复"),
+        ("config_error", "配置错误，插件业务暂停", "请在插件设置中修正配置"),
+        ("stopped", "插件启用配置已保存", "运行时尚未启动"),
+    ],
+)
+def test_toggle_reports_actual_runtime_state(tmp_path, monkeypatch, runtime_status, message, note):
+    from src.plugin_runtime import integration
+
+    client, config_path = _build_client(tmp_path, monkeypatch, _FlatFieldsPlugin(), "[plugin]\nenabled = false\n")
+
+    async def apply(plugin_id, write_config):
+        await write_config()
+        return runtime_status
+
+    async def run_direct(coroutine):
+        return await coroutine
+
+    monkeypatch.setattr(integration, "get_plugin_runtime_manager", lambda: SimpleNamespace(apply_plugin_config=apply))
+    monkeypatch.setattr(config_routes_module, "run_on_main_loop", run_direct)
+    response = client.post(f"/api/webui/plugins/config/{_PLUGIN_ID}/toggle")
+    assert response.status_code == 200
+    assert _load_disk_config(config_path)["plugin"]["enabled"] is True
+    assert response.json() == {
+        "success": True, "enabled": True, "runtime_status": runtime_status, "message": message, "note": note,
+    }
+
+
 def test_raw_save_applies_and_refreshes_repaired_config(tmp_path, monkeypatch):
     from src.plugin_runtime import integration
 
@@ -429,3 +459,128 @@ def test_raw_save_applies_and_refreshes_repaired_config(tmp_path, monkeypatch):
     bundle = client.get(f"/api/webui/plugins/config/{_PLUGIN_ID}/bundle").json()
     assert bundle["schema"] and "config_error" not in bundle
     assert config_path.read_text(encoding="utf-8") == _FLAT_FIELDS_CONFIG_TOML
+
+
+def test_plugin_dynamic_dict_keys_can_be_deleted_via_structured_save(tmp_path, monkeypatch):
+    """WBE-P1-05：插件 Schema 中动态映射字段删键后，结构化保存应从 config.toml 移除已删键并保留注释。"""
+
+    class _DynamicMapSection(PluginConfigBase):
+        labels: Dict[str, str] = Field(default_factory=dict)
+
+    class _DynamicMapConfig(PluginConfigBase):
+        plugin: _PluginSection = Field(default_factory=_PluginSection)
+        aliases: Dict[str, str] = Field(default_factory=dict)
+        sub: _DynamicMapSection = Field(default_factory=_DynamicMapSection)
+
+    class _DynamicMapPlugin(MaiBotPlugin):
+        config_model = _DynamicMapConfig
+
+    initial_toml = (
+        '[plugin]\n'
+        'enabled = true\n'
+        'config_version = "1.0.0"\n'
+        '\n'
+        '# 保留根级字典注释\n'
+        '[aliases]\n'
+        'keep = "v1"\n'
+        'drop_root = "gone"\n'
+        '\n'
+        '[sub.labels]\n'
+        '# 保留子节注释\n'
+        'tag1 = "yes"\n'
+        'drop_sub = "no"\n'
+    )
+    client, config_path = _build_client(tmp_path, monkeypatch, _DynamicMapPlugin(), initial_toml)
+
+    bundle = client.get(f"/api/webui/plugins/config/{_PLUGIN_ID}/bundle").json()
+    edited = _edit_like_visual_form(bundle["schema"], bundle["config"], "aliases", {"keep": "v1"})
+    edited = _edit_like_visual_form(bundle["schema"], edited, "labels", {"tag1": "yes"})
+
+    response = client.put(f"/api/webui/plugins/config/{_PLUGIN_ID}", json={"config": edited})
+    assert response.status_code == 200, response.text
+    saved = response.json()["config"]
+    assert saved["aliases"] == {"keep": "v1"}
+    assert saved["sub"]["labels"] == {"tag1": "yes"}
+
+    disk_data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert disk_data["aliases"] == {"keep": "v1"}
+    assert disk_data["sub"]["labels"] == {"tag1": "yes"}
+    raw_text = config_path.read_text(encoding="utf-8")
+    assert "# 保留根级字典注释" in raw_text
+    assert "# 保留子节注释" in raw_text
+
+
+@pytest.mark.parametrize(
+    "payload, expected_status, expected_note, expect_inspect",
+    [
+        (
+            {"config": {"general": {"timeout": 90}}, "enabled": False},
+            "inactive",
+            "插件已禁用，配置已保存",
+            True,
+        ),
+        (
+            {"enabled": True},
+            "success",
+            "配置已同步到插件运行时",
+            False,
+        ),
+    ],
+)
+def test_structured_update_and_reset_route_through_apply_plugin_config(
+    tmp_path, monkeypatch, payload, expected_status, expected_note, expect_inspect
+):
+    """WBE-P2-18：update/reset 统一经 run_on_main_loop(apply_plugin_config) 落盘并返回真实运行时状态。"""
+    from src.plugin_runtime import integration
+
+    client, config_path = _build_client(tmp_path, monkeypatch, _FlatFieldsPlugin(), _FLAT_FIELDS_CONFIG_TOML)
+    original_inspect = config_routes_module._inspect_plugin_config_via_runtime
+    inspect_calls = 0
+
+    async def tracked_inspect(*args, **kwargs):
+        nonlocal inspect_calls
+        inspect_calls += 1
+        return await original_inspect(*args, **kwargs)
+
+    monkeypatch.setattr(config_routes_module, "_inspect_plugin_config_via_runtime", tracked_inspect)
+
+    applied_calls: list[str] = []
+
+    async def fake_apply(plugin_id: str, write_config):
+        applied_calls.append(plugin_id)
+        await write_config()
+        return expected_status
+
+    main_loop_calls = 0
+
+    async def fake_run_on_main_loop(coro):
+        nonlocal main_loop_calls
+        main_loop_calls += 1
+        return await coro
+
+    monkeypatch.setattr(integration, "get_plugin_runtime_manager", lambda: SimpleNamespace(apply_plugin_config=fake_apply))
+    monkeypatch.setattr(config_routes_module, "run_on_main_loop", fake_run_on_main_loop)
+
+    empty_resp = client.put(f"/api/webui/plugins/config/{_PLUGIN_ID}", json={})
+    assert empty_resp.status_code == 422
+
+    response = client.put(f"/api/webui/plugins/config/{_PLUGIN_ID}", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["runtime_status"] == expected_status
+    assert body["note"] == expected_note
+    assert applied_calls == [_PLUGIN_ID]
+    assert main_loop_calls == 1
+    assert (inspect_calls > 0) is expect_inspect
+    disk_data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert disk_data["plugin"]["enabled"] is payload["enabled"]
+
+    reset_resp = client.post(f"/api/webui/plugins/config/{_PLUGIN_ID}/reset")
+    assert reset_resp.status_code == 200, reset_resp.text
+    reset_body = reset_resp.json()
+    assert reset_body["runtime_status"] == expected_status
+    assert reset_body["note"] == expected_note
+    assert applied_calls == [_PLUGIN_ID, _PLUGIN_ID]
+    assert main_loop_calls == 2
+    assert not config_path.exists()
+    assert Path(reset_body["backup"]).exists()

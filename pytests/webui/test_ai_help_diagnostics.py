@@ -50,11 +50,8 @@ async def test_recent_logs_limit_io_and_redact_credentials_and_bodies(tmp_path, 
 
 @pytest.mark.asyncio
 async def test_reasoning_selector_projects_safe_metadata_from_recent_and_older_records(tmp_path, monkeypatch):
-    from src.webui.routers import reasoning_process
-
     root = tmp_path / "reasoning"
     monkeypatch.setattr(diagnostics, "_REASONING_ROOT", root)
-    monkeypatch.setattr(reasoning_process, "PROMPT_LOG_ROOT", root)
     current = root / "llm_error" / "private-session" / "123.json"
     current.parent.mkdir(parents=True)
     old = current.with_name("122.json")
@@ -125,9 +122,7 @@ async def test_reasoning_selector_projects_safe_metadata_from_recent_and_older_r
 
 @pytest.mark.asyncio
 async def test_large_reasoning_record_only_projects_bounded_metadata(tmp_path, monkeypatch):
-    from src.webui.routers import reasoning_process
-
-    monkeypatch.setattr(reasoning_process, "PROMPT_LOG_ROOT", tmp_path)
+    monkeypatch.setattr(diagnostics, "_REASONING_ROOT", tmp_path)
     monkeypatch.setattr(diagnostics, "_REASONING_MAX_BYTES", 1024)
     monkeypatch.setattr(diagnostics, "_REASONING_METADATA_BYTES", 512)
     record_path = "planner/session/123.json"
@@ -147,9 +142,7 @@ async def test_large_reasoning_record_only_projects_bounded_metadata(tmp_path, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content", ["本轮没有注入内容。", "PRIVATE_MEMORY_CONTENT"])
 async def test_context_injection_reports_presence_without_copying_memory(tmp_path, monkeypatch, content):
-    from src.webui.routers import reasoning_process
-
-    monkeypatch.setattr(reasoning_process, "PROMPT_LOG_ROOT", tmp_path)
+    monkeypatch.setattr(diagnostics, "_REASONING_ROOT", tmp_path)
     record_path = "memory_image/session/123.json"
     file_path = tmp_path / record_path
     file_path.parent.mkdir(parents=True)
@@ -169,3 +162,18 @@ async def test_context_injection_reports_presence_without_copying_memory(tmp_pat
     assert result["record"]["request_kind"] == "memory_image"
     assert result["record"]["has_injected_context"] is (content == "PRIVATE_MEMORY_CONTENT")
     assert content not in json.dumps(result, ensure_ascii=False)
+
+
+def test_ai_help_diagnostics_has_no_router_or_fastapi_dependency() -> None:
+    import ast
+    from pathlib import Path
+
+    source = Path(diagnostics.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported_modules = {
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module is not None
+    }
+    assert "fastapi" not in imported_modules
+    assert not any(mod.startswith("src.webui.routers") for mod in imported_modules)

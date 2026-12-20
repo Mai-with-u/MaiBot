@@ -1,16 +1,19 @@
 """文件二进制通道：仅凭 Host 签发的限时授权访问，不依赖 WebUI 登录。"""
 
+from contextlib import ExitStack
+from typing import AsyncIterator, BinaryIO, Dict
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
+from starlette.types import Receive, Scope, Send
 
 import asyncio
 import re
 
 from .models import FileAsset
-from .service import disk_call, get_file_service
+from .service import FileService, disk_call, get_file_service
 from .store import FileBusyError, FileLimitError
 
 
@@ -66,6 +69,50 @@ async def upload_transfer(token: str, request: Request):
     return await receive_upload(request, asset)
 
 
+class _DownloadResponse(StreamingResponse):
+    """实际发送时取得读名额和文件租约，响应结束或连接中断时归还。"""
+
+    def __init__(
+        self, service: FileService, file_ref: str, start: int, length: int, status_code: int, headers: Dict[str, str],
+    ) -> None:
+        self.service = service
+        self.file_ref = file_ref
+        self.start = start
+        self.length = length
+        self.handle: BinaryIO
+        super().__init__(self._chunks(), status_code=status_code, media_type="application/octet-stream", headers=headers)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # StreamingResponse 在迭代正文前就发出状态码，满额时必须在此之前返回 429。
+        if not self.service.acquire_read():
+            raise HTTPException(429, "文件读取并发数已满")
+        stack = ExitStack()
+        try:
+            # 在线程内登记释放操作，打开文件期间协程被取消也能归还数据库读租约。
+            try:
+                self.handle = await disk_call(lambda: stack.enter_context(self.service.store.reader(self.file_ref)))
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "附件内容不存在") from exc
+            await disk_call(self.handle.seek, self.start)
+            async with asyncio.timeout(self.service.store.config.transfer_timeout):
+                await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await disk_call(stack.close)
+            finally:
+                self.service.release_read()
+
+    async def _chunks(self) -> AsyncIterator[bytes]:
+        remaining = self.length
+        while remaining:
+            self.service.require_enabled()
+            chunk = await disk_call(self.handle.read, min(256 * 1024, remaining))
+            if not chunk:
+                raise OSError("附件长度与索引不一致")
+            remaining -= len(chunk)
+            yield chunk
+
+
 @router.api_route("/transfers/{token}", methods=["GET", "HEAD"])
 def download_transfer(token: str, request: Request):
     service = get_file_service()
@@ -103,31 +150,4 @@ def download_transfer(token: str, request: Request):
     if request.method == "HEAD":
         return Response(media_type="application/octet-stream", headers=headers)
 
-    async def chunks():
-        # 未开始迭代响应时不能占用读槽位；客户端在首字节前断开不得泄漏名额。
-        if not service.acquire_read():
-            raise HTTPException(429, "文件读取并发数已满")
-        reader = service.store.reader(asset.file_ref)
-        opened = False
-        try:
-            handle = await disk_call(reader.__enter__)
-            opened = True
-            await disk_call(handle.seek, start)
-            remaining = length
-            async with asyncio.timeout(service.store.config.transfer_timeout):
-                while remaining:
-                    service.require_enabled()
-                    chunk = await disk_call(handle.read, min(256 * 1024, remaining))
-                    if not chunk:
-                        raise OSError("附件长度与索引不一致")
-                    remaining -= len(chunk)
-                    yield chunk
-        finally:
-            try:
-                if opened:
-                    await disk_call(reader.__exit__, None, None, None)
-            finally:
-                service.release_read()
-
-    return StreamingResponse(chunks(), status_code=206 if range_header else 200,
-                             media_type="application/octet-stream", headers=headers)
+    return _DownloadResponse(service, asset.file_ref, start, length, 206 if range_header else 200, headers)

@@ -554,18 +554,6 @@ describe('MemoryRecordsTab', () => {
   })
 })
 
-function stubPointerCapture() {
-  if (!Element.prototype.hasPointerCapture) {
-    Element.prototype.hasPointerCapture = () => false
-  }
-  if (!Element.prototype.setPointerCapture) {
-    Element.prototype.setPointerCapture = () => {}
-  }
-  if (!Element.prototype.releasePointerCapture) {
-    Element.prototype.releasePointerCapture = () => {}
-  }
-}
-
 function searchPayload(
   items: MemoryRecordPayload[],
   overrides: Partial<{
@@ -608,7 +596,6 @@ function makeRecord(overrides: Partial<MemoryRecordPayload> = {}): MemoryRecordP
 describe('MemoryRecordsTab 未覆盖交互', () => {
   beforeEach(() => {
     cleanup()
-    stubPointerCapture()
   })
 
   afterEach(() => {

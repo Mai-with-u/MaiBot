@@ -8,25 +8,35 @@ from datetime import datetime
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import json
 import os
 import uuid
 
+from src.common.data_models.message_component_data_model import (
+    AtComponent,
+    EmojiComponent,
+    FileComponent,
+    ImageComponent,
+    MessageSequence,
+    TextComponent,
+    VoiceComponent,
+)
 from src.config.config import PROJECT_ROOT
-from src.common.data_models.message_component_data_model import ImageComponent, MessageSequence, TextComponent
 from src.llm_models.payload_content import context_item as items
+from src.maisaka.context.compaction import ContextSummaryMessage
 from src.maisaka.context.messages import (
+    ComplexSessionMessage,
+    ContentContextMessage,
     LLMContextMessage,
     ModelOutputContextMessage,
     ReferenceMessage,
     ReferenceMessageType,
-    ToolResultMessage,
     ToolResultMediaMessage,
+    ToolResultMessage,
     build_context_items_from_history_entry,
 )
-from src.maisaka.context.compaction import ContextSummaryMessage
 
 CHECKPOINT_VERSION = 1
 _ITEM_TYPES = {
@@ -140,11 +150,72 @@ def _decode(value: Any) -> Any:
     return {key: _decode(item) for key, item in value.items()}
 
 
+def _encode_content_context_message_for_checkpoint(message: ContentContextMessage) -> Optional[Dict[str, Any]]:
+    """按原始组件顺序原位编码文本与图片引用，避免检查点保存时读盘或 PIL 转码。"""
+    encoded_parts: List[Any] = []
+    for component in message.raw_message.components:
+        if isinstance(component, TextComponent):
+            if component.text.strip():
+                encoded_parts.append(_encode(items.ContextTextPart(component.text)))
+            continue
+        if isinstance(component, (ImageComponent, EmojiComponent)):
+            image_hash = component.binary_hash
+            if not image_hash and component.binary_data:
+                image_hash = sha256(component.binary_data).hexdigest()
+            if image_hash:
+                encoded_parts.append(
+                    {
+                        "kind": "image_ref",
+                        "hash": image_hash,
+                        "content": component.content.strip() or component.format_name,
+                    }
+                )
+            elif isinstance(component, EmojiComponent):
+                encoded_parts.append(_encode(items.ContextTextPart(component.content.strip() or "[表情包]")))
+            else:
+                encoded_parts.append(_encode(items.ContextTextPart(component.content.strip() or "[图片，识别中.....]")))
+            continue
+        if isinstance(component, VoiceComponent):
+            voice_text = component.content.strip() if component.content else "[语音消息]"
+            encoded_parts.append(_encode(items.ContextTextPart(voice_text)))
+            continue
+        if isinstance(component, FileComponent):
+            encoded_parts.append(_encode(items.ContextTextPart(component.to_plain_text())))
+            continue
+        if isinstance(component, AtComponent):
+            target_name = component.target_user_cardname or component.target_user_nickname or component.target_user_id
+            rendered_text = f"@{target_name}".strip()
+            if rendered_text:
+                encoded_parts.append(_encode(items.ContextTextPart(rendered_text)))
+            continue
+
+    if not encoded_parts and message.processed_plain_text.strip():
+        encoded_parts.append(_encode(items.ContextTextPart(message.processed_plain_text)))
+    if not encoded_parts:
+        return None
+    meta = items.ContextItemMeta.create(item_id=message.context_item_id, timestamp=message.timestamp)
+    return {
+        "$type": items.UserMessageItem.__name__,
+        "fields": {
+            "meta": _encode(meta),
+            "parts": {"$tuple": encoded_parts},
+        },
+    }
+
+
 def serialize_message(message: LLMContextMessage) -> Dict[str, Any]:
-    # 检查点保存的是恢复后直接使用的模型投影，必须与 Planner 请求采用同一表情包策略。
-    context_items = build_context_items_from_history_entry(message, limit_emoji_size=True)
+    # 检查点保存时对普通图文消息按原位序列化文本与图片哈希引用，避免读盘与 PIL 转码。
+    if isinstance(message, ContentContextMessage) and not isinstance(message, ComplexSessionMessage):
+        encoded_item = _encode_content_context_message_for_checkpoint(message)
+    else:
+        context_items = build_context_items_from_history_entry(
+            message,
+            enable_visual_message=False,
+            limit_emoji_size=True,
+        )
+        encoded_item = _encode(context_items[0] if context_items else None)
     record = {
-        "item": _encode(context_items[0] if context_items else None),
+        "item": encoded_item,
         "text": message.processed_plain_text,
         "source": message.source,
         "counted": message.count_in_context,
@@ -290,9 +361,18 @@ class FocusCheckpointStore:
             store = cls(payload["scope_id"], root)
             if store.path != path:
                 raise ValueError("Focus 检查点路径与共享组身份不匹配")
-            payload["entries"] = [entry for entry in payload["entries"] if session_id not in entry["session_ids"]]
-            payload["considered"].pop(session_id, None)
-            payload["seen"] = [key for key in payload["seen"] if not key.startswith(session_id + "\0")]
+            filtered_entries = [entry for entry in payload["entries"] if session_id not in entry["session_ids"]]
+            changed = len(filtered_entries) != len(payload["entries"])
+            payload["entries"] = filtered_entries
+            if session_id in payload["considered"]:
+                payload["considered"].pop(session_id)
+                changed = True
+            filtered_seen = [key for key in payload["seen"] if not key.startswith(session_id + "\0")]
+            if len(filtered_seen) != len(payload["seen"]):
+                payload["seen"] = filtered_seen
+                changed = True
             if payload["wait_session_id"] == session_id:
                 payload.update(wait_until=None, wait_session_id=None, consecutive_waits=0)
-            store._write(payload)
+                changed = True
+            if changed:
+                store._write(payload)

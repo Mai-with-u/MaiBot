@@ -27,7 +27,7 @@ export function BootErrorScreen({ message }: { message: string }) {
   // 主题提供者此时没有挂载：按本地保存的主题配置补上配色和像素字，和登录页看起来一致。
   useLayoutEffect(() => {
     applyMillenniumFonts(loadMillenniumFont(), loadMillenniumCjkFont())
-    applyThemePipeline(loadThemeConfig(), dark)
+    applyThemePipeline(loadThemeConfig(console.error), dark)
   }, [dark])
 
   const toggleTheme = () => {

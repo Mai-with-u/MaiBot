@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 
 import {
   AlertCircle,
@@ -431,7 +431,7 @@ function renderOperation(operation: MemoryCorrectionOperationPayload, index: num
   )
 }
 
-export function CorrectionTab({ correction }: CorrectionTabProps) {
+export const CorrectionTab = memo(function CorrectionTab({ correction }: CorrectionTabProps) {
   const {
     requestText,
     setRequestText,
@@ -1121,4 +1121,4 @@ export function CorrectionTab({ correction }: CorrectionTabProps) {
       </AlertDialog>
     </TabsContent>
   )
-}
+})

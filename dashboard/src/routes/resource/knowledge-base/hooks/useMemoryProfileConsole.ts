@@ -155,6 +155,7 @@ export function useMemoryProfileConsole({
   const initialLoadedRef = useRef(false)
   const appliedLocateTokenRef = useRef(0)
   const aliasRequestIdRef = useRef(0)
+  const evidenceRequestIdRef = useRef(0)
 
   const selectedProfile = useMemo(
     () => profiles.find((item) => item.person_id === selectedPersonId) ?? null,
@@ -213,8 +214,10 @@ export function useMemoryProfileConsole({
   const loadProfileEvidence = useCallback(
     async (personId: string, options?: { forceRefresh?: boolean }) => {
       const cleanPersonId = personId.trim()
+      const requestId = ++evidenceRequestIdRef.current
       if (!cleanPersonId) {
         setProfileEvidence(null)
+        setEvidenceLoading(false)
         return null
       }
       setEvidenceLoading(true)
@@ -227,9 +230,15 @@ export function useMemoryProfileConsole({
         if (payload.success === false) {
           throw new Error(String(payload.error ?? '画像证据查询失败'))
         }
+        if (requestId !== evidenceRequestIdRef.current) {
+          return null
+        }
         setProfileEvidence(payload)
         return payload
       } catch (error) {
+        if (requestId !== evidenceRequestIdRef.current) {
+          return null
+        }
         toast({
           title: '加载画像证据失败',
           description: error instanceof Error ? error.message : String(error),
@@ -237,7 +246,9 @@ export function useMemoryProfileConsole({
         })
         return null
       } finally {
-        setEvidenceLoading(false)
+        if (requestId === evidenceRequestIdRef.current) {
+          setEvidenceLoading(false)
+        }
       }
     },
     [evidenceLimit, toast]
@@ -289,11 +300,18 @@ export function useMemoryProfileConsole({
   )
 
   useEffect(() => {
-    if (!selectedPersonId || profileEvidencePersonId === selectedPersonId || queryResult) {
+    if (!active || querying || !selectedPersonId || profileEvidencePersonId === selectedPersonId || queryResult) {
       return
     }
     void loadProfileEvidence(selectedPersonId)
-  }, [loadProfileEvidence, profileEvidencePersonId, queryResult, selectedPersonId])
+  }, [active, loadProfileEvidence, profileEvidencePersonId, queryResult, querying, selectedPersonId])
+
+  useEffect(() => {
+    return () => {
+      aliasRequestIdRef.current += 1
+      evidenceRequestIdRef.current += 1
+    }
+  }, [])
 
   useEffect(() => {
     if (!activePersonId.trim()) {
@@ -339,8 +357,10 @@ export function useMemoryProfileConsole({
         const nextItems = searchPayload.items ?? []
         setProfiles(nextItems)
         setProfileListMode('search')
+        evidenceRequestIdRef.current += 1
         setQueryResult(null)
         setProfileEvidence(null)
+        setEvidenceLoading(false)
         setShowAutoProfile(false)
         setSelectedPersonId(nextItems[0]?.person_id ?? '')
         toast({
@@ -402,9 +422,11 @@ export function useMemoryProfileConsole({
       return
     }
     appliedLocateTokenRef.current = locateToken
+    evidenceRequestIdRef.current += 1
     setSelectedPersonId(cleanPersonId)
     setQueryResult(null)
     setProfileEvidence(null)
+    setEvidenceLoading(false)
     setShowAutoProfile(false)
     // 外部跳转（记录详情、审计时间线）的意图就是看这个人的画像，直接展开详情弹窗
     setDetailOpen(true)
@@ -459,8 +481,10 @@ export function useMemoryProfileConsole({
       // 重复点击同一人物（例如仅为了打开详情弹窗）不清空证据，
       // 否则弹窗会先闪回画像正文，等重新拉取证据后才切回真实内容
       if (personId !== selectedPersonId) {
+        evidenceRequestIdRef.current += 1
         setQueryResult(null)
         setProfileEvidence(null)
+        setEvidenceLoading(false)
         setShowAutoProfile(false)
       }
       setSelectedPersonId(personId)
@@ -650,7 +674,9 @@ export function useMemoryProfileConsole({
           throw new Error(String(payload.error ?? '画像证据纠错失败'))
         }
         if (payload.refreshed_evidence) {
+          evidenceRequestIdRef.current += 1
           setProfileEvidence(payload.refreshed_evidence)
+          setEvidenceLoading(false)
         } else {
           await loadProfileEvidence(personId, { forceRefresh: true })
         }
@@ -674,60 +700,102 @@ export function useMemoryProfileConsole({
     [activePersonId, evidenceLimit, loadProfileEvidence, loadProfiles, toast]
   )
 
-  return {
-    // 查询参数与模式
-    queryMode,
-    setQueryMode,
-    queryPlatform,
-    setQueryPlatform,
-    queryUserId,
-    setQueryUserId,
-    queryKeyword,
-    setQueryKeyword,
-    evidenceLimit,
-    setEvidenceLimit,
-    // 查询执行与候选列表
-    submitQuery,
-    loadProfiles,
-    loading,
-    querying,
-    profileListMode,
-    profiles,
-    selectProfile,
-    // 当前定位与详情
-    selectedPersonId,
-    selectedProfile,
-    selectedDisplayName,
-    activePersonId,
-    queryResult,
-    profileEvidence,
-    currentProfileEvidence,
-    displayedProfileText,
-    showAutoProfile,
-    setShowAutoProfile,
-    showRawProfilePayload,
-    setShowRawProfilePayload,
-    detailOpen,
-    setDetailOpen,
-    // 支撑证据
-    evidenceLoading,
-    loadProfileEvidence,
-    correctEvidence,
-    correctingEvidenceKey,
-    // 别名维护
-    profileAliases,
-    aliasText,
-    setAliasText,
-    aliasLoading,
-    aliasSaving,
-    saveAliases,
-    addSuggestedAlias,
-    restoreDerivedAliases,
-    // 画像覆写
-    overrideText,
-    setOverrideText,
-    saving,
-    saveOverride,
-    deleteOverride,
-  }
+  return useMemo(
+    () => ({
+      // 查询参数与模式
+      queryMode,
+      setQueryMode,
+      queryPlatform,
+      setQueryPlatform,
+      queryUserId,
+      setQueryUserId,
+      queryKeyword,
+      setQueryKeyword,
+      evidenceLimit,
+      setEvidenceLimit,
+      // 查询执行与候选列表
+      submitQuery,
+      loadProfiles,
+      loading,
+      querying,
+      profileListMode,
+      profiles,
+      selectProfile,
+      // 当前定位与详情
+      selectedPersonId,
+      selectedProfile,
+      selectedDisplayName,
+      activePersonId,
+      queryResult,
+      profileEvidence,
+      currentProfileEvidence,
+      displayedProfileText,
+      showAutoProfile,
+      setShowAutoProfile,
+      showRawProfilePayload,
+      setShowRawProfilePayload,
+      detailOpen,
+      setDetailOpen,
+      // 支撑证据
+      evidenceLoading,
+      loadProfileEvidence,
+      correctEvidence,
+      correctingEvidenceKey,
+      // 别名维护
+      profileAliases,
+      aliasText,
+      setAliasText,
+      aliasLoading,
+      aliasSaving,
+      saveAliases,
+      addSuggestedAlias,
+      restoreDerivedAliases,
+      // 画像覆写
+      overrideText,
+      setOverrideText,
+      saving,
+      saveOverride,
+      deleteOverride,
+    }),
+    [
+      activePersonId,
+      addSuggestedAlias,
+      aliasLoading,
+      aliasSaving,
+      aliasText,
+      correctEvidence,
+      correctingEvidenceKey,
+      currentProfileEvidence,
+      deleteOverride,
+      detailOpen,
+      displayedProfileText,
+      evidenceLimit,
+      evidenceLoading,
+      loadProfileEvidence,
+      loadProfiles,
+      loading,
+      overrideText,
+      profileAliases,
+      profileEvidence,
+      profileListMode,
+      profiles,
+      queryKeyword,
+      queryMode,
+      queryPlatform,
+      queryResult,
+      queryUserId,
+      querying,
+      restoreDerivedAliases,
+      saveAliases,
+      saveOverride,
+      saving,
+      selectProfile,
+      selectedDisplayName,
+      selectedPersonId,
+      selectedProfile,
+      showAutoProfile,
+      showRawProfilePayload,
+      submitQuery,
+    ]
+  )
 }

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { createListItemEditorHook } from '../ListItemEditorHookFactory'
 import type { ConfigSchema, FieldSchema } from '@/types/config-schema'
@@ -56,21 +56,6 @@ const fieldSchema: FieldSchema = {
 }
 
 describe('createListItemEditorHook', () => {
-  beforeAll(() => {
-    Object.defineProperty(HTMLElement.prototype, 'hasPointerCapture', {
-      configurable: true,
-      value: () => false,
-    })
-    Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', {
-      configurable: true,
-      value: () => {},
-    })
-    Object.defineProperty(HTMLElement.prototype, 'releasePointerCapture', {
-      configurable: true,
-      value: () => {},
-    })
-  })
-
   it('缺少 nestedSchema 时展示无法渲染提示', () => {
     const ListHook = createListItemEditorHook()
     render(<ListHook fieldPath="demo.items" onChange={vi.fn()} schema={fieldSchema} value={[]} />)

@@ -26,6 +26,7 @@ export const DEFAULT_MODEL_INFO = {
   price_out: 0,
   cache_price_in: 0,
   price_periods: [],
+  price_excluded_dates: [],
   temperature: null,
   max_tokens: null,
   visual: false,

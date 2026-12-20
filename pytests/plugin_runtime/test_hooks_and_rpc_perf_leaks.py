@@ -1,11 +1,17 @@
 """Hook 短路、after_process 二进制回填、RPC 取消与熔断器半开释放。"""
 
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional, Sequence, cast
+from typing import Any, Optional, Sequence, cast
 from unittest.mock import AsyncMock
 
+from sqlalchemy import Table
+from sqlalchemy.orm import sessionmaker
+from sqlmodel import Session, create_engine
+
 import asyncio
+import hashlib
 
 import pytest
 
@@ -17,6 +23,9 @@ from src.common.data_models.message_component_data_model import (
     MessageSequence,
     VoiceComponent,
 )
+from src.common.database import database
+from src.common.database.database_model import BinaryData
+from src.common.utils.utils_file import FileUtils
 from src.plugin_runtime.host.circuit_breaker import CircuitBreaker
 from src.plugin_runtime.host.component_registry import ComponentRegistry
 from src.plugin_runtime.host.event_dispatcher import EventDispatcher
@@ -25,6 +34,7 @@ from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.rpc_server import RPCServer
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
 from src.plugin_runtime.transport.base import Connection, TransportServer
+from src.services import send_service
 
 
 def _session_with_image(
@@ -130,6 +140,44 @@ async def test_after_process_modified_message_is_returned_and_unmodified_is_not(
     _result, same = await ChatBot()._invoke_message_hook("chat.receive.after_process", message)
     assert same is message
     assert message.processed_plain_text == "[图片：猫]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [None, {"message_id": 1, "platform": "qq"}])
+async def test_invalid_hook_message_stops_delivery_and_inbound_processing(
+    monkeypatch: pytest.MonkeyPatch, invalid: Any
+) -> None:
+    message, _ = _session_with_image(b"image")
+    result = HookDispatchResult("send_service.before_send", kwargs={"message": invalid}, modified=True)
+    runtime = _runtime_manager(True, result)
+    monkeypatch.setattr(send_service, "_get_runtime_manager", lambda: runtime)
+    monkeypatch.setattr(send_service, "get_platform_io_manager", lambda: pytest.fail("不能继续投递原消息"))
+    with pytest.raises(ValueError):
+        await send_service._send_via_platform_io(
+            message, typing=False, set_reply=False, reply_message_id=None, storage_message=True, show_log=False
+        )
+
+    result.hook_name = "chat.receive.before_process"
+    monkeypatch.setattr(ChatBot, "_get_runtime_manager", staticmethod(lambda: runtime))
+    with pytest.raises(ValueError):
+        await ChatBot()._invoke_message_hook(result.hook_name, message)
+
+
+@pytest.mark.asyncio
+async def test_send_hook_keeps_message_for_option_changes_and_explicit_abort(monkeypatch: pytest.MonkeyPatch) -> None:
+    message, _ = _session_with_image(b"image")
+    result = HookDispatchResult("send_service.before_send", kwargs={"typing": True}, modified=True)
+    monkeypatch.setattr(send_service, "_get_runtime_manager", lambda: _runtime_manager(True, result))
+    options, same = await send_service._invoke_send_hook(result.hook_name, message)
+    assert same is message
+    assert options.kwargs == {"typing": True}
+
+    result.kwargs = {"message": None}
+    result.aborted = True
+    result.abort_reason = "取消投递"
+    aborted, same = await send_service._invoke_send_hook(result.hook_name, message)
+    assert same is message
+    assert aborted.aborted and aborted.abort_reason == "取消投递"
 
 
 @pytest.mark.asyncio
@@ -240,8 +288,13 @@ def test_dispatcher_and_runtime_manager_report_hook_handlers() -> None:
 
 
 @pytest.mark.asyncio
-async def test_process_voice_component_clears_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """语音转写完成后丢掉原始字节。"""
+async def test_process_voice_component_clears_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """语音转写完成并落盘写入索引后丢掉原始字节。"""
+    engine = create_engine(f"sqlite:///{tmp_path / 'voice_test.db'}")
+    cast(Table, cast(Any, BinaryData).__table__).create(engine)
+    monkeypatch.setattr(database, "initialize_database", lambda: None)
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(engine, class_=Session, autoflush=False))
+    monkeypatch.setenv("MAIBOT_INSTANCE_DIR", str(tmp_path))
 
     async def _transcribe(voice_bytes: bytes) -> str:
         assert voice_bytes == b"voice-bytes"
@@ -249,8 +302,14 @@ async def test_process_voice_component_clears_binary(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr("src.common.utils.utils_voice.get_voice_text", _transcribe)
     message = SessionMessage(message_id="voice-1", timestamp=datetime(2026, 1, 1), platform="qq")
-    component = VoiceComponent(binary_hash="voice-hash", binary_data=b"voice-bytes")
-    text = await message.process_voice_component(component)
+    component = VoiceComponent(binary_hash="stale-hash", binary_data=b"voice-bytes")
+    try:
+        text = await message.process_voice_component(component)
+        expected_hash = hashlib.sha256(b"voice-bytes").hexdigest()
 
-    assert text == "[语音: 你好]"
-    assert component.binary_data == b""
+        assert text == "[语音: 你好]"
+        assert component.binary_data == b""
+        assert component.binary_hash == expected_hash
+        assert FileUtils.read_voice(expected_hash) == b"voice-bytes"
+    finally:
+        engine.dispose()

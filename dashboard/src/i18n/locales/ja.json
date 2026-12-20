@@ -151,6 +151,7 @@
       "sendFailed": "送信できませんでした",
       "todos": "ToDo",
       "todosLabel": "ToDo、未完了 {{count}} 件",
+      "todosLoadFailed": "ToDo を読み込めませんでした。スケジュールファイルを確認してください。",
       "todosEmpty": "未完了の ToDo はありません",
       "todosMore": "ほか {{count}} 件はペットで確認できます"
     },
@@ -644,7 +645,7 @@
       "scopeShared": "共有",
       "concurrencyBadge": "同時実行 {{active}}/{{max}}",
       "planTitle": "実行計画",
-      "tokensBadge": "{{count}} tokens",
+      "tokensBadge": "{{formattedCount}} tokens",
       "permissionRequests": "承認待ちの権限リクエスト",
       "permissionTitle": "ツール権限の承認",
       "allowOnce": "今回のみ許可",
@@ -981,6 +982,7 @@
       "retroPanelDepthDesc": "くぼみと影の見え方を調整します。"
     },
     "security": {
+      "logoutFailed": "ログアウトに失敗しました",
       "tokenManagement": "アクセストークン管理",
       "currentToken": "現在のアクセストークン",
       "yourToken": "あなたのアクセストークン",
@@ -1085,9 +1087,6 @@
       "storageItems": "{{count}} 件のアイテム",
       "logCacheSizeDesc": "ログビューアがキャッシュする最大ログ数を制御します。大きい値はより多くのメモリを使用します。",
       "logCacheSizeUnit": "件",
-      "dataSyncIntervalLabel": "ホームデータ更新間隔",
-      "dataSyncIntervalUnit": "秒間",
-      "dataSyncIntervalDesc": "ホーム画面の統計データの自動更新間隔を制御します",
       "wsReconnectLabel": "WebSocket 再接続間隔",
       "wsReconnectUnit": "秒間",
       "wsReconnectDesc": "ログ WebSocket 切断後の再接続基本間隔",
@@ -1141,8 +1140,6 @@
       "exportFailedDesc": "設定のエクスポートに失敗しました",
       "importSuccessDesc": "{{imported}} 件の設定をインポートしました",
       "importSkippedSuffix": "、{{skipped}} 件をスキップ",
-      "importRefreshHint": "お知らせ",
-      "importRefreshHintDesc": "一部の設定はページを更新するまで完全に有効になりません",
       "importNoDataDesc": "インポートする有効な設定がありません",
       "importInvalidDesc": "ファイルフォーマットが無効です",
       "resetDone": "リセット完了",

@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, useContext, useEffect, useState } from 'react'
+import { createContext, type ReactNode, useContext, useEffect, useMemo, useState } from 'react'
 
 import { getModelConfig } from '@/lib/config-api'
 import type { FieldHookComponentProps } from '@/lib/field-hooks'
@@ -50,8 +50,13 @@ export function MemorySwitchProvider({
     }
   }, [])
 
+  const contextValue = useMemo(
+    () => ({ memoryEnabled, embeddingStatus }),
+    [embeddingStatus, memoryEnabled]
+  )
+
   return (
-    <MemorySwitchContext.Provider value={{ memoryEnabled, embeddingStatus }}>
+    <MemorySwitchContext.Provider value={contextValue}>
       {children}
     </MemorySwitchContext.Provider>
   )

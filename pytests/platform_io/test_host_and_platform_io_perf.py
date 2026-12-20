@@ -24,8 +24,7 @@ from src.host.webui import create_host_app
 from src.platform_io.adapter_policy import AdapterIdentity, AdapterPolicyManager
 from src.platform_io.drivers.base import PlatformIODriver
 from src.platform_io.manager import PlatformIOManager
-from src.platform_io.outbound_tracker import OutboundTracker
-from src.platform_io.types import DriverDescriptor, DriverKind, RouteBinding, RouteKey
+from src.platform_io.types import DeliveryReceipt, DeliveryStatus, DriverDescriptor, DriverKind, RouteBinding, RouteKey
 
 
 def test_api_cache_control_keeps_explicit_policy_and_defaults_to_no_store(tmp_path: Path) -> None:
@@ -129,32 +128,68 @@ class _CancellingDriver(PlatformIODriver):
         raise asyncio.CancelledError()
 
 
-def test_outbound_tracker_caps_entries_and_releases_cancelled_send() -> None:
-    tracker = OutboundTracker(max_entries=4)
-    route = RouteKey(platform="qq", account_id="bot")
-    for index in range(6):
-        tracker.begin_tracking(f"m{index}", route, "driver")
+class _BlockingDriver(PlatformIODriver):
+    def __init__(self, descriptor: DriverDescriptor) -> None:
+        super().__init__(descriptor)
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
 
-    assert len(tracker._pending) <= 4
-    assert tracker.get_pending("m0", "driver") is None
-    assert tracker.get_pending("m1", "driver") is None
-    assert tracker.get_pending("m5", "driver") is not None
+    async def send_message(self, message, route_key, metadata=None):
+        self.started.set()
+        await self.release.wait()
+        return DeliveryReceipt(
+            internal_message_id=message.message_id,
+            route_key=route_key,
+            status=DeliveryStatus.SENT,
+            driver_id=self.driver_id,
+            driver_kind=self.descriptor.kind,
+        )
 
+
+def test_in_flight_sends_rejects_duplicate_and_releases_cancelled_send() -> None:
     manager = PlatformIOManager()
-    driver = _CancellingDriver(
+    blocking_driver = _BlockingDriver(
+        DriverDescriptor(driver_id="driver-block", kind=DriverKind.PLUGIN, platform="internal", plugin_id="plugin")
+    )
+    manager.register_driver(blocking_driver)
+    route = RouteKey(platform="internal")
+    manager.bind_send_route(
+        RouteBinding(route_key=route, driver_id=blocking_driver.driver_id, driver_kind=blocking_driver.descriptor.kind)
+    )
+    message = cast(SessionMessage, SimpleNamespace(
+        message_id="dup-message",
+        message_info=SimpleNamespace(group_info=None, additional_config={"platform_io_target_user_id": "user-1"}),
+    ))
+
+    async def verify_duplicate() -> None:
+        first_task = asyncio.create_task(manager.send_message(message, route))
+        await blocking_driver.started.wait()
+        duplicate_batch = await manager.send_message(message, route)
+        assert not duplicate_batch.has_success
+        assert duplicate_batch.receipts[0].status == DeliveryStatus.FAILED
+        blocking_driver.release.set()
+        first_batch = await first_task
+        assert first_batch.has_success
+        assert (message.message_id, blocking_driver.driver_id) not in manager._in_flight_sends
+
+    asyncio.run(verify_duplicate())
+
+    cancel_manager = PlatformIOManager()
+    cancel_driver = _CancellingDriver(
         DriverDescriptor(driver_id="driver-cancel", kind=DriverKind.PLUGIN, platform="internal", plugin_id="plugin")
     )
-    manager.register_driver(driver)
-    route = RouteKey(platform="internal")
-    manager.bind_send_route(RouteBinding(route_key=route, driver_id=driver.driver_id, driver_kind=driver.descriptor.kind))
-    message = cast(SessionMessage, SimpleNamespace(
+    cancel_manager.register_driver(cancel_driver)
+    cancel_manager.bind_send_route(
+        RouteBinding(route_key=route, driver_id=cancel_driver.driver_id, driver_kind=cancel_driver.descriptor.kind)
+    )
+    cancelled_message = cast(SessionMessage, SimpleNamespace(
         message_id="cancelled-message",
         message_info=SimpleNamespace(group_info=None, additional_config={"platform_io_target_user_id": "user-1"}),
     ))
 
     async def send_cancelled() -> None:
         with pytest.raises(asyncio.CancelledError):
-            await manager.send_message(message, route)
+            await cancel_manager.send_message(cancelled_message, route)
 
     asyncio.run(send_cancelled())
-    assert manager.outbound_tracker.get_pending("cancelled-message", driver.driver_id) is None
+    assert (cancelled_message.message_id, cancel_driver.driver_id) not in cancel_manager._in_flight_sends

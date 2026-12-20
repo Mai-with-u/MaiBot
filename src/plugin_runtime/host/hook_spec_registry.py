@@ -163,6 +163,12 @@ class HookSpecRegistry:
         normalized_name = self._normalize_hook_name(hook_name)
         return self._hook_specs.pop(normalized_name, None) is not None
 
+    def get_hook_spec_readonly(self, hook_name: str) -> Optional[HookSpec]:
+        """获取指定 Hook 的只读规格视图，供内部热路径读取且不做深拷贝。"""
+
+        normalized_name = self._normalize_hook_name(hook_name)
+        return self._hook_specs.get(normalized_name)
+
     def get_hook_spec(self, hook_name: str) -> Optional[HookSpec]:
         """获取指定 Hook 的显式规格。
 

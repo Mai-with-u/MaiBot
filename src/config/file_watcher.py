@@ -207,6 +207,8 @@ class FileWatcher:
         await asyncio.to_thread(callback, changes)
 
     def _mark_callback_failure(self, subscription_id: str) -> None:
+        if self._callback_cooldown_s <= 0:
+            return
         state = self._subscription_states.get(subscription_id)
         if state is None:
             return

@@ -77,12 +77,6 @@ class _KernelBackedRuntimeManager(AMemorixHostService):
         self._config_cache = {"plugin": {"enabled": True}}
 
 
-class _NoopRuntimeManager:
-    async def invoke_hook(self, hook_name: str, **kwargs: Any) -> Any:
-        del hook_name
-        return SimpleNamespace(aborted=False, kwargs=kwargs)
-
-
 class _FakePlatformIOManager:
     def __init__(self) -> None:
         self.ensure_calls = 0
@@ -314,7 +308,8 @@ async def test_text_to_stream_triggers_real_chat_summary_writeback(
         _KernelBackedRuntimeManager(kernel),
     )
     monkeypatch.setattr(memory_flow_service_module, "memory_automation_service", service)
-    monkeypatch.setattr(send_service, "_get_runtime_manager", lambda: _NoopRuntimeManager())
+    runtime = SimpleNamespace(has_hook_handlers=lambda _name: False)
+    monkeypatch.setattr(send_service, "_get_runtime_manager", lambda: runtime)
     monkeypatch.setattr(send_service, "get_platform_io_manager", lambda: fake_platform_io_manager)
     monkeypatch.setattr(send_service, "get_bot_account", lambda platform, preferred_account_id=None: "bot-qq")
     monkeypatch.setattr(
@@ -344,6 +339,7 @@ async def test_text_to_stream_triggers_real_chat_summary_writeback(
         raise AssertionError("聊天摘要写回运行时未初始化")
 
     try:
+        await service.start()
         incoming_message = _build_incoming_message(
             session_id="test-session",
             user_id="target-user",

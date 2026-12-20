@@ -1,10 +1,11 @@
 """推理过程日志浏览接口。"""
 
+from dataclasses import dataclass
 from functools import lru_cache
 from html import unescape
 from pathlib import Path
 from stat import S_ISDIR
-from typing import Any, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 import asyncio
@@ -14,15 +15,16 @@ import json
 import mimetypes
 import os
 import re
+import sqlite3
 import time
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func
 from sqlmodel import Session, col, select
 
 from src.common.paths import get_instance_root
+from src.common.runtime_loop import run_on_main_loop
 from src.common.data_models.llm_service_data_models import LLMServiceRequest
 from src.common.database.database import get_db_session
 from src.common.database.database_model import ChatSession, Messages
@@ -38,7 +40,7 @@ from src.llm_models.payload_content.context_snapshot import (
     serialize_context_item_snapshot,
 )
 from src.llm_models.request_snapshot import (
-    read_request_snapshot,
+    read_request_snapshot_with_source,
     serialize_generation_attempt,
 )
 from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
@@ -47,7 +49,13 @@ from src.services.llm_service import generate as generate_llm_response
 from src.services.bot_account_service import get_all_bot_account_pairs
 from src.services.service_task_resolver import get_available_models
 from src.webui.routers.avatar import build_webui_avatar_url
+from src.webui.services.chat_display_resolver import (
+    batch_latest_message_display_names,
+    latest_message_display_name,
+    session_display_name,
+)
 
+logger = get_logger("reasoning_process")
 router = APIRouter(prefix="/reasoning-process", tags=["reasoning-process"])
 
 PROJECT_ROOT = get_instance_root()
@@ -216,10 +224,11 @@ def _build_jargon_learning_update_preview_payload(payload: dict[str, Any]) -> di
     return preview_payload
 
 
-def _normalize_prompt_json_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def _read_prompt_snapshot(file_path: Path) -> Tuple[Dict[str, Any], str | None]:
+    payload, content = read_request_snapshot_with_source(file_path)
     if _is_jargon_learning_update_payload(payload):
-        return _build_jargon_learning_update_preview_payload(payload)
-    return payload
+        return _build_jargon_learning_update_preview_payload(payload), None
+    return payload, content
 
 
 def _read_optional_text(file_path: Path, read_size: int | None = None) -> str | None:
@@ -234,11 +243,30 @@ def _read_optional_text(file_path: Path, read_size: int | None = None) -> str | 
         return None
 
 
-def _is_legacy_jargon_learning_update_file(file_path: Path) -> bool:
-    content_head = _read_optional_text(file_path, 2048)
-    if content_head is None:
-        return False
+@lru_cache(maxsize=4096)
+def _cached_is_legacy_jargon_learning_update_file(file_path_str: str, mtime_ns: int, size: int) -> bool:
+    """按路径与文件签名缓存旧版黑话更新日志判别结果，读失败时不缓存。"""
+
+    del mtime_ns, size
+    with Path(file_path_str).open("r", encoding="utf-8", errors="replace") as file:
+        content_head = file.read(2048)
     return '"record_type"' in content_head and '"jargon_learning_update"' in content_head
+
+
+def _is_legacy_jargon_learning_update_file(
+    file_path: Path,
+    *,
+    mtime_ns: int | None = None,
+    size: int | None = None,
+) -> bool:
+    try:
+        if mtime_ns is None or size is None:
+            file_stat = file_path.stat()
+            mtime_ns = file_stat.st_mtime_ns
+            size = file_stat.st_size
+        return _cached_is_legacy_jargon_learning_update_file(str(file_path), mtime_ns, size)
+    except OSError:
+        return False
 
 
 class ReasoningPromptStageInfo(BaseModel):
@@ -319,18 +347,6 @@ class ReasoningToolCallRecord(BaseModel):
     stem: str
 
 
-class ReasoningToolCallRecordsResponse(BaseModel):
-    """工具调用推理记录查找响应。"""
-
-    records: list[ReasoningToolCallRecord] = Field(default_factory=list)
-
-
-class ReasoningToolCallSourceResponse(BaseModel):
-    """发起某次工具调用的推理记录查找响应。"""
-
-    record: ReasoningToolCallRecord | None = None
-
-
 class ReasoningPromptStagesResponse(BaseModel):
     """推理过程类型概览响应。"""
 
@@ -368,6 +384,8 @@ class ReasoningPromptContentResponse(BaseModel):
     completion_tokens: int | None = None
     total_tokens: int | None = None
     message_avatars: dict[str, ReasoningPromptMessageAvatar] = Field(default_factory=dict)
+    related_records: List[ReasoningToolCallRecord] = Field(default_factory=list)
+    related_error: str | None = None
 
 
 class ChatActiveJargonEntry(BaseModel):
@@ -470,49 +488,102 @@ def _latest_replyer_expressions(session_id: str) -> tuple[list[str], int | None]
     return [], None
 
 
-@router.get("/active-context", response_model=ChatActiveContextResponse)
-def get_chat_active_context(session_id: str = Query(..., min_length=1)):
-    """读取运行中聊天流的滚动状态摘要、黑话，以及可用表达方式。"""
+@dataclass(frozen=True)
+class _ActiveContextSnapshot:
+    """运行态上下文内存快照，仅在主事件循环采集后跨线程传递不可变数据。"""
 
-    from src.chat.heart_flow.heartflow_manager import heartflow_manager
-    from src.maisaka.context.messages import ReferenceMessage, ReferenceMessageType
+    runtime_active: bool
+    memory: Tuple[str, ...] = ()
+    jargon: Tuple[Tuple[str, str], ...] = ()
+    tools: Tuple[str, ...] = ()
+
+
+async def _snapshot_focus_active_context(scope_id: str) -> _ActiveContextSnapshot:
     from src.maisaka.context.compaction import ContextSummaryMessage
+    from src.maisaka.focus import focus_mode_manager
 
-    if session_id.startswith("focus:"):
-        from src.maisaka.focus import focus_mode_manager
+    group = focus_mode_manager.groups.get(scope_id)
+    if group is None:
+        return _ActiveContextSnapshot(runtime_active=False)
 
-        group = focus_mode_manager.groups.get(session_id.removeprefix("focus:"))
-        return ChatActiveContextResponse(
-            memory=[message.processed_plain_text for message in group.history
-                    if isinstance(message, ContextSummaryMessage)] if group is not None else [],
-            expressions=[], jargon=[],
-            tools=list(group._service._active_tool_names) if group is not None else [],
-            runtime_active=group is not None, replyer_timestamp=None,
-        )
+    return _ActiveContextSnapshot(
+        runtime_active=True,
+        memory=tuple(
+            message.processed_plain_text
+            for message in group.history
+            if isinstance(message, ContextSummaryMessage)
+        ),
+        tools=tuple(group._service._active_tool_names),
+    )
 
-    chat_manager = _get_chat_manager()
-    if chat_manager.get_existing_session_by_session_id(session_id) is None:
-        raise HTTPException(status_code=404, detail="聊天流不存在")
+
+async def _snapshot_chat_active_context(session_id: str) -> _ActiveContextSnapshot:
+    from src.chat.heart_flow.heartflow_manager import heartflow_manager
+    from src.maisaka.context.compaction import ContextSummaryMessage
+    from src.maisaka.context.messages import ReferenceMessage, ReferenceMessageType
+
     runtime = heartflow_manager.heartflow_chat_list.get(session_id)
-    history = list(runtime._chat_history) if runtime is not None else []
-    summary_history = runtime._focus_group.history if runtime is not None and runtime._focus_group is not None else history
-    memory = [message.processed_plain_text for message in summary_history if isinstance(message, ContextSummaryMessage)]
-    jargon_by_name: dict[str, str] = {}
+    if runtime is None:
+        return _ActiveContextSnapshot(runtime_active=False)
+
+    focus_group = runtime._focus_group
+    history = tuple(runtime._chat_history)
+    summary_history = tuple(focus_group.history) if focus_group is not None else history
+    memory = tuple(
+        message.processed_plain_text
+        for message in summary_history
+        if isinstance(message, ContextSummaryMessage)
+    )
+    jargon_by_name: Dict[str, str] = {}
     for message in history:
         if isinstance(message, ReferenceMessage) and message.reference_type == ReferenceMessageType.JARGON:
             for name, meaning in message.jargon_entries:
                 jargon_by_name[name] = meaning
-    expressions, replyer_timestamp = _latest_replyer_expressions(session_id) if runtime is not None else ([], None)
-    tool_names = list(runtime._chat_loop_service._active_tool_names) if runtime is not None else []
+    return _ActiveContextSnapshot(
+        runtime_active=True,
+        memory=memory,
+        jargon=tuple(jargon_by_name.items()),
+        tools=tuple(runtime._chat_loop_service._active_tool_names),
+    )
+
+
+@router.get("/active-context", response_model=ChatActiveContextResponse)
+async def get_chat_active_context(session_id: str = Query(..., min_length=1)) -> ChatActiveContextResponse:
+    """读取运行中聊天流的滚动状态摘要、黑话，以及可用表达方式。"""
+
+    if session_id.startswith("focus:"):
+        snapshot = await run_on_main_loop(
+            _snapshot_focus_active_context(session_id.removeprefix("focus:"))
+        )
+        return ChatActiveContextResponse(
+            memory=list(snapshot.memory),
+            expressions=[],
+            jargon=[],
+            tools=list(snapshot.tools),
+            runtime_active=snapshot.runtime_active,
+            replyer_timestamp=None,
+        )
+
+    chat_manager = _get_chat_manager()
+    session = await asyncio.to_thread(chat_manager.get_existing_session_by_session_id, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="聊天流不存在")
+
+    snapshot = await run_on_main_loop(_snapshot_chat_active_context(session_id))
+    expressions, replyer_timestamp = (
+        await asyncio.to_thread(_latest_replyer_expressions, session_id)
+        if snapshot.runtime_active
+        else ([], None)
+    )
 
     return ChatActiveContextResponse(
-        memory=memory,
+        memory=list(snapshot.memory),
         expressions=expressions,
         jargon=[
-            ChatActiveJargonEntry(name=name, meaning=meaning) for name, meaning in jargon_by_name.items()
+            ChatActiveJargonEntry(name=name, meaning=meaning) for name, meaning in snapshot.jargon
         ],
-        tools=tool_names,
-        runtime_active=runtime is not None,
+        tools=list(snapshot.tools),
+        runtime_active=snapshot.runtime_active,
         replyer_timestamp=replyer_timestamp,
     )
 
@@ -710,80 +781,6 @@ def _select_current_account_session(
     return None, False
 
 
-def _get_chat_name_from_latest_message(session_id: str, db_session: Session) -> str | None:
-    statement = (
-        select(Messages).where(col(Messages.session_id) == session_id).order_by(col(Messages.timestamp).desc()).limit(1)
-    )
-    message = db_session.exec(statement).first()
-    if not message:
-        return None
-    if message.group_id:
-        return message.group_name or f"群聊{message.group_id}"
-
-    private_name = message.user_cardname or message.user_nickname or (f"用户{message.user_id}" if message.user_id else None)
-    return f"{private_name}的私聊" if private_name else None
-
-
-def _get_chat_name_from_session_record(chat_session: Any | ChatSession) -> str:
-    if chat_session.group_id:
-        return chat_session.group_name or f"群聊{chat_session.group_id}"
-    if chat_session.user_id:
-        private_name = chat_session.user_cardname or chat_session.user_nickname or f"用户{chat_session.user_id}"
-        return f"{private_name}的私聊"
-    return chat_session.session_id
-
-
-def _batch_chat_names_from_latest_messages(
-    session_ids: List[str],
-    db_session: Session,
-) -> Dict[str, str]:
-    unique_ids = list(dict.fromkeys(sid for sid in session_ids if sid))
-    if not unique_ids:
-        return {}
-
-    latest_subquery = (
-        select(
-            col(Messages.session_id),
-            func.max(col(Messages.timestamp)).label("latest_timestamp"),
-        )
-        .where(col(Messages.session_id).in_(unique_ids))
-        .group_by(col(Messages.session_id))
-        .subquery()
-    )
-    statement = (
-        cast(Any, select)(
-            col(Messages.session_id),
-            col(Messages.group_id),
-            col(Messages.group_name),
-            col(Messages.user_id),
-            col(Messages.user_nickname),
-            col(Messages.user_cardname),
-        )
-        .join(
-            latest_subquery,
-            and_(
-                col(Messages.session_id) == latest_subquery.c.session_id,
-                col(Messages.timestamp) == latest_subquery.c.latest_timestamp,
-            ),
-        )
-        .order_by(col(Messages.session_id).asc(), col(Messages.id).desc())
-    )
-    resolved: Dict[str, str] = {}
-    for row in db_session.exec(statement).all():
-        sid = str(row.session_id or "").strip()
-        if not sid or sid in resolved:
-            continue
-        if row.group_id:
-            resolved[sid] = row.group_name or f"群聊{row.group_id}"
-        else:
-            private_name = row.user_cardname or row.user_nickname or (
-                f"用户{row.user_id}" if row.user_id else None
-            )
-            if private_name:
-                resolved[sid] = f"{private_name}的私聊"
-    return resolved
-
-
 def _get_chat_display_name(
     chat_session: Any,
     db_session: Session,
@@ -792,12 +789,12 @@ def _get_chat_display_name(
     chat_manager = _get_chat_manager()
     if name := chat_manager.get_session_name(chat_session.session_id):
         return name
-    session_record_name = _get_chat_name_from_session_record(chat_session)
+    session_record_name = session_display_name(chat_session)
     if session_record_name != chat_session.session_id:
         return session_record_name
     if latest_names is not None:
         return latest_names.get(chat_session.session_id, session_record_name)
-    if name := _get_chat_name_from_latest_message(chat_session.session_id, db_session):
+    if name := latest_message_display_name(chat_session.session_id, db_session):
         return name
     return session_record_name
 
@@ -998,11 +995,21 @@ def _extract_prompt_metadata_from_html(content: str) -> Dict[str, Any]:
 
 
 def _load_prompt_json(file_path: Path) -> dict[str, Any]:
+    """批量扫描时只跳过无法读取的候选记录。"""
     try:
-        payload = read_request_snapshot(file_path)
-    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        payload, _ = _read_prompt_snapshot(file_path)
+        return payload
+    except (OSError, ValueError) as exc:
+        logger.warning(f"无法读取推理记录 {file_path}，{exc}")
         return {}
-    return _normalize_prompt_json_payload(payload) if isinstance(payload, dict) else {}
+
+
+def _read_selected_snapshot(file_path: Path) -> Tuple[Dict[str, Any], str | None]:
+    """用户指定的记录读取失败时，在详情和关联接口中报告同一错误。"""
+    try:
+        return _read_prompt_snapshot(file_path)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail=f"无法读取推理记录 {_relative_posix_path(file_path)}，{exc}") from exc
 
 
 def _parse_message_tag_attrs(text: str) -> list[dict[str, str]]:
@@ -1127,14 +1134,9 @@ def _load_message_avatar_map(
     return avatars
 
 
-def _load_prompt_message_avatar_map(relative_path: str, content: str) -> dict[str, ReasoningPromptMessageAvatar]:
-    try:
-        payload = json.loads(content)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-
+def _load_prompt_message_avatar_map(
+    relative_path: str, payload: Dict[str, Any],
+) -> Dict[str, ReasoningPromptMessageAvatar]:
     message_ids = _extract_message_ids_from_prompt_payload(payload)
     if not message_ids:
         return {}
@@ -1246,21 +1248,10 @@ def _resolve_replay_task_name(stage: str, model_name: str) -> str:
     raise HTTPException(status_code=500, detail="没有可用的模型任务配置")
 
 
-def _is_path_in_roots(file_path: Path, roots: tuple[Path, ...]) -> bool:
-    resolved_path = file_path.resolve()
-    for root in roots:
-        try:
-            resolved_path.relative_to(root)
-            return True
-        except ValueError:
-            continue
-    return False
-
-
 def _resolve_replay_image_path(raw_path: str) -> Path:
     """解析结构化 prompt 中的图片引用路径，只允许读取预览图片缓存目录。"""
 
-    normalized_path = str(raw_path or "").strip()
+    normalized_path = raw_path.strip()
     if not normalized_path:
         raise ValueError("图片引用缺少 image_path")
 
@@ -1268,7 +1259,7 @@ def _resolve_replay_image_path(raw_path: str) -> Path:
     if not candidate.is_absolute():
         candidate = PROJECT_ROOT / candidate
     resolved_path = candidate.resolve()
-    if not _is_path_in_roots(resolved_path, REPLAY_IMAGE_ROOTS):
+    if not any(resolved_path.is_relative_to(root) for root in REPLAY_IMAGE_ROOTS):
         raise ValueError(f"图片引用路径不在允许目录内: {normalized_path}")
     if not resolved_path.exists():
         raise FileNotFoundError(f"图片引用文件不存在: {normalized_path}")
@@ -1278,9 +1269,9 @@ def _resolve_replay_image_path(raw_path: str) -> Path:
 
 
 def _resolve_replay_image_uri(raw_uri: str) -> Path | None:
-    """解析 file:// 图片引用；非 file URI 交给上游图片解析逻辑处理。"""
+    """解析 file:// 图片引用，其他 URI 不作为本地路径读取。"""
 
-    normalized_uri = str(raw_uri or "").strip()
+    normalized_uri = raw_uri.strip()
     if not normalized_uri.lower().startswith("file:"):
         return None
 
@@ -1302,82 +1293,74 @@ def _infer_image_format(file_path: Path, fallback_format: Any = None) -> str:
     return "png"
 
 
-def _read_replay_image_base64(file_path: Path) -> str:
-    return base64.b64encode(file_path.read_bytes()).decode("utf-8")
-
-
-def _rehydrate_replay_image_part(content_item: dict[str, Any]) -> dict[str, Any] | None:
+def _rehydrate_replay_image_part(content_item: Dict[str, Any]) -> Dict[str, Any]:
     """把结构化 JSON 中省略 base64 的图片引用还原为 LLMService 可识别的图片片段。"""
 
-    part_type = str(content_item.get("type", "text")).strip().lower()
-    if part_type not in {"image", "image_url", "input_image"}:
-        return None
+    if str(content_item.get("type")).strip().lower() != "image":
+        return content_item
+    if isinstance(content_item.get("image_base64"), str):
+        return content_item
 
     image_url = content_item.get("image_url")
     if isinstance(image_url, dict):
-        image_url_value = image_url.get("url")
-    else:
-        image_url_value = image_url
-
-    if isinstance(content_item.get("image_base64"), str):
-        if isinstance(image_url_value, str) and not image_url_value.startswith("data:image/"):
-            return {key: value for key, value in content_item.items() if key != "image_url"}
-        return content_item
-
-    if isinstance(image_url_value, str) and image_url_value.startswith("data:image/"):
-        return content_item
+        image_url = image_url.get("url")
 
     image_reference = content_item.get("image_reference")
     image_reference = image_reference if isinstance(image_reference, dict) else {}
     image_path = content_item.get("image_path") or image_reference.get("image_path")
-    image_uri = image_url_value or content_item.get("image_uri") or image_reference.get("image_uri")
+    image_uri = image_url or content_item.get("image_uri") or image_reference.get("image_uri")
 
-    resolved_path: Path | None = None
-    if isinstance(image_path, str) and image_path.strip():
-        resolved_path = _resolve_replay_image_path(image_path)
-    elif isinstance(image_uri, str):
-        resolved_path = _resolve_replay_image_uri(image_uri)
-
-    if resolved_path is None:
-        raise ValueError("图片片段缺少可用于重放的 image_path 或 file:// image_uri")
-
+    try:
+        resolved_path: Path | None = None
+        if isinstance(image_path, str) and image_path.strip():
+            resolved_path = _resolve_replay_image_path(image_path)
+        elif isinstance(image_uri, str):
+            resolved_path = _resolve_replay_image_uri(image_uri)
+        if resolved_path is None:
+            raise ValueError("图片片段缺少可用于重放的 image_path 或 file:// image_uri")
+        image_base64 = base64.b64encode(resolved_path.read_bytes()).decode("ascii")
+    except FileNotFoundError:
+        # 导入记录可能不包含原图；保留图片位置，不阻断其余上下文的重放。
+        return {"type": "text", "text": "[图片]"}
     return {
-        key: value
-        for key, value in content_item.items()
-        if key not in {"image_url", "image_uri", "image_reference"}
-    } | {
-        "type": part_type,
+        "type": "image",
         "image_format": _infer_image_format(
             resolved_path,
             content_item.get("image_format") or image_reference.get("image_format"),
         ),
-        "image_base64": _read_replay_image_base64(resolved_path),
+        "image_base64": image_base64,
     }
 
 
-def _rehydrate_replay_content(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_rehydrate_replay_content(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-
-    try:
-        image_part = _rehydrate_replay_image_part(value)
-    except FileNotFoundError:
-        # 导入记录可能不包含原图；保留图片位置，不阻断其余上下文的重放。
-        return {"type": "text", "text": "[图片]"}
-    if image_part is not None:
-        return image_part
-
-    return {key: _rehydrate_replay_content(item) for key, item in value.items()}
-
-
-def _deserialize_replay_items(raw_items: list[dict[str, Any]]) -> list[ContextItem]:
+def _deserialize_replay_items(raw_items: List[Dict[str, Any]]) -> List[ContextItem]:
     """还原 Dashboard 提交的规范 Item 快照，并校验关系与工具协议。"""
 
-    items = [deserialize_context_item_snapshot(_rehydrate_replay_content(raw_item)) for raw_item in raw_items]
+    items: List[ContextItem] = []
+    for raw_item in raw_items:
+        parts = raw_item.get("parts")
+        if isinstance(parts, list) and raw_item.get("item_type") in (
+            "SystemMessageItem", "UserMessageItem", "AssistantMessageItem",
+        ):
+            parts = [_rehydrate_replay_image_part(part) if isinstance(part, dict) else part for part in parts]
+            raw_item = {**raw_item, "parts": parts}
+        items.append(deserialize_context_item_snapshot(raw_item))
     validate_context_items(items, ContextProtocolMode.REQUEST_CONTEXT)
     return items
+
+
+def _prepare_replay(request: ReasoningReplayRequest) -> Tuple[List[ContextItem], List[ToolDefinitionInput]]:
+    """在工作线程中读取源记录和消息图片，恢复重放请求。"""
+    tools: List[ToolDefinitionInput] = []
+    if request.tool_definitions is not None:
+        tools.extend(request.tool_definitions)
+    elif request.source_path:
+        source_path = _resolve_prompt_log_path(request.source_path, {".json"})
+        payload, _ = _read_prompt_snapshot(source_path)
+        definitions = payload.get("tool_definitions", [])
+        if not isinstance(definitions, list) or not all(isinstance(item, dict) for item in definitions):
+            raise ValueError("重放源记录的 tool_definitions 必须是对象列表")
+        tools.extend(definitions)
+    return _deserialize_replay_items(request.request_items), tools
 
 
 def _decode_json_string_match(value: str) -> str:
@@ -1410,25 +1393,6 @@ def _extract_prompt_metadata_from_json_head(file_path: Path, read_size: int = 81
             raw_metadata[token_key] = int(token_match.group("value"))
 
     return _normalize_prompt_metadata(raw_metadata)
-
-
-def _extract_prompt_metadata(file_path: Path) -> Dict[str, Any]:
-    content = _read_optional_text(file_path)
-    if content is None:
-        return {}
-
-    suffix = file_path.suffix.lower()
-    if suffix == ".json":
-        try:
-            raw_payload = read_request_snapshot(file_path)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return {}
-        return _extract_prompt_metadata_from_json_payload(
-            _normalize_prompt_json_payload(raw_payload) if isinstance(raw_payload, dict) else {}
-        )
-    if suffix == ".html":
-        return _extract_prompt_metadata_from_html(content)
-    return _extract_prompt_metadata_from_text(content)
 
 
 def _merge_prompt_metadata(record: Dict[str, Any], metadata: Dict[str, Any]) -> None:
@@ -1576,10 +1540,10 @@ def _extract_output_preview_from_json_payload(payload: dict[str, Any], max_chars
     return _clip_preview_text(normalized_output, max_chars)
 
 
-def _extract_output_preview(file_path: Path, max_chars: int = 160) -> str | None:
+def _extract_output_preview(content: str, max_chars: int = 160) -> str | None:
     """从新版 prompt 预览 txt 中提取输出结果摘要。"""
 
-    normalized_output = _extract_output_text(file_path)
+    normalized_output = _extract_output_text_from_content(content)
     if not normalized_output:
         return None
     return _clip_preview_text(normalized_output, max_chars)
@@ -1898,9 +1862,9 @@ def _list_session_infos(stage: str, session_names: list[str] | None = None) -> l
             if matched_session is None:
                 continue
             sid = matched_session.session_id
-            if not chat_manager.get_session_name(sid) and _get_chat_name_from_session_record(matched_session) == sid:
+            if not chat_manager.get_session_name(sid) and session_display_name(matched_session) == sid:
                 fallback_session_ids.append(sid)
-        latest_names = _batch_chat_names_from_latest_messages(fallback_session_ids, db_session)
+        latest_names = batch_latest_message_display_names(fallback_session_ids, db_session)
         return [
             _resolve_reasoning_session_info(
                 name,
@@ -1960,7 +1924,9 @@ def _collect_prompt_file_records_for_session(
             if (
                 stage_name == "jargon_learning_update"
                 and file_suffix == ".json"
-                and _is_legacy_jargon_learning_update_file(file_path)
+                and _is_legacy_jargon_learning_update_file(
+                    file_path, mtime_ns=stat.st_mtime_ns, size=stat.st_size,
+                )
             ):
                 continue
             stem = file_path.stem
@@ -2088,27 +2054,20 @@ def _hydrate_prompt_file_record(
 
     text_file_path = _resolve_record_file_path(hydrated_record, "text_path", {".txt"})
     if text_file_path is not None and (metadata_missing or preview_missing):
-        _merge_prompt_metadata(hydrated_record, _extract_prompt_metadata(text_file_path))
-        if is_reply_output and not hydrated_record.get("output_preview"):
-            hydrated_record["output_preview"] = _extract_output_preview(text_file_path)
+        content = _read_optional_text(text_file_path)
+        if content is not None:
+            _merge_prompt_metadata(hydrated_record, _extract_prompt_metadata_from_text(content))
+            if is_reply_output and not hydrated_record.get("output_preview"):
+                hydrated_record["output_preview"] = _extract_output_preview(content)
         metadata_missing = not hydrated_record.get("model_name") or hydrated_record.get("duration_ms") is None
 
     html_file_path = _resolve_record_file_path(hydrated_record, "html_path", {".html"})
     if html_file_path is not None and metadata_missing:
-        _merge_prompt_metadata(hydrated_record, _extract_prompt_metadata(html_file_path))
+        content = _read_optional_text(html_file_path)
+        if content is not None:
+            _merge_prompt_metadata(hydrated_record, _extract_prompt_metadata_from_html(content))
 
     return ReasoningPromptFile(**hydrated_record)
-
-
-@lru_cache(maxsize=16384)
-def _cached_replyer_prompt_file_record(
-    root: str,
-    record_fields: Tuple[Tuple[str, Any], ...],
-    file_versions: Tuple[Tuple[str, int, int, int, int], ...],
-    include_previews: bool,
-) -> ReasoningPromptFile:
-    """只缓存列表摘要，不保留完整请求；root 和文件版本用于隔离实例及失效旧摘要。"""
-    return _hydrate_prompt_file_record(dict(record_fields), include_previews=include_previews)
 
 
 def _prompt_file_versions(paths: List[str]) -> Tuple[Tuple[str, int, int, int, int], ...]:
@@ -2168,15 +2127,22 @@ def _record_version_paths(record: Dict[str, Any]) -> List[str]:
     return paths
 
 
-def _hydrate_replyer_prompt_file_record(
-    record: Dict[str, Any], *, include_previews: bool,
-) -> ReasoningPromptFile:
-    return _cached_replyer_prompt_file_record(
-        str(PROMPT_LOG_ROOT),
-        _freeze_record_fields(record),
-        _prompt_file_versions(_record_version_paths(record)),
-        include_previews,
-    )
+def _normalize_prompt_hydration_flags(
+    stage_name: str,
+    *,
+    include_previews: bool,
+    include_action_preview: bool,
+    include_output_preview: bool,
+) -> Tuple[bool, bool, bool]:
+    """将各阶段等价或无关的摘要开关折叠为单一缓存键，避免浏览切筛选时重复缓存。"""
+
+    if stage_name in REPLY_OUTPUT_STAGES or stage_name == "expression_selector":
+        return (False, False, include_previews or include_output_preview)
+    if stage_name in {"jargon_learning_update", "planner"}:
+        return (False, include_previews or include_action_preview, False)
+    if stage_name == "llm_error":
+        return (False, False, False)
+    return (include_previews, False, False)
 
 
 def _hydrate_cached_stage_prompt_file_record(
@@ -2186,13 +2152,19 @@ def _hydrate_cached_stage_prompt_file_record(
     include_action_preview: bool,
     include_output_preview: bool,
 ) -> ReasoningPromptFile:
+    normalized_previews, normalized_action, normalized_output = _normalize_prompt_hydration_flags(
+        str(record.get("stage") or ""),
+        include_previews=include_previews,
+        include_action_preview=include_action_preview,
+        include_output_preview=include_output_preview,
+    )
     return _cached_stage_prompt_file_record(
         str(PROMPT_LOG_ROOT),
         _freeze_record_fields(record),
         _prompt_file_versions(_record_version_paths(record)),
-        include_previews,
-        include_action_preview,
-        include_output_preview,
+        normalized_previews,
+        normalized_action,
+        normalized_output,
     )
 
 
@@ -2203,15 +2175,17 @@ def _prompt_file_for_record(
     include_action_preview: bool = False,
     include_output_preview: bool = False,
 ) -> ReasoningPromptFile:
-    if record.get("stage") in NORMAL_REPLY_STAGES:
-        return _hydrate_replyer_prompt_file_record(
-            record, include_previews=include_previews or include_output_preview,
-        )
-    return _hydrate_cached_stage_prompt_file_record(
-        record,
+    normalized_previews, normalized_action, normalized_output = _normalize_prompt_hydration_flags(
+        str(record.get("stage") or ""),
         include_previews=include_previews,
         include_action_preview=include_action_preview,
         include_output_preview=include_output_preview,
+    )
+    return _hydrate_cached_stage_prompt_file_record(
+        record,
+        include_previews=normalized_previews,
+        include_action_preview=normalized_action,
+        include_output_preview=normalized_output,
     )
 
 
@@ -2326,20 +2300,23 @@ def clear_reasoning_prompt_stage(stage: str):
     """清空指定类型的推理过程日志。"""
 
     stage_name = _resolve_stage_name(stage)
-    stage_dir = (PROMPT_LOG_ROOT / stage_name).resolve()
-    if not stage_dir.is_relative_to(PROMPT_LOG_ROOT):
-        raise HTTPException(status_code=400, detail="无效的推理过程类型")
-    if not stage_dir.exists():
-        return ReasoningPromptClearStageResponse(stage=stage_name, deleted_files=0)
-    if not stage_dir.is_dir():
-        raise HTTPException(status_code=400, detail="推理过程路径不是目录")
+    stage_dirs: List[Path] = []
+    for storage_name in _stage_storage_names(stage_name):
+        stage_dir = (PROMPT_LOG_ROOT / storage_name).resolve()
+        if not stage_dir.is_relative_to(PROMPT_LOG_ROOT):
+            raise HTTPException(status_code=400, detail="无效的推理过程类型")
+        if not stage_dir.exists():
+            continue
+        if not stage_dir.is_dir():
+            raise HTTPException(status_code=400, detail="推理过程路径不是目录")
+        stage_dirs.append(stage_dir)
 
-    deleted_files = PromptPreviewLogger.clear_stage(stage_dir)
+    deleted_files = sum(PromptPreviewLogger.clear_stage(stage_dir) for stage_dir in stage_dirs)
     return ReasoningPromptClearStageResponse(stage=stage_name, deleted_files=deleted_files)
 
 
 @router.get("/files", response_model=ReasoningPromptListResponse)
-@timed_operation(get_logger("reasoning_process"), "preview.list_history", quiet=True)
+@timed_operation(logger, "preview.list_history", quiet=True)
 def list_reasoning_prompt_files(
     stage: str = Query("planner"),
     session: str = Query("auto"),
@@ -2467,13 +2444,12 @@ def _find_tool_call_record_stem(session_dir: Path, source_timestamp: int, pendin
     return found
 
 
-@router.get("/tool-call-records", response_model=ReasoningToolCallRecordsResponse)
-def find_reasoning_tool_call_records(
-    session: str = Query(..., min_length=1),
-    source_stage: str = Query("planner"),
-    source_stem: str = Query(..., min_length=1),
-    call_id: tuple[str, ...] = Query(()),
-):
+def _find_tool_call_records(
+    session: str,
+    source_stage: str,
+    source_stem: str,
+    call_id: tuple[str, ...],
+) -> List[ReasoningToolCallRecord]:
     """查找一次请求输出的工具调用里，哪些工具（如 reply）留有自己的推理过程记录。"""
 
     if not _is_safe_name(session):
@@ -2481,9 +2457,9 @@ def find_reasoning_tool_call_records(
     normalized_source_stage = _resolve_stage_name(source_stage)
     pending_call_ids = {item.strip() for item in call_id if item.strip()}
     if not pending_call_ids or not source_stem.isdigit():
-        return ReasoningToolCallRecordsResponse()
+        return []
 
-    records: list[ReasoningToolCallRecord] = []
+    records: List[ReasoningToolCallRecord] = []
     for stage_name in _list_stage_names():
         if stage_name == normalized_source_stage or not pending_call_ids:
             continue
@@ -2495,7 +2471,7 @@ def find_reasoning_tool_call_records(
             records.append(ReasoningToolCallRecord(call_id=found_call_id, stage=stage_name, session=session, stem=stem))
         pending_call_ids -= found.keys()
 
-    return ReasoningToolCallRecordsResponse(records=records)
+    return records
 
 
 def _payload_outputs_tool_call(payload: dict[str, Any], call_id: str) -> bool:
@@ -2530,43 +2506,25 @@ def _find_tool_call_source_stem(session_dir: Path, tool_timestamp: int, call_id:
     return None
 
 
-@router.get("/tool-call-source", response_model=ReasoningToolCallSourceResponse)
-def find_reasoning_tool_call_source(
-    session: str = Query(..., min_length=1),
-    stage: str = Query(..., min_length=1),
-    stem: str = Query(..., min_length=1),
-    call_id: str = Query(..., min_length=1),
-):
-    """从工具自己的推理记录（如回复器）反查发起这次调用的推理记录（通常是规划器）。"""
-
-    if not _is_safe_name(session):
-        raise HTTPException(status_code=400, detail="会话名称不合法")
-    tool_stage = _resolve_stage_name(stage)
-    normalized_call_id = call_id.strip()
-    if not normalized_call_id or not stem.isdigit():
-        return ReasoningToolCallSourceResponse()
-
+def _tool_call_source(
+    session: str, tool_stage: str, stem: str, call_id: str, metadata: Any,
+) -> ReasoningToolCallRecord | None:
     # 普通聊天回复不产生工具调用输出，直接使用保存时记录的真实 Planner 来源。
-    tool_file = PROMPT_LOG_ROOT / tool_stage / session / f"{stem}.json"
-    if tool_file.is_file():
-        metadata = _load_prompt_json(tool_file).get("metadata")
-        source_uri = metadata.get("source_planner_uri") if isinstance(metadata, dict) else None
-        if isinstance(source_uri, str):
-            source_paths = parse_qs(urlparse(source_uri).query).get("path", [])
-            if len(source_paths) == 1:
-                source_path = _to_safe_relative_path(source_paths[0])
-                if (
-                    len(source_path.parts) == 3
-                    and source_path.parts[:2] == ("planner", session)
-                    and source_path.suffix == ".json"
-                    and source_path.stem.isdigit()
-                    and (PROMPT_LOG_ROOT / source_path).is_file()
-                ):
-                    return ReasoningToolCallSourceResponse(
-                        record=ReasoningToolCallRecord(
-                            call_id=normalized_call_id, stage="planner", session=session, stem=source_path.stem,
-                        )
-                    )
+    source_uri = metadata.get("source_planner_uri") if isinstance(metadata, dict) else None
+    if isinstance(source_uri, str):
+        source_paths = parse_qs(urlparse(source_uri).query).get("path", [])
+        if len(source_paths) == 1:
+            source_path = _to_safe_relative_path(source_paths[0])
+            if (
+                len(source_path.parts) == 3
+                and source_path.parts[:2] == ("planner", session)
+                and source_path.suffix == ".json"
+                and source_path.stem.isdigit()
+                and (PROMPT_LOG_ROOT / source_path).is_file()
+            ):
+                return ReasoningToolCallRecord(
+                    call_id=call_id, stage="planner", session=session, stem=source_path.stem,
+                )
 
     # 绝大多数工具调用由规划器发起，优先查它
     stage_names = sorted(_list_stage_names(), key=lambda name: name != "planner")
@@ -2576,46 +2534,37 @@ def find_reasoning_tool_call_source(
         session_dir = PROMPT_LOG_ROOT / stage_name / session
         if not session_dir.is_dir():
             continue
-        source_stem = _find_tool_call_source_stem(session_dir, int(stem), normalized_call_id)
+        source_stem = _find_tool_call_source_stem(session_dir, int(stem), call_id)
         if source_stem:
-            return ReasoningToolCallSourceResponse(
-                record=ReasoningToolCallRecord(
-                    call_id=normalized_call_id,
-                    stage=stage_name,
-                    session=session,
-                    stem=source_stem,
-                )
+            return ReasoningToolCallRecord(
+                call_id=call_id, stage=stage_name, session=session, stem=source_stem,
             )
+    return None
 
-    return ReasoningToolCallSourceResponse()
 
-
-@router.get("/related-records", response_model=ReasoningToolCallRecordsResponse)
-def list_related_reasoning_records(session: str, stage: str, stem: str):
-    """读取同轮次的小型关联索引；旧记录沿用精确的工具调用关联，不按时间猜配。"""
-    if not _is_safe_name(session) or not _is_safe_name(stage) or not stem.isdigit():
-        raise HTTPException(status_code=400, detail="推理记录标识不合法")
-    payload = _load_prompt_json(_resolve_prompt_log_path(f"{stage}/{session}/{stem}.json", {".json"}))
+def _related_records(
+    session: str, stage: str, stem: str, payload: Dict[str, Any],
+) -> List[ReasoningToolCallRecord]:
     records = [ReasoningToolCallRecord(call_id="", stage=stage, session=session, stem=stem)]
     metadata = payload.get("metadata")
     trace_id = metadata.get("reasoning_trace_id") if isinstance(metadata, dict) else None
+    indexed = False
     if isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id):
         for related_stage, related_session, related_stem in find_reasoning_steps(PROMPT_LOG_ROOT, trace_id, session):
             if (
                 _is_safe_name(related_stage) and related_session == session and related_stem.isdigit()
                 and (PROMPT_LOG_ROOT / related_stage / session / f"{related_stem}.json").is_file()
             ):
+                indexed = True
                 records.append(ReasoningToolCallRecord(
                     call_id="", stage=related_stage, session=session, stem=related_stem,
                 ))
-    if all(record.stage == stage and record.session == session and record.stem == stem for record in records):
+    if not indexed:
         request = payload.get("request")
         selection_reason = request.get("selection_reason", "") if isinstance(request, dict) else ""
         call_match = re.search(r"调用\s*ID[:：]\s*([\w-]+)", str(selection_reason))
         if call_match:
-            source = find_reasoning_tool_call_source(
-                session=session, stage=stage, stem=stem, call_id=call_match.group(1),
-            ).record
+            source = _tool_call_source(session, stage, stem, call_match.group(1), metadata)
             if source:
                 records.append(source)
         call_ids = tuple(
@@ -2625,34 +2574,39 @@ def list_related_reasoning_records(session: str, stage: str, stem: str):
             and isinstance(item.get("tool_call"), dict) and item["tool_call"].get("call_id")
         )
         if call_ids:
-            records.extend(find_reasoning_tool_call_records(
+            records.extend(_find_tool_call_records(
                 session=session, source_stage=stage, source_stem=stem, call_id=call_ids,
-            ).records)
+            ))
     unique = {(record.stage, record.session, record.stem): record for record in records}
-    return ReasoningToolCallRecordsResponse(records=sorted(unique.values(), key=lambda record: (int(record.stem), record.stage)))
+    return sorted(unique.values(), key=lambda record: (int(record.stem), record.stage))
 
 
 @router.get("/file", response_model=ReasoningPromptContentResponse)
-def get_reasoning_prompt_file(path: str = Query(...)):
+def get_reasoning_prompt_file(path: str = Query(...), include_related: bool = False):
     """读取推理过程 txt/json 日志内容。"""
 
     file_path = _resolve_prompt_log_path(path, {".txt", ".json"})
     stat = file_path.stat()
-    content = file_path.read_text(encoding="utf-8", errors="replace")
+    related_records: List[ReasoningToolCallRecord] = []
+    related_error = None
     if file_path.suffix.lower() == ".json":
-        try:
-            raw_payload = read_request_snapshot(file_path)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            raw_payload = {}
-        payload = _normalize_prompt_json_payload(raw_payload) if isinstance(raw_payload, dict) else {}
+        payload, content = _read_selected_snapshot(file_path)
         metadata = _extract_prompt_metadata_from_json_payload(payload)
-        if isinstance(raw_payload, dict) and (
-            _is_jargon_learning_update_payload(raw_payload) or file_path.with_suffix(".events.jsonl").exists()
-        ):
-            content = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-        message_avatars = _load_prompt_message_avatar_map(path, content)
+        if content is None:
+            content = json.dumps(payload, ensure_ascii=False, indent=2)
+        message_avatars = _load_prompt_message_avatar_map(path, payload)
+        if include_related:
+            parts = file_path.relative_to(PROMPT_LOG_ROOT).parts
+            if len(parts) == 3 and file_path.stem.isdigit():
+                stage, session, _ = parts
+                try:
+                    related_records = _related_records(session, stage, file_path.stem, payload)
+                except (OSError, sqlite3.Error, ValueError, HTTPException) as exc:
+                    related_error = f"加载关联步骤失败，{exc}"
+                    logger.warning(f"{related_error}，记录={path}")
     else:
-        metadata = _extract_prompt_metadata(file_path)
+        content = file_path.read_text(encoding="utf-8", errors="replace")
+        metadata = _extract_prompt_metadata_from_text(content)
         message_avatars = {}
 
     return ReasoningPromptContentResponse(
@@ -2660,14 +2614,10 @@ def get_reasoning_prompt_file(path: str = Query(...)):
         content=content,
         size=stat.st_size,
         modified_at=stat.st_mtime,
-        model_name=metadata.get("model_name") if isinstance(metadata.get("model_name"), str) else None,
-        duration_ms=metadata.get("duration_ms") if isinstance(metadata.get("duration_ms"), (int, float)) else None,
-        prompt_tokens=metadata.get("prompt_tokens") if isinstance(metadata.get("prompt_tokens"), int) else None,
-        completion_tokens=(
-            metadata.get("completion_tokens") if isinstance(metadata.get("completion_tokens"), int) else None
-        ),
-        total_tokens=metadata.get("total_tokens") if isinstance(metadata.get("total_tokens"), int) else None,
         message_avatars=message_avatars,
+        related_records=related_records,
+        related_error=related_error,
+        **metadata,
     )
 
 
@@ -2693,18 +2643,8 @@ async def replay_reasoning_prompt(request: ReasoningReplayRequest):
     if not request.request_items:
         raise HTTPException(status_code=400, detail="重放 Items 不能为空")
 
-    tool_definitions = request.tool_definitions
-    if tool_definitions is None and request.source_path:
-        source_path = _resolve_prompt_log_path(request.source_path, {".json"})
-        source_payload = await asyncio.to_thread(_load_prompt_json, source_path)
-        raw_tool_definitions = source_payload.get("tool_definitions")
-        if isinstance(raw_tool_definitions, list):
-            tool_definitions = [item for item in raw_tool_definitions if isinstance(item, dict)]
-    if tool_definitions is None:
-        tool_definitions = []
-
     try:
-        replay_items = _deserialize_replay_items(request.request_items)
+        replay_items, tool_definitions = await asyncio.to_thread(_prepare_replay, request)
     except (TypeError, ValueError) as exc:
         return ReasoningReplayResponse(
             success=False,
@@ -2720,7 +2660,7 @@ async def replay_reasoning_prompt(request: ReasoningReplayRequest):
             request_type=f"webui.reasoning_replay.{request.stage or 'unknown'}",
             context_factory=lambda _: replay_items,
             model_name=model_name,
-            tool_options=cast(Optional[List[ToolDefinitionInput]], tool_definitions),
+            tool_options=tool_definitions,
             temperature=request.temperature,
             max_tokens=request.max_tokens,
         )

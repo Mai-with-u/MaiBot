@@ -17,7 +17,7 @@ import time
 
 from src.common.logger import get_logger
 from src.plugin_runtime import detect_host_application_version
-from src.plugin_runtime.protocol.codec import Codec, MsgPackCodec
+from src.plugin_runtime.protocol.codec import MsgPackCodec
 from src.plugin_runtime.protocol.envelope import (
     Envelope,
     HelloPayload,
@@ -46,7 +46,7 @@ class RPCServer:
         self,
         transport: TransportServer,
         session_token: Optional[str] = None,
-        codec: Optional[Codec] = None,
+        codec: Optional[MsgPackCodec] = None,
         send_queue_size: int = 128,
         host_version: str = "",
         logger_name: str = _DEFAULT_LOGGER_NAME,
@@ -202,7 +202,7 @@ class RPCServer:
         conn = self._connection
         if not conn or conn.is_closed:
             raise RPCError(ErrorCode.E_PLUGIN_CRASHED, "Runner 未连接")
-        request_id = await self._id_gen.next()
+        request_id = self._id_gen.next()
         envelope = Envelope(
             request_id=request_id,
             message_type=MessageType.REQUEST,

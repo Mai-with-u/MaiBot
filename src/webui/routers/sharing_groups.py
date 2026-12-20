@@ -12,13 +12,16 @@ router = APIRouter(prefix="/sharing-groups", tags=["Sharing groups"])
 @router.get("")
 def list_groups():
     groups = service.list_groups()
+    enabled = []
     for group in groups:
-        group["resolved_ids"] = sorted(service.resolved_members(group))
-    enabled = [g for g in groups if g["enabled"] and g["capabilities"].get("jargon")]
+        members = service.resolved_members(group)
+        group["resolved_ids"] = sorted(members)
+        if group["enabled"] and group["capabilities"].get("jargon"):
+            enabled.append((group, members))
     overlaps = [
         dict(left=a["name"], right=b["name"], member=member)
-        for a, b in combinations(enabled, 2)
-        if (member := service.jargon_group_overlap(a, b))
+        for (a, a_members), (b, b_members) in combinations(enabled, 2)
+        if (member := service.jargon_group_overlap(a, b, a_members, b_members))
     ]
     return {"data": groups, "capabilities": service.CAPABILITIES, "jargon_conflicts": overlaps}
 

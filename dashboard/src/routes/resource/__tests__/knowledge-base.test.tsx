@@ -25,6 +25,10 @@ afterEach(() => {
   cleanup()
 })
 
+vi.mock('../knowledge-base/hooks/useMemoryTours', () => ({
+  useMemoryTours: () => ({ startOverviewTour: vi.fn() }),
+}))
+
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => navigateMock,
 }))
@@ -523,15 +527,6 @@ function feedbackDetail(
 describe('KnowledgeBasePage import workflow', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('zh')
-    if (!Element.prototype.hasPointerCapture) {
-      Element.prototype.hasPointerCapture = vi.fn()
-    }
-    if (!Element.prototype.setPointerCapture) {
-      Element.prototype.setPointerCapture = vi.fn()
-    }
-    if (!Element.prototype.releasePointerCapture) {
-      Element.prototype.releasePointerCapture = vi.fn()
-    }
     if (!Element.prototype.scrollIntoView) {
       Element.prototype.scrollIntoView = vi.fn()
     }
@@ -2528,6 +2523,69 @@ describe('KnowledgeBasePage import workflow', () => {
       expect(window.location.search).toContain('tab=graph')
       expect(window.location.search).toContain('paragraph_hash=related-paragraph-1')
       await closeParagraphDialog(user)
+    }, 20_000)
+
+    it('jumps from timeline feedback event into inspection feedback mode', async () => {
+      const user = userEvent.setup()
+      vi.mocked(memoryApi.getMemoryTimeline).mockResolvedValue({
+        success: true,
+        chat: {
+          chat_id: 'chat-1',
+          chat_name: '测试群',
+          platform: 'qq',
+          group_id: '10001',
+          user_id: null,
+          is_group: true,
+        },
+        range: {
+          time_start: 1_710_000_000,
+          time_end: 1_710_003_600,
+          min_time: 1_710_000_000,
+          max_time: 1_710_003_600,
+        },
+        summary: {
+          total: 1,
+          by_type: { feedback: 1 },
+        },
+        items: [
+          {
+            event_id: 'feedback:11:1710000100',
+            event_type: 'feedback_created',
+            category: 'feedback',
+            occurred_at: 1_710_000_100,
+            chat_id: 'chat-1',
+            chat_name: '测试群',
+            title: '纠错任务 #11',
+            summary: '来自审计时间线的反馈纠错',
+            object_count: 1,
+            key_id: '11',
+            source: 'feedback:11',
+            attribution: 'user',
+            metadata: { task_id: 11 },
+            jump_target: {
+              tab: 'feedback',
+              params: {
+                task_id: 11,
+              },
+            },
+          },
+        ],
+      })
+
+      renderPage()
+      await waitForConsoleReady()
+      await user.click(screen.getByRole('tab', { name: '记忆流' }))
+      await user.click(await screen.findByText(/纠错任务 #11/))
+      await user.click(await screen.findByRole('button', { name: '打开相关页面' }))
+
+      expect(screen.getByRole('tab', { name: '记忆检修' })).toHaveAttribute('data-state', 'active')
+      expect(screen.getByRole('tab', { name: '纠错历史' })).toHaveAttribute('data-state', 'active')
+      expect(window.location.search).toContain('tab=inspection')
+      expect(window.location.search).toContain('mode=feedback')
+      expect(window.location.search).toContain('task_id=11')
+      expect(
+        await screen.findByPlaceholderText('搜索查询编号 / 会话 / 查询内容 / 原因')
+      ).toHaveValue('11')
     }, 20_000)
   })
 })

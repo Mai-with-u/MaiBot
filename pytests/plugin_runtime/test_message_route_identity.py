@@ -7,7 +7,6 @@ import pytest
 from src.chat.message_receive.message import SessionMessage
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.platform_io.types import RouteKey
-from src.plugin_runtime.host.message_gateway import MessageGateway
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor, _MessageGatewayRuntimeState
 from src.plugin_runtime.protocol.envelope import Envelope, MessageType
@@ -106,9 +105,6 @@ async def test_route_rpc_does_not_discover_accounts(monkeypatch):
     )
     state = _MessageGatewayRuntimeState(ready=True, platform="qq", account_id="bot-1")
     supervisor._message_gateway_states = {"adapter": {"gateway": state}}
-    supervisor._message_gateway = cast(MessageGateway, SimpleNamespace(
-        build_session_message=PluginMessageUtils._build_session_message_from_dict
-    ))
     monkeypatch.setattr(supervisor, "_resolve_message_gateway_entry", lambda *_: gateway)
     monkeypatch.setattr(supervisor, "_evaluate_inbound_adapter_policy", lambda *_: {})
     discovery = AsyncMock()

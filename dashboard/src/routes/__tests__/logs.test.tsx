@@ -60,7 +60,6 @@ vi.mock('../reasoning-process', () => ({
     toolbarContainerId?: string
     toolbarVisible?: boolean
     statusContainerId?: string
-    onToolbarContentVisibleChange?: (visible: boolean) => void
   }) => (
     <div
       data-testid="reasoning-process-stub"
@@ -308,6 +307,36 @@ describe('LogViewerPage 终端面板', () => {
     expect(virtualizerMocks.scrollToIndex).toHaveBeenCalledTimes(1)
   })
 
+  it('环形缓冲区满容量后长度不变但尾部 id 变化时仍继续自动滚动到底部', () => {
+    const a1 = makeLog('a1')
+    const a2 = makeLog('a2')
+    const a3 = makeLog('a3')
+    logWsMocks.getAllLogs.mockReturnValue([a1, a2])
+
+    render(<LogViewerPage />)
+    expect(virtualizerMocks.scrollToIndex).toHaveBeenCalledTimes(1)
+    expect(virtualizerMocks.scrollToIndex).toHaveBeenLastCalledWith(1, {
+      align: 'end',
+      behavior: 'auto',
+    })
+
+    // 模拟到达容量上限后淘汰最旧日志、追加最新日志，filteredLogs.length 保持 2 不变
+    act(() => {
+      logCallback?.([a2, a3])
+    })
+    expect(virtualizerMocks.scrollToIndex).toHaveBeenCalledTimes(2)
+    expect(virtualizerMocks.scrollToIndex).toHaveBeenLastCalledWith(1, {
+      align: 'end',
+      behavior: 'auto',
+    })
+
+    // 同一批日志再次推送（尾部 id 未变）不重复滚动
+    act(() => {
+      logCallback?.([a2, a3])
+    })
+    expect(virtualizerMocks.scrollToIndex).toHaveBeenCalledTimes(2)
+  })
+
   it('清空按钮调用全局缓存的 clearLogs', async () => {
     const user = userEvent.setup()
     logWsMocks.getAllLogs.mockReturnValue([makeLog('a1')])
@@ -509,9 +538,9 @@ describe('LogViewerPage 终端面板', () => {
     expect(followButton).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('模块别名：遗留映射、watchfiles 与插件前缀', async () => {
+  it('模块别名：后端 displayName、watchfiles 与插件前缀', async () => {
     logWsMocks.getAllLogs.mockReturnValue([
-      makeLog('chat', { module: 'chat', message: '所见消息' }),
+      makeLog('chat', { module: 'chat', moduleDisplayName: '所见', message: '所见消息' }),
       makeLog('watch', {
         module: 'site-packages.watchfiles.main',
         message: '文件变化',

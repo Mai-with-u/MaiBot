@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 
 from packaging.version import InvalidVersion, Version
 
+import argparse
 import json
 import subprocess
 import time
@@ -584,6 +585,57 @@ def resolve_and_validate_webui_version(
     )
 
 
+def _commit_parents(repo_root: Path, sha: str) -> List[str]:
+    """读取提交的父提交列表，用于校验线性历史与基准提交。"""
+    res = _git_output(repo_root, "rev-list", "--parents", "-n", "1", sha, check=False)
+    if res.returncode != 0:
+        return []
+    parts = res.stdout.strip().split()
+    return parts[1:] if len(parts) > 1 else []
+
+
+def release_branch_matches_dev(repo_root: Path, candidate_sha: str, dev_head: str, main_head: str) -> bool:
+    """判断发布分支提交是否与当前 dev HEAD 严格一致（支持线性直切与基于 main 的线性快照提交）。"""
+    if _git_output(repo_root, "cat-file", "-e", f"{candidate_sha}^{{commit}}", check=False).returncode != 0:
+        _git_output(repo_root, "fetch", "origin", candidate_sha, check=False)
+        if _git_output(repo_root, "cat-file", "-e", f"{candidate_sha}^{{commit}}", check=False).returncode != 0:
+            return False
+
+    dev_tree_res = _git_output(repo_root, "rev-parse", f"{dev_head}^{{tree}}", check=False)
+    if dev_tree_res.returncode != 0:
+        return False
+    dev_tree = dev_tree_res.stdout.strip()
+    main_is_ancestor = (
+        _git_output(repo_root, "merge-base", "--is-ancestor", main_head, dev_head, check=False).returncode == 0
+    )
+
+    def _matches_dev_base(commit_sha: str) -> bool:
+        if main_is_ancestor:
+            return commit_sha == dev_head
+        if _commit_parents(repo_root, commit_sha) != [main_head]:
+            return False
+        body_res = _git_output(repo_root, "log", "-1", "--format=%B", commit_sha, check=False)
+        if body_res.returncode != 0:
+            return False
+        if f"Source-Commit: {dev_head}" not in {line.strip() for line in body_res.stdout.splitlines()}:
+            return False
+        cand_tree_res = _git_output(repo_root, "rev-parse", f"{commit_sha}^{{tree}}", check=False)
+        return cand_tree_res.returncode == 0 and cand_tree_res.stdout.strip() == dev_tree
+
+    if _matches_dev_base(candidate_sha):
+        return True
+
+    parents = _commit_parents(repo_root, candidate_sha)
+    if len(parents) != 1 or not _matches_dev_base(parents[0]):
+        return False
+
+    diff_res = _git_output(repo_root, "diff", "--name-only", dev_head, candidate_sha, check=False)
+    if diff_res.returncode != 0:
+        return False
+    changed = diff_res.stdout.splitlines()
+    return all(line.strip() in ("pyproject.toml", "requirements.txt") for line in changed if line.strip())
+
+
 def validate_attachments(
     paths: Iterable[Path],
     *,
@@ -610,3 +662,26 @@ def validate_attachments(
         resolved.append(path)
 
     return resolved
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="MaiBot 发布版本与发布分支校验工具")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    check_branch = subparsers.add_parser(
+        "check-release-branch",
+        help="校验发布分支候选提交是否与当前 dev/main 基准严格一致",
+    )
+    check_branch.add_argument("--repo", type=Path, default=Path("."), help="Git 仓库根目录")
+    check_branch.add_argument("--candidate", required=True, help="待校验的发布分支 HEAD 提交")
+    check_branch.add_argument("--dev", required=True, help="当前 dev 分支提交")
+    check_branch.add_argument("--main", required=True, help="当前 main 分支提交")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "check-release-branch":
+        return 0 if release_branch_matches_dev(args.repo, args.candidate, args.dev, args.main) else 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

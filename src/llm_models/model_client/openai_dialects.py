@@ -1,12 +1,13 @@
-"""OpenAI 兼容（OpenAI / OpenAI Responses）客户端家族的线协议方言与预设注册表。
+"""OpenAI 兼容（OpenAI / OpenAI Responses）客户端家族的线协议方言与内置预设表。
 
 本模块仅承载 OpenAI-compatible 传输层面的方言能力（声明式能力 Spec + 可被
-`extra_params` 覆盖 + 薄官方预设表），避免在 `openai_client.py` 与 WebUI
+`extra_params` 覆盖 + 不可变官方预设表），避免在 `openai_client.py` 与 WebUI
 路由中散落按域名或模型名编写的 `if/elif` 特判。
 """
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Literal, Mapping, Tuple
 from urllib.parse import urlsplit
 
@@ -17,88 +18,6 @@ from src.llm_models.openai_compat import (
 )
 
 from .asr_audio import prepare_chat_completions_audio, prepare_deepseek_audio
-from .image_embedding_protocols import (
-    ARK_PROTOCOL,
-    DASHSCOPE_PROTOCOL,
-    CompatibleImageEmbeddingPreset,
-    NativeEmbeddingProtocolSpec,
-    NativeEmbeddingRequest,
-    NativeEmbeddingResult,
-    build_compatible_image_embedding_fingerprint,
-    build_native_image_embedding_diagnostic_payload,
-    build_native_image_embedding_fingerprint,
-    build_native_image_embedding_request,
-    build_native_text_embedding_request,
-    extract_embedding_from_mapping,
-    extract_mapping_embedding_usage,
-    get_native_embedding_protocol,
-    parse_native_embedding_response,
-    parse_native_image_embedding_response,
-    register_compatible_image_embedding_preset,
-    register_native_embedding_protocol,
-    resolve_compatible_image_embedding_input,
-    resolve_native_embedding_protocol,
-)
-
-__all__ = [
-    "ARK_PROTOCOL",
-    "ASR_ONLY_EXTRA_KEYS",
-    "CHAT_COMPLETIONS_ASR_PROTOCOL",
-    "CHAT_DIALECT_EXTRA_KEYS",
-    "CompatibleImageEmbeddingPreset",
-    "DASHSCOPE_PROTOCOL",
-    "DEEPSEEK_ASR_PROTOCOL",
-    "DEEPSEEK_TTS_PROTOCOL",
-    "DEFAULT_OPENAI_CHAT_DIALECT",
-    "EMBEDDING_PROTOCOL_EXTRA_KEYS",
-    "IMAGE_EMBEDDING_ONLY_EXTRA_KEYS",
-    "NativeEmbeddingProtocolSpec",
-    "NativeEmbeddingRequest",
-    "NativeEmbeddingResult",
-    "OPENAI_ASR_PROTOCOL",
-    "OPENAI_TTS_PROTOCOL",
-    "OpenAIAsrProtocolSpec",
-    "OpenAIChatDialectSpec",
-    "OpenAITtsProtocolSpec",
-    "REPLYER_METADATA_EXTRA_KEYS",
-    "ResolvedAsrRequestSpec",
-    "ResolvedChatDialectOptions",
-    "ResolvedTtsRequest",
-    "STEPFUN_TTS_PROTOCOL",
-    "STEP_TTS_DEFAULT_VOICES",
-    "TEXT_EMBEDDING_ONLY_EXTRA_KEYS",
-    "TTS_MEDIA_TYPES_BY_FORMAT",
-    "TTS_ONLY_EXTRA_KEYS",
-    "build_compatible_image_embedding_fingerprint",
-    "build_native_image_embedding_diagnostic_payload",
-    "build_native_image_embedding_fingerprint",
-    "build_native_image_embedding_request",
-    "build_native_text_embedding_request",
-    "build_openai_tts_request",
-    "ensure_v1_endpoint_prefix",
-    "extract_embedding_from_mapping",
-    "extract_mapping_embedding_usage",
-    "get_native_embedding_protocol",
-    "get_openai_asr_protocol",
-    "get_openai_tts_protocol",
-    "merge_chat_extra_tools",
-    "normalize_protocol_name",
-    "parse_native_embedding_response",
-    "parse_native_image_embedding_response",
-    "register_compatible_image_embedding_preset",
-    "register_native_embedding_protocol",
-    "register_openai_asr_protocol",
-    "register_openai_chat_dialect",
-    "register_openai_tts_protocol",
-    "render_payload_template",
-    "resolve_chat_dialect_options",
-    "resolve_compatible_image_embedding_input",
-    "resolve_native_embedding_protocol",
-    "resolve_openai_asr_request",
-    "resolve_openai_chat_dialect",
-    "resolve_tts_official_base_url",
-    "validate_tts_audio_response",
-]
 
 CHAT_DIALECT_EXTRA_KEYS = frozenset({"replay_reasoning_content", "merge_extra_tools", "reasoning_field"})
 """Chat Completions 方言控制参数；仅本地消费，禁止泄露到请求体 extra_body。"""
@@ -228,16 +147,27 @@ DEFAULT_OPENAI_CHAT_DIALECT = OpenAIChatDialectSpec(
 )
 """标准 OpenAI Chat Completions 默认方言。"""
 
-_CHAT_DIALECTS: Dict[str, OpenAIChatDialectSpec] = {}
-
-
-def register_openai_chat_dialect(spec: OpenAIChatDialectSpec) -> None:
-    """注册一个 Chat Completions 方言预设。"""
-
-    normalized_name = spec.name.strip().lower()
-    if not normalized_name:
-        raise ValueError("Chat 方言名称不能为空")
-    _CHAT_DIALECTS[normalized_name] = spec
+_CHAT_DIALECTS: Mapping[str, OpenAIChatDialectSpec] = MappingProxyType(
+    {
+        "deepseek": OpenAIChatDialectSpec(
+            name="deepseek",
+            matches_base_url=lambda host, _path: host == "api.deepseek.com",
+            reasoning_keys=("reasoning_content", "reasoning"),
+            replay_reasoning_content=True,
+            server_tool_types=("deepseek_web_search",),
+        ),
+        "groq": OpenAIChatDialectSpec(
+            name="groq",
+            matches_base_url=lambda host, _path: host == "api.groq.com",
+            reasoning_keys=("reasoning", "reasoning_content"),
+        ),
+        "openrouter": OpenAIChatDialectSpec(
+            name="openrouter",
+            matches_base_url=lambda host, _path: host == "openrouter.ai",
+            reasoning_keys=("reasoning", "reasoning_content"),
+        ),
+    }
+)
 
 
 def resolve_openai_chat_dialect(base_url: str) -> OpenAIChatDialectSpec:
@@ -325,31 +255,6 @@ def merge_chat_extra_tools(
     return tools_payload
 
 
-register_openai_chat_dialect(
-    OpenAIChatDialectSpec(
-        name="deepseek",
-        matches_base_url=lambda host, _path: host == "api.deepseek.com",
-        reasoning_keys=("reasoning_content", "reasoning"),
-        replay_reasoning_content=True,
-        server_tool_types=("deepseek_web_search",),
-    )
-)
-register_openai_chat_dialect(
-    OpenAIChatDialectSpec(
-        name="groq",
-        matches_base_url=lambda host, _path: host == "api.groq.com",
-        reasoning_keys=("reasoning", "reasoning_content"),
-    )
-)
-register_openai_chat_dialect(
-    OpenAIChatDialectSpec(
-        name="openrouter",
-        matches_base_url=lambda host, _path: host == "openrouter.ai",
-        reasoning_keys=("reasoning", "reasoning_content"),
-    )
-)
-
-
 # ============================================================================
 # ASR 协议方言
 # ============================================================================
@@ -384,6 +289,20 @@ class ResolvedAsrRequestSpec:
     remaining_extra_params: Dict[str, Any]
 
 
+def _matches_mimo_asr_model(base_url: str, model_type: str, model_identifier: str) -> bool:
+    """匹配小米 MiMo 官方或 `mimo-*-asr` 命名模型的语音识别协议。"""
+
+    if model_type != "asr":
+        return False
+    normalized_model = model_identifier.strip().lower()
+    if "asr" not in normalized_model:
+        return False
+    if normalized_model.startswith("mimo-"):
+        return True
+    parsed = _parse_base_url_host_path(base_url)
+    return parsed is not None and parsed[0] == "api.xiaomimimo.com"
+
+
 _DEFAULT_OPENAI_ASR_SPEC = OpenAIAsrProtocolSpec(
     name=OPENAI_ASR_PROTOCOL,
     endpoint_path="/audio/transcriptions",
@@ -393,16 +312,31 @@ _DEFAULT_OPENAI_ASR_SPEC = OpenAIAsrProtocolSpec(
     use_sdk_transcriptions=True,
 )
 
-_ASR_PROTOCOLS: Dict[str, OpenAIAsrProtocolSpec] = {}
-
-
-def register_openai_asr_protocol(spec: OpenAIAsrProtocolSpec) -> None:
-    """注册一个 ASR 协议规格。"""
-
-    normalized_name = spec.name.strip().lower()
-    if not normalized_name:
-        raise ValueError("ASR 协议名称不能为空")
-    _ASR_PROTOCOLS[normalized_name] = spec
+_ASR_PROTOCOLS: Mapping[str, OpenAIAsrProtocolSpec] = MappingProxyType(
+    {
+        DEEPSEEK_ASR_PROTOCOL: OpenAIAsrProtocolSpec(
+            name=DEEPSEEK_ASR_PROTOCOL,
+            endpoint_path="/tools/asr",
+            operation="deepseek.tools.asr",
+            send_model=False,
+            ensure_v1_prefix=True,
+            use_sdk_transcriptions=False,
+            matches_model=lambda _base, model_type, model_id: model_type == "asr" and model_id == "deepseek-asr",
+            prepare_audio=lambda data, _model_type: prepare_deepseek_audio(data),
+        ),
+        CHAT_COMPLETIONS_ASR_PROTOCOL: OpenAIAsrProtocolSpec(
+            name=CHAT_COMPLETIONS_ASR_PROTOCOL,
+            endpoint_path="/chat/completions",
+            operation="chat.completions.audio_transcription",
+            send_model=True,
+            ensure_v1_prefix=False,
+            use_sdk_transcriptions=False,
+            request_format="chat_completions_input_audio",
+            matches_model=_matches_mimo_asr_model,
+            prepare_audio=lambda data, _model_type: prepare_chat_completions_audio(data),
+        ),
+    }
+)
 
 
 def get_openai_asr_protocol(name: str) -> OpenAIAsrProtocolSpec:
@@ -483,48 +417,6 @@ def resolve_openai_asr_request(
     )
 
 
-def _matches_mimo_asr_model(base_url: str, model_type: str, model_identifier: str) -> bool:
-    """匹配小米 MiMo 官方或 `mimo-*-asr` 命名模型的语音识别协议。"""
-
-    if model_type != "asr":
-        return False
-    normalized_model = model_identifier.strip().lower()
-    if "asr" not in normalized_model:
-        return False
-    if normalized_model.startswith("mimo-"):
-        return True
-    parsed = _parse_base_url_host_path(base_url)
-    return parsed is not None and parsed[0] == "api.xiaomimimo.com"
-
-
-register_openai_asr_protocol(
-    OpenAIAsrProtocolSpec(
-        name=DEEPSEEK_ASR_PROTOCOL,
-        endpoint_path="/tools/asr",
-        operation="deepseek.tools.asr",
-        send_model=False,
-        ensure_v1_prefix=True,
-        use_sdk_transcriptions=False,
-        matches_model=lambda _base, model_type, model_id: model_type == "asr" and model_id == "deepseek-asr",
-        prepare_audio=lambda data, _model_type: prepare_deepseek_audio(data),
-    )
-)
-
-register_openai_asr_protocol(
-    OpenAIAsrProtocolSpec(
-        name=CHAT_COMPLETIONS_ASR_PROTOCOL,
-        endpoint_path="/chat/completions",
-        operation="chat.completions.audio_transcription",
-        send_model=True,
-        ensure_v1_prefix=False,
-        use_sdk_transcriptions=False,
-        request_format="chat_completions_input_audio",
-        matches_model=_matches_mimo_asr_model,
-        prepare_audio=lambda data, _model_type: prepare_chat_completions_audio(data),
-    )
-)
-
-
 # ============================================================================
 # TTS 协议方言
 # ============================================================================
@@ -595,16 +487,33 @@ _DEFAULT_OPENAI_TTS_SPEC = OpenAITtsProtocolSpec(
     empty_voice_error="请为语音合成模型指定音色（voice_id）",
 )
 
-_TTS_PROTOCOLS: Dict[str, OpenAITtsProtocolSpec] = {}
-
-
-def register_openai_tts_protocol(spec: OpenAITtsProtocolSpec) -> None:
-    """注册一个 TTS 协议规格。"""
-
-    normalized_name = spec.name.strip().lower()
-    if not normalized_name:
-        raise ValueError("TTS 协议名称不能为空")
-    _TTS_PROTOCOLS[normalized_name] = spec
+_TTS_PROTOCOLS: Mapping[str, OpenAITtsProtocolSpec] = MappingProxyType(
+    {
+        DEEPSEEK_TTS_PROTOCOL: OpenAITtsProtocolSpec(
+            name=DEEPSEEK_TTS_PROTOCOL,
+            endpoint_path="/tools/tts",
+            build_body=_build_deepseek_tts_body,
+            ensure_v1_prefix=True,
+            default_voices={"deepseek-tts": "stella"},
+            allowed_voices=("stella", "tide"),
+            invalid_voice_error=lambda voice: f"未知的 DeepSeek TTS 音色：{voice}",
+            official_base_url="https://api.deepseek.com",
+            matches_model=lambda _base_url, model: model == "deepseek-tts",
+        ),
+        STEPFUN_TTS_PROTOCOL: OpenAITtsProtocolSpec(
+            name=STEPFUN_TTS_PROTOCOL,
+            endpoint_path="/audio/speech",
+            build_body=_build_standard_openai_tts_body,
+            ensure_v1_prefix=True,
+            default_voices=STEP_TTS_DEFAULT_VOICES,
+            empty_voice_error="请选择 Step 音色",
+            max_text_length=1000,
+            max_text_error="Step 单次合成支持 1 至 1000 个字符",
+            official_base_url="https://api.stepfun.com/v1",
+            matches_model=lambda _base_url, model: model in STEP_TTS_DEFAULT_VOICES,
+        ),
+    }
+)
 
 
 def get_openai_tts_protocol(name: str) -> OpenAITtsProtocolSpec:
@@ -756,32 +665,3 @@ def validate_tts_audio_response(model: str, audio: bytes, media_type: str) -> No
 
     if not audio:
         raise ValueError(f"{model} 未返回有效的音频数据")
-
-
-register_openai_tts_protocol(
-    OpenAITtsProtocolSpec(
-        name=DEEPSEEK_TTS_PROTOCOL,
-        endpoint_path="/tools/tts",
-        build_body=_build_deepseek_tts_body,
-        ensure_v1_prefix=True,
-        default_voices={"deepseek-tts": "stella"},
-        allowed_voices=("stella", "tide"),
-        invalid_voice_error=lambda voice: f"未知的 DeepSeek TTS 音色：{voice}",
-        official_base_url="https://api.deepseek.com",
-        matches_model=lambda _base_url, model: model == "deepseek-tts",
-    )
-)
-register_openai_tts_protocol(
-    OpenAITtsProtocolSpec(
-        name=STEPFUN_TTS_PROTOCOL,
-        endpoint_path="/audio/speech",
-        build_body=_build_standard_openai_tts_body,
-        ensure_v1_prefix=True,
-        default_voices=STEP_TTS_DEFAULT_VOICES,
-        empty_voice_error="请选择 Step 音色",
-        max_text_length=1000,
-        max_text_error="Step 单次合成支持 1 至 1000 个字符",
-        official_base_url="https://api.stepfun.com/v1",
-        matches_model=lambda _base_url, model: model in STEP_TTS_DEFAULT_VOICES,
-    )
-)

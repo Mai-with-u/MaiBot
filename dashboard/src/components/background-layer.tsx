@@ -100,8 +100,13 @@ export function BackgroundLayer({ config, layerId }: BackgroundLayerProps) {
     }
   }, [config.assetId, getAssetUrl])
 
+  const blobUrl =
+    resolvedAssetUrl && resolvedAssetUrl.assetId === config.assetId
+      ? resolvedAssetUrl.url
+      : undefined
+
   useEffect(() => {
-    if (config.type !== 'video' || !videoRef.current) return
+    if (config.type !== 'video' || !blobUrl || !videoRef.current) return
 
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
     const apply = () => {
@@ -120,16 +125,11 @@ export function BackgroundLayer({ config, layerId }: BackgroundLayerProps) {
       mq.removeEventListener('change', apply)
       document.removeEventListener('visibilitychange', apply)
     }
-  }, [config.type])
+  }, [config.type, blobUrl])
 
   if (config.type === 'none') {
     return null
   }
-
-  const blobUrl =
-    resolvedAssetUrl && resolvedAssetUrl.assetId === config.assetId
-      ? resolvedAssetUrl.url
-      : undefined
   const filterString = buildFilterString(config.effects)
   const { overlayColor, overlayOpacity, gradientOverlay } = config.effects
   const hasMediaAsset = (config.type === 'image' || config.type === 'video') && Boolean(blobUrl)

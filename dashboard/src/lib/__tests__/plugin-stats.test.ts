@@ -90,12 +90,27 @@ describe('公共市场统计与互动', () => {
     expect(await stats.getPluginReviewIdentity()).toEqual({ username: '麦麦' })
   })
 
-  it('下载限流保留成功语义，其他上游错误保留错误信息', async () => {
+  it('用户状态读取失败时直接向上抛错，不静默吞错', async () => {
+    const stats = await loadPluginStats()
+    httpMocks.backendApi.get.mockRejectedValueOnce(new httpMocks.ApiError('service down', { status: 503 }))
+    await expect(stats.getPluginUserState('a', 'user')).rejects.toThrow('service down')
+
+    httpMocks.backendApi.get.mockRejectedValueOnce(new httpMocks.ApiError('offline', { status: 502 }))
+    await expect(stats.getPluginUserStates('user')).rejects.toThrow('offline')
+  })
+
+  it('下载限流保留成功语义，其他上游错误直接抛错或返回可读错误', async () => {
     const stats = await loadPluginStats()
     httpMocks.backendApi.post.mockRejectedValueOnce(
       new httpMocks.ApiError('limited', { status: 429 })
     )
     expect(await stats.recordPluginDownload('a')).toEqual({ success: true })
+
+    httpMocks.backendApi.post.mockRejectedValueOnce(
+      new httpMocks.ApiError('record failed', { status: 503 })
+    )
+    await expect(stats.recordPluginDownload('a')).rejects.toThrow('record failed')
+
     httpMocks.backendApi.post.mockRejectedValueOnce(
       new httpMocks.ApiError('bad', {
         status: 503,
@@ -105,6 +120,17 @@ describe('公共市场统计与互动', () => {
     expect(await stats.likePlugin('a', 'user')).toMatchObject({
       success: false,
       error: 'upstream unavailable',
+    })
+
+    httpMocks.backendApi.post.mockRejectedValueOnce(
+      new httpMocks.ApiError('corrupted', {
+        status: 500,
+        detail: { error: '损坏\uFFFD文案' },
+      })
+    )
+    expect(await stats.likePlugin('a', 'user')).toMatchObject({
+      success: false,
+      error: '点赞失败',
     })
   })
 })

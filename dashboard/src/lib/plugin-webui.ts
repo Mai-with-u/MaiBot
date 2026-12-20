@@ -3,6 +3,7 @@ import { useEffect, useSyncExternalStore } from 'react'
 
 import { getHostRuntime } from '@/host/state'
 import { onBackendUrlChanged, resolveApiPath } from '@/lib/api-base'
+import { isDeepEqual } from '@/lib/deep-equal'
 import { backendApi } from '@/lib/http'
 
 export type Scalar = string | number | boolean | null
@@ -287,6 +288,33 @@ let pending: Promise<void> | null = null
 let activeUsers = 0
 let registryTimer: number | null = null
 let unsubscribeBackend: (() => void) | null = null
+let unsubscribeVisibility: (() => void) | null = null
+
+function subscribeRegistry(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+function getRegistrySnapshot(): RegistryState {
+  return state
+}
+
+function stopRegistryPolling(): void {
+  if (registryTimer !== null) {
+    clearInterval(registryTimer)
+    registryTimer = null
+  }
+}
+
+function startRegistryPolling(): void {
+  if (registryTimer !== null || activeUsers === 0) return
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+  registryTimer = window.setInterval(() => {
+    void refreshPluginWebUI()
+  }, 30000)
+}
 
 function sameStringList(left: readonly string[], right: readonly string[]): boolean {
   if (left === right) return true
@@ -351,22 +379,26 @@ export function refreshPluginWebUI(ensureFresh = false): Promise<void> {
             'Plugin WebUI requires protocol 2; upgrade the host and dashboard together'
           )
         // 未变更的声明保留引用，注册表轮询不会中断页面中进行的操作或重置表单。
-        const extensions = response.extensions.map((extension) => {
+        const nextExtensions = response.extensions.map((extension) => {
           const unsupported = (extension.required_capabilities ?? []).filter(
             (capability) =>
               !response.capabilities.includes(capability) ||
               !WEBUI_CAPABILITIES.includes(capability)
           )
-          if (unsupported.length)
-            return {
-              ...extension,
-              compatibility_error: `Unsupported WebUI capabilities: ${unsupported.join(', ')}`,
-            }
-          const previous = state.extensions.find((item) => item.plugin_id === extension.plugin_id)
-          return previous && JSON.stringify(previous) === JSON.stringify(extension)
-            ? previous
+          const normalized: WebUIExtension = unsupported.length
+            ? {
+                ...extension,
+                compatibility_error: `Unsupported WebUI capabilities: ${unsupported.join(', ')}`,
+              }
             : extension
+          const previous = state.extensions.find((item) => item.plugin_id === normalized.plugin_id)
+          return previous && isDeepEqual(previous, normalized) ? previous : normalized
         })
+        const extensions =
+          nextExtensions.length === state.extensions.length &&
+          nextExtensions.every((item, index) => item === state.extensions[index])
+            ? state.extensions
+            : nextExtensions
         pruneCustomPageDocuments(scope, extensions)
         publish({ ...state, extensions, loading: false, error: null })
       }
@@ -391,13 +423,9 @@ export function setPluginWebUIPreferences(preferences: Preferences) {
 /** 所有导航共享一次注册表加载；定期刷新以反映插件卸载和重载。 */
 export function usePluginWebUI(enabled = false): RegistryState {
   const snapshot = useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    () => state
+    subscribeRegistry,
+    getRegistrySnapshot,
+    getRegistrySnapshot
   )
   useEffect(() => {
     if (!enabled) return
@@ -405,9 +433,21 @@ export function usePluginWebUI(enabled = false): RegistryState {
     if (activeUsers === 1) {
       publish({ ...state, preferences: readPreferences() })
       void refreshPluginWebUI()
-      registryTimer = window.setInterval(() => {
-        void refreshPluginWebUI()
-      }, 30000)
+      startRegistryPolling()
+      if (typeof document !== 'undefined') {
+        const handleVisibilityChange = () => {
+          if (document.visibilityState === 'hidden') {
+            stopRegistryPolling()
+          } else {
+            void refreshPluginWebUI()
+            startRegistryPolling()
+          }
+        }
+        document.addEventListener('visibilitychange', handleVisibilityChange)
+        unsubscribeVisibility = () => {
+          document.removeEventListener('visibilitychange', handleVisibilityChange)
+        }
+      }
       unsubscribeBackend = onBackendUrlChanged(() => {
         generation += 1
         pending = null
@@ -419,8 +459,9 @@ export function usePluginWebUI(enabled = false): RegistryState {
     return () => {
       activeUsers -= 1
       if (activeUsers === 0) {
-        if (registryTimer !== null) clearInterval(registryTimer)
-        registryTimer = null
+        stopRegistryPolling()
+        unsubscribeVisibility?.()
+        unsubscribeVisibility = null
         unsubscribeBackend?.()
         unsubscribeBackend = null
       }

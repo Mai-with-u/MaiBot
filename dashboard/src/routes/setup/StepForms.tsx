@@ -148,7 +148,7 @@ export function BotBasicForm({ config, onChange }: BotBasicFormProps) {
           id="nickname"
           placeholder={t('setupPage.forms.botBasic.nickname.placeholder')}
           value={config.nickname}
-          onChange={(e) => onChange({ ...config, nickname: e.target.value })}
+          onChange={(e) => onChange({ nickname: e.target.value })}
         />
       </div>
     </div>

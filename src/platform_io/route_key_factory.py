@@ -37,33 +37,6 @@ class RouteKeyFactory:
     )
 
     @classmethod
-    def from_platform(
-        cls,
-        platform: str,
-        *,
-        account_id: Optional[str] = None,
-        scope: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> RouteKey:
-        """根据平台名和可选 metadata 构造 ``RouteKey``。
-
-        Args:
-            platform: 平台名称。
-            account_id: 显式传入的账号 ID；若为空，则尝试从 metadata 提取。
-            scope: 显式传入的路由作用域；若为空，则尝试从 metadata 提取。
-            metadata: 可选的元数据字典。
-
-        Returns:
-            RouteKey: 构造出的规范化路由键。
-        """
-        extracted_account_id, extracted_scope = cls.extract_components(metadata)
-        return RouteKey(
-            platform=platform,
-            account_id=account_id or extracted_account_id,
-            scope=scope or extracted_scope,
-        )
-
-    @classmethod
     def from_message_dict(
         cls, message_dict: Dict[str, Any], legacy_metadata: Optional[Dict[str, Any]] = None
     ) -> RouteKey:
@@ -94,19 +67,33 @@ class RouteKeyFactory:
             scope = cls._formal_value(message_dict.get("scope"), "scope")
             return RouteKey(platform=platform, account_id=account_id, scope=scope)
 
+        formal_scope = cls._formal_value(message_dict["scope"], "scope") if "scope" in message_dict else None
+
         # 暂时兼容旧消息归属字段；下个版本移除，适配器必须迁移到顶层 account_id/scope。
         explicit_account_id, explicit_scope = cls.extract_components(message_dict)
         message_info_account_id, message_info_scope = cls.extract_components(message_info)
         metadata_account_id, metadata_scope = cls.extract_components(additional_config)
         route_account_id, route_scope = cls.extract_components(legacy_metadata)
-        logger.warning(
-            "消息使用旧版路由归属格式，请及时更新适配器，迁移到消息顶层 account_id/scope: "
-            f"platform={platform}, message_id={message_dict.get('message_id', '')}"
-        )
+        if any(
+            (
+                explicit_account_id,
+                explicit_scope,
+                message_info_account_id,
+                message_info_scope,
+                metadata_account_id,
+                metadata_scope,
+                route_account_id,
+                route_scope,
+            )
+        ):
+            logger.warning(
+                "消息使用旧版路由归属格式，请及时更新适配器，迁移到消息顶层 account_id/scope: "
+                f"platform={platform}, message_id={message_dict.get('message_id', '')}"
+            )
         return RouteKey(
             platform=platform,
             account_id=explicit_account_id or message_info_account_id or metadata_account_id or route_account_id,
-            scope=explicit_scope or message_info_scope or metadata_scope or route_scope,
+            scope=formal_scope or explicit_scope or message_info_scope or metadata_scope or route_scope,
         )
 
     @classmethod
@@ -121,11 +108,18 @@ class RouteKeyFactory:
         """
         if message.account_id is not None:
             return RouteKey(platform=message.platform, account_id=message.account_id, scope=message.scope)
-        return cls.from_message_dict({
+        additional_config = message.message_info.additional_config
+        if not additional_config:
+            return RouteKey(platform=message.platform, account_id=None, scope=message.scope)
+        route_key = cls.from_message_dict({
             "platform": message.platform,
             "message_id": message.message_id,
-            "message_info": {"additional_config": message.message_info.additional_config},
+            "scope": message.scope,
+            "message_info": {"additional_config": additional_config},
         })
+        if message.scope is not None and route_key.scope != message.scope:
+            return RouteKey(platform=route_key.platform, account_id=route_key.account_id, scope=message.scope)
+        return route_key
 
     @staticmethod
     def _formal_value(value: Any, name: str) -> Optional[str]:

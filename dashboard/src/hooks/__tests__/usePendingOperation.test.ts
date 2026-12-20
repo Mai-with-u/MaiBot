@@ -86,4 +86,62 @@ describe('usePendingOperation', () => {
     })
     expect(result.current.isConfirming).toBe(false)
   })
+
+  it('并发双击 confirm 时由 confirmingRef 拦截重入', async () => {
+    let resolveConfirm!: () => void
+    const onConfirm = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConfirm = resolve
+        })
+    )
+    const { result } = renderHook(() => usePendingOperation<number>({ onConfirm }))
+
+    act(() => result.current.submit(10))
+
+    let first!: Promise<void>
+    let second!: Promise<void>
+    act(() => {
+      first = result.current.confirm()
+      second = result.current.confirm()
+    })
+
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      resolveConfirm()
+      await Promise.all([first, second])
+    })
+    expect(result.current.pending).toBeNull()
+  })
+
+  it('confirm 执行期间切换目标或 cancel 后重提，完成时不误清当前 pending', async () => {
+    let resolveConfirm!: () => void
+    const onConfirm = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConfirm = resolve
+        })
+    )
+    const { result } = renderHook(() => usePendingOperation<number>({ onConfirm }))
+
+    act(() => result.current.submit(1))
+    let confirmPromise!: Promise<void>
+    act(() => {
+      confirmPromise = result.current.confirm()
+    })
+
+    act(() => {
+      result.current.cancel()
+      result.current.submit(1)
+    })
+
+    await act(async () => {
+      resolveConfirm()
+      await confirmPromise
+    })
+
+    expect(result.current.pending).toBe(1)
+    expect(result.current.isWaiting).toBe(true)
+  })
 })

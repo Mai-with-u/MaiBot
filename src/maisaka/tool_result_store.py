@@ -59,8 +59,7 @@ class ToolResultStore:
         """暂存一条原始结果，返回在该聊天内唯一的短编号（如 ``r3``）。"""
 
         self._purge_expired()
-        content = self._limit_content(content)
-        size = len(content.encode("utf-8"))
+        content, size = self._limit_content(content)
         next_index = self._next_index_by_session.get(session_id, 0) + 1
         self._next_index_by_session[session_id] = next_index
         result_id = f"r{next_index}"
@@ -105,11 +104,28 @@ class ToolResultStore:
         for result_id in list(session_results):
             self._drop(session_id, result_id)
 
-    def _limit_content(self, content: str) -> str:
+    def _limit_content(self, content: str) -> Tuple[str, int]:
         encoded = content.encode("utf-8")
         if len(encoded) <= self._max_item_bytes:
-            return content
-        return encoded[: self._max_item_bytes].decode("utf-8", errors="ignore")
+            return content, len(encoded)
+        end = self._max_item_bytes
+        if end <= 0:
+            return "", 0
+        # 回退到最后一个完整 UTF-8 字符边界，避免截断后再二次编码计算字节数。
+        start = end - 1
+        while start > 0 and (encoded[start] & 0xC0) == 0x80:
+            start -= 1
+        lead = encoded[start]
+        if lead < 0x80:
+            char_len = 1
+        elif lead < 0xE0:
+            char_len = 2
+        elif lead < 0xF0:
+            char_len = 3
+        else:
+            char_len = 4
+        valid_end = end if start + char_len <= end else start
+        return encoded[:valid_end].decode("utf-8"), valid_end
 
     def _purge_expired(self) -> None:
         now = self._clock()

@@ -13,8 +13,8 @@ import httpx
 import pytest
 
 from src.chat.message_receive.chat_manager import BotChatSession
-from src.chat.replyer import maisaka_generator_base as generator_module
-from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator, MaisakaReplyContext
+from src.chat.replyer import maisaka_generator as generator_module
+from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator, MaisakaReplyContext
 from src.chat.replyer.prompt_profiles import (
     _REPLY_PROMPT_PROFILES,
     ReplyPromptProfileSpec,
@@ -36,7 +36,6 @@ from src.llm_models.model_client.base_client import (
     ImageEmbeddingRequest,
     ResponseRequest,
     client_registry,
-    client_supports_reasoning_continuation,
     client_type_requires_base_url,
 )
 from src.llm_models.model_client.gemini_client import GeminiClient
@@ -269,10 +268,10 @@ def test_client_capability_flags_drive_base_url_validation(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_type", ["openai", "anthropic", "gemini"])
+@pytest.mark.parametrize("client_class", [OpenaiClient, AnthropicClient, GeminiClient])
 async def test_replyer_regenerates_on_reasoning_only_for_non_continuation_clients(
     monkeypatch: pytest.MonkeyPatch,
-    client_type: str,
+    client_class: type[BaseClient],
 ) -> None:
     monkeypatch.setattr(generator_module.global_config.debug, "save_maisaka_reasoning", False)
     monkeypatch.setattr(generator_module.global_config.experimental, "super_creative_mode", False)
@@ -305,14 +304,13 @@ async def test_replyer_regenerates_on_reasoning_only_for_non_continuation_client
 
     async def generate_response_with_context(context_factory, options):
         del options
-        client = SimpleNamespace(api_provider=SimpleNamespace(client_type=client_type))
-        assert client_supports_reasoning_continuation(client) is False
+        client = SimpleNamespace(supports_reasoning_continuation=client_class.supports_reasoning_continuation)
         items = await context_factory(client, model_info)
         seen_prompts.append(str(items[-1]))
         return queue.pop(0)
 
     model = SimpleNamespace(task_name="replyer", generate_response_with_context=generate_response_with_context)
-    generator = BaseMaisakaReplyGenerator(
+    generator = MaisakaReplyGenerator(
         chat_stream=cast(BotChatSession, SimpleNamespace(session_id="test-session", is_group_session=True)),
         llm_client_cls=lambda **kwargs: model,
         load_prompt_func=load_prompt,
@@ -323,7 +321,10 @@ async def test_replyer_regenerates_on_reasoning_only_for_non_continuation_client
     monkeypatch.setattr(
         generator,
         "_get_runtime_manager",
-        lambda: SimpleNamespace(invoke_hook=AsyncMock(side_effect=lambda name, **kw: HookDispatchResult(name, kw))),
+        lambda: SimpleNamespace(
+            has_hook_handlers=lambda _name: True,
+            invoke_hook=AsyncMock(side_effect=lambda name, **kw: HookDispatchResult(name, kw)),
+        ),
     )
 
     assert generator.generation_dependencies(model_info) == ("reply_target",)

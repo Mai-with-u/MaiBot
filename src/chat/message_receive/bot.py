@@ -2,23 +2,21 @@
 
 from asyncio import to_thread
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import traceback
 
 from maim_message import MessageBase
 
-from src.common.paths import get_instance_root
-from src.common.runtime_loop import run_on_main_loop
-from src.chat.heart_flow.heartflow_message_processor import HeartFCMessageReceiver, store_inbound_message
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
-from src.common.logger import get_logger
+from src.chat.heart_flow.heartflow_message_processor import HeartFCMessageReceiver, store_inbound_message
 from src.common.data_models.message_component_data_model import AtComponent
+from src.common.logger import get_logger
+from src.common.runtime_loop import run_on_main_loop
 from src.common.utils.utils_message import MessageUtils
-from src.common.utils.utils_session import SessionUtils
 from src.config.config import global_config
-from src.core.announcement_manager import global_announcement_manager
 from src.core.chat_pause import chat_pause_state
 from src.core.commands.plugin_management import PluginManagementCommand, match_pm_command
 from src.core.commands.pm_aliases import PM_COMMAND_ID
@@ -28,39 +26,43 @@ from src.core.local_operator import (
     is_local_operator,
     is_plugin_relayed,
 )
-from src.platform_io.dedupe import InboundDelivery, current_delivery, mark_inbound_consumed
-from src.platform_io.route_key_factory import RouteKeyFactory
 from src.core.plugin_usage import can_use_plugin
-from src.plugin_runtime.component_query import component_query_service
-from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
-from src.plugin_runtime.host.message_utils import PluginMessageUtils
-from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import (
-    HookAbortedError,
-    HookDispatchResult,
-    query_runtime_hook_handlers,
-)
-from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
 from src.maisaka.context.clear_context import (
     CLEAR_CONTEXT_COMMAND,
     is_clear_context_command,
     mark_clear_context_command,
 )
+from src.platform_io.dedupe import InboundDelivery, current_delivery, mark_inbound_consumed
+from src.platform_io.route_key_factory import RouteKeyFactory
+from src.plugin_runtime.component_query import component_query_service
+from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
+from src.plugin_runtime.hook_schema_utils import build_object_schema
+from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
+from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
+from src.plugin_runtime.host.message_utils import PluginMessageUtils
 
 from .chat_manager import chat_manager
 from .image_receive_compressor import process_received_images_in_message
 from .message import SessionMessage, get_command_text
 
-# 定义日志配置
+if TYPE_CHECKING:
+    from src.plugin_runtime.integration import PluginRuntimeManager
 
-# 获取项目根目录（假设本文件在src/chat/message_receive/下，根目录为上上上级目录）
-PROJECT_ROOT = str(get_instance_root())
-
-# 配置主程序日志格式
 logger = get_logger("chat")
 
 # 内置 /clear 命令在命令管理中的 ID
 CLEAR_COMMAND_ID = "core.clear"
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedInboundCommand:
+    """入站消息单次解析命中的未停用命令。"""
+
+    kind: Literal["adapter_lifecycle", "clear_context", "pm", "plugin"]
+    command_text: str
+    is_local_operator: bool = False
+    pm_command: Optional[str] = None
+    plugin_command_result: Optional[Tuple[Any, Dict[str, Any], Any]] = None
 
 
 def is_command_disabled(command_id: str) -> bool:
@@ -219,23 +221,14 @@ class ChatBot:
     def __init__(self) -> None:
         """初始化聊天机器人入口。"""
 
-        self.bot = None  # bot 实例引用
-        self._started = False
         self.heartflow_message_receiver = HeartFCMessageReceiver()
 
-    async def _ensure_started(self) -> None:
-        """确保所有后台任务已启动。"""
-        if not self._started:
-            logger.debug("确保ChatBot所有任务已启动")
-
-            self._started = True
-
     @staticmethod
-    def _get_runtime_manager() -> Any:
+    def _get_runtime_manager() -> "PluginRuntimeManager":
         """获取插件运行时管理器。
 
         Returns:
-            Any: 插件运行时管理器单例。
+            PluginRuntimeManager: 插件运行时管理器单例。
         """
 
         from src.plugin_runtime.integration import get_plugin_runtime_manager
@@ -277,14 +270,11 @@ class ChatBot:
         """
 
         runtime_manager = self._get_runtime_manager()
-        if not query_runtime_hook_handlers(runtime_manager, hook_name):
+        if not runtime_manager.has_hook_handlers(hook_name):
             return HookDispatchResult(hook_name=hook_name), message
 
-        received_at = message.received_at
         if hook_name == "chat.receive.after_process":
-            serialized_message = dict(
-                PluginMessageUtils._session_message_to_dict(message, include_binary_data=False)
-            )
+            serialized_message = dict(PluginMessageUtils._session_message_to_dict(message, include_binary_data=False))
         else:
             serialized_message = serialize_session_message(message)
         hook_result = await runtime_manager.invoke_hook(
@@ -292,43 +282,46 @@ class ChatBot:
             message=serialized_message,
             **kwargs,
         )
-        mutated_message = message
-        raw_message = hook_result.kwargs.get("message")
-        try:
-            modified = bool(hook_result.modified)
-        except AttributeError:
-            modified = False
-        if modified and raw_message is not None:
-            try:
-                mutated_message = deserialize_session_message(raw_message)
-            except Exception as exc:
-                logger.warning(f"Hook {hook_name} 返回的 message 无法反序列化，已忽略: {exc}")
+        raw_message = hook_result.kwargs.get("message", serialized_message)
+        if not hook_result.modified or hook_result.aborted or raw_message == serialized_message:
+            return hook_result, message
+        mutated_message = deserialize_session_message(raw_message)
         # Hook 可以修改消息内容，但主程序的接收时刻始终沿用入口记录。
-        mutated_message.received_at = received_at
+        mutated_message.received_at = message.received_at
         mutated_message.file_source = message.file_source
         return hook_result, mutated_message
 
     async def _process_commands(
-        self, message: SessionMessage, pm_command: str | None = None
-    ) -> tuple[bool, Optional[str], bool]:
+        self,
+        message: SessionMessage,
+        pm_command: Optional[str] = None,
+        *,
+        pre_resolved: Optional[_ResolvedInboundCommand] = None,
+    ) -> Tuple[bool, Optional[str], bool]:
         """分发本体管理命令和插件命令。
 
         Args:
             message: 当前待处理的会话消息。
             pm_command: 已匹配并展开别名的本体管理命令。
+            pre_resolved: 已在入站阶段单次解析完成的未停用命令结果。
 
         Returns:
-            tuple[bool, Optional[str], bool]: ``(是否命中命令, 命令响应文本, 是否继续后续处理)``。
+            Tuple[bool, Optional[str], bool]: ``(是否命中命令, 命令响应文本, 是否继续后续处理)``。
         """
-        if not is_command_target_allowed(message):
-            return False, None, True
-        if not message.processed_plain_text:
-            return False, None, True  # 没有文本内容，继续处理消息
         try:
-            text = get_command_text(message)
+            command_result: Optional[Tuple[Any, Dict[str, Any], Any]] = None
+            if pre_resolved is not None:
+                pm_command = pre_resolved.pm_command
+                command_result = pre_resolved.plugin_command_result
+            else:
+                if not is_command_target_allowed(message):
+                    return False, None, True
+                if not message.processed_plain_text:
+                    return False, None, True  # 没有文本内容，继续处理消息
+                text = get_command_text(message)
+                # 本体命令与插件命令共用权限校验、执行钩子和结果处理。
+                command_result = None if pm_command else component_query_service.find_command_by_text(text)
 
-            # 本体命令与插件命令共用权限校验、执行钩子和结果处理。
-            command_result = None if pm_command else component_query_service.find_command_by_text(text)
             if pm_command or command_result:
                 command_executor = None
                 if pm_command:
@@ -343,13 +336,7 @@ class ChatBot:
                 else:
                     return False, None, True
                 command_id = f"{plugin_name}.{command_name}"
-                if message.session_id and command_name in global_announcement_manager.get_disabled_chat_commands(
-                    message.session_id
-                ):
-                    logger.info("用户禁用的命令，跳过处理")
-                    return False, None, True
-
-                if is_command_disabled(command_id):
+                if pre_resolved is None and is_command_disabled(command_id):
                     logger.info(f"命令 {plugin_name}.{command_name} 已在命令管理中停用，按普通消息处理")
                     return False, None, True
 
@@ -466,35 +453,88 @@ class ChatBot:
             raise
 
     @staticmethod
-    def _is_command_candidate(message: SessionMessage) -> bool:
+    def _is_adapter_lifecycle_command_text(command_text: str) -> bool:
+        parts = command_text.split()
+        return parts[:1] in [["/offline"], ["/online"]] or parts == ["/list", "chat"]
+
+    @staticmethod
+    def _is_clear_context_command_text(command_text: str, message_is_local_operator: bool) -> bool:
+        if message_is_local_operator:
+            return command_text == CLEAR_CONTEXT_COMMAND or command_text.startswith(f"{CLEAR_CONTEXT_COMMAND} ")
+        return is_clear_context_command(command_text) and not is_command_disabled(CLEAR_COMMAND_ID)
+
+    @staticmethod
+    def _match_enabled_plugin_command(command_text: str) -> Optional[Tuple[Any, Dict[str, Any], Any]]:
+        if not command_text:
+            return None
+        command_result = component_query_service.find_command_by_text(command_text)
+        if command_result is None:
+            return None
+        _, _, command_info = command_result
+        if is_command_disabled(f"{command_info.plugin_name}.{command_info.name}"):
+            logger.info(f"命令 {command_info.plugin_name}.{command_info.name} 已在命令管理中停用，按普通消息处理")
+            return None
+        return command_result
+
+    @classmethod
+    def _is_command_candidate(cls, message: SessionMessage) -> bool:
         """判断消息是否会进入内置或插件命令链。"""
 
         if not is_command_target_allowed(message):
             return False
         command_text = get_command_text(message)
-        if command_text.split()[:1] in [["/offline"], ["/online"]] or command_text.split() == ["/list", "chat"]:
+        if cls._is_adapter_lifecycle_command_text(command_text):
             return True
 
         message_is_local_operator = is_local_operator(
             message.platform,
             message.message_info.additional_config,
         )
-        if message_is_local_operator:
-            if command_text == CLEAR_CONTEXT_COMMAND or command_text.startswith(f"{CLEAR_CONTEXT_COMMAND} "):
-                return True
-        elif is_clear_context_command(command_text) and not is_command_disabled(CLEAR_COMMAND_ID):
+        if cls._is_clear_context_command_text(command_text, message_is_local_operator):
             return True
 
-        command_result = component_query_service.find_command_by_text(command_text)
-        if command_result is None:
-            return False
-        _, _, command_info = command_result
-        if is_command_disabled(f"{command_info.plugin_name}.{command_info.name}"):
-            return False
-        return not (
-            message.session_id
-            and command_info.name in global_announcement_manager.get_disabled_chat_commands(message.session_id)
+        return cls._match_enabled_plugin_command(command_text) is not None
+
+    async def _resolve_inbound_command(self, message: SessionMessage) -> Optional[_ResolvedInboundCommand]:
+        """单次解析入站消息命中的未停用内置或插件命令。"""
+
+        if not is_command_target_allowed(message):
+            return None
+        command_text = get_command_text(message)
+        if not command_text:
+            return None
+
+        message_is_local_operator = is_local_operator(
+            message.platform,
+            message.message_info.additional_config,
         )
+        if self._is_adapter_lifecycle_command_text(command_text):
+            return _ResolvedInboundCommand(
+                kind="adapter_lifecycle",
+                command_text=command_text,
+                is_local_operator=message_is_local_operator,
+            )
+        if self._is_clear_context_command_text(command_text, message_is_local_operator):
+            return _ResolvedInboundCommand(
+                kind="clear_context",
+                command_text=command_text,
+                is_local_operator=message_is_local_operator,
+            )
+        pm_command = await match_pm_command(command_text)
+        if pm_command is not None:
+            return _ResolvedInboundCommand(
+                kind="pm",
+                command_text=command_text,
+                pm_command=pm_command,
+            )
+        plugin_command_result = self._match_enabled_plugin_command(command_text)
+        if plugin_command_result is not None:
+            return _ResolvedInboundCommand(
+                kind="plugin",
+                command_text=command_text,
+                plugin_command_result=plugin_command_result,
+            )
+        return None
 
     async def _process_clear_context_command(self, message: SessionMessage) -> bool:
         """处理内置 ``/clear`` 指令并清空当前聊天流的 Maisaka 上下文。"""
@@ -505,16 +545,23 @@ class ChatBot:
             message.platform,
             message.message_info.additional_config,
         )
-        # 本地调试终端始终可用 /clear；普通用户侧由命令管理的启用开关决定。
-        if not message_is_local_operator and is_command_disabled(CLEAR_COMMAND_ID):
-            return False
-
         command_text = get_command_text(message)
-        if message_is_local_operator:
-            if command_text != CLEAR_CONTEXT_COMMAND and not command_text.startswith(f"{CLEAR_CONTEXT_COMMAND} "):
-                return False
-        elif not is_clear_context_command(command_text):
+        if not self._is_clear_context_command_text(command_text, message_is_local_operator):
             return False
+        return await self._execute_clear_context_command(
+            message,
+            command_text=command_text,
+            message_is_local_operator=message_is_local_operator,
+        )
+
+    async def _execute_clear_context_command(
+        self,
+        message: SessionMessage,
+        *,
+        command_text: str,
+        message_is_local_operator: bool,
+    ) -> bool:
+        """执行已解析的内置 ``/clear`` 指令。"""
 
         if not has_command_permission(
             "core.clear",
@@ -607,16 +654,29 @@ class ChatBot:
         if not is_command_target_allowed(message):
             return False
         command = get_command_text(message)
-        parts = command.split()
-        if parts[:1] not in [["/offline"], ["/online"]] and parts != ["/list", "chat"]:
+        if not self._is_adapter_lifecycle_command_text(command):
             return False
-
-        from src.services.send_service import text_to_stream
-
         message_is_local_operator = is_local_operator(
             message.platform,
             message.message_info.additional_config,
         )
+        return await self._execute_adapter_lifecycle_command(
+            message,
+            command=command,
+            message_is_local_operator=message_is_local_operator,
+        )
+
+    async def _execute_adapter_lifecycle_command(
+        self,
+        message: SessionMessage,
+        *,
+        command: str,
+        message_is_local_operator: bool,
+    ) -> bool:
+        """执行已解析的管理员适配器与聊天暂停指令。"""
+
+        parts = command.split()
+        from src.services.send_service import text_to_stream
         if not has_plugin_management_permission(
             message.platform,
             message.message_info.user_info.user_id,
@@ -792,31 +852,6 @@ class ChatBot:
         logger.info(f"命令处理完成，跳过后续消息处理: {cmd_result}")
         return True
 
-    async def handle_notice_message(self, message: SessionMessage) -> bool:
-        """处理通知类消息（戳一戳、撤回、禁言、入群退群等）。
-
-        适配器通过 ``is_notify`` 字段标识通知消息，同时通过
-        ``additional_config`` 中的 ``napcat_notice_type``、``napcat_notice_sub_type``
-        和 ``napcat_notice_payload`` 携带原始通知事件的详细信息。
-
-        Args:
-            message: 当前通知消息（已由适配器设置 ``is_notify=True``）。
-
-        Returns:
-            bool: 当前消息是通知消息时返回 ``True``，否则返回 ``False``。
-        """
-
-        if not message.is_notify:
-            return False
-
-        additional_config = message.message_info.additional_config
-        if not isinstance(additional_config, dict):
-            return False
-
-        # 通知消息由适配器完整格式化（含 [事件-xxx] 前缀及详情），
-        # 此处仅做类型识别，具体文本由消息正常链路输出，避免重复日志。
-        return True
-
     async def echo_message_process(self, raw_data: Dict[str, Any]) -> None:
         """处理消息回送 ID 对应关系。
 
@@ -856,8 +891,6 @@ class ChatBot:
             message_data: 适配器整理后的统一消息字典。
         """
         received_at = datetime.now()
-        # 确保所有任务已启动
-        await self._ensure_started()
 
         if not isinstance(message_data, dict):
             logger.error(f"预处理消息失败: 入站消息必须为 dict，实际类型为 {type(message_data).__name__}")
@@ -906,17 +939,12 @@ class ChatBot:
 
     async def _receive_with_migration_gate(self, message: SessionMessage) -> None:
         """迁移期间等待该聊天流恢复，消息仍由原入站协程持有。"""
-        from src.services.chat_migration_gate import chat_migration_gate
         from src.person_info.identity import normalize_message_identity
+        from src.services.chat_migration_gate import chat_migration_gate
 
         await to_thread(normalize_message_identity, message)
-        route = RouteKeyFactory.from_session_message(message)
-        group = message.message_info.group_info
-        session_id = SessionUtils.calculate_session_id(
-            message.platform, user_id=message.message_info.user_info.user_id,
-            group_id=group.group_id if group else None,
-            account_id=route.account_id, scope=route.scope,
-        )
+        session_id = chat_manager.resolve_inbound_session_id(message)
+        message.session_id = session_id
         async with chat_migration_gate.activity(session_id):
             await self._receive_message(message)
 
@@ -930,20 +958,9 @@ class ChatBot:
         if message.received_at is None:
             message.received_at = datetime.now()
         try:
-            group_info = message.message_info.group_info
-            user_info = message.message_info.user_info
-            route_key = RouteKeyFactory.from_session_message(message)
-            account_id, scope = route_key.account_id, route_key.scope
+            if not message.session_id:
+                message.session_id = chat_manager.resolve_inbound_session_id(message)
 
-            session_id = SessionUtils.calculate_session_id(
-                message.platform,
-                user_id=message.message_info.user_info.user_id,
-                group_id=group_info.group_id if group_info else None,
-                account_id=account_id,
-                scope=scope,
-            )
-
-            message.session_id = session_id  # 正确初始化session_id
             image_process_report = await to_thread(
                 process_received_images_in_message,
                 message.raw_message.components,
@@ -974,14 +991,6 @@ class ChatBot:
                 logger.info(f"消息 {message.message_id} 在预处理前中止：{HookAbortedError(before_process_result)}")
                 return
 
-            group_info = message.message_info.group_info
-            user_info = message.message_info.user_info
-            route_key = RouteKeyFactory.from_session_message(message)
-            account_id, scope = route_key.account_id, route_key.scope
-
-            # 通知消息（戳一戳、撤回、禁言等）由适配器标记 is_notify=True，
-            await self.handle_notice_message(message)
-
             # 处理消息内容，识别表情包等二进制数据并转化为文本描述。
             # 如果 Maisaka 需要直接消费图片，会在后续构建 prompt 时按需回填图片二进制数据，
             # 这里不再复制整条原始消息。
@@ -1001,19 +1010,10 @@ class ChatBot:
             group_info = message.message_info.group_info
             user_info = message.message_info.user_info
 
-            # 平台层的 @ 检测由底层 is_mentioned_bot_in_message 统一处理；此处不做用户名硬编码匹配
-
-            # 已注册命令优先进入命令链；普通消息仍需先通过聊天过滤。
+            # 已注册且未停用的命令优先进入命令链；普通消息仍需先通过聊天过滤。
             text = message.processed_plain_text or ""
-            pm_command = (
-                await match_pm_command(get_command_text(message))
-                if is_command_target_allowed(message) else None
-            )
-            if pm_command and message.session_id:
-                disabled_commands = global_announcement_manager.get_disabled_chat_commands(message.session_id)
-                if PM_COMMAND_ID.rsplit(".", 1)[1] in disabled_commands:
-                    pm_command = None
-            if not pm_command and not self._is_command_candidate(message):
+            resolved_command = await self._resolve_inbound_command(message)
+            if resolved_command is None:
                 is_banned, word = MessageUtils.check_ban_words(text)
                 if is_banned:
                     chat_name = group_info.group_name if group_info else "私聊"
@@ -1041,39 +1041,39 @@ class ChatBot:
 
             await get_file_service().ingest(message)
 
-            # message.update_chat_stream(chat)
+            if resolved_command is not None:
+                if resolved_command.kind == "adapter_lifecycle":
+                    await self._execute_adapter_lifecycle_command(
+                        message,
+                        command=resolved_command.command_text,
+                        message_is_local_operator=resolved_command.is_local_operator,
+                    )
+                    return
 
-            if await self._process_adapter_lifecycle_command(message):
-                return
+                # 调试用内置指令需要先写入持久化清理边界，再停止当前运行时，
+                # 避免并发消息或进程重启重新带回清理前的短期上下文。
+                if resolved_command.kind == "clear_context":
+                    await self._execute_clear_context_command(
+                        message,
+                        command_text=resolved_command.command_text,
+                        message_is_local_operator=resolved_command.is_local_operator,
+                    )
+                    return
 
-            # 调试用内置指令需要先写入持久化清理边界，再停止当前运行时，
-            # 避免并发消息或进程重启重新带回清理前的短期上下文。
-            if await self._process_clear_context_command(message):
-                return
+                # 命令处理 - 分发本体管理命令及插件注册的命令。
+                # 命令处理器内部自行决定是否回复消息，这里只负责流程分发与拦截。
+                is_command, cmd_result, continue_process = await self._process_commands(
+                    message,
+                    pre_resolved=resolved_command,
+                )
 
-            # 命令处理 - 分发本体管理命令及插件注册的命令。
-            # 命令处理器内部自行决定是否回复消息，这里只负责流程分发与拦截。
-            is_command, cmd_result, continue_process = await self._process_commands(message, pm_command)
+                # 如果是命令且不需要继续处理，则直接返回，避免落入 HeartFlow / MaiSaka。
+                if is_command and await self._handle_command_processing_result(message, cmd_result, continue_process):
+                    return
 
-            # 如果是命令且不需要继续处理，则直接返回，避免落入 HeartFlow / MaiSaka。
-            if is_command and await self._handle_command_processing_result(message, cmd_result, continue_process):
-                return
-
-            # continue_flag, modified_message = await events_manager.handle_mai_events(EventType.ON_MESSAGE, message)
-            # if not continue_flag:
-            #     return
-            # if modified_message and modified_message._modify_flags.modify_plain_text:
-            #     message.processed_plain_text = modified_message.plain_text
-
-            async def preprocess():
-                if group_info is None:
-                    logger.debug("[私聊]检测到私聊消息，路由到 Maisaka")
-                    await self.heartflow_message_receiver.process_message(message)
-                else:
-                    logger.debug("[群聊]检测到群聊消息，路由到 Maisaka")
-                    await self.heartflow_message_receiver.process_message(message)
-
-            await preprocess()
+            chat_kind = "私聊" if group_info is None else "群聊"
+            logger.debug(f"[{chat_kind}]检测到{chat_kind}消息，路由到 Maisaka")
+            await self.heartflow_message_receiver.process_message(message)
 
         except Exception as exc:
             exc.add_note(f"预处理消息失败: message_id={message.message_id}")

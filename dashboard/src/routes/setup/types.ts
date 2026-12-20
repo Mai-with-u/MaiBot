@@ -13,13 +13,9 @@ export interface BasicSetupConfig {
   desktop_pet_enabled: boolean
 }
 
-// 步骤1：Bot基础信息
+// 步骤1：昵称
 export interface BotBasicConfig {
-  platform: string // Primary platform name (normalized, lowercase)
-  qq_account: string // QQ account
-  platforms: string[] // Other platform accounts "platform:account"
   nickname: string
-  alias_names: string[]
 }
 
 // 步骤2：人格配置
@@ -27,8 +23,6 @@ export interface PersonalityConfig {
   personality: string
   behavior_style: string
   reply_style: string
-  multiple_reply_style: string[]
-  multiple_probability: number
 }
 
 // 步骤3：API 提供商配置

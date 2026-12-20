@@ -9,6 +9,14 @@ from src.services import memory_flow_service as flow
 from src.services.memory_service import MemoryService
 
 
+def _chat_message(timestamp: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        session_id="chat",
+        timestamp=timestamp,
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id=""), group_info=None),
+    )
+
+
 @pytest.fixture
 def summary(monkeypatch):
     service = flow.ChatSummaryWritebackService()
@@ -40,7 +48,7 @@ async def test_host_queue_and_rejection_keep_the_completed_cursor(monkeypatch, t
     monkeypatch.setattr(flow.global_config.a_memorix.integration, "chat_summary_writeback_message_threshold", 3)
     service = flow.ChatSummaryWritebackService()
     for timestamp in (3, 4):
-        await service._handle_message(SimpleNamespace(session_id="chat", timestamp=timestamp))
+        await service._handle_message(_chat_message(timestamp))
     assert len(host._startup_queue_pending_records()) == 1
     assert service._states["chat"].last_trigger_message_count == 0
 
@@ -72,7 +80,7 @@ async def test_restore_prefers_completed_checkpoint_and_surfaces_storage_failure
     store.get_summary_checkpoint_count.side_effect = RuntimeError("读取检查点失败")
     monkeypatch.setattr(flow, "count_messages", lambda **kwargs: 12)
     with pytest.raises(RuntimeError, match="读取检查点失败"):
-        await service._handle_message(SimpleNamespace(session_id="chat", timestamp=12))
+        await service._handle_message(_chat_message(12))
     assert "chat" not in service._states
 
 
@@ -87,10 +95,10 @@ async def test_failed_window_retries_original_bounds_before_processing_new_messa
     )
     monkeypatch.setattr(flow.memory_service, "_invoke", invoke)
 
-    await summary._handle_message(SimpleNamespace(session_id="chat", timestamp=6))
+    await summary._handle_message(_chat_message(6))
     state = summary._states["chat"]
     assert state.last_trigger_message_count == 3
-    await summary._handle_message(SimpleNamespace(session_id="chat", timestamp=9))
+    await summary._handle_message(_chat_message(9))
     first, retry, latest = invoke.await_args_list
     assert first == retry
     assert retry.args[1]["time_end"] == 6
@@ -112,7 +120,7 @@ async def test_startup_queue_waits_for_replay_and_only_retries_unfinished_window
     monkeypatch.setattr(flow.memory_service, "_invoke", invoke)
     monkeypatch.setattr(flow, "get_runtime_kernel", lambda: None)
     for timestamp in (6, 7):
-        await summary._handle_message(SimpleNamespace(session_id="chat", timestamp=timestamp))
+        await summary._handle_message(_chat_message(timestamp))
     invoke.assert_awaited_once()
     state = summary._states["chat"]
     assert state.last_trigger_message_count == 3
@@ -121,11 +129,11 @@ async def test_startup_queue_waits_for_replay_and_only_retries_unfinished_window
     monkeypatch.setattr(flow, "get_runtime_kernel", lambda: SimpleNamespace(metadata_store=metadata))
     startup = asyncio.create_task(asyncio.sleep(0))
     monkeypatch.setattr(flow.memory_service_module.a_memorix_host_service, "_startup_task", startup)
-    await summary._handle_message(SimpleNamespace(session_id="chat", timestamp=8))
+    await summary._handle_message(_chat_message(8))
     metadata.get_summary_checkpoint_count.assert_not_called()
     invoke.assert_awaited_once()
     await startup
-    await summary._handle_message(SimpleNamespace(session_id="chat", timestamp=8))
+    await summary._handle_message(_chat_message(8))
     metadata.get_summary_checkpoint_count.assert_called_once_with("chat")
     assert invoke.await_count == (1 if replayed else 2)
     assert invoke.await_args == invoke.await_args_list[0]
@@ -143,7 +151,7 @@ async def test_startup_queue_waits_for_replay_and_only_retries_unfinished_window
 )
 async def test_skipped_by_policy_does_not_move_completed_cursor(monkeypatch, summary, receipt):
     monkeypatch.setattr(flow.memory_service, "_invoke", AsyncMock(return_value=receipt))
-    await summary._handle_message(SimpleNamespace(session_id="chat", timestamp=6))
+    await summary._handle_message(_chat_message(6))
     state = summary._states["chat"]
     assert state.last_trigger_message_count == 3
     assert state.pending_window is None

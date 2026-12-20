@@ -23,7 +23,8 @@ export interface DesktopPetStatus {
   thinking: boolean
   /** 最近一次显示的气泡文字，没有时为空 */
   bubble: string
-  todos: { pending: number; items: DesktopPetTodo[] }
+  /** 桌宠关闭或日程读取失败时没有待办快照。 */
+  todos: { pending: number; items: DesktopPetTodo[] } | null
 }
 
 export function getDesktopPetStatus(signal?: AbortSignal) {
@@ -40,7 +41,9 @@ export const desktopPetStatusQueryOptions = queryOptions({
 })
 
 export function setDesktopPetVisible(visible: boolean) {
-  return backendApi.post<DesktopPetStatus>(`${root}/visibility`, { body: { visible } })
+  return backendApi.post<Omit<DesktopPetStatus, 'todos'>>(`${root}/visibility`, {
+    body: { visible },
+  })
 }
 
 export function restartDesktopPet() {

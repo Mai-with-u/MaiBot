@@ -12,7 +12,8 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from inspect import isawaitable
-from typing import Any, Dict, Iterator, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional
+from uuid import uuid4
 
 import asyncio
 import base64
@@ -44,12 +45,11 @@ from src.platform_io import DeliveryBatch, DriverKind, get_platform_io_manager
 from src.platform_io.route_key_factory import RouteKeyFactory
 from src.plugin_runtime.hook_payloads import deserialize_session_message, serialize_session_message
 from src.plugin_runtime.hook_schema_utils import build_object_schema
-from src.plugin_runtime.host.hook_dispatcher import (
-    HookAbortedError,
-    HookDispatchResult,
-    query_runtime_hook_handlers,
-)
+from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookDispatchResult
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
+
+if TYPE_CHECKING:
+    from src.plugin_runtime.integration import PluginRuntimeManager
 
 logger = get_logger("send_service")
 
@@ -194,32 +194,16 @@ def register_send_service_hook_specs(registry: HookSpecRegistry) -> List[HookSpe
     )
 
 
-def _get_runtime_manager() -> Any:
+def _get_runtime_manager() -> "PluginRuntimeManager":
     """获取插件运行时管理器。
 
     Returns:
-        Any: 插件运行时管理器单例。
+        PluginRuntimeManager: 插件运行时管理器单例。
     """
 
     from src.plugin_runtime.integration import get_plugin_runtime_manager
 
     return get_plugin_runtime_manager()
-
-
-def _coerce_bool(value: Any, default: bool) -> bool:
-    """将任意值安全转换为布尔值。
-
-    Args:
-        value: 待转换的值。
-        default: 当值为空时使用的默认值。
-
-    Returns:
-        bool: 转换后的布尔值。
-    """
-
-    if value is None:
-        return default
-    return bool(value)
 
 
 async def _invoke_send_hook(
@@ -239,7 +223,7 @@ async def _invoke_send_hook(
     """
 
     runtime_manager = _get_runtime_manager()
-    has_handlers = query_runtime_hook_handlers(runtime_manager, hook_name)
+    has_handlers = runtime_manager.has_hook_handlers(hook_name)
     needs_pet_push = hook_name == "send_service.after_send" and bool(kwargs.get("sent"))
     if not has_handlers and not needs_pet_push:
         return HookDispatchResult(hook_name=hook_name), message
@@ -258,25 +242,22 @@ async def _invoke_send_hook(
         message=serialized_message,
         **kwargs,
     )
-    mutated_message = message
-    raw_message = hook_result.kwargs.get("message")
-    try:
-        modified = bool(hook_result.modified)
-    except AttributeError:
-        modified = False
-    if modified and hook_name != "send_service.after_send" and raw_message is not None:
-        try:
-            mutated_message = deserialize_session_message(raw_message)
-        except Exception as exc:
-            logger.warning(f"Hook {hook_name} 返回的 message 无法反序列化，已忽略: {exc}")
-    return hook_result, mutated_message
+    raw_message = hook_result.kwargs.get("message", serialized_message)
+    if hook_result.modified and not hook_result.aborted and raw_message != serialized_message:
+        message = deserialize_session_message(raw_message)
+    return hook_result, message
 
 
-def _inherit_platform_io_route_metadata(target_stream: BotChatSession) -> Dict[str, object]:
+def _inherit_platform_io_route_metadata(
+    target_stream: BotChatSession,
+    *,
+    resolved_transport_user_id: Optional[str] = None,
+) -> Dict[str, object]:
     """从目标会话继承 Platform IO 路由元数据。
 
     Args:
         target_stream: 当前消息要发送到的会话对象。
+        resolved_transport_user_id: 可选的预解析私聊传输用户 ID；未传入时同步回退解析。
 
     Returns:
         Dict[str, object]: 可安全透传到出站消息 ``additional_config`` 中的
@@ -303,13 +284,30 @@ def _inherit_platform_io_route_metadata(target_stream: BotChatSession) -> Dict[s
         inherited_metadata["platform_io_target_group_id"] = normalized_group_id
 
     if target_stream.user_id and (normalized_user_id := str(target_stream.user_id).strip()):
-        from src.person_info.identity import resolve_private_transport_user
+        if resolved_transport_user_id is None:
+            from src.person_info.identity import resolve_private_transport_user
 
-        inherited_metadata["platform_io_target_user_id"] = resolve_private_transport_user(
-            target_stream.platform, normalized_user_id, target_stream.account_id, target_stream.scope,
-        )
+            resolved_transport_user_id = resolve_private_transport_user(
+                target_stream.platform, normalized_user_id, target_stream.account_id, target_stream.scope,
+            )
+        inherited_metadata["platform_io_target_user_id"] = resolved_transport_user_id
 
     return inherited_metadata
+
+
+async def _resolve_private_transport_user_async(target_stream: BotChatSession) -> Optional[str]:
+    """在工作线程解析私聊目标传输身份，避免别名库读取阻塞事件循环。"""
+    if not target_stream.user_id or not (normalized_user_id := str(target_stream.user_id).strip()):
+        return None
+    from src.person_info.identity import resolve_private_transport_user
+
+    return await asyncio.to_thread(
+        resolve_private_transport_user,
+        target_stream.platform,
+        normalized_user_id,
+        target_stream.account_id,
+        target_stream.scope,
+    )
 
 
 def _build_binary_component_from_base64(component_type: str, raw_data: str) -> StandardMessageComponents:
@@ -382,18 +380,6 @@ def _build_message_sequence_from_custom_message(
     )
 
 
-def _clone_message_sequence(message_sequence: MessageSequence) -> MessageSequence:
-    """复制消息组件序列，避免原对象被发送流程修改。
-
-    Args:
-        message_sequence: 原始消息组件序列。
-
-    Returns:
-        MessageSequence: 深拷贝后的消息组件序列。
-    """
-    return deepcopy(message_sequence)
-
-
 def _detect_outbound_message_flags(message_sequence: MessageSequence) -> Dict[str, bool]:
     """根据消息组件序列推断出站消息标记。
 
@@ -439,31 +425,7 @@ def _describe_message_sequence(message_sequence: MessageSequence) -> str:
         custom_type = str(component.data.get("type") or "").strip()
         return custom_type or "dict"
 
-    if isinstance(component, TextComponent):
-        return component.format_name
-
-    if isinstance(component, ImageComponent):
-        return component.format_name
-
-    if isinstance(component, EmojiComponent):
-        return component.format_name
-
-    if isinstance(component, VoiceComponent):
-        return component.format_name
-
-    if isinstance(component, FileComponent):
-        return component.format_name
-
-    if isinstance(component, AtComponent):
-        return component.format_name
-
-    if isinstance(component, ReplyComponent):
-        return component.format_name
-
-    if isinstance(component, ForwardNodeComponent):
-        return component.format_name
-
-    return "unknown"
+    return component.format_name
 
 
 def _build_processed_plain_text(message: SessionMessage) -> str:
@@ -543,6 +505,8 @@ def _build_outbound_session_message(
     processed_plain_text: str = "",
     reply_message: Optional[MaiMessage] = None,
     selected_expressions: Optional[List[int]] = None,
+    *,
+    resolved_transport_user_id: Optional[str] = None,
 ) -> Optional[SessionMessage]:
     """根据目标会话构建待发送的内部消息对象。
 
@@ -562,35 +526,19 @@ def _build_outbound_session_message(
         logger.error(f"[SendService] 未找到聊天流: {stream_id}")
         return None
 
-    effective_account_id = str(target_stream.account_id or "").strip() or None
-    effective_scope = str(target_stream.scope or "").strip() or None
-    if effective_account_id is None or effective_scope is None:
-        target_id = str((target_stream.group_id if target_stream.is_group_session else target_stream.user_id) or "").strip()
-        if target_id:
-            normalized_platform = str(target_stream.platform or "").strip().lower()
-            matching_routes = {
-                (
-                    str(candidate.account_id).strip(),
-                    str(candidate.scope or "").strip() or None,
-                )
-                for candidate in _chat_manager.sessions.values()
-                if str(candidate.platform or "").strip().lower() == normalized_platform
-                and candidate.is_group_session == target_stream.is_group_session
-                and str((candidate.group_id if candidate.is_group_session else candidate.user_id) or "").strip()
-                == target_id
-                and str(candidate.account_id or "").strip()
-                and (effective_account_id is None or str(candidate.account_id).strip() == effective_account_id)
-                and (effective_scope is None or (str(candidate.scope or "").strip() or None) == effective_scope)
-            }
-            if len(matching_routes) == 1:
-                matched_account, matched_scope = next(iter(matching_routes))
-                effective_account_id = effective_account_id or matched_account
-                effective_scope = effective_scope if effective_scope is not None else matched_scope
-            elif len(matching_routes) > 1 and effective_account_id is None:
-                logger.error(
-                    f"[SendService] 聊天流 {stream_id} 缺少 account_id，且同目标存在多个账号会话，拒绝猜测发送身份"
-                )
-                return None
+    target_id = str((target_stream.group_id if target_stream.is_group_session else target_stream.user_id) or "").strip()
+    effective_account_id, effective_scope, ambiguous = _chat_manager.resolve_unique_outbound_route(
+        platform=target_stream.platform,
+        target_id=target_id,
+        is_group=target_stream.is_group_session,
+        account_id=target_stream.account_id,
+        scope=target_stream.scope,
+    )
+    if ambiguous:
+        logger.error(
+            f"[SendService] 聊天流 {stream_id} 缺少 account_id，且同目标存在多个账号会话，拒绝猜测发送身份"
+        )
+        return None
 
     bot_user_id = get_bot_account(target_stream.platform, effective_account_id)
     if not bot_user_id:
@@ -598,8 +546,8 @@ def _build_outbound_session_message(
         return None
 
     current_time = time.time()
-    message_id = f"send_api_{int(current_time * 1000)}"
-    anchor_message = reply_message.deepcopy() if reply_message is not None else None
+    # 适配器的异步回送可能只有临时 ID，同一毫秒发送的多条消息也要能独立定位。
+    message_id = f"send_api_{uuid4().hex}"
 
     group_info: Optional[GroupInfo] = None
     if target_stream.group_id:
@@ -617,7 +565,10 @@ def _build_outbound_session_message(
             group_name=group_name,
         )
 
-    additional_config: Dict[str, object] = _inherit_platform_io_route_metadata(target_stream)
+    additional_config: Dict[str, object] = _inherit_platform_io_route_metadata(
+        target_stream,
+        resolved_transport_user_id=resolved_transport_user_id,
+    )
     if selected_expressions is not None:
         additional_config["selected_expressions"] = selected_expressions
 
@@ -636,12 +587,12 @@ def _build_outbound_session_message(
         group_info=group_info,
         additional_config=additional_config,
     )
-    outbound_message.raw_message = _clone_message_sequence(message_sequence)
+    outbound_message.raw_message = deepcopy(message_sequence)
     outbound_message.session_id = target_stream.session_id
     outbound_message.processed_plain_text = processed_plain_text.strip() or _build_processed_plain_text(
         outbound_message
     )
-    outbound_message.reply_to = anchor_message.message_id if anchor_message is not None else None
+    outbound_message.reply_to = reply_message.message_id if reply_message is not None else None
     message_flags = _detect_outbound_message_flags(outbound_message.raw_message)
     outbound_message.is_emoji = message_flags["is_emoji"]
     outbound_message.is_picture = message_flags["is_picture"]
@@ -937,42 +888,32 @@ async def _send_via_platform_io(
         return None
 
     before_kwargs = before_send_result.kwargs
-    typing = _coerce_bool(before_kwargs.get("typing"), typing)
-    set_reply = _coerce_bool(before_kwargs.get("set_reply"), set_reply)
-    storage_message = _coerce_bool(before_kwargs.get("storage_message"), storage_message)
-    show_log = _coerce_bool(before_kwargs.get("show_log"), show_log)
+    if before_kwargs.get("typing") is not None:
+        typing = bool(before_kwargs["typing"])
+    if before_kwargs.get("set_reply") is not None:
+        set_reply = bool(before_kwargs["set_reply"])
+    if before_kwargs.get("storage_message") is not None:
+        storage_message = bool(before_kwargs["storage_message"])
+    if before_kwargs.get("show_log") is not None:
+        show_log = bool(before_kwargs["show_log"])
     raw_reply_message_id = before_kwargs.get("reply_message_id", reply_message_id)
     reply_message_id = None if raw_reply_message_id in {None, ""} else str(raw_reply_message_id)
 
     platform_io_manager = get_platform_io_manager()
-    try:
-        await platform_io_manager.ensure_send_pipeline_ready()
-    except Exception as exc:
-        logger.error(f"[SendService] 准备 Platform IO 发送管线失败: {exc}", exc_info=True)
-        return None
-
-    try:
-        route_key = platform_io_manager.resolve_outbound_route_key(message)
-    except Exception as exc:
-        logger.warning(f"[SendService] 根据消息构造 Platform IO 路由键失败: {exc}")
-        return None
-
-    try:
-        await _prepare_message_for_platform_io(
-            message,
-            typing=typing,
-            set_reply=set_reply,
-            reply_message_id=reply_message_id,
-            reply_message=reply_message,
-        )
-        delivery_batch = await platform_io_manager.send_message(
-            message,
-            route_key,
-            metadata={"show_log": False},
-        )
-    except Exception as exc:
-        logger.error(f"[SendService] Platform IO 发送异常: {exc}", exc_info=True)
-        return None
+    await platform_io_manager.ensure_send_pipeline_ready()
+    route_key = platform_io_manager.resolve_outbound_route_key(message)
+    await _prepare_message_for_platform_io(
+        message,
+        typing=typing,
+        set_reply=set_reply,
+        reply_message_id=reply_message_id,
+        reply_message=reply_message,
+    )
+    delivery_batch = await platform_io_manager.send_message(
+        message,
+        route_key,
+        metadata={"show_log": False},
+    )
 
     sent = delivery_batch.has_success
     if sent:
@@ -1073,89 +1014,6 @@ async def send_session_message_with_message(
     return sent_message
 
 
-async def send_session_message(
-    message: SessionMessage,
-    *,
-    typing: bool = False,
-    set_reply: bool = False,
-    reply_message_id: Optional[str] = None,
-    reply_message: Optional[MaiMessage] = None,
-    storage_message: bool = True,
-    show_log: bool = True,
-    sync_to_maisaka_history: bool = False,
-    maisaka_source_kind: str = "outbound_send",
-) -> bool:
-    """统一发送一条内部消息。
-
-    该方法是内部模块的统一发送入口：
-
-    1. 构造并维护内部消息对象。
-    2. 由 Platform IO 统一决定走插件链还是 legacy 旧链。
-    3. send service 不再自行判断底层发送路径。
-
-    Args:
-        message: 待发送的内部消息对象。
-        typing: 是否模拟打字等待。
-        set_reply: 是否设置引用回复。
-        reply_message_id: 被引用消息的 ID。
-        storage_message: 发送成功后是否写入数据库。
-        show_log: 是否输出发送日志。
-
-    Returns:
-        bool: 发送成功时返回 ``True``，否则返回 ``False``。
-    """
-    if not message.message_id:
-        logger.error("[SendService] 消息缺少 message_id，无法发送")
-        raise ValueError("消息缺少 message_id，无法发送")
-
-    return (
-        await send_session_message_with_message(
-            message,
-            typing=typing,
-            set_reply=set_reply,
-            reply_message_id=reply_message_id,
-            reply_message=reply_message,
-            storage_message=storage_message,
-            show_log=show_log,
-            sync_to_maisaka_history=sync_to_maisaka_history,
-            maisaka_source_kind=maisaka_source_kind,
-        )
-        is not None
-    )
-
-
-async def _send_to_target(
-    message_sequence: MessageSequence,
-    stream_id: str,
-    processed_plain_text: str = "",
-    typing: bool = False,
-    set_reply: bool = False,
-    reply_message: Optional[MaiMessage] = None,
-    storage_message: bool = True,
-    show_log: bool = True,
-    selected_expressions: Optional[List[int]] = None,
-    sync_to_maisaka_history: bool = False,
-    maisaka_source_kind: str = "outbound_send",
-) -> bool:
-    """向指定目标构建并发送消息，并返回是否发送成功。"""
-    return (
-        await _send_to_target_with_message(
-            message_sequence=message_sequence,
-            stream_id=stream_id,
-            processed_plain_text=processed_plain_text,
-            typing=typing,
-            set_reply=set_reply,
-            reply_message=reply_message,
-            storage_message=storage_message,
-            show_log=show_log,
-            selected_expressions=selected_expressions,
-            sync_to_maisaka_history=sync_to_maisaka_history,
-            maisaka_source_kind=maisaka_source_kind,
-        )
-        is not None
-    )
-
-
 async def _send_to_target_with_message(
     message_sequence: MessageSequence,
     stream_id: str,
@@ -1199,15 +1057,20 @@ async def _send_to_target_with_message(
         if show_log:
             logger.debug(f"[SendService] 发送{_describe_message_sequence(message_sequence)}消息到 {stream_id}")
 
-        if _chat_manager.get_session_by_session_id(stream_id) is None:
-            await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, stream_id)
+        target_stream = _chat_manager.get_session_by_session_id(stream_id)
+        if target_stream is None:
+            target_stream = await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, stream_id)
 
+        resolved_transport_user_id = (
+            await _resolve_private_transport_user_async(target_stream) if target_stream is not None else None
+        )
         outbound_message = _build_outbound_session_message(
             message_sequence=message_sequence,
             stream_id=stream_id,
             processed_plain_text=processed_plain_text,
             reply_message=reply_message,
             selected_expressions=selected_expressions,
+            resolved_transport_user_id=resolved_transport_user_id,
         )
         if outbound_message is None:
             return None
@@ -1229,10 +1092,14 @@ async def _send_to_target_with_message(
             return None
 
         after_build_kwargs = after_build_result.kwargs
-        typing = _coerce_bool(after_build_kwargs.get("typing"), typing)
-        set_reply = _coerce_bool(after_build_kwargs.get("set_reply"), set_reply)
-        storage_message = _coerce_bool(after_build_kwargs.get("storage_message"), storage_message)
-        show_log = _coerce_bool(after_build_kwargs.get("show_log"), show_log)
+        if after_build_kwargs.get("typing") is not None:
+            typing = bool(after_build_kwargs["typing"])
+        if after_build_kwargs.get("set_reply") is not None:
+            set_reply = bool(after_build_kwargs["set_reply"])
+        if after_build_kwargs.get("storage_message") is not None:
+            storage_message = bool(after_build_kwargs["storage_message"])
+        if after_build_kwargs.get("show_log") is not None:
+            show_log = bool(after_build_kwargs["show_log"])
 
         sent_message = await send_session_message_with_message(
             outbound_message,
@@ -1349,41 +1216,6 @@ async def emoji_to_stream_with_message(
     )
 
 
-async def emoji_to_stream(
-    emoji_base64: str,
-    stream_id: str,
-    storage_message: bool = True,
-    set_reply: bool = False,
-    reply_message: Optional[MaiMessage] = None,
-    sync_to_maisaka_history: bool = False,
-    maisaka_source_kind: str = "outbound_send",
-) -> bool:
-    """向指定流发送表情消息。
-
-    Args:
-        emoji_base64: 表情图片的 Base64 内容。
-        stream_id: 目标会话 ID。
-        storage_message: 是否在发送成功后写入数据库。
-        set_reply: 是否附带引用回复。
-        reply_message: 被回复的消息对象。
-
-    Returns:
-        bool: 发送成功时返回 ``True``。
-    """
-    return (
-        await emoji_to_stream_with_message(
-            emoji_base64=emoji_base64,
-            stream_id=stream_id,
-            storage_message=storage_message,
-            set_reply=set_reply,
-            reply_message=reply_message,
-            sync_to_maisaka_history=sync_to_maisaka_history,
-            maisaka_source_kind=maisaka_source_kind,
-        )
-        is not None
-    )
-
-
 async def image_to_stream_with_message(
     image_base64: str,
     stream_id: str,
@@ -1469,53 +1301,6 @@ async def custom_to_stream_with_message(
     )
 
 
-async def custom_to_stream(
-    message_type: str,
-    content: str | Dict[str, Any],
-    stream_id: str,
-    processed_plain_text: str = "",
-    typing: bool = False,
-    reply_message: Optional[MaiMessage] = None,
-    set_reply: bool = False,
-    storage_message: bool = True,
-    show_log: bool = True,
-    sync_to_maisaka_history: bool = False,
-    maisaka_source_kind: str = "outbound_send",
-) -> bool:
-    """向指定流发送自定义类型消息。
-
-    Args:
-        message_type: 自定义消息类型。
-        content: 自定义消息内容。
-        stream_id: 目标会话 ID。
-        processed_plain_text: 可选的预处理纯文本内容。
-        typing: 是否显示输入中状态。
-        reply_message: 被回复的消息对象。
-        set_reply: 是否附带引用回复。
-        storage_message: 是否在发送成功后写入数据库。
-        show_log: 是否输出发送日志。
-
-    Returns:
-        bool: 发送成功时返回 ``True``。
-    """
-    return (
-        await custom_to_stream_with_message(
-            message_type=message_type,
-            content=content,
-            stream_id=stream_id,
-            processed_plain_text=processed_plain_text,
-            typing=typing,
-            reply_message=reply_message,
-            set_reply=set_reply,
-            storage_message=storage_message,
-            show_log=show_log,
-            sync_to_maisaka_history=sync_to_maisaka_history,
-            maisaka_source_kind=maisaka_source_kind,
-        )
-        is not None
-    )
-
-
 async def custom_reply_set_to_stream_with_message(
     reply_set: MessageSequence,
     stream_id: str,
@@ -1540,48 +1325,4 @@ async def custom_reply_set_to_stream_with_message(
         show_log=show_log,
         sync_to_maisaka_history=sync_to_maisaka_history,
         maisaka_source_kind=maisaka_source_kind,
-    )
-
-
-async def custom_reply_set_to_stream(
-    reply_set: MessageSequence,
-    stream_id: str,
-    processed_plain_text: str = "",
-    typing: bool = False,
-    reply_message: Optional[MaiMessage] = None,
-    set_reply: bool = False,
-    storage_message: bool = True,
-    show_log: bool = True,
-    sync_to_maisaka_history: bool = False,
-    maisaka_source_kind: str = "outbound_send",
-) -> bool:
-    """向指定流发送消息组件序列。
-
-    Args:
-        reply_set: 待发送的消息组件序列。
-        stream_id: 目标会话 ID。
-        processed_plain_text: 可选的预处理纯文本内容。
-        typing: 是否显示输入中状态。
-        reply_message: 被回复的消息对象。
-        set_reply: 是否附带引用回复。
-        storage_message: 是否在发送成功后写入数据库。
-        show_log: 是否输出发送日志。
-
-    Returns:
-        bool: 发送成功时返回 ``True``。
-    """
-    return (
-        await custom_reply_set_to_stream_with_message(
-            reply_set=reply_set,
-            stream_id=stream_id,
-            processed_plain_text=processed_plain_text,
-            typing=typing,
-            reply_message=reply_message,
-            set_reply=set_reply,
-            storage_message=storage_message,
-            show_log=show_log,
-            sync_to_maisaka_history=sync_to_maisaka_history,
-            maisaka_source_kind=maisaka_source_kind,
-        )
-        is not None
     )

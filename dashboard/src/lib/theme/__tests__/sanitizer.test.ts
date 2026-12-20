@@ -1,23 +1,10 @@
 // @vitest-environment node
 /**
- * theme/sanitizer 单元测试：验证 CSS 危险模式过滤与安全检查。
- *
- * 注意：过滤规则的正则均带 g 标志，lastIndex 会在调用之间残留，
- * 因此每个用例通过 vi.resetModules + 动态 import 获取干净的模块实例。
+ * theme/sanitizer 单元测试：验证 CSS 危险模式过滤与行号告警准确性。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
-type SanitizerModule = typeof import('../sanitizer')
-
-let sanitizeCSS: SanitizerModule['sanitizeCSS']
-let isCSSSafe: SanitizerModule['isCSSSafe']
-
-beforeEach(async () => {
-  vi.resetModules()
-  const mod = await import('../sanitizer')
-  sanitizeCSS = mod.sanitizeCSS
-  isCSSSafe = mod.isCSSSafe
-})
+import { sanitizeCSS } from '../sanitizer'
 
 describe('sanitizeCSS', () => {
   it('安全 CSS 原样保留且不产生警告', () => {
@@ -100,22 +87,34 @@ describe('sanitizeCSS', () => {
     // 被移除的行与原有空行会被压缩，只留下安全内容
     expect(result.css).toBe('.safe { color: red; }\n.after { margin: 0; }')
   })
-})
 
-describe('isCSSSafe', () => {
-  it('安全 CSS 返回 true', () => {
-    expect(isCSSSafe('.a { color: red; background: url(/img/a.png); }')).toBe(true)
+  it('连续多行命中同一规则时所有奇偶行都会报告告警并清除全部载荷', () => {
+    const raw = [
+      '.a { background: url(https://evil.com/1.png); }',
+      '.b { background: url(https://evil.com/2.png); }',
+      '.c { background: url(https://evil.com/3.png); }',
+      '.d { background: url(https://evil.com/4.png); }',
+    ].join('\n')
+
+    const result = sanitizeCSS(raw)
+
+    expect(result.css).not.toContain('evil.com')
+    expect(result.warnings).toEqual([
+      'Line 1: 移除 url() 调用（禁止外部请求）',
+      'Line 2: 移除 url() 调用（禁止外部请求）',
+      'Line 3: 移除 url() 调用（禁止外部请求）',
+      'Line 4: 移除 url() 调用（禁止外部请求）',
+    ])
   })
 
-  it('包含 @import 时返回 false', () => {
-    expect(isCSSSafe('@import "https://evil.com/x.css";')).toBe(false)
-  })
+  it('同一行多个危险载荷全部被移除，且多次调用不残留正则状态', () => {
+    const raw = '.x { content: "javascript:a()"; background: "javascript:b()"; }'
 
-  it('包含外部 url() 时返回 false', () => {
-    expect(isCSSSafe('.a { background: url(https://evil.com/a.png); }')).toBe(false)
-  })
+    const first = sanitizeCSS(raw)
+    const second = sanitizeCSS(raw)
 
-  it('包含 expression() 时返回 false', () => {
-    expect(isCSSSafe('.a { width: expression(alert(1)); }')).toBe(false)
+    expect(first.css).not.toContain('javascript:')
+    expect(first.warnings).toEqual(['Line 1: 移除 javascript: 协议（XSS 防护）'])
+    expect(second).toEqual(first)
   })
 })

@@ -1,5 +1,6 @@
 """远端桌宠业务入口；宿主代理统一验证登录，Bot 子应用仅由本机 IPC 访问。"""
 
+from functools import partial
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -34,6 +35,15 @@ def _peer(request: Request) -> RemotePeer:
     return peer
 
 
+def _decode_body_bytes(body: bytearray) -> Dict[str, Any]:
+    """解码 JSON 并立即清空原始字节缓冲，避免长请求期间保留双份大载荷。"""
+    try:
+        raw_text = body.decode("utf-8")
+    finally:
+        body.clear()
+    return decode_object(raw_text)
+
+
 async def _body(request: Request) -> Dict[str, Any]:
     content_length = request.headers.get("content-length")
     if content_length is not None:
@@ -49,9 +59,14 @@ async def _body(request: Request) -> Dict[str, Any]:
             raise HTTPException(413, "桌宠请求不能超过 48 MiB")
         body.extend(chunk)
     try:
-        return await asyncio.to_thread(lambda: decode_object(body.decode("utf-8")))
+        return await asyncio.to_thread(_decode_body_bytes, body)
     except (UnicodeError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+async def _validated_chat_payload(request: Request) -> Dict[str, Any]:
+    body = await _body(request)
+    return await asyncio.to_thread(validate_chat_request, body)
 
 
 @router.websocket("/ws")
@@ -65,7 +80,7 @@ async def remote_websocket(websocket: WebSocket) -> None:
         client_id, capabilities = validate_hello(hello)
         peer = RemotePeer(websocket, client_id, capabilities)
         service = _service()
-        await on_main_loop(lambda: service.attach_remote(peer))
+        await on_main_loop(partial(service.attach_remote, peer))
         attached = True
         _connections[peer.connection_id] = peer
         await peer.send({
@@ -82,7 +97,7 @@ async def remote_websocket(websocket: WebSocket) -> None:
                 raise ValueError("重复握手或未通过 HTTP 上传的聊天请求")
             else:
                 validate_event(event)
-                await on_main_loop(lambda event=event: service.receive_remote_event(peer, event))
+                await on_main_loop(partial(service.receive_remote_event, peer, event))
     except WebSocketDisconnect:
         pass
     except (ValueError, RuntimeError, TimeoutError, ConnectionError) as exc:
@@ -105,7 +120,7 @@ async def remote_websocket(websocket: WebSocket) -> None:
                 if bound_service is None or bound_peer is None:
                     raise RuntimeError("远端桌宠已挂载但连接状态不完整")
                 try:
-                    await on_main_loop(lambda: bound_service.detach_remote(bound_peer))
+                    await on_main_loop(partial(bound_service.detach_remote, bound_peer))
                 except RuntimeError as exc:
                     logger.debug("远端桌宠断线清理: %s", exc)
 
@@ -118,12 +133,15 @@ async def remote_chat(request_id: str, request: Request) -> Dict[str, Any]:
         validate_request_id(request_id)
         peer.begin_request()
         started = True
-        body = await _body(request)
-        payload = await asyncio.to_thread(validate_chat_request, body)
+        payload = await _validated_chat_payload(request)
         service = _service()
+        # 使用 partial 避免闭包捕获请求帧局部变量，配合 RecentRequests 完成后释放任务栈帧。
         return await _recent_requests.execute(
-            peer.client_id, "chat", request_id, payload,
-            lambda: on_main_loop(lambda: service.remote_chat(peer, request_id, payload)),
+            peer.client_id,
+            "chat",
+            request_id,
+            payload,
+            partial(on_main_loop, partial(service.remote_chat, peer, request_id, payload)),
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -146,16 +164,20 @@ async def remote_todos(request: Request) -> Dict[str, Any]:
         if not isinstance(action, str) or action not in {"list", "add", "update", "complete", "delete"}:
             raise ValueError("不支持的待办操作")
         payload = {key: value for key, value in body.items() if key not in {"action", "request_id"}}
+        request_id = body.get("request_id")
+        del body
         validate_todo_payload(action, payload)
         service = _service()
         if action == "list":
-            return await on_main_loop(lambda: service.remote_todo(peer, action, payload))
-        request_id = body.get("request_id")
+            return await on_main_loop(partial(service.remote_todo, peer, action, payload))
         if not isinstance(request_id, str):
             raise ValueError("修改待办必须提供 request_id")
         return await _recent_requests.execute(
-            peer.client_id, "todo", request_id, {"action": action, **payload},
-            lambda: on_main_loop(lambda: service.remote_todo(peer, action, payload)),
+            peer.client_id,
+            "todo",
+            request_id,
+            {"action": action, **payload},
+            partial(on_main_loop, partial(service.remote_todo, peer, action, payload)),
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -173,7 +195,7 @@ async def remote_todo_image(image_id: str, request: Request) -> Dict[str, Any]:
     try:
         peer.begin_image_request()
         started = True
-        return await on_main_loop(lambda: _service().remote_todo(peer, "image", {"image_id": image_id}))
+        return await on_main_loop(partial(_service().remote_todo, peer, "image", {"image_id": image_id}))
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(404, str(exc)) from exc
     except (RuntimeError, ConnectionError) as exc:

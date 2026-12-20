@@ -2,7 +2,7 @@
 
 from contextvars import copy_context
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncio
 
@@ -12,9 +12,8 @@ from src.platform_io.drivers.base import PlatformIODriver
 
 from .adapter_policy import AdapterIdentity, AdapterPolicyResult, get_adapter_policy_manager
 from .dedupe import InboundDelivery, MessageDeduplicator, current_delivery
-from .outbound_tracker import OutboundTracker
-from .route_key_factory import RouteKeyFactory
 from .registry import DriverRegistry
+from .route_key_factory import RouteKeyFactory
 from .routing import RouteTable
 from .types import (
     DeliveryBatch,
@@ -35,7 +34,7 @@ InboundDispatcher = Callable[[InboundMessageEnvelope], Coroutine[Any, Any, None]
 
 
 class InboundBusyError(RuntimeError):
-    """入站容量已满，驱动可以稍后重新投递。"""
+    """入站消息尚未完成接收，驱动应保留进度并稍后重投。"""
 
 
 class PlatformIOManager:
@@ -57,12 +56,14 @@ class PlatformIOManager:
         self._send_route_table = RouteTable()
         self._receive_route_table = RouteTable()
         self._legacy_send_drivers: Dict[str, PlatformIODriver] = {}
+        self._legacy_drivers_synced = False
+        self._reload_callback_registered = False
         self._deduplicator = MessageDeduplicator()
-        self._outbound_tracker = OutboundTracker()
+        self._in_flight_sends: Set[Tuple[str, str]] = set()
         self._inbound_dispatcher: Optional[InboundDispatcher] = None
         self._max_inbound_tasks = max_inbound_tasks
         self._inbound_dispatch_tasks: Dict[asyncio.Task[None], InboundDelivery] = {}
-        self._inbound_pending_keys: Set[str] = set()
+        self._inbound_pending_keys: Dict[str, InboundDelivery] = {}
         self._stopping = False
         self._started = False
 
@@ -104,10 +105,12 @@ class PlatformIOManager:
     async def ensure_send_pipeline_ready(self) -> None:
         """确保出站发送管线已准备就绪。
 
-        该方法会先同步 legacy fallback driver，再在需要时启动 Broker。
+        仅在启动准备或配置热重载时同步 legacy fallback driver，避免每次出站重复重建驱动集合。
         send service 应只调用这一层准备入口，而不是自行判断旧链或插件链。
         """
-        await self._sync_legacy_send_drivers()
+        self._register_config_reload_callback()
+        if not self._legacy_drivers_synced:
+            await self._sync_legacy_send_drivers()
         if not self._started:
             await self.start()
 
@@ -134,12 +137,14 @@ class PlatformIOManager:
                     logger.exception(f"驱动停止失败: driver_id={driver.driver_id}")
 
             self._started = False
+            self._legacy_drivers_synced = False
+            self._unregister_config_reload_callback()
             if self._inbound_dispatch_tasks:
                 for task in list(self._inbound_dispatch_tasks):
                     task.cancel()
                 await asyncio.gather(*self._inbound_dispatch_tasks, return_exceptions=True)
             self._deduplicator.clear()
-            self._outbound_tracker.clear()
+            self._in_flight_sends.clear()
             if stop_errors:
                 raise RuntimeError(f"部分驱动停止失败: {'; '.join(stop_errors)}")
         finally:
@@ -220,15 +225,6 @@ class PlatformIOManager:
         """
         return self._deduplicator
 
-    @property
-    def outbound_tracker(self) -> OutboundTracker:
-        """返回管理器持有的出站跟踪器。
-
-        Returns:
-            OutboundTracker: 用于记录出站 pending 状态与回执的跟踪器。
-        """
-        return self._outbound_tracker
-
     def set_inbound_dispatcher(self, dispatcher: InboundDispatcher) -> None:
         """设置统一的入站分发回调。
 
@@ -273,7 +269,6 @@ class PlatformIOManager:
         Args:
             driver: 要注册的驱动实例。
         """
-        driver.set_inbound_handler(self.accept_inbound)
         self._driver_registry.register(driver)
 
     def unregister_driver(self, driver_id: str) -> Optional[PlatformIODriver]:
@@ -307,7 +302,6 @@ class PlatformIOManager:
         if removed_driver is None:
             return None
 
-        removed_driver.clear_inbound_handler()
         self._send_route_table.remove_bindings_by_driver(driver_id)
         self._receive_route_table.remove_bindings_by_driver(driver_id)
         self._legacy_send_drivers = {
@@ -316,6 +310,31 @@ class PlatformIOManager:
             if driver.driver_id != driver_id
         }
         return removed_driver
+
+    def _register_config_reload_callback(self) -> None:
+        """注册 bot 配置热重载回调以同步 legacy fallback driver。"""
+        if self._reload_callback_registered:
+            return
+        from src.config.config import config_manager
+
+        config_manager.register_reload_callback(self._on_config_reload, sections=("bot",))
+        self._reload_callback_registered = True
+
+    def _unregister_config_reload_callback(self) -> None:
+        """注销 bot 配置热重载回调。"""
+        if not self._reload_callback_registered:
+            return
+        from src.config.config import config_manager
+
+        config_manager.unregister_reload_callback(self._on_config_reload)
+        self._reload_callback_registered = False
+
+    async def _on_config_reload(self, changed_scopes: Optional[Sequence[str]] = None) -> None:
+        """在 bot 配置热重载后重新同步 legacy fallback driver。"""
+        normalized_scopes = {str(scope).strip().lower() for scope in changed_scopes or ("bot",)}
+        if "bot" not in normalized_scopes:
+            return
+        await self._sync_legacy_send_drivers()
 
     async def _sync_legacy_send_drivers(self) -> None:
         """根据当前配置同步 legacy fallback driver。"""
@@ -355,6 +374,7 @@ class PlatformIOManager:
             else:
                 self.register_driver(driver)
             self._legacy_send_drivers[platform] = driver
+        self._legacy_drivers_synced = True
 
     async def _remove_legacy_send_driver(self, platform: str) -> None:
         """移除指定平台的 legacy fallback driver。
@@ -434,6 +454,9 @@ class PlatformIOManager:
             List[PlatformIODriver]: 当前命中的全部发送驱动。
         """
 
+        if route_key.rejected:
+            return []
+
         drivers: List[PlatformIODriver] = []
         seen_driver_ids: set[str] = set()
         for binding in self._send_route_table.resolve_bindings(route_key):
@@ -487,6 +510,14 @@ class PlatformIOManager:
                     f"route={route_key}"
                 )
                 return []
+            # 主动出站消息缺少 account_id 时，若该平台（及可选 scope）仅存在唯一发送路由，优先于 legacy 使用。
+            if len(distinct_routes) == 1:
+                for binding in platform_bindings:
+                    driver = self._driver_registry.get(binding.driver_id)
+                    if driver is not None and driver.driver_id not in seen_driver_ids:
+                        drivers.append(driver)
+                        seen_driver_ids.add(driver.driver_id)
+                return drivers
 
         fallback_driver = self._legacy_send_drivers.get(route_key.platform)
         if fallback_driver is not None:
@@ -496,15 +527,6 @@ class PlatformIOManager:
             if account_matches and scope_matches and fallback_driver.driver_id not in seen_driver_ids:
                 drivers.append(fallback_driver)
                 return drivers
-
-        # 主动出站消息缺少 account_id 时，仅在该平台（及可选 scope）只有唯一发送路由时使用。
-        if route_key.account_id is None and len(distinct_routes) == 1:
-            for binding in platform_bindings:
-                driver = self._driver_registry.get(binding.driver_id)
-                if driver is not None and driver.driver_id not in seen_driver_ids:
-                    drivers.append(driver)
-                    seen_driver_ids.add(driver.driver_id)
-            return drivers
 
         return drivers
 
@@ -536,40 +558,29 @@ class PlatformIOManager:
             group_info = message.message_info.group_info
             additional_config = message.message_info.additional_config or {}
             if group_info is not None and str(group_info.group_id or "").strip():
-                chat_type = "group"
+                is_group = True
                 target_id = str(group_info.group_id).strip()
             elif target_group := str(additional_config.get("platform_io_target_group_id") or "").strip():
-                chat_type = "group"
+                is_group = True
                 target_id = target_group
             else:
-                chat_type = "private"
+                is_group = False
                 target_id = str(additional_config.get("platform_io_target_user_id") or "").strip()
 
-            if target_id:
-                matching_pairs = {
-                    (
-                        str(candidate.account_id).strip(),
-                        str(candidate.scope or "").strip() or None,
-                    )
-                    for candidate in chat_manager.sessions.values()
-                    if str(candidate.platform or "").strip().lower() == route_key.platform
-                    and candidate.is_group_session == (chat_type == "group")
-                    and str((candidate.group_id if chat_type == "group" else candidate.user_id) or "").strip()
-                    == target_id
-                    and str(candidate.account_id or "").strip()
-                    and (account_id is None or str(candidate.account_id).strip() == account_id)
-                    and (scope is None or (str(candidate.scope or "").strip() or None) == scope)
-                }
-                if len(matching_pairs) == 1:
-                    matched_account, matched_scope = next(iter(matching_pairs))
-                    account_id = account_id or matched_account
-                    scope = scope if scope is not None else matched_scope
-                elif len(matching_pairs) > 1 and account_id is None:
-                    logger.warning(
-                        f"目标 {route_key.platform}:{chat_type}:{target_id} 存在多个聊天流归属，"
-                        "缺少 account_id 时拒绝猜测出站路由"
-                    )
-                    return RouteKey(platform=route_key.platform, account_id=None, scope=scope)
+            account_id, scope, ambiguous = chat_manager.resolve_unique_outbound_route(
+                platform=route_key.platform,
+                target_id=target_id,
+                is_group=is_group,
+                account_id=account_id,
+                scope=scope,
+            )
+            if ambiguous:
+                chat_type = "group" if is_group else "private"
+                logger.warning(
+                    f"目标 {route_key.platform}:{chat_type}:{target_id} 存在多个聊天流归属，"
+                    "缺少 account_id 时拒绝猜测出站路由"
+                )
+                return RouteKey(platform=route_key.platform, account_id=None, scope=scope, rejected=True)
 
         # 若仍缺少归属，优先对齐唯一在线插件发送网关，避免被旧版备用 legacy 驱动遮蔽。
         if account_id is None or scope is None:
@@ -606,18 +617,6 @@ class PlatformIOManager:
         """
         return RouteKeyFactory.from_session_message(message)
 
-    @staticmethod
-    def build_route_key_from_message_dict(message_dict: Dict[str, Any]) -> RouteKey:
-        """根据消息字典构造路由键。
-
-        Args:
-            message_dict: Host 与插件之间传输的消息字典。
-
-        Returns:
-            RouteKey: 由消息字典提取出的规范化路由键。
-        """
-        return RouteKeyFactory.from_message_dict(message_dict)
-
     async def accept_inbound(self, envelope: InboundMessageEnvelope) -> bool:
         """处理一条由驱动上报的入站封装。
 
@@ -625,11 +624,11 @@ class PlatformIOManager:
             envelope: 由传输驱动产出的入站封装。
 
         Returns:
-            bool: 若消息被接受并继续转发给入站分发器，则返回 ``True``，
-            否则返回 ``False``。
+            bool: 消息已入库、已交给命令执行器或已正常处理时返回 ``True``，
+            重复投递已确认的消息时返回 ``False``。两种结果均可推进接收进度。
 
         Raises:
-            InboundBusyError: 在途任务已达上限，消息未被接收。
+            InboundBusyError: 暂时无法接收或在确认前分发失败，需保留进度。
         """
 
         # 在后台分发和媒体处理之前记录；RPC 入口已计时的消息沿用同一时刻。
@@ -638,26 +637,22 @@ class PlatformIOManager:
         if envelope.session_message is not None:
             envelope.session_message.received_at = envelope.received_at
 
-        if not self._receive_route_table.has_binding_for_driver(envelope.route_key, envelope.driver_id):
-            logger.info(
-                f"忽略未登记到接收路由表的入站消息: route={envelope.route_key} "
-                f"driver={envelope.driver_id}"
-            )
-            return False
-
         if self._stopping:
-            logger.debug("Platform IO 已停止接收新消息")
-            return False
+            raise InboundBusyError("Platform IO 正在停止")
         if self._inbound_dispatcher is None:
-            logger.debug("PlatformIOManager 尚未配置 inbound dispatcher，暂不继续分发")
-            return False
+            raise InboundBusyError("入站分发器尚未就绪")
+        if not self._receive_route_table.has_binding_for_driver(envelope.route_key, envelope.driver_id):
+            raise InboundBusyError(f"接收路由尚未就绪: route={envelope.route_key} driver={envelope.driver_id}")
 
         dedupe_key = self._build_inbound_dedupe_key(envelope)
-        if dedupe_key is not None and (
-            dedupe_key in self._inbound_pending_keys or self._deduplicator.has_seen(dedupe_key)
-        ):
-            logger.info(f"忽略重复入站消息: dedupe_key={dedupe_key}")
-            return False
+        if dedupe_key is not None:
+            pending = self._inbound_pending_keys.get(dedupe_key)
+            if pending is not None:
+                # RPC 超时后重投可能与旧事务重叠。旧事务失败时两次投递都不能确认。
+                await self._wait_for_inbound(pending)
+                return False
+            if self._deduplicator.has_seen(dedupe_key):
+                return False
         if len(self._inbound_dispatch_tasks) >= self._max_inbound_tasks:
             raise InboundBusyError(f"入站任务已达到上限 {self._max_inbound_tasks}，请稍后重投")
 
@@ -668,9 +663,17 @@ class PlatformIOManager:
         task = asyncio.create_task(self._inbound_dispatcher(envelope), context=context)
         self._inbound_dispatch_tasks[task] = delivery
         if dedupe_key is not None:
-            self._inbound_pending_keys.add(dedupe_key)
+            self._inbound_pending_keys[dedupe_key] = delivery
         task.add_done_callback(self._handle_inbound_dispatch_done)
+        await self._wait_for_inbound(delivery)
         return True
+
+    @staticmethod
+    async def _wait_for_inbound(delivery: InboundDelivery) -> None:
+        """RPC 调用方取消等待不影响正在提交的事务或其他等待者。"""
+        await delivery.settled.wait()
+        if not delivery.consumed:
+            raise InboundBusyError(f"入站消息在确认前处理失败，请稍后重投: dedupe_key={delivery.key}")
 
     def _handle_inbound_dispatch_done(self, task: asyncio.Task[None]) -> None:
         """回收入站后台任务，并记录业务处理异常。
@@ -679,9 +682,14 @@ class PlatformIOManager:
             task: 已结束的入站分发任务。
         """
         delivery = self._inbound_dispatch_tasks.pop(task)
+        if not task.cancelled() and task.exception() is None:
+            # 过滤、Hook 拦截等无写库路径以正常返回为终点。
+            delivery.confirm()
+        else:
+            delivery.settled.set()
         if delivery.key is not None:
-            self._inbound_pending_keys.remove(delivery.key)
-            if delivery.consumed or (not task.cancelled() and task.exception() is None):
+            del self._inbound_pending_keys[delivery.key]
+            if delivery.consumed:
                 self._deduplicator.mark_seen(delivery.key)
         if task.cancelled():
             return
@@ -708,9 +716,14 @@ class PlatformIOManager:
         """
         drivers = self.resolve_drivers(route_key)
         if not drivers:
-            logger.warning(
-                f"Platform IO 未找到可用发送驱动，消息未投递: route={route_key} message_id={message.message_id}"
-            )
+            if route_key.rejected:
+                logger.warning(
+                    f"Platform IO 出站路由存在歧义，已阻断投递: route={route_key} message_id={message.message_id}"
+                )
+            else:
+                logger.warning(
+                    f"Platform IO 未找到可用发送驱动，消息未投递: route={route_key} message_id={message.message_id}"
+                )
             return DeliveryBatch(internal_message_id=message.message_id, route_key=route_key)
 
         receipts: List[DeliveryReceipt] = []
@@ -742,14 +755,8 @@ class PlatformIOManager:
                     )
                 )
                 continue
-            try:
-                self._outbound_tracker.begin_tracking(
-                    internal_message_id=message.message_id,
-                    route_key=route_key,
-                    driver_id=driver.driver_id,
-                    metadata=metadata,
-                )
-            except ValueError as exc:
+            send_key = (message.message_id, driver.driver_id)
+            if send_key in self._in_flight_sends:
                 receipts.append(
                     DeliveryReceipt(
                         internal_message_id=message.message_id,
@@ -757,31 +764,32 @@ class PlatformIOManager:
                         status=DeliveryStatus.FAILED,
                         driver_id=driver.driver_id,
                         driver_kind=driver.descriptor.kind,
-                        error=str(exc),
+                        error=f"消息 {message.message_id} 正在驱动 {driver.driver_id} 中发送，请勿重复提交",
                     )
                 )
                 continue
 
-            receipt: Optional[DeliveryReceipt] = None
+            self._in_flight_sends.add(send_key)
             try:
-                try:
-                    receipt = await driver.send_message(message=message, route_key=route_key, metadata=metadata)
-                except Exception as exc:
-                    receipt = DeliveryReceipt(
-                        internal_message_id=message.message_id,
-                        route_key=route_key,
-                        status=DeliveryStatus.FAILED,
-                        driver_id=driver.driver_id,
-                        driver_kind=driver.descriptor.kind,
-                        error=str(exc),
-                    )
+                receipt = await driver.send_message(message=message, route_key=route_key, metadata=metadata)
+            except Exception as exc:
+                logger.exception(
+                    f"Platform IO 驱动发送消息异常: driver={driver.driver_id} "
+                    f"route={route_key} message_id={message.message_id}"
+                )
+                detail = str(exc).strip()
+                error_text = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+                receipt = DeliveryReceipt(
+                    internal_message_id=message.message_id,
+                    route_key=route_key,
+                    status=DeliveryStatus.FAILED,
+                    driver_id=driver.driver_id,
+                    driver_kind=driver.descriptor.kind,
+                    error=error_text,
+                )
             finally:
-                if receipt is None:
-                    self._outbound_tracker.discard_pending(message.message_id, driver.driver_id)
-                else:
-                    self._outbound_tracker.finish_tracking(receipt)
-            if receipt is not None:
-                receipts.append(receipt)
+                self._in_flight_sends.discard(send_key)
+            receipts.append(receipt)
 
         return DeliveryBatch(
             internal_message_id=message.message_id,
@@ -796,7 +804,7 @@ class PlatformIOManager:
         chat_type: str,
         target_id: str,
     ) -> AdapterPolicyResult:
-        """按实际投递驱动的完整身份检查目标；未变更的策略只做一次 stat。"""
+        """按实际投递驱动的完整身份检查目标，将策略文件 stat 与 TOML 变更重读下沉到工作线程。"""
         descriptor = driver.descriptor
         identity = AdapterIdentity(
             adapter_id=driver.driver_id,
@@ -806,7 +814,7 @@ class PlatformIOManager:
             account_id=route_key.account_id or descriptor.account_id,
             scope=route_key.scope or descriptor.scope,
         )
-        return get_adapter_policy_manager().evaluate(identity, chat_type=chat_type, target_id=target_id)
+        return await get_adapter_policy_manager().evaluate_async(identity, chat_type=chat_type, target_id=target_id)
 
     async def is_target_allowed(self, route_key: RouteKey, *, chat_type: str, target_id: str) -> bool:
         """会话有任一允许的发送链路时可调度，各条出站链路仍须独立检查。"""

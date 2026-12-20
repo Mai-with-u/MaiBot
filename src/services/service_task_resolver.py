@@ -2,11 +2,8 @@
 
 from typing import Dict
 
-from src.common.logger import get_logger
 from src.config.config import config_manager
 from src.config.model_configs import TaskConfig
-
-logger = get_logger("service_task_resolver")
 
 
 def get_available_models() -> Dict[str, TaskConfig]:
@@ -15,23 +12,9 @@ def get_available_models() -> Dict[str, TaskConfig]:
     Returns:
         Dict[str, TaskConfig]: 以任务名为键的可用任务配置映射。
     """
-    try:
-        models = config_manager.get_model_config().model_task_config
-        available_models: Dict[str, TaskConfig] = {}
-        for attr_name in dir(models):
-            if attr_name.startswith("__"):
-                continue
-            try:
-                attr_value = getattr(models, attr_name)
-            except Exception as exc:
-                logger.debug(f"获取模型任务配置属性 {attr_name} 失败: {exc}")
-                continue
-            if not callable(attr_value) and isinstance(attr_value, TaskConfig):
-                available_models[attr_name] = attr_value
-        return available_models
-    except Exception as exc:
-        logger.error(f"获取可用模型配置失败: {exc}")
-        return {}
+    models = config_manager.get_model_config().model_task_config
+    # 未指定任务时按名称排序选择首个任务。
+    return {name: task for name, task in sorted(models) if isinstance(task, TaskConfig)}
 
 
 def resolve_task_name(task_name: str = "") -> str:
@@ -55,7 +38,7 @@ def resolve_task_name(task_name: str = "") -> str:
     if normalized_task_name == "emoji":
         normalized_task_name = "planner"
     if not normalized_task_name:
-        return next(iter(models.keys()))
+        return next(iter(models))
     if normalized_task_name not in models:
         raise ValueError(f"未找到名为 `{normalized_task_name}` 的模型配置")
     return normalized_task_name

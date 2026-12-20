@@ -44,12 +44,16 @@ function useLgFixedViewport() {
 
 type ReviewFilter = 'all' | 'user_checked' | 'unchecked'
 
+const getExpressionKey = (expression: Expression) => String(expression.id)
+const estimateExpressionSize = () => 44
+
 /**
  * 表达方式列表组件（桌面端Table + 移动端Card视图 + 分页）
  */
 export function ExpressionList({
   expressions,
   loading,
+  loadError,
   total,
   page,
   pageSize,
@@ -70,6 +74,7 @@ export function ExpressionList({
 }: {
   expressions: Expression[]
   loading: boolean
+  loadError?: ReactNode
   total: number
   page: number
   pageSize: number
@@ -90,6 +95,15 @@ export function ExpressionList({
 }) {
   const [updatingReviewIds, setUpdatingReviewIds] = useState<Set<number>>(new Set())
   const fixedViewport = useLgFixedViewport()
+
+  if (loadError) {
+    return (
+      <PageFrame desktopOnly className={cn('flex min-h-0 min-w-0 flex-col', className)}>
+        {toolbar}
+        {loadError}
+      </PageFrame>
+    )
+  }
 
   const getChatName = (expression: Expression): string => {
     return expression.chat_name || chatNameMap.get(expression.chat_id) || expression.chat_id
@@ -296,8 +310,8 @@ export function ExpressionList({
             <VirtualList
               className="[scrollbar-gutter:stable]"
               items={expressions}
-              getKey={(expression) => String(expression.id)}
-              estimateSize={() => 44}
+              getKey={getExpressionKey}
+              estimateSize={estimateExpressionSize}
               renderItem={(expression) => (
                 <table
                   data-dashboard-table="true"
@@ -340,18 +354,19 @@ export function ExpressionList({
         )}
       </DataPanel>
 
-      {/* 移动端卡片视图 */}
-      <div className="min-w-0 space-y-2 md:hidden">
-        {loading ? (
-          <div className="text-muted-foreground py-8 text-center">
-            <ThinkingIllustration size="sm" className="mx-auto" />
-          </div>
-        ) : expressions.length === 0 ? (
-          <div className="text-muted-foreground py-8 text-center">暂无数据</div>
-        ) : (
-          expressions.map((expression) => (
-            <div
-              key={expression.id}
+      {/* 移动端卡片视图：桌面固定视口下隐藏，避免额外 DOM 渲染开销 */}
+      {!fixedViewport && (
+        <div className="min-w-0 space-y-2 md:hidden">
+          {loading ? (
+            <div className="text-muted-foreground py-8 text-center">
+              <ThinkingIllustration size="sm" className="mx-auto" />
+            </div>
+          ) : expressions.length === 0 ? (
+            <div className="text-muted-foreground py-8 text-center">暂无数据</div>
+          ) : (
+            expressions.map((expression) => (
+              <div
+                key={expression.id}
               className="min-w-0 space-y-2 overflow-hidden rounded-lg border bg-transparent p-3"
             >
               {/* 复选框和情境 */}
@@ -436,9 +451,10 @@ export function ExpressionList({
                 </Button>
               </div>
             </div>
-          ))
-        )}
-      </div>
+            ))
+          )}
+        </div>
+      )}
 
       {/* 分页 */}
       <DataPagination

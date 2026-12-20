@@ -1,9 +1,13 @@
 """插件运行时相关 WebUI 路由。"""
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+
+import asyncio
+import copy
 
 from fastapi import APIRouter, HTTPException
 
+from src.common.runtime_loop import run_on_main_loop
 from src.core.commands.pm_aliases import PM_COMMAND_ID, PM_PATTERN, load_aliases
 from src.plugin_runtime.component_query import component_query_service
 from src.plugin_runtime.host.component_registry import CommandEntry, ComponentEntry, ComponentTypes, HomeCardEntry, ToolEntry
@@ -46,7 +50,7 @@ def _serialize_component_entry(component: ComponentEntry) -> Dict[str, Any]:
     }
 
     if isinstance(component, ToolEntry):
-        data["parameters_schema"] = dict(component._get_parameters_schema() or {})
+        data["parameters_schema"] = copy.deepcopy(component._get_parameters_schema() or {})
     elif isinstance(component, CommandEntry):
         data["pattern"] = str(component.metadata.get("command_pattern", "") or "")
         data["aliases"] = list(component.aliases)
@@ -146,25 +150,45 @@ def _serialize_home_card_entry(component: HomeCardEntry) -> Dict[str, Any]:
 
 
 @router.get("/runtime/plugins/{plugin_id}/components")
-def list_plugin_components(plugin_id: str) -> Dict[str, Any]:
+async def list_plugin_components(plugin_id: str) -> Dict[str, Any]:
     """返回指定插件当前注册的全部组件。"""
 
-    _ensure_installed_plugin(plugin_id)
+    await asyncio.to_thread(_ensure_installed_plugin, plugin_id)
 
-    components = []
-    for supervisor in component_query_service._iter_supervisors():
-        for component in supervisor.component_registry.get_components_by_plugin(plugin_id, enabled_only=False):
-            if component.component_type not in {ComponentTypes.COMMAND, ComponentTypes.TOOL}:
-                continue
-            components.append(_serialize_component_entry(component))
+    async def snapshot() -> Tuple[Dict[str, Any], ...]:
+        collected: List[Dict[str, Any]] = []
+        for supervisor in component_query_service._iter_supervisors():
+            for component in supervisor.component_registry.get_components_by_plugin(plugin_id, enabled_only=False):
+                if component.component_type not in {ComponentTypes.COMMAND, ComponentTypes.TOOL}:
+                    continue
+                collected.append(_serialize_component_entry(component))
+        return tuple(collected)
 
+    components = list(await run_on_main_loop(snapshot()))
     return {"success": True, "components": components}
 
 
 @router.get("/runtime/commands")
-def list_runtime_commands() -> Dict[str, Any]:
+async def list_runtime_commands() -> Dict[str, Any]:
     """返回当前注册的命令及其插件归属，供统一权限管理页面使用。"""
 
+    aliases = await asyncio.to_thread(load_aliases)
+
+    async def snapshot() -> Tuple[Dict[str, Any], ...]:
+        collected: List[Dict[str, Any]] = []
+        for supervisor in component_query_service._iter_supervisors():
+            for component in supervisor.component_registry.get_components_by_type(
+                ComponentTypes.COMMAND.value,
+                enabled_only=False,
+            ):
+                if not isinstance(component, CommandEntry):
+                    continue
+                command = _serialize_component_entry(component)
+                command["id"] = f"{component.plugin_id}.{component.name}"
+                collected.append(command)
+        return tuple(collected)
+
+    plugin_commands = await run_on_main_loop(snapshot())
     commands: List[Dict[str, Any]] = [
         {
             "id": "core.clear",
@@ -182,51 +206,47 @@ def list_runtime_commands() -> Dict[str, Any]:
             "description": "管理插件、组件、插件配置和指令别名",
             "plugin_name": "MaiBot 核心",
             "pattern": PM_PATTERN,
-            "aliases": list(load_aliases()),
+            "aliases": list(aliases),
             "permission": "operator",
             "enabled": True,
         },
+        *plugin_commands,
     ]
-    for supervisor in component_query_service._iter_supervisors():
-        for component in supervisor.component_registry.get_components_by_type(
-            ComponentTypes.COMMAND.value,
-            enabled_only=False,
-        ):
-            if not isinstance(component, CommandEntry):
-                continue
-            command = _serialize_component_entry(component)
-            command["id"] = f"{component.plugin_id}.{component.name}"
-            commands.append(command)
-
     commands.sort(key=lambda command: (str(command["plugin_name"]), str(command["name"])))
     return {"success": True, "commands": commands}
 
 
 @router.get("/runtime/home-cards")
-def list_runtime_home_cards() -> Dict[str, Any]:
+async def list_runtime_home_cards() -> Dict[str, Any]:
     """返回当前已启用插件注册的 WebUI 首页卡片。"""
 
+    async def snapshot() -> Tuple[Dict[str, Any], ...]:
+        collected: List[Dict[str, Any]] = []
+        for supervisor in component_query_service._iter_supervisors():
+            for component in supervisor.component_registry.get_components_by_type(
+                ComponentTypes.HOME_CARD.value,
+                enabled_only=True,
+            ):
+                if isinstance(component, HomeCardEntry):
+                    collected.append(_serialize_home_card_entry(component))
+        return tuple(collected)
 
-    cards: List[Dict[str, Any]] = []
-    for supervisor in component_query_service._iter_supervisors():
-        for component in supervisor.component_registry.get_components_by_type(
-            ComponentTypes.HOME_CARD.value,
-            enabled_only=True,
-        ):
-            if isinstance(component, HomeCardEntry):
-                cards.append(_serialize_home_card_entry(component))
-
+    cards = list(await run_on_main_loop(snapshot()))
     cards.sort(key=lambda card: (int(card.get("order", 1000)), str(card.get("plugin_id", "")), str(card.get("name", ""))))
     return {"success": True, "cards": cards}
 
 
 @router.get("/runtime/hooks", response_model=HookSpecListResponse)
-def list_runtime_hook_specs() -> HookSpecListResponse:
+async def list_runtime_hook_specs() -> HookSpecListResponse:
     """返回当前插件运行时公开的 Hook 规格清单。
 
     Returns:
         HookSpecListResponse: Hook 规格列表响应。
     """
 
-    hooks = [HookSpecResponse(**hook_data) for hook_data in component_query_service.list_hook_specs()]
+    async def snapshot() -> Tuple[Dict[str, Any], ...]:
+        return tuple(copy.deepcopy(hook_data) for hook_data in component_query_service.list_hook_specs())
+
+    hook_specs = await run_on_main_loop(snapshot())
+    hooks = [HookSpecResponse(**hook_data) for hook_data in hook_specs]
     return HookSpecListResponse(success=True, hooks=hooks)

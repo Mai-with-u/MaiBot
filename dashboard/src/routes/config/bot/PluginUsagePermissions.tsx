@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -11,8 +11,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import { getChatStreams } from '@/lib/chat-management-api'
 import { getInstalledPlugins, type InstalledPlugin } from '@/lib/plugin-api'
+import { useChatStreamsQuery } from './hooks/useChatStreamsQuery'
 
 interface UsageRule {
   enabled: boolean
@@ -27,10 +27,10 @@ interface Props {
 
 export function PluginUsagePermissions({ pluginSection, onChange }: Props) {
   const [plugins, setPlugins] = useState<InstalledPlugin[]>([])
-  const [chats, setChats] = useState<Array<{ label: string; value: string }>>([])
   const [selected, setSelected] = useState('')
-  const [error, setError] = useState('')
+  const [pluginsError, setPluginsError] = useState<unknown>(null)
   const [userDraft, setUserDraft] = useState({ plugin: '', saved: '', text: '' })
+  const chatsQuery = useChatStreamsQuery()
   const rules = (pluginSection?.usage_permissions ?? {}) as Record<string, UsageRule>
   const rule = rules[selected] ?? { enabled: false, allow_users: [], allow_chats: [] }
   const savedUsers = rule.allow_users.join(', ')
@@ -38,21 +38,36 @@ export function PluginUsagePermissions({ pluginSection, onChange }: Props) {
     userDraft.plugin === selected && userDraft.saved === savedUsers ? userDraft.text : savedUsers
 
   useEffect(() => {
-    Promise.all([getInstalledPlugins(), getChatStreams()])
-      .then(([items, streams]) => {
+    let cancelled = false
+    getInstalledPlugins()
+      .then((items) => {
+        if (cancelled) return
         setPlugins(items)
         setSelected((current) => current || items[0]?.id || '')
-        setChats(
-          streams.map((chat) => ({
-            value: chat.session_id,
-            label: `${chat.display_name} · ${chat.platform}`,
-          }))
-        )
       })
-      .catch((reason: unknown) =>
-        setError(reason instanceof Error ? reason.message : '加载插件权限失败')
-      )
+      .catch((reason: unknown) => {
+        if (!cancelled) setPluginsError(reason)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
+
+  const chats = useMemo(
+    () =>
+      (chatsQuery.data ?? []).map((chat) => ({
+        value: chat.session_id,
+        label: `${chat.display_name} · ${chat.platform}`,
+      })),
+    [chatsQuery.data]
+  )
+
+  const rawError = pluginsError ?? chatsQuery.error
+  const error = rawError
+    ? rawError instanceof Error
+      ? rawError.message
+      : '加载插件权限失败'
+    : ''
 
   const update = (next: UsageRule) =>
     onChange({

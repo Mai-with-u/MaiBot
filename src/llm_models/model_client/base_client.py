@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Coroutine, Dict, List, Literal, Mapping, Set, Tuple, Type, TypeVar
+from typing import Any, Callable, ClassVar, Dict, List, Literal, Mapping, Set, Tuple, Type, TypeVar
 
 import asyncio
 import copy
@@ -63,6 +63,20 @@ class UsageRecord:
     """供应商本次响应是否上报了 Prompt 缓存用量字段。
     部分供应商（如 StepFun）只在命中时返回缓存字段，未命中时为 False；
     统计页据此自动探测模型是否支持 Prompt 缓存，不依赖任何价格配置。"""
+
+    @classmethod
+    def from_tuple(cls, model_info: ModelInfo, usage: "UsageTuple") -> "UsageRecord":
+        """将 Provider 上报的 token 用量与实际请求的模型绑定。"""
+        return cls(
+            model_name=model_info.name,
+            provider_name=model_info.api_provider,
+            prompt_tokens=usage[0],
+            completion_tokens=usage[1],
+            total_tokens=usage[2],
+            prompt_cache_hit_tokens=usage[3] if len(usage) > 3 else 0,
+            prompt_cache_miss_tokens=usage[4] if len(usage) > 4 else 0,
+            prompt_cache_reported=bool(usage[5]) if len(usage) > 5 else False,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +159,9 @@ class APIResponse:
     request_protocol_hash: str | None = None
     """图片嵌入客户端计算的协议指纹；自动适配图片嵌入协议时填充，
     编排器据此透传给上层，其余场景保持 None 并沿用默认指纹算法。"""
+
+    truncation_reason: str | None = None
+    """正文被截断时保留结束原因，禁止将片段恢复成工具调用。"""
 
     @property
     def content(self) -> str | None:
@@ -230,14 +247,14 @@ UsageTuple = Tuple[int, ...]
 """统一的使用量元组，顺序为 `(prompt_tokens, completion_tokens, total_tokens, prompt_cache_hit_tokens, prompt_cache_miss_tokens, prompt_cache_reported)`。
  Gemini 等不区分缓存的客户端可缩短元组，末位是否存在由消费方按长度判断。"""
 
-StreamResponseHandler = Callable[
-    [Any, asyncio.Event | None],
-    Coroutine[Any, Any, Tuple["APIResponse", UsageTuple | None]],
-]
-"""统一的流式响应处理函数类型。"""
 
-ResponseParser = Callable[[Any], Tuple["APIResponse", UsageTuple | None]]
-"""统一的非流式响应解析函数类型。"""
+@dataclass(frozen=True, slots=True)
+class AttemptUsage:
+    """一次实际请求的计费用量，保留本次开始时间以匹配分时单价。"""
+
+    started_at: float
+    time_cost: float
+    usage: UsageRecord
 
 
 @dataclass(slots=True)
@@ -255,6 +272,18 @@ class RequestTraceContext:
     current_attempt_started_at: float = 0.0
     rate_limit_wait_seconds: float = 0.0
     generation_attempts: List[GenerationAttempt] = field(default_factory=list)
+    # 解析器只保留当前请求最后一次上报的累计值，流中断或解析失败时仍可计费。
+    reported_usage: UsageTuple | None = None
+    pending_usage: List[AttemptUsage] = field(default_factory=list)
+
+    def finish_attempt_usage(self, model_info: ModelInfo, usage: UsageRecord | None, wait_seconds: float) -> None:
+        """每次调用只结算一次，成功时直接复用适配器生成的用量记录。"""
+        reported, self.reported_usage = self.reported_usage, None
+        if usage is None and reported is not None:
+            usage = UsageRecord.from_tuple(model_info, reported)
+        if usage is not None:
+            elapsed = max(0.0, time.time() - self.current_attempt_started_at - wait_seconds)
+            self.pending_usage.append(AttemptUsage(self.current_attempt_started_at, elapsed, usage))
 
     def replace_attempt_status(self, attempt_number: int, status: str) -> None:
         """更新指定 Provider 尝试的后续调度状态。"""
@@ -277,8 +306,6 @@ class ResponseRequest:
     max_tokens: int | None = None
     temperature: float | None = None
     response_format: RespFormat | None = None
-    stream_response_handler: StreamResponseHandler | None = None
-    async_response_parser: ResponseParser | None = None
     interrupt_flag: asyncio.Event | None = None
     extra_params: Dict[str, Any] = field(default_factory=dict)
     trace_context: RequestTraceContext | None = None
@@ -302,8 +329,6 @@ class ResponseRequest:
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
             "response_format": self.response_format,
-            "stream_response_handler": self.stream_response_handler,
-            "async_response_parser": self.async_response_parser,
             "interrupt_flag": self.interrupt_flag,
             "extra_params": dict(self.extra_params),
             "trace_context": self.trace_context,
@@ -313,12 +338,10 @@ class ResponseRequest:
         return ResponseRequest(**payload)
 
     def detached_snapshot(self) -> "ResponseRequest":
-        """冻结输入和模型设置，解除中断、回调及诊断上下文的生命周期。"""
+        """冻结输入和模型设置，解除中断与诊断上下文的生命周期。"""
         snapshot = copy.deepcopy(
             self.copy_with(
                 context_items=[],
-                stream_response_handler=None,
-                async_response_parser=None,
                 interrupt_flag=None,
                 trace_context=None,
             )
@@ -552,9 +575,6 @@ class ClientRegistry:
         """事件循环 -> (APIProvider.name -> BaseClient)。循环被回收后条目自动消失。"""
         self._sync_client_cache: Dict[str, BaseClient] = {}
         """没有运行中事件循环时创建的客户端，按 APIProvider.name 复用。"""
-        self._loop_close_finalizers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = (
-            weakref.WeakKeyDictionary()
-        )
         self._owner_client_types: Dict[str, Set[str]] = {}
         """插件 ID -> 该插件拥有的 client_type 集合。"""
         self._cache_generation = 0
@@ -753,40 +773,7 @@ class ClientRegistry:
         if bucket is None:
             bucket = {}
             self.client_instance_cache[loop] = bucket
-            self._ensure_loop_close_finalizer(loop, bucket)
         bucket[provider_name] = client
-
-    def _ensure_loop_close_finalizer(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        bucket: Dict[str, BaseClient],
-    ) -> None:
-        if loop in self._loop_close_finalizers:
-            return
-        loop_ref = weakref.ref(loop)
-
-        def _close_cached_clients(
-            loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] = loop_ref,
-            bucket: Dict[str, BaseClient] = bucket,
-        ) -> None:
-            live_loop = loop_ref()
-            clients = list(bucket.values())
-            bucket.clear()
-            if live_loop is None:
-                return
-            running = live_loop.is_running()
-            closed = live_loop.is_closed()
-            if not running or closed:
-                return
-            for client in clients:
-                live_loop.call_soon_threadsafe(live_loop.create_task, client.aclose())
-
-        self._loop_close_finalizers[loop] = weakref.finalize(loop, _close_cached_clients)
-
-    def _detach_loop_finalizer(self, loop: asyncio.AbstractEventLoop) -> None:
-        finalizer = self._loop_close_finalizers.pop(loop, None)
-        if finalizer is not None:
-            finalizer.detach()
 
     def _schedule_client_aclose(self, loop: asyncio.AbstractEventLoop | None, client: BaseClient) -> None:
         """只在循环仍在运行且未关闭时调度 aclose，避免 Event loop is closed。"""
@@ -815,7 +802,6 @@ class ClientRegistry:
             if not bucket:
                 empty_loops.append(loop)
         for loop in empty_loops:
-            self._detach_loop_finalizer(loop)
             self.client_instance_cache.pop(loop, None)
         stale_sync_names = [
             provider_name
@@ -876,9 +862,7 @@ class ClientRegistry:
         此方法是兼容同步入口；协程应使用 get_client_class_instance_async。
 
         Args:
-            api_provider: APIProvider
-    requires_base_url: ClassVar[bool] = True
-    supports_reasoning_continuation: ClassVar[bool] = False 实例。
+            api_provider: APIProvider 实例。
             force_new: 是否强制创建新实例。
 
         Returns:
@@ -989,29 +973,3 @@ def client_type_requires_base_url(client_type: str) -> bool:
     ):
         return registration.factory.requires_base_url
     return builtin_client_requires_base_url(normalized_client_type)
-
-
-def client_type_supports_reasoning_continuation(client_type: str) -> bool:
-    """按已注册客户端类或内置能力表判断该类型是否支持原位推理续写。"""
-    from . import builtin_client_supports_reasoning_continuation
-
-    normalized_client_type = str(client_type or "").strip()
-    if not normalized_client_type:
-        return False
-    registration = client_registry.client_registry.get(normalized_client_type)
-    if (
-        registration is not None
-        and isinstance(registration.factory, type)
-        and issubclass(registration.factory, BaseClient)
-    ):
-        return registration.factory.supports_reasoning_continuation
-    return builtin_client_supports_reasoning_continuation(normalized_client_type)
-
-
-def client_supports_reasoning_continuation(client: object) -> bool:
-    """判断运行时客户端实例或测试替身是否支持原位推理续写。"""
-    if isinstance(client, BaseClient):
-        return client.supports_reasoning_continuation
-    api_provider = getattr(client, "api_provider", None)
-    client_type = getattr(api_provider, "client_type", "") if api_provider is not None else ""
-    return client_type_supports_reasoning_continuation(str(client_type or ""))

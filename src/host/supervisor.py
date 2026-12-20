@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 import asyncio
 import logging
@@ -134,10 +134,11 @@ class BotSupervisor:
         """仅宿主模式下只恢复本次会话中明确启动过的 Bot。"""
         return bot.desired_state == "running" and (self._manual_bots is None or bot.bot_id in self._manual_bots)
 
-    async def _bot_operation_blocker(self, bot_id: str) -> Optional[str]:
-        if await asyncio.to_thread(self.workspace.archive_pending, bot_id):
-            return "Bot 存在未完成的归档，请先重试归档"
-        return self._start_blocker()
+    async def _bot_operation_blocker(
+        self, bot: BotRecord, *, retry: Optional[Literal["archive", "import"]] = None,
+    ) -> Optional[str]:
+        blocker = await asyncio.to_thread(self.workspace.operation_blocker, bot, retry=retry)
+        return blocker or self._start_blocker()
 
     async def _runtime(self, bot_id: str) -> _Runtime:
         bot = await asyncio.to_thread(self.workspace.registry.get_bot, bot_id)
@@ -209,17 +210,23 @@ class BotSupervisor:
         runtime.started_at = _now()
         runtime.watcher = asyncio.create_task(self._watch(runtime, runtime.process))
 
-    def _release(self, runtime: _Runtime, process: ManagedProcess, code: int) -> None:
+    def _release(self, runtime: _Runtime, process: ManagedProcess, code: int, *, stop_requested: bool) -> bool:
+        """持实例锁回收本轮进程；宿主要求停机时只有退出码 0 表示正常关闭。"""
         runtime.process = None
         runtime.exit_code = code
         runtime.exited_at = _now()
         if runtime.endpoint is not None:
             release_endpoint(runtime.endpoint)
             runtime.endpoint = None
-        if process.forced or process.stop_error:
-            runtime.error = process.stop_error or "进程树已强制终止；未确认优雅关闭"
+        runtime.error = process.stop_error
+        if process.forced and not runtime.error:
+            runtime.error = "进程树已强制终止；未确认优雅关闭"
+        if not runtime.error and code != 0 and (stop_requested or code != RESTART_EXIT_CODE):
+            runtime.error = f"Worker 退出码 {code}；请查看 {runtime.log_path}"
+        if runtime.error:
             logger.error("Bot %s 关闭异常: PID=%s 退出码=%s; %s", runtime.bot.name, process.pid, code, runtime.error)
         runtime.settled.set()
+        return not runtime.error
 
     async def _watch(self, runtime: _Runtime, process: ManagedProcess) -> None:
         wait = asyncio.ensure_future(process.wait())
@@ -262,30 +269,30 @@ class BotSupervisor:
                     runtime.settled.set()
             return
         async with runtime.lock:
-            if runtime.process is not process or runtime.status == "stopping":
-                return  # 由 stop() 处理请求的退出。
-            was_ready = runtime.ready
-            self._release(runtime, process, code)
-            if code == RESTART_EXIT_CODE and not process.forced and self._start_blocker() is None:
-                # Worker 主动请求重启（如配置或插件变更），立即用同一登记重新拉起。
-                await self._spawn_reported(runtime)
+            # Worker 自行退出也会上报 stopping。宿主主动停机时会在同一把锁内先回收进程。
+            if runtime.process is not process:
                 return
-            if code == 0 and not process.forced:
+            was_ready = runtime.ready
+            if self._release(runtime, process, code, stop_requested=False):
                 runtime.status = "exited"
+                if code == RESTART_EXIT_CODE and self.should_resume(runtime.bot) and self._start_blocker() is None:
+                    # Worker 主动请求重启（如配置或插件变更），立即用同一登记重新拉起。
+                    await self._spawn_reported(runtime)
                 return
             runtime.status = "failed"
-            runtime.error = runtime.error or f"Worker 退出码 {code}；请查看 {runtime.log_path}"
             if was_ready and self._start_blocker() is None:
                 self._schedule_restart(runtime)
 
     async def _spawn_reported(self, runtime: _Runtime) -> None:
         """后台重启没有调用方可以接收异常；_spawn 已把原因记录到 status 与 error。"""
-        if await self._bot_operation_blocker(runtime.bot.bot_id):
+        if blocker := await self._bot_operation_blocker(runtime.bot):
+            runtime.status, runtime.error = "failed", blocker
+            logger.error("Bot %s 无法自动启动：%s", runtime.bot.name, blocker)
             return
         try:
             await self._spawn(runtime)
         except Exception:
-            return
+            logger.exception("Bot %s 自动启动失败", runtime.bot.name)
 
     def _schedule_restart(self, runtime: _Runtime) -> None:
         """就绪后的崩溃按指数退避重启；启动阶段的失败不重试，避免反复执行失败的迁移。"""
@@ -328,8 +335,7 @@ class BotSupervisor:
             return True
         runtime.status = "stopping"
         code = await process.stop(timeout=self._stop_timeout)
-        self._release(runtime, process, code)
-        clean = not (process.forced or process.stop_error)
+        clean = self._release(runtime, process, code, stop_requested=True)
         runtime.status = "stopped" if clean else "failed"
         return clean
 
@@ -340,7 +346,7 @@ class BotSupervisor:
 
         runtime = await self._runtime(bot_id)
         async with runtime.lock:
-            blocker = self._start_blocker() if action == "archive" else await self._bot_operation_blocker(bot_id)
+            blocker = await self._bot_operation_blocker(runtime.bot, retry="archive" if action == "archive" else None)
             if blocker:
                 raise RuntimeError(blocker)
             if action == "rename":
@@ -364,14 +370,19 @@ class BotSupervisor:
                 if self.should_resume(runtime.bot) and self._start_blocker() is None:
                     await self._spawn_reported(runtime)
 
-    async def run_file_operation(self, bot_id: str, operation: Any, *args: Any) -> None:
+    async def run_file_operation(self, bot_id: str, operation: Any, *args: Any, importing: bool = False) -> None:
         """保持期望状态，锁住目标实例并等待磁盘事务结束，期间禁止再次拉起。"""
         runtime = await self._runtime(bot_id)
         async with runtime.lock:
-            if blocker := await self._bot_operation_blocker(bot_id):
+            if blocker := await self._bot_operation_blocker(runtime.bot, retry="import" if importing else None):
                 raise RuntimeError(blocker)
-            if not await self._stop_locked(runtime):
-                raise RuntimeError("Bot 未干净停止，已取消数据传输")
+            try:
+                stopped = await self._stop_locked(runtime)
+            except Exception as exc:
+                raise BotShutdownError(f"停止 {runtime.bot.name} 失败，已取消数据传输：{exc}") from exc
+            if not stopped:
+                raise BotShutdownError(f"Bot 未干净停止，已取消数据传输：{runtime.error}")
+
             def run_locked() -> None:
                 with ProcessLease(instance_lock_path(runtime.bot.directory)):
                     operation(*args)
@@ -385,7 +396,7 @@ class BotSupervisor:
 
     async def _prepare_start(self, bot_id: str) -> _Runtime:
         runtime = await self._runtime(bot_id)
-        if blocker := await self._bot_operation_blocker(bot_id):
+        if blocker := await self._bot_operation_blocker(runtime.bot):
             raise RuntimeError(blocker)
         if self.prepare_dependencies is not None:
             blocked = await self.prepare_dependencies((bot_id,))
@@ -397,7 +408,7 @@ class BotSupervisor:
         """把期望状态设为运行并启动；不等待就绪。"""
         runtime = await self._prepare_start(bot_id)
         async with runtime.lock:
-            if blocker := await self._bot_operation_blocker(bot_id):
+            if blocker := await self._bot_operation_blocker(runtime.bot):
                 raise RuntimeError(blocker)
             runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "running")
             if self._manual_bots is not None:
@@ -414,13 +425,14 @@ class BotSupervisor:
             runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "stopped")
             if self._manual_bots is not None:
                 self._manual_bots.discard(bot_id)
-            await self._stop_locked(runtime)
+            if not await self._stop_locked(runtime):
+                raise BotShutdownError(f"停止 {runtime.bot.name} 失败：{runtime.error}")
             return runtime.snapshot()
 
     async def restart(self, bot_id: str) -> Dict[str, Any]:
         runtime = await self._prepare_start(bot_id)
         async with runtime.lock:
-            if blocker := await self._bot_operation_blocker(bot_id):
+            if blocker := await self._bot_operation_blocker(runtime.bot):
                 raise RuntimeError(blocker)
             runtime.bot = await asyncio.to_thread(self.workspace.registry.set_desired_state, bot_id, "running")
             if self._manual_bots is not None:
@@ -431,16 +443,21 @@ class BotSupervisor:
             await self._spawn(runtime)
             return runtime.snapshot()
 
-    async def start_desired(self) -> List[str]:
+    async def start_desired(self, *, exclude: Optional[Set[str]] = None) -> List[str]:
         """按登记顺序逐个启动：前一个就绪或失败后再启动下一个，避免多个大数据迁移同时争抢磁盘。"""
         if self._start_blocker():
             return []
         bots = await asyncio.to_thread(self.workspace.registry.list_bots)
-        candidates = [
-            bot for bot in bots
-            if self.should_resume(bot) and bot.initialization == "initialized"
-            and not await self._bot_operation_blocker(bot.bot_id)
-        ]
+        candidates = []
+        for bot in bots:
+            if exclude is not None and bot.bot_id in exclude:
+                continue
+            if not self.should_resume(bot) or bot.initialization != "initialized":
+                continue
+            if blocker := await self._bot_operation_blocker(bot):
+                logger.warning("跳过自动启动 Bot %s：%s", bot.name, blocker)
+                continue
+            candidates.append(bot)
         if not candidates:
             print("没有待自动启动的 Bot，宿主正在等待启动操作。请在 WebUI 机器人管理页启动 Bot。", flush=True)
             for bot in bots:
@@ -472,7 +489,7 @@ class BotSupervisor:
                     continue
                 if (
                     runtime.process is not None or not self.should_resume(runtime.bot)
-                    or runtime.bot.initialization != "initialized" or await self._bot_operation_blocker(bot.bot_id)
+                    or runtime.bot.initialization != "initialized" or await self._bot_operation_blocker(runtime.bot)
                 ):
                     continue
                 if bot.bot_id in blocked:
@@ -501,17 +518,21 @@ class BotSupervisor:
                 if not await self._stop_locked(runtime):
                     raise RuntimeError(f"{runtime.bot.name}: {runtime.error}")
 
-        results = await asyncio.gather(*(stop_runtime(item) for item in self._runtimes.values()), return_exceptions=True)
-        failures = [str(result) for result in results if isinstance(result, BaseException)]
+        runtimes = list(self._runtimes.values())
+        results = await asyncio.gather(*(stop_runtime(item) for item in runtimes), return_exceptions=True)
+        failures = {
+            item.bot.bot_id: str(result) for item, result in zip(runtimes, results, strict=True)
+            if isinstance(result, BaseException)
+        }
         if failures:
-            # 有进程未确认退出时不能修改共享环境：取消本次维护，其余 Bot 按期望状态恢复。
-            self.leave_maintenance()
-            raise RuntimeError("停止 Bot 未完成，已取消维护: " + "; ".join(failures))
+            # 停机失败时不能修改共享环境；保留失败实例的状态，其余 Bot 按期望状态恢复。
+            self.leave_maintenance(exclude=set(failures))
+            raise RuntimeError("停止 Bot 未完成，已取消维护: " + "; ".join(failures.values()))
 
-    def leave_maintenance(self) -> "asyncio.Task[List[str]]":
+    def leave_maintenance(self, *, exclude: Optional[Set[str]] = None) -> "asyncio.Task[List[str]]":
         """结束维护，并在后台按期望状态逐个恢复 Bot。"""
         self._maintenance = False
-        self._resume_task = asyncio.create_task(self.start_desired())
+        self._resume_task = asyncio.create_task(self.start_desired(exclude=exclude))
         return self._resume_task
 
     async def shutdown(self) -> None:

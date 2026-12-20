@@ -15,8 +15,6 @@ export {
 } from './fields/learningRules'
 export { ChatTalkRuleGroupsHook } from './fields/talkRules'
 export {
-  AMemorixSharedMemoryGroupsHook,
   ExpressionGroupsHook,
   FocusGroupsHook,
-  JargonGroupsHook,
 } from './fields/expressionGroups'

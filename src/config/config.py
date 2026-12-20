@@ -1,7 +1,8 @@
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from tomlkit.exceptions import ParseError
-from typing import Any, Callable, Mapping, Protocol, Sequence, TypeVar, cast
+from typing import Any, Callable, List, Mapping, Sequence, TypeVar, cast
 
 import asyncio
 import copy
@@ -10,12 +11,14 @@ import inspect
 import os
 import shutil
 import tomlkit
+import tomllib
 
 from src.agent.config import AgentConfig
 from src.common.atomic_file import write_private
 from src.common.i18n import t
 from src.common.logger import get_logger
 from src.common.paths import get_instance_root
+from src.common.runtime_loop import run_on_main_loop
 from src.common.version import read_project_version
 from src.desktop_pet.config import DesktopPetConfig
 from src.files.config import FilesConfig
@@ -24,7 +27,7 @@ from src.web_search.config import WebConfig
 from .config_base import AttributeData, ConfigBase, Field
 from .builtin_typo_migration import migrate_builtin_keyword_reaction_config, migrate_builtin_typo_config
 from .config_upgrade_hooks import apply_config_upgrade_hooks
-from .config_utils import compare_versions, output_config_changes, recursive_parse_item_to_table
+from .config_utils import BOT_CONFIG_WRITE_LOCK, compare_versions, output_config_changes, recursive_parse_item_to_table
 from .default_model_config import create_default_model_config
 from .file_watcher import FileChange, FileWatcher
 from .legacy_migration import (
@@ -35,7 +38,8 @@ from .legacy_migration import (
 )
 from .model_configs import APIProvider, ModelInfo, ModelTaskConfig
 from .shared_settings import merge_shared_settings, shared_settings_path, strip_shared_settings
-from .shared_models import CATALOG_FILENAME, merge_catalog, model_config_warnings, shared_models_path
+from .shared_models import CATALOG_FILENAME, merge_catalog, model_config_warnings, parse_catalog, shared_models_path
+from .versions import CONFIG_VERSION, MODEL_CONFIG_VERSION
 from .official_configs import (
     AMemorixConfig,
     BotConfig,
@@ -76,8 +80,6 @@ BOT_CONFIG_PATH: Path = (CONFIG_DIR / "bot_config.toml").resolve().absolute()
 MODEL_CONFIG_PATH: Path = (CONFIG_DIR / "model_config.toml").resolve().absolute()
 LEGACY_ENV_PATH: Path = (PROJECT_ROOT / ".env").resolve().absolute()
 MMC_VERSION: str = read_project_version(PROJECT_ROOT)
-CONFIG_VERSION: str = "8.16.47"
-MODEL_CONFIG_VERSION: str = "1.17.30"
 
 logger = get_logger("config")
 
@@ -92,11 +94,12 @@ class _ReloadCallbackRegistration:
     指定节名（如 ``("webui",)``）时，仅当变更命中所声明的配置节才通知。
     """
 
-    __slots__ = ("callback", "sections")
+    __slots__ = ("callback", "pending_scopes", "sections")
 
     def __init__(self, callback: ConfigReloadCallback, sections: tuple[str, ...] | None) -> None:
         self.callback = callback
         self.sections = sections
+        self.pending_scopes: tuple[str, ...] = ()
 
 
 class Config(ConfigBase):
@@ -209,6 +212,20 @@ class ModelConfig(ConfigBase):
         return super().model_post_init(context)
 
 
+def validate_model_references(config: ModelConfig) -> None:
+    """在合并模型目录和任务分工后检查跨字段引用。"""
+    provider_names = {provider.name for provider in config.api_providers}
+    model_names = {model.name for model in config.models}
+    for model in config.models:
+        if model.api_provider and model.api_provider not in provider_names:
+            raise ValueError(f"模型 {model.name} 引用了未定义的 API 服务商 {model.api_provider}")
+    tasks = config.model_task_config
+    for task, task_config in (("embedding", tasks.embedding), ("image_embedding", tasks.image_embedding)):
+        for name in task_config.model_list:
+            if name not in model_names:
+                raise ValueError(f"{task} 引用了未定义的模型 {name}")
+
+
 def _normalize_a_memorix_config(config_data: dict[str, Any]) -> dict[str, Any]:
     """将当前 TOML 中的 web.import 映射为 Python 属性 web.import_config。"""
     normalized = copy.deepcopy(config_data)
@@ -233,17 +250,17 @@ class ConfigManager:
         self._reload_callbacks: list[_ReloadCallbackRegistration] = []
         self._file_watcher: FileWatcher | None = None
         self._file_watcher_subscription_id: str | None = None
-        self._hot_reload_min_interval_s: float = 1.0
         self._hot_reload_timeout_s: float = 20.0
-        self._last_hot_reload_monotonic: float | None = None
         self._config_file_fingerprints: dict[str, str] = {}
         self.reload_revision: int = 0
 
     def initialize(self):
         logger.info(t("config.current_version", version=MMC_VERSION))
         logger.info(t("config.loading"))
-        self.global_config, global_updated = load_config_from_file(Config, self.bot_config_path, CONFIG_VERSION)
-        self.model_config, model_updated = load_config_from_file(
+        self.global_config, global_updated, bot_fingerprint = _load_config_snapshot(
+            Config, self.bot_config_path, CONFIG_VERSION
+        )
+        self.model_config, model_updated, model_fingerprint = _load_config_snapshot(
             ModelConfig,
             self.model_config_path,
             MODEL_CONFIG_VERSION,
@@ -251,29 +268,16 @@ class ConfigManager:
         )
         if global_updated or model_updated:
             logger.info("配置已自动升级，将继续使用更新后的配置启动")
-        self._update_config_file_fingerprints(("bot", "model"))
-        self._warn_if_vlm_not_configured(self.model_config)
+        self._config_file_fingerprints = {"bot": bot_fingerprint, "model": model_fingerprint}
+        if not self.is_vlm_task_configured():
+            logger.warning(self.VLM_NOT_CONFIGURED_WARNING)
         for warning in model_config_warnings(self.model_config.model_dump()):
             logger.warning(f"模型配置：{warning}")
         logger.info(t("config.loaded"))
 
-    @classmethod
-    def _warn_if_vlm_not_configured(cls, model_config: ModelConfig) -> None:
-        if any(model_name.strip() for model_name in model_config.model_task_config.vlm.model_list):
-            return
-        logger.warning(cls.VLM_NOT_CONFIGURED_WARNING)
-
-    def load_global_config(self) -> Config:
-        config, updated = load_config_from_file(Config, self.bot_config_path, CONFIG_VERSION)
-        if updated:
-            logger.info("bot_config.toml 已自动升级，将继续使用更新后的配置")
-        return config
-
-    def load_model_config(self) -> ModelConfig:
-        config, updated = load_config_from_file(ModelConfig, self.model_config_path, MODEL_CONFIG_VERSION, True)
-        if updated:
-            logger.info("model_config.toml 已自动升级，将继续使用更新后的配置")
-        return config
+    def is_vlm_task_configured(self) -> bool:
+        """判断当前视觉识别任务是否配置了模型。"""
+        return any(name.strip() for name in self.get_model_config().model_task_config.vlm.model_list)
 
     def get_global_config(self) -> Config:
         if self.global_config is None:
@@ -351,10 +355,13 @@ class ConfigManager:
         """
 
         changed_scopes: list[str] = []
+        shared_path = shared_settings_path()
+        resolved_shared_path = shared_path.resolve() if shared_path is not None else None
         for change in changes:
             file_name = change.path.name
             if (
-                file_name == "bot_config.toml" or change.path == shared_settings_path()
+                file_name == "bot_config.toml"
+                or (resolved_shared_path is not None and change.path.resolve() == resolved_shared_path)
             ) and "bot" not in changed_scopes:
                 changed_scopes.append("bot")
             if file_name in {"model_config.toml", CATALOG_FILENAME} and "model" not in changed_scopes:
@@ -394,23 +401,20 @@ class ConfigManager:
         return declared_parts[:common_length] == changed_parts[:common_length]
 
     @staticmethod
-    def _diff_bot_config_sections(old_config: "Config", new_config: "Config") -> tuple[str, ...] | None:
-        """对比新旧 bot 配置，返回发生变化的顶层配置节名。
-
-        Returns:
-            tuple[str, ...] | None: 变化的顶层配置节名元组；对比失败时
-                返回 None，调用方应按"变更节未知"保守处理。
-        """
-
-        try:
-            old_data = old_config.model_dump(mode="json")
-            new_data = new_config.model_dump(mode="json")
-        except Exception:
-            logger.warning("对比新旧 bot 配置差异失败，热重载将按变更节未知处理", exc_info=True)
-            return None
-        return tuple(
-            section for section in type(new_config).model_fields if old_data.get(section) != new_data.get(section)
-        )
+    def _diff_bot_config_sections(old_config: ConfigBase, new_config: ConfigBase) -> tuple[str, ...]:
+        """只沿发生变化的配置节向下比较，区分同一节下的不同订阅路径。"""
+        changes: List[str] = []
+        for name in type(new_config).model_fields:
+            previous = getattr(old_config, name)
+            current = getattr(new_config, name)
+            if previous == current:
+                continue
+            if isinstance(previous, ConfigBase) and type(previous) is type(current):
+                nested = ConfigManager._diff_bot_config_sections(previous, current)
+                changes.extend(f"{name}.{child}" for child in nested)
+            else:
+                changes.append(name)
+        return tuple(changes)
 
     def _is_registration_interested(
         self,
@@ -452,33 +456,15 @@ class ConfigManager:
             return self.model_config_path
         raise ValueError(f"未知配置范围: {scope}")
 
-    @staticmethod
-    def _get_config_file_fingerprint(path: Path) -> str:
-        """计算配置文件内容指纹，用于过滤已同步到运行时的重复文件事件。"""
-
-        content = path.read_bytes()
-        policy = shared_settings_path()
-        if path.name == "bot_config.toml" and policy is not None:
-            content += b"\x00retention\x00" + policy.read_bytes()
-        shared = shared_models_path()
-        if path.name == "model_config.toml" and shared is not None:
-            content += b"\x00shared\x00" + (shared.read_bytes() if shared.exists() else b"")
-        return hashlib.sha256(content).hexdigest()
-
-    def _update_config_file_fingerprints(self, scopes: Sequence[str]) -> None:
-        """记录已成功加载到运行时的配置文件内容指纹。"""
-
-        for scope in scopes:
-            self._config_file_fingerprints[scope] = self._get_config_file_fingerprint(self._get_config_file_path(scope))
-
     def _config_files_match_loaded_fingerprints(self, scopes: Sequence[str]) -> bool:
         """判断指定配置文件是否与当前运行时已加载内容一致。"""
 
         for scope in scopes:
             loaded_fingerprint = self._config_file_fingerprints.get(scope)
-            if loaded_fingerprint is None:
+            path = self._get_config_file_path(scope)
+            if loaded_fingerprint is None or not path.exists():
                 return False
-            current_fingerprint = self._get_config_file_fingerprint(self._get_config_file_path(scope))
+            current_fingerprint = _config_fingerprint(path.read_bytes(), _read_shared_content(scope == "model"))
             if current_fingerprint != loaded_fingerprint:
                 return False
         return True
@@ -491,7 +477,7 @@ class ConfigManager:
             callback: 待检测的回调对象。
 
         Returns:
-            bool: 若回调可接收一个位置参数或可变位置参数，则返回 ``True``。
+            bool: 若回调可接收一个位置参数（且不与 ``suppression_token`` 冲突）或可变位置参数，则返回 ``True``。
         """
 
         try:
@@ -499,14 +485,34 @@ class ConfigManager:
         except (TypeError, ValueError):
             return False
 
-        positional_params = {
+        first_param = next(iter(parameters), None)
+        if first_param is None:
+            return False
+        if first_param.kind in {
+            inspect.Parameter.VAR_POSITIONAL,
             inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        }
+        }:
+            return True
+        if first_param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+            return first_param.name != "suppression_token"
+        return False
+
+    @staticmethod
+    def _callback_accepts_suppression_token(callback: ConfigReloadCallback) -> bool:
+        """判断回调是否支持显式抑制令牌参数。"""
+
+        try:
+            parameters = inspect.signature(callback).parameters.values()
+        except (TypeError, ValueError):
+            return False
+
         for parameter in parameters:
-            if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
+            if parameter.kind == inspect.Parameter.VAR_KEYWORD:
                 return True
-            if parameter.kind in positional_params:
+            if parameter.name == "suppression_token" and parameter.kind in {
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            }:
                 return True
         return False
 
@@ -514,22 +520,59 @@ class ConfigManager:
         self,
         callback: ConfigReloadCallback,
         changed_scopes: Sequence[str],
+        *,
+        suppression_token: str | None = None,
     ) -> None:
         """执行单个配置热重载回调。
 
         Args:
             callback: 要执行的回调对象。
             changed_scopes: 本次热重载命中的配置范围。
+            suppression_token: 显式抑制令牌，透传给支持抑制的回调。
         """
 
+        kwargs: dict[str, Any] = {}
+        if suppression_token is not None and self._callback_accepts_suppression_token(callback):
+            kwargs["suppression_token"] = suppression_token
+
         if self._callback_accepts_scopes(callback):
-            callback_with_scopes = cast(Callable[[Sequence[str]], object], callback)
-            result = callback_with_scopes(changed_scopes)
+            callback_with_scopes = cast(Callable[..., object], callback)
+            result = callback_with_scopes(changed_scopes, **kwargs)
         else:
-            callback_without_scopes = cast(Callable[[], object], callback)
-            result = callback_without_scopes()
-        if asyncio.iscoroutine(result):
-            await result
+            callback_without_scopes = cast(Callable[..., object], callback)
+            result = callback_without_scopes(**kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        if result is False:
+            raise RuntimeError("配置重载回调返回失败")
+
+    async def _apply_pending_callbacks(
+        self,
+        scopes: Sequence[str],
+        *,
+        suppression_token: str | None = None,
+    ) -> bool:
+        """仅在回调执行成功后清除待生效范围，保留失败或因超时中断的通知。"""
+
+        success = True
+        for registration in list(self._reload_callbacks):
+            if not any(scope in registration.pending_scopes for scope in scopes):
+                continue
+            try:
+                await self._invoke_reload_callback(
+                    registration.callback,
+                    registration.pending_scopes,
+                    suppression_token=suppression_token,
+                )
+            except Exception as exc:
+                success = False
+                logger.exception(
+                    f"{t('config.reload_callback_failed', error=exc)} "
+                    f"callback={registration.callback!r} scopes={registration.pending_scopes}"
+                )
+            else:
+                registration.pending_scopes = ()
+        return success
 
     async def reload_config(
         self,
@@ -537,88 +580,119 @@ class ConfigManager:
         *,
         skip_if_unchanged: bool = False,
         changed_sections: Sequence[str] | None = None,
+        suppression_token: str | None = None,
     ) -> bool:
-        """重新加载主配置和模型配置。
+        """重新加载主配置和模型配置，统一收敛至主事件循环执行。
 
         Args:
             changed_scopes: 本次触发热重载的配置范围。
             skip_if_unchanged: 配置文件内容与已加载内容一致时，跳过重复重载。
-            changed_sections: 本次变更的 bot 配置节名（如
-                ``["chat.reply_timing"]``），用于按节过滤回调通知；为
-                None 时按新旧配置差异自动推断。
+            changed_sections: 显式请求通知的 bot 配置节名（如
+                ``["chat.reply_timing"]``），与实际变更一起参与回调筛选。
+            suppression_token: 显式回调抑制令牌，用于避免触发方重入自身回调。
 
         Returns:
             bool: 是否重载成功。
         """
 
+        return await run_on_main_loop(
+            self._reload_config_on_main_loop(
+                changed_scopes=changed_scopes,
+                skip_if_unchanged=skip_if_unchanged,
+                changed_sections=changed_sections,
+                suppression_token=suppression_token,
+            )
+        )
+
+    async def _reload_config_on_main_loop(
+        self,
+        changed_scopes: Sequence[str] | None = None,
+        *,
+        skip_if_unchanged: bool = False,
+        changed_sections: Sequence[str] | None = None,
+        suppression_token: str | None = None,
+    ) -> bool:
         normalized_scopes = self._normalize_changed_scopes(changed_scopes)
         if not normalized_scopes:
             logger.debug("配置热重载未命中有效范围，已跳过")
             return True
 
         async with self._reload_lock:
-            if skip_if_unchanged and self._config_files_match_loaded_fingerprints(normalized_scopes):
-                logger.debug("配置文件内容未变化，跳过重复热重载")
-                return True
             previous_global_config = self.global_config
             try:
+                if skip_if_unchanged and await asyncio.to_thread(
+                    self._config_files_match_loaded_fingerprints, normalized_scopes
+                ):
+                    logger.debug("配置文件内容未变化，仅处理尚未生效的回调")
+                    return await self._apply_pending_callbacks(
+                        normalized_scopes,
+                        suppression_token=suppression_token,
+                    )
+
                 global_config_new = self.global_config
                 model_config_new = self.model_config
+                fingerprints = self._config_file_fingerprints.copy()
                 global_updated = False
                 model_updated = False
                 if "bot" in normalized_scopes or global_config_new is None:
-                    global_config_new, global_updated = await asyncio.to_thread(
-                        load_config_from_file,
+                    global_config_new, global_updated, fingerprints["bot"] = await asyncio.to_thread(
+                        _load_config_snapshot,
                         Config,
                         self.bot_config_path,
                         CONFIG_VERSION,
                     )
                 if "model" in normalized_scopes or model_config_new is None:
-                    model_config_new, model_updated = await asyncio.to_thread(
-                        load_config_from_file,
+                    model_config_new, model_updated, fingerprints["model"] = await asyncio.to_thread(
+                        _load_config_snapshot,
                         ModelConfig,
                         self.model_config_path,
                         MODEL_CONFIG_VERSION,
                         True,
                     )
+                sections_for_dispatch = None
+                if "bot" in normalized_scopes:
+                    from src.common.logger import apply_log_retention
+
+                    # 同一份快照可能包含多次并发保存，不能只通知最后一次请求声明的配置节。
+                    if previous_global_config is not None:
+                        explicit = self._normalize_changed_sections(changed_sections)
+                        actual = self._diff_bot_config_sections(previous_global_config, global_config_new)
+                        sections_for_dispatch = tuple(dict.fromkeys((*explicit, *actual)))
+                    await asyncio.to_thread(
+                        apply_log_retention,
+                        {
+                            "log_file_max_bytes": global_config_new.log.log_file_max_bytes,
+                            "max_log_files": global_config_new.log.max_log_files,
+                            "log_cleanup_days": global_config_new.log.log_cleanup_days,
+                        },
+                    )
             except Exception as exc:
-                logger.error(t("config.reload_failed", error=exc))
+                logger.exception(t("config.reload_failed", error=exc))
                 return False
 
             if global_updated or model_updated:
                 logger.warning(t("config.version_update_detected"))
 
             self.global_config = global_config_new
-            if "bot" in normalized_scopes:
-                from src.common.logger import apply_log_retention
-
-                await asyncio.to_thread(
-                    apply_log_retention,
-                    {
-                        "log_file_max_bytes": global_config_new.log.log_file_max_bytes,
-                        "max_log_files": global_config_new.log.max_log_files,
-                        "log_cleanup_days": global_config_new.log.log_cleanup_days,
-                    },
-                )
             self.model_config = model_config_new
-            self._update_config_file_fingerprints(normalized_scopes)
+            self._config_file_fingerprints = fingerprints
             self.reload_revision += 1
-            logger.info(t("config.hot_reload_completed"))
 
-            # 未显式给出变更节时，按新旧配置差异自动推断，供回调按节过滤
-            sections_for_dispatch = self._normalize_changed_sections(changed_sections) or None
-            if sections_for_dispatch is None and "bot" in normalized_scopes and previous_global_config is not None:
-                sections_for_dispatch = self._diff_bot_config_sections(previous_global_config, global_config_new)
             if sections_for_dispatch is not None:
                 logger.debug(f"配置热重载命中的配置节: {list(sections_for_dispatch)}")
 
-            for registration in list(self._reload_callbacks):
-                if not self._is_registration_interested(registration, normalized_scopes, sections_for_dispatch):
-                    continue
-                try:
-                    await self._invoke_reload_callback(registration.callback, normalized_scopes)
-                except Exception as exc:
-                    logger.warning(t("config.reload_callback_failed", error=exc))
+            # 在首次 await 前记下全部通知，超时后可继续派发尚未完成的回调。
+            for registration in self._reload_callbacks:
+                if self._is_registration_interested(registration, normalized_scopes, sections_for_dispatch):
+                    registration.pending_scopes = tuple(
+                        dict.fromkeys((*registration.pending_scopes, *normalized_scopes))
+                    )
+            if not await self._apply_pending_callbacks(
+                normalized_scopes,
+                suppression_token=suppression_token,
+            ):
+                return False
+            logger.info(t("config.hot_reload_completed"))
             return True
 
     async def start_file_watcher(self) -> None:
@@ -638,9 +712,8 @@ class ConfigManager:
             # 监听父目录，覆盖策略文件首次创建以及编辑器的原子替换保存。
             paths=list({path.parent for path in watched}),
             debounce_ms=600,
-            callback_timeout_s=15.0,
-            callback_failure_threshold=3,
-            callback_cooldown_s=30.0,
+            callback_timeout_s=self._hot_reload_timeout_s,
+            callback_cooldown_s=0.0,
         )
         self._file_watcher_subscription_id = self._file_watcher.subscribe(
             self._handle_file_changes,
@@ -689,25 +762,10 @@ class ConfigManager:
         changed_scopes = self._resolve_changed_scopes(changes)
         if not changed_scopes:
             return
-        if self._config_files_match_loaded_fingerprints(changed_scopes):
-            logger.debug("配置文件内容未变化，跳过重复热重载")
-            return
-        now_monotonic = asyncio.get_running_loop().time()
-        if (
-            self._last_hot_reload_monotonic is not None
-            and now_monotonic - self._last_hot_reload_monotonic < self._hot_reload_min_interval_s
-        ):
-            logger.debug(t("config.reload_skipped_too_frequent"))
-            return
-        self._last_hot_reload_monotonic = now_monotonic
+        # 文件监听器已合并连续事件，锁内按内容去重，不能按时间丢弃后一批变更。
         logger.info(t("config.file_change_detected"))
-        try:
-            await asyncio.wait_for(
-                self.reload_config(changed_scopes=changed_scopes, skip_if_unchanged=True),
-                timeout=self._hot_reload_timeout_s,
-            )
-        except asyncio.TimeoutError:
-            logger.error(t("config.reload_timeout", timeout_seconds=self._hot_reload_timeout_s))
+        if not await self.reload_config(changed_scopes=changed_scopes, skip_if_unchanged=True):
+            raise RuntimeError(f"配置热重载失败，变更范围为 {changed_scopes}")
 
 
 def generate_new_config_file(
@@ -743,15 +801,47 @@ def remove_legacy_env_file(env_path: Path) -> None:
 def load_config_from_file(
     config_class: type[T], config_path: Path, new_ver: str, override_repr: bool = False
 ) -> tuple[T, bool]:
+    config, updated, _ = _load_config_snapshot(config_class, config_path, new_ver, override_repr)
+    return config, updated
+
+
+def _read_shared_content(is_model: bool) -> bytes | None:
+    path = shared_models_path() if is_model else shared_settings_path()
+    if path is None or (is_model and not path.exists()):
+        return None
+    return path.read_bytes()
+
+
+def _config_fingerprint(content: bytes, shared: bytes | None) -> str:
+    digest = hashlib.sha256(content)
+    if shared is not None:
+        digest.update(b"\x00shared\x00")
+        digest.update(shared)
+    return digest.hexdigest()
+
+
+def _load_config_snapshot(
+    config_class: type[T], config_path: Path, new_ver: str, override_repr: bool = False
+) -> tuple[T, bool, str]:
+    """用同一份文件内容完成解析和指纹计算，升级时记录实际写出的新版本。"""
+    with BOT_CONFIG_WRITE_LOCK if config_class is Config else nullcontext():
+        if not config_path.exists():
+            logger.warning(f"配置文件缺失，正在生成默认配置: {config_path}")
+            generate_new_config_file(config_class, config_path, new_ver, override_repr)
+        content = config_path.read_bytes()
+        shared = _read_shared_content(config_class is ModelConfig)
+        config, rewritten = _parse_config(config_class, config_path, new_ver, override_repr, content, shared)
+        return config, rewritten is not None, _config_fingerprint(content if rewritten is None else rewritten, shared)
+
+
+def _parse_config(
+    config_class: type[T], config_path: Path, new_ver: str, override_repr: bool, content: bytes, shared: bytes | None
+) -> tuple[T, bytes | None]:
     attribute_data = AttributeData()
-    if not config_path.exists():
-        logger.warning(f"配置文件缺失，正在生成默认配置: {config_path}")
-        generate_new_config_file(config_class, config_path, new_ver, override_repr)
-    with open(config_path, "r", encoding="utf-8") as f:
-        try:
-            config_data = tomlkit.load(f)
-        except (UnicodeError, ParseError) as exc:
-            raise ValueError(f"配置文件无法解析：{config_path}") from exc
+    try:
+        config_data = tomlkit.loads(content.decode("utf-8"))
+    except (UnicodeError, ParseError) as exc:
+        raise ValueError(f"配置文件无法解析：{config_path}") from exc
     inner_table = config_data.get("inner")
     if not isinstance(inner_table, Mapping):
         raise TypeError(t("config.missing_inner_version"))
@@ -786,36 +876,24 @@ def load_config_from_file(
     if hook_result.migrated:
         logger.warning(f"检测到配置升级钩子变更，已应用: {hook_result.reason}")
     config_data = hook_result.data
-    # 保留一份“干净”的原始数据副本，避免第一次 from_dict 过程中对 dict 的就地修改
-    original_data: dict[str, Any] = copy.deepcopy(config_data)
     try:
-        updated: bool = False
-        try:
-            effective_data = (
-                merge_catalog(config_data) if config_class is ModelConfig else merge_shared_settings(config_data)
-            )
-            target_config = config_class.from_dict(attribute_data, effective_data)
-        except TypeError as e:
-            # 可拔插的旧配置修复（仅针对 bot_config.toml 的已知结构变更）
-            if legacy_migration_enabled:
-                # 基于未被部分构造污染的 original_data 做迁移尝试
-                mig = try_migrate_legacy_bot_config_dict(original_data)
-                if mig.migrated:
-                    logger.warning(t("config.legacy_migrated", reason=mig.reason))
-                    legacy_config_migration_applied = True
-                    legacy_config_migration_reasons.append(mig.reason)
-                    migrated_data = mig.data
-                    target_config = config_class.from_dict(attribute_data, migrated_data)
-                else:
-                    raise e
-            else:
-                raise e
-        legacy_typo = original_data.get("chinese_typo") if config_class is Config else None
+        rewritten: bytes | None = None
+        if config_class is ModelConfig:
+            catalog = parse_catalog(shared) if shared_models_path() is not None else None
+            effective_data = merge_catalog(config_data, catalog)
+        else:
+            settings = tomllib.loads(shared.decode("utf-8")) if shared is not None else None
+            effective_data = merge_shared_settings(config_data, settings)
+        target_config = config_class.from_dict(attribute_data, effective_data)
+        # 宿主首次创建公共目录前保留任务分工，缺失引用由启动警告及 WebUI 展示。
+        if isinstance(target_config, ModelConfig) and (shared_models_path() is None or shared is not None):
+            validate_model_references(target_config)
+        legacy_typo = config_data.get("chinese_typo") if config_class is Config else None
         if legacy_typo is not None:
             if not isinstance(legacy_typo, Mapping):
                 raise TypeError("旧错字配置 chinese_typo 必须是 TOML 表")
             migrate_builtin_typo_config(legacy_typo)
-        legacy_keyword_reaction = original_data.get("keyword_reaction") if config_class is Config else None
+        legacy_keyword_reaction = config_data.get("keyword_reaction") if config_class is Config else None
         if legacy_keyword_reaction is not None:
             if not isinstance(legacy_keyword_reaction, Mapping):
                 raise TypeError("旧关键词反应配置 keyword_reaction 必须是 TOML 表")
@@ -829,27 +907,15 @@ def load_config_from_file(
             or legacy_keyword_reaction is not None
         ):
             output_config_changes(attribute_data, logger, old_ver, new_ver, config_path.name)
-            output_config = target_config
-            if config_class is ModelConfig:
-                # 升级只写本 Bot 的条目；共享密钥与模型不能被物化进实例文件。
-                output_model_config = cast(ModelConfig, target_config.model_copy(deep=True))
-                local_models = {item["name"] for item in original_data.get("models", [])}
-                local_providers = {item["name"] for item in original_data.get("api_providers", [])}
-                output_model_config.models = [item for item in output_model_config.models if item.name in local_models]
-                output_model_config.api_providers = [
-                    item for item in output_model_config.api_providers if item.name in local_providers
-                ]
-                output_config = output_model_config
-            write_config_to_file(output_config, config_path, new_ver, override_repr)
+            rewritten = write_config_to_file(target_config, config_path, new_ver, override_repr)
             if env_migration_applied:
                 remove_legacy_env_file(LEGACY_ENV_PATH)
-            updated = True
         if legacy_migration_enabled:
             mark_legacy_config_migration_completed(
                 migrated=env_migration_applied or legacy_config_migration_applied,
                 reason=",".join(reason for reason in legacy_config_migration_reasons if reason),
             )
-        return target_config, updated
+        return target_config, rewritten
     except Exception as e:
         logger.critical(t("config.parse_failed", file_name=config_path.name))
         raise e
@@ -857,8 +923,8 @@ def load_config_from_file(
 
 def write_config_to_file(
     config: ConfigBase, config_path: Path, inner_config_version: str, override_repr: bool = False
-) -> None:
-    """将配置写入文件
+) -> bytes:
+    """将配置写入文件并返回实际写出的 UTF-8 内容。
 
     :param config: 配置对象
     :param config_path: 配置文件路径
@@ -881,8 +947,6 @@ def write_config_to_file(
             continue
         if not config_item.repr and not override_repr:
             continue
-        if config_item_name in ["field_docs", "_validate_any", "suppress_any_warning"]:
-            continue
         config_field = getattr(config, config_item_name)
         if isinstance(config_field, ConfigBase):
             full_config_data.add(
@@ -902,12 +966,9 @@ def write_config_to_file(
         full_config_data["web"].pop("services", None)
 
     if isinstance(config, Config):
-        try:
-            a_memorix_web = full_config_data["a_memorix"]["web"]
-            if "import_config" in a_memorix_web and "import" not in a_memorix_web:
-                a_memorix_web["import"] = a_memorix_web.pop("import_config")
-        except Exception:
-            logger.debug("A_Memorix 配置写出时转换 web.import_config 失败", exc_info=True)
+        a_memorix_web = full_config_data["a_memorix"]["web"]
+        if "import_config" in a_memorix_web and "import" not in a_memorix_web:
+            a_memorix_web["import"] = a_memorix_web.pop("import_config")
 
     if isinstance(config, Config) and shared_settings_path() is not None:
         strip_shared_settings(full_config_data)
@@ -923,10 +984,7 @@ def write_config_to_file(
 
     # 写入文件
     write_private(config_path, content)
-
-
-class _IndexedConfig(Protocol):
-    def __getitem__(self, key: str) -> Any: ...
+    return content.encode("utf-8")
 
 
 class _ConfigProxy:
@@ -937,9 +995,6 @@ class _ConfigProxy:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._getter(), name)
-
-    def __getitem__(self, key: str) -> Any:
-        return cast(_IndexedConfig, self._getter())[key]
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "_getter":

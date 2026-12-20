@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { AlertCircle, Check } from 'lucide-react'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
@@ -53,15 +53,30 @@ export function KeyValueEditor({
   const [editingJsonText, setEditingJsonText] = useState(initialJsonText)
   const [jsonError, setJsonError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
+  const lastEmittedValueRef = useRef<Record<string, unknown> | null>(null)
+  const lastEmittedJsonRef = useRef<string | null>(null)
+  const prevIncomingJsonRef = useRef<string>(JSON.stringify(value || {}))
 
   useEffect(() => {
     onValidationChange?.(mode === 'json' ? jsonError : listError)
   }, [jsonError, listError, mode, onValidationChange])
 
-  // 当 value 变化时重置编辑状态
+  // 当外部 value 真正重置时才同步文本，忽略自身编辑回流与未变化的重渲染
   useEffect(() => {
+    const incomingJson = JSON.stringify(value || {})
+    if (value === lastEmittedValueRef.current || incomingJson === lastEmittedJsonRef.current) {
+      lastEmittedValueRef.current = null
+      lastEmittedJsonRef.current = null
+      prevIncomingJsonRef.current = incomingJson
+      return
+    }
+    if (incomingJson === prevIncomingJsonRef.current) {
+      return
+    }
+    prevIncomingJsonRef.current = incomingJson
     setEditingJsonText(initialJsonText)
-  }, [initialJsonText])
+    setJsonError(null)
+  }, [value, initialJsonText])
 
   // JSON 预览数据
   const previewData = useMemo(() => {
@@ -78,12 +93,21 @@ export function KeyValueEditor({
       const targetMode = newMode as 'list' | 'json'
       if (targetMode === 'json' && mode === 'list') {
         // 从列表模式切换到 JSON 模式：将当前value转换为JSON
-        setEditingJsonText(Object.keys(value).length > 0 ? JSON.stringify(value, null, 2) : '')
+        setEditingJsonText(Object.keys(value || {}).length > 0 ? JSON.stringify(value, null, 2) : '')
         setJsonError(null)
       }
       setMode(targetMode)
     },
     [mode, value]
+  )
+
+  const handleListChange = useCallback(
+    (nextValue: Record<string, unknown>) => {
+      lastEmittedValueRef.current = nextValue
+      lastEmittedJsonRef.current = JSON.stringify(nextValue)
+      onChange(nextValue)
+    },
+    [onChange]
   )
 
   // JSON 文本变化
@@ -93,6 +117,8 @@ export function KeyValueEditor({
       const validation = validateJson(text)
       if (validation.valid && validation.parsed) {
         setJsonError(null)
+        lastEmittedValueRef.current = validation.parsed
+        lastEmittedJsonRef.current = JSON.stringify(validation.parsed)
         onChange(validation.parsed)
       } else {
         setJsonError(validation.error || 'JSON 格式错误')
@@ -126,7 +152,7 @@ export function KeyValueEditor({
         >
           <NestedKeyValueEditor
             value={value}
-            onChange={onChange}
+            onChange={handleListChange}
             onValidationChange={setListError}
             placeholder={placeholder}
           />

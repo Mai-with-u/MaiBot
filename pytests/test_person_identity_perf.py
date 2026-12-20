@@ -7,57 +7,19 @@ from typing import Iterator
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import json
+import pytest
 import sqlite3
 
-import pytest
-
-def _bind_src_to_worktree() -> None:
-    """editable 安装把 src 子模块钉死在主仓库，测试必须改指向当前 worktree。"""
-    import sys
-
-    worktree = Path(__file__).resolve().parents[1]
-    try:
-        finder = __import__("__editable___maibot_1_4_9_finder")
-    except ImportError:
-        return
-    main_src = Path(finder.MAPPING["src"]).resolve()
-    worktree_src = (worktree / "src").resolve()
-    if main_src == worktree_src:
-        return
-    finder.MAPPING["src"] = str(worktree_src)
-    rewritten = {}
-    for name, paths in finder.NAMESPACES.items():
-        updated = []
-        for entry in paths:
-            candidate = Path(entry).resolve()
-            try:
-                updated.append(str(worktree_src / candidate.relative_to(main_src)))
-            except ValueError:
-                updated.append(entry)
-        rewritten[name] = updated
-    finder.NAMESPACES = rewritten
-    for module_name in list(sys.modules):
-        if module_name == "src" or module_name.startswith("src."):
-            del sys.modules[module_name]
+from src.common.database.database_model import PersonInfo
+from src.person_info import identity
+from src.person_info import person_info as person_runtime
+from src.person_info.identity import invalidate_alias_cache
+from src.person_info.person_info import Person
 
 
-def _load_runtime():
-    _bind_src_to_worktree()
-    from src.common.database.database_model import PersonInfo
-    from src.person_info import identity
-    from src.person_info import person_info as person_runtime
-    from src.person_info.person_info import Person
-
-    return PersonInfo, identity, person_runtime, Person
-
-
-PersonInfo, identity, person_runtime, Person = _load_runtime()
-
-
-def test_sources_come_from_this_worktree() -> None:
-    identity_file = identity.__file__
-    assert identity_file is not None
-    assert Path(identity_file).resolve().is_relative_to(Path(__file__).resolve().parents[1])
+@pytest.mark.parametrize("platform", ["qq", "adapter-qq"])
+def test_person_id_preserves_historical_database_key(platform: str) -> None:
+    assert identity.person_id_for(platform, "1001") == "1bc8b8291fd69e22a81527169ba22c7d"
 
 
 def _alias_payload() -> str:
@@ -81,8 +43,6 @@ def _alias_payload() -> str:
 
 
 def test_resolve_aliases_connects_once_until_invalidated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from src.person_info.identity import invalidate_alias_cache
-
     data = tmp_path / "data"
     data.mkdir()
     database = data / "MaiBot.db"

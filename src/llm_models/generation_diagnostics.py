@@ -21,6 +21,8 @@ SENSITIVE_KEYS = {
     "refresh_token",
     "bearer_token",
     "cookie",
+    "credential",
+    "credentials",
     "password",
     "proxy_authorization",
     "secret",
@@ -153,4 +155,33 @@ def sanitize_generation_diagnostic(value: Any, *, key: str = "") -> Any:
         }
 
 
-__all__ = ["sanitize_diagnostic_url", "sanitize_generation_diagnostic"]
+def format_upstream_error_detail(raw_message: str | None, *, max_chars: int = 1000) -> str:
+    """规范化、脱敏并截断上游 HTTP 错误原文。"""
+
+    if raw_message is None:
+        return ""
+    text = raw_message.strip()
+    if not text:
+        return ""
+
+    formatted = ""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if isinstance(parsed, (dict, list)):
+        sanitized = sanitize_generation_diagnostic(parsed)
+        formatted = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
+    else:
+        sanitized = sanitize_generation_diagnostic(text)
+        formatted = sanitized if isinstance(sanitized, str) else json.dumps(
+            sanitized, ensure_ascii=False, separators=(",", ":"),
+        )
+
+    if max_chars > 0 and len(formatted) > max_chars:
+        return f"{formatted[:max_chars]}... (已截断)"
+    return formatted
+
+
+__all__ = ["format_upstream_error_detail", "sanitize_diagnostic_url", "sanitize_generation_diagnostic"]

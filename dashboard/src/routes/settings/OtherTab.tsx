@@ -9,7 +9,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from '@tanstack/react-router'
 
@@ -54,6 +54,14 @@ export function OtherTab() {
   const [isResetting, setIsResetting] = useState(false)
   const [resetSetupPassword, setResetSetupPassword] = useState(false)
   const [shouldThrowError, setShouldThrowError] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // 性能与存储设置状态
   const [logCacheSize, setLogCacheSize] = useState(() => getSetting('logCacheSize'))
@@ -63,7 +71,6 @@ export function OtherTab() {
   const [wsMaxReconnectAttempts, setWsMaxReconnectAttempts] = useState(() =>
     getSetting('wsMaxReconnectAttempts')
   )
-  const [dataSyncInterval, setDataSyncInterval] = useState(() => getSetting('dataSyncInterval'))
   const [enableAvatarFetch, setEnableAvatarFetch] = useState(() => getSetting('enableAvatarFetch'))
   const [alwaysShowUpdateNotice, setAlwaysShowUpdateNotice] = useState(() =>
     getSetting('alwaysShowUpdateNotice')
@@ -108,13 +115,6 @@ export function OtherTab() {
     const attempts = value[0]
     setWsMaxReconnectAttempts(attempts)
     setSetting('wsMaxReconnectAttempts', attempts)
-  }
-
-  // 处理数据同步间隔变更
-  const handleDataSyncIntervalChange = (value: number[]) => {
-    const interval = value[0]
-    setDataSyncInterval(interval)
-    setSetting('dataSyncInterval', interval)
   }
 
   const handleAvatarFetchChange = (checked: boolean) => {
@@ -183,8 +183,19 @@ export function OtherTab() {
     if (!file) return
 
     setIsImporting(true)
+    const finishImport = () => {
+      if (mountedRef.current) {
+        setIsImporting(false)
+      }
+      // 清空 input，允许重复选择同一文件
+      if (fileInputRef.current) {
+        fileInputRef.current.value = ''
+      }
+    }
+
     const reader = new FileReader()
     reader.onload = (e) => {
+      if (!mountedRef.current) return
       try {
         const content = e.target?.result as string
         const settings = JSON.parse(content)
@@ -195,7 +206,6 @@ export function OtherTab() {
           setLogCacheSize(getSetting('logCacheSize'))
           setWsReconnectInterval(getSetting('wsReconnectInterval'))
           setWsMaxReconnectAttempts(getSetting('wsMaxReconnectAttempts'))
-          setDataSyncInterval(getSetting('dataSyncInterval'))
           setEnableAvatarFetch(getSetting('enableAvatarFetch'))
           setAlwaysShowUpdateNotice(getSetting('alwaysShowUpdateNotice'))
           setAlwaysShowUpdateButton(getSetting('alwaysShowUpdateButton'))
@@ -210,14 +220,6 @@ export function OtherTab() {
                 ? t('settings.other.importSkippedSuffix', { skipped: result.skipped.length })
                 : ''),
           })
-
-          // 提示用户刷新页面以应用所有更改
-          if (result.imported.includes('theme') || result.imported.includes('accentColor')) {
-            toast({
-              title: t('settings.other.importRefreshHint'),
-              description: t('settings.other.importRefreshHintDesc'),
-            })
-          }
         } else {
           toast({
             title: t('settings.other.importFailed'),
@@ -233,12 +235,29 @@ export function OtherTab() {
           variant: 'destructive',
         })
       } finally {
-        setIsImporting(false)
-        // 清空 input，允许重复选择同一文件
-        if (fileInputRef.current) {
-          fileInputRef.current.value = ''
-        }
+        finishImport()
       }
+    }
+    reader.onerror = () => {
+      console.error('读取设置文件失败:', reader.error)
+      if (mountedRef.current) {
+        toast({
+          title: t('settings.other.importFailed'),
+          description: t('settings.other.importInvalidDesc'),
+          variant: 'destructive',
+        })
+      }
+      finishImport()
+    }
+    reader.onabort = () => {
+      if (mountedRef.current) {
+        toast({
+          title: t('settings.other.importFailed'),
+          description: t('settings.other.importInvalidDesc'),
+          variant: 'destructive',
+        })
+      }
+      finishImport()
     }
     reader.readAsText(file)
   }
@@ -250,7 +269,6 @@ export function OtherTab() {
     setLogCacheSize(DEFAULT_SETTINGS.logCacheSize)
     setWsReconnectInterval(DEFAULT_SETTINGS.wsReconnectInterval)
     setWsMaxReconnectAttempts(DEFAULT_SETTINGS.wsMaxReconnectAttempts)
-    setDataSyncInterval(DEFAULT_SETTINGS.dataSyncInterval)
     setEnableAvatarFetch(DEFAULT_SETTINGS.enableAvatarFetch)
     setAlwaysShowUpdateNotice(DEFAULT_SETTINGS.alwaysShowUpdateNotice)
     setAlwaysShowUpdateButton(DEFAULT_SETTINGS.alwaysShowUpdateButton)
@@ -417,26 +435,6 @@ export function OtherTab() {
               className="w-full"
             />
             <p className="text-muted-foreground text-xs">{t('settings.other.logCacheSizeDesc')}</p>
-          </div>
-
-          {/* 数据刷新间隔 */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <Label className="text-sm font-medium">
-                {t('settings.other.dataSyncIntervalLabel')}
-              </Label>
-              <span className="text-muted-foreground text-sm">
-                {dataSyncInterval} {t('settings.other.dataSyncIntervalUnit')}
-              </span>
-            </div>
-            <Slider
-              value={[dataSyncInterval]}
-              onValueChange={handleDataSyncIntervalChange}
-              min={10}
-              max={120}
-              step={5}
-              className="w-full"
-            />
           </div>
 
           {/* WebSocket 重连间隔 */}

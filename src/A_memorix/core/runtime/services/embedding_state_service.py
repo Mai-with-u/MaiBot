@@ -4,12 +4,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import asyncio
-import json
 import time
 
 from src.common.logger import get_logger
 
 from ...storage import VectorStore, VectorStoreIntegrityError
+from ...storage.vector_metadata import read_vector_metadata
 from .base import KernelServiceBase
 
 logger = get_logger("A_Memorix.SDKMemoryKernel")
@@ -34,8 +34,7 @@ class MemoryEmbeddingStateService(KernelServiceBase):
         if not meta_path.exists():
             return None
         try:
-            with open(meta_path, "r", encoding="utf-8") as handle:
-                meta = json.load(handle)
+            meta = read_vector_metadata(meta_path, header_only=True)
         except Exception as exc:
             logger.warning(f"读取向量元数据失败，将回退到 runtime self-check: {exc}")
             return None
@@ -114,8 +113,7 @@ class MemoryEmbeddingStateService(KernelServiceBase):
         if not meta_path.exists():
             return None
         try:
-            with open(meta_path, "r", encoding="utf-8") as handle:
-                meta = json.load(handle)
+            meta = read_vector_metadata(meta_path, header_only=True)
         except Exception as exc:
             logger.warning(f"读取向量指纹元数据失败: {exc}")
             return None
@@ -367,7 +365,7 @@ class MemoryEmbeddingStateService(KernelServiceBase):
             )
         self.vector_store.load(
             expected_embedding_fingerprint=expected_fingerprint,
-            v1_valid_hashes=self._v1_valid_hashes_for_pool("single"),
+            v1_valid_hashes=lambda: self._v1_valid_hashes_for_pool("single"),
             v1_evidence_root=self._v1_reconciliation_evidence_root(),
         )
         self.vector_store.warmup_index(force_train=True)
@@ -392,7 +390,7 @@ class MemoryEmbeddingStateService(KernelServiceBase):
                 return self._dual_vector_pools_enabled(), False
             return True, True
 
-        async with self._vector_rebuild_lock:
+        async with self._vector_rebuild_lock, self._vector_space_write_lock:
             if str(self._vector_health.get("error_code", "") or "") != "embedding_fingerprint_unavailable":
                 return False
             worker = asyncio.create_task(

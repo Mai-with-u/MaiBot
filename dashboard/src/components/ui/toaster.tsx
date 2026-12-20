@@ -1,4 +1,4 @@
-import { useToast } from '@/hooks/use-toast'
+import { useToasts } from '@/hooks/use-toast'
 import {
   Toast,
   ToastClose,
@@ -13,7 +13,7 @@ const DEFAULT_TOAST_DURATION = 4000
 const DESTRUCTIVE_TOAST_DURATION = 7500
 
 export function Toaster() {
-  const { toasts } = useToast()
+  const { toasts } = useToasts()
   const isMobile = useIsMobile()
 
   return (

@@ -408,11 +408,8 @@ class PersonalizedPageRank:
         # 检查是否需要更新 Aho-Corasick 匹配器
         node_revision = self.graph_store.node_revision
         if self._ac_matcher is None or self._ac_node_revision != node_revision:
-            self._ac_matcher = AhoCorasick()
-            for node in all_nodes:
-                # 统一转为小写进行不区分大小写匹配
-                self._ac_matcher.add_pattern(node.lower())
-            self._ac_matcher.build()
+            # 统一转为小写进行不区分大小写匹配
+            self._ac_matcher = AhoCorasick.from_patterns(node.lower() for node in all_nodes)
             self._ac_nodes_count = len(all_nodes)
             self._ac_node_revision = node_revision
 

@@ -145,7 +145,7 @@ class DesktopPetService:
             self._active_mode = mode
             if mode == "remote":
                 self._closing = False
-                self._todo_task = asyncio.create_task(self._run_remote_todos(), name="remote-desktop-pet-todos")
+                self._todo_task = asyncio.create_task(self._run_todos(), name="remote-desktop-pet-todos")
                 self._restart_proactive_wake()
                 logger.info("远端桌宠已启用，等待客户端连接")
                 return
@@ -262,10 +262,7 @@ class DesktopPetService:
         self._require_remote(peer)
         if action not in {"list", "image", "add", "update", "complete", "delete"}:
             raise ValueError("不允许客户端调用此待办操作")
-        return await self._todo_command({**payload, "type": "todo", "action": action})
-
-    async def _todo_command(self, command: Dict[str, Any]) -> Dict[str, Any]:
-        return await schedule_service.command(command)
+        return await schedule_service.command({**payload, "type": "todo", "action": action})
 
     async def _local_todo(self, event: Dict[str, Any]) -> None:
         """窗口只发管理请求，所有持久化由主程序执行。"""
@@ -274,7 +271,7 @@ class DesktopPetService:
             raise ValueError("不允许窗口调用此事项操作")
         response: Dict[str, Any] = {"type": "todo_response", "request_id": event["request_id"]}
         try:
-            response["result"] = await self._todo_command(event["command"])
+            response["result"] = await schedule_service.command(event["command"])
         except (OSError, ValueError, RuntimeError) as exc:
             response["error"] = str(exc)
         await self._command(response)
@@ -564,18 +561,25 @@ class DesktopPetService:
         try:
             await self._publish_screen_state()
             shot = await self.capture_screen()
-            await self._deliver_screen(shot)
+            await self._deliver_screen(shot, manage_busy=False)
         finally:
             self._screen_busy = False
-            await self._publish_screen_state()
 
-    async def _deliver_screen(self, shot: DesktopScreenshot, *, frame_times: Optional[List[str]] = None) -> None:
+    async def _deliver_screen(
+        self,
+        shot: DesktopScreenshot,
+        *,
+        frame_times: Optional[List[str]] = None,
+        manage_busy: bool = True,
+    ) -> None:
         generation, peer = self._screen_generation, self._remote
         started = time.monotonic()
         recognition_seconds = 0.0
-        self._screen_busy = True
+        if manage_busy:
+            self._screen_busy = True
         try:
-            await self._publish_screen_state()
+            if manage_busy:
+                await self._publish_screen_state()
             from src.prompt.prompt_manager import prompt_manager
 
             self._require_screen_access()
@@ -631,8 +635,9 @@ class DesktopPetService:
             self._screen_last_capture = shot.captured_at
             logger.info("桌宠桌面阅读投递: 识图=%.2fs 准备=%.2fs", recognition_seconds, time.monotonic() - started)
         finally:
-            self._screen_busy = False
-            await self._publish_screen_state()
+            if manage_busy:
+                self._screen_busy = False
+                await self._publish_screen_state()
 
     def _restart_proactive_wake(self) -> None:
         if self._proactive_wake_task is not None:
@@ -748,17 +753,8 @@ class DesktopPetService:
                     logger.exception("桌宠应用条件检测失败")
             await asyncio.sleep(5)
 
-    async def _run_remote_todos(self) -> None:
-        try:
-            await self._run_todos()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._error = str(exc)
-            logger.exception("远端桌宠待办调度停止")
-
     async def _check_app_todos(self) -> None:
-        result = await self._command({"type": "todo", "action": "list"})
+        result = await schedule_service.command({"type": "todo", "action": "list"})
         pending = [item for item in result["items"] if item.get("condition_type") == "app" and item["status"] == "pending"]
         if not pending:
             return
@@ -779,12 +775,7 @@ class DesktopPetService:
         self, todo_id: str, revision: str, evidence: str, *, applications: Optional[List[Dict[str, str]]] = None,
         session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        async def command(payload: Dict[str, Any]) -> Dict[str, Any]:
-            if session_id is not None:
-                return await schedule_service.command(payload, session_id=session_id)
-            return await self._command(payload)
-
-        snapshot = await command({"type": "todo", "action": "list"})
+        snapshot = await schedule_service.command({"type": "todo", "action": "list"}, session_id=session_id)
         original = next((item for item in snapshot["items"] if item["id"] == todo_id), None)
         if original is None or original["revision"] != revision:
             raise ValueError("待办已修改或删除，请重新查询")
@@ -794,23 +785,13 @@ class DesktopPetService:
             evidence = matching_application(original["condition"], applications)
             if not evidence:
                 raise ValueError("未检测到匹配的应用，不能触发")
-        result = await command({"type": "todo", "action": "claim_condition", "todo_id": todo_id,
-                                      "revision": revision, "evidence": evidence})
+        result = await schedule_service.command(
+            {"type": "todo", "action": "claim_condition", "todo_id": todo_id, "revision": revision, "evidence": evidence},
+            session_id=session_id,
+        )
         item = result["item"]
-        current = await command({"type": "todo", "action": "list"})
-        if not any(entry["id"] == todo_id and entry["revision"] == revision for entry in current["items"]):
-            raise ValueError("待办已修改或删除，本次触发取消")
-        try:
-            await self._activate_todo(item)
-        except Exception as exc:
-            await command({"type": "todo", "action": "finish", "todo_id": todo_id,
-                                 "revision": revision, "error": str(exc)})
-            raise
-        await command({"type": "todo", "action": "finish", "todo_id": todo_id, "revision": revision})
+        await schedule_service.deliver(item)
         return {"id": todo_id, "status": "triggered", "evidence": item["evidence"]}
-
-    async def _activate_todo(self, item: Dict[str, Any]) -> None:
-        await schedule_service.dispatch(item)
 
     async def _running_applications(self) -> List[Dict[str, str]]:
         if self._active_mode != "remote":
@@ -938,8 +919,6 @@ class DesktopPetService:
             await self._command({"type": "accepted", "request_id": request_id, "message_id": message_id})
 
     async def _command(self, command: Dict[str, Any]) -> Any:
-        if command["type"] == "todo":
-            return await self._todo_command(command)
         process = self._process
         peer = self._remote
         stdin = process.stdin if process is not None else None

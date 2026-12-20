@@ -1,4 +1,5 @@
 from pathlib import Path
+from tomlkit.exceptions import ParseError
 from typing import Any, Dict, List, Tuple
 
 import copy
@@ -9,7 +10,7 @@ import pytest
 import tomlkit
 
 from src.common import atomic_file
-from src.config.shared_models import CATALOG_VERSION, merge_catalog, read_catalog
+from src.config.shared_models import CATALOG_VERSION, merge_catalog, read_catalog, task_revision
 from src.host import shared_models
 from src.host.registry import Registry
 from src.host.shared_models import save_effective_config
@@ -84,7 +85,7 @@ def test_deletion_cleans_all_instances_in_one_commit(workspace, monkeypatch, del
         commit(host, files)
 
     monkeypatch.setattr(shared_models, "commit_config_files", record_commit)
-    revision = save_effective_config(catalog_path, paths[0], submitted, None)
+    revision, _ = save_effective_config(catalog_path, paths[0], submitted, None)
 
     assert commits == [{catalog_path, paths[0], paths[1]}]
     assert revision == hashlib.sha256(catalog_path.read_bytes()).hexdigest()
@@ -106,6 +107,47 @@ def test_deletion_cleans_all_instances_in_one_commit(workspace, monkeypatch, del
     assert {item["name"] for item in catalog["models"]} == (
         {"kept-model", "removed-model-2"} if deletion == "model" else {"kept-model"}
     )
+
+
+def test_rename_preserves_all_model_assignments_including_stopped_bots(workspace):
+    catalog_path, paths, submitted = workspace
+    original = read_catalog(catalog_path)
+    for model in submitted["models"]:
+        if model["name"] == "removed-model":
+            model["name"] = "renamed"
+
+    _, saved_tasks = save_effective_config(
+        catalog_path, paths[0], {"models": submitted["models"]}, None, renames={"removed-model": "renamed"}
+    )
+
+    for index, path in enumerate(paths):
+        local = tomllib.loads(path.read_text(encoding="utf-8"))
+        if index == 0:
+            assert saved_tasks == task_revision(local)
+        tasks = local["model_task_config"]
+        expected = ["kept-model"] if index == 2 else ["renamed", "kept-model", "removed-model-2", "renamed"]
+        assert tasks["replyer"]["model_list"] == expected
+        assert tasks["planner"]["nested"]["model_list"] == ["renamed", "already-missing"]
+        assert tasks["web_search"]["model_list"] == ["removed-model"]
+    assert read_catalog(catalog_path)["web"] == original["web"]
+
+
+def test_partial_model_save_preserves_newer_tasks_and_rejects_stale_task_writes(workspace):
+    catalog_path, paths, submitted = workspace
+    old = task_revision(submitted)
+    revision, saved_tasks = save_effective_config(
+        catalog_path, paths[0], {"model_task_config": {"replyer": {"temperature": 0.91}}}, None, expected_tasks=old
+    )
+    assert saved_tasks != old
+    current = paths[0].read_bytes()
+    submitted["models"][0]["price_in"] = 1.5
+    revision, _ = save_effective_config(catalog_path, paths[0], {"models": submitted["models"]}, revision)
+    assert paths[0].read_bytes() == current
+    assert tomllib.loads(current.decode())["model_task_config"]["replyer"]["temperature"] == 0.91
+    with pytest.raises(shared_models.CatalogRevisionConflict, match="模型分工"):
+        save_effective_config(catalog_path, paths[0], submitted, revision, expected_tasks=old)
+    assert paths[0].read_bytes() == current
+    assert read_catalog(catalog_path)["models"][0]["price_in"] == 1.5
 
 
 @pytest.mark.parametrize("failed_file", ["catalog", "current", "other"])
@@ -130,6 +172,36 @@ def test_deletion_rolls_back_every_file_on_write_failure(workspace, monkeypatch,
     assert failed
     assert all(path.read_bytes() == original for path, original in originals.items())
     assert not (catalog_path.parent / "model-config-transaction.json").exists()
+
+
+def test_pending_import_blocks_shared_changes_but_allows_other_local_settings(workspace):
+    catalog_path, paths, submitted = workspace
+    journal = paths[1].parent.parent / "temp" / "data-import" / "transaction.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("{}", encoding="utf-8")
+    submitted["model_task_config"]["replyer"]["temperature"] = 0.8
+    save_effective_config(catalog_path, paths[0], submitted, None)
+    assert tomllib.loads(paths[0].read_text(encoding="utf-8"))["model_task_config"]["replyer"]["temperature"] == 0.8
+    originals = {path: path.read_bytes() for path in [catalog_path, *paths]}
+    submitted["models"] = [item for item in submitted["models"] if item["name"] != "removed-model"]
+    with pytest.raises(ValueError, match="未完成的数据导入"):
+        save_effective_config(catalog_path, paths[0], submitted, None)
+    assert all(path.read_bytes() == original for path, original in originals.items())
+
+
+def test_local_save_only_depends_on_the_selected_bot(workspace):
+    catalog_path, paths, submitted = workspace
+    paths[1].write_text("[broken", encoding="utf-8")
+    submitted["model_task_config"]["replyer"]["temperature"] = 0.71
+    save_effective_config(catalog_path, paths[0], submitted, None)
+    assert tomllib.loads(paths[0].read_text(encoding="utf-8"))["model_task_config"]["replyer"]["temperature"] == 0.71
+    submitted["model_task_config"]["replyer"]["model_list"].append("unknown")
+    with pytest.raises(ValueError, match="unknown"):
+        save_effective_config(catalog_path, paths[0], submitted, None)
+    submitted["model_task_config"]["replyer"]["model_list"].pop()
+    submitted["models"].pop()
+    with pytest.raises(ParseError):
+        save_effective_config(catalog_path, paths[0], submitted, None)
 
 
 @pytest.mark.parametrize("invalid_change", ["new-reference", "web-service", "revision"])

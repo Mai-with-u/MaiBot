@@ -1,14 +1,12 @@
 """定义 Platform IO 传输驱动的基础抽象协议。"""
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from src.platform_io.types import DeliveryReceipt, DriverDescriptor, InboundMessageEnvelope, RouteKey
+from src.platform_io.types import DeliveryReceipt, DriverDescriptor, RouteKey
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
-
-InboundHandler = Callable[[InboundMessageEnvelope], Awaitable[bool]]
 
 
 class PlatformIODriver(ABC):
@@ -25,7 +23,6 @@ class PlatformIODriver(ABC):
             descriptor: 注册到 Broker 中的静态驱动元数据。
         """
         self._descriptor = descriptor
-        self._inbound_handler: Optional[InboundHandler] = None
 
     @property
     def descriptor(self) -> DriverDescriptor:
@@ -44,32 +41,6 @@ class PlatformIODriver(ABC):
             str: 当前驱动的唯一 ID。
         """
         return self._descriptor.driver_id
-
-    def set_inbound_handler(self, handler: InboundHandler) -> None:
-        """注册入站消息交回 Broker 的回调函数。
-
-        Args:
-            handler: 将规范化入站封装继续转发给 Broker 的异步回调。
-        """
-        self._inbound_handler = handler
-
-    def clear_inbound_handler(self) -> None:
-        """清除当前注册的入站回调函数。"""
-        self._inbound_handler = None
-
-    async def emit_inbound(self, envelope: InboundMessageEnvelope) -> bool:
-        """将一条入站封装转交给 Broker 回调。
-
-        Args:
-            envelope: 由驱动产出的规范化入站封装。
-
-        Returns:
-            bool: 若 Broker 接受该入站消息则返回 ``True``，否则返回 ``False``。
-        """
-
-        if self._inbound_handler is None:
-            return False
-        return await self._inbound_handler(envelope)
 
     async def start(self) -> None:
         """启动驱动生命周期。

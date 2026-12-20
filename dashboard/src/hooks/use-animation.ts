@@ -1,13 +1,21 @@
-import { useContext } from 'react'
+import { useSyncExternalStore } from 'react'
 
-import { AnimationContext } from '@/lib/animation-context'
+import { getSetting, setSetting } from '@/lib/settings-manager'
 
-export const useAnimation = () => {
-  const context = useContext(AnimationContext)
+export type AnimationSettings = {
+  enableAnimations: boolean
+  setEnableAnimations: (enable: boolean) => void
+}
 
-  if (context === undefined) {
-    throw new Error('useAnimation must be used within an AnimationProvider')
-  }
+function subscribe(listener: () => void) {
+  window.addEventListener('maibot-settings-change', listener)
+  return () => window.removeEventListener('maibot-settings-change', listener)
+}
 
-  return context
+const getEnableAnimations = () => getSetting('enableAnimations')
+const setEnableAnimations = (enabled: boolean) => setSetting('enableAnimations', enabled)
+
+export const useAnimation = (): AnimationSettings => {
+  const enableAnimations = useSyncExternalStore(subscribe, getEnableAnimations)
+  return { enableAnimations, setEnableAnimations }
 }

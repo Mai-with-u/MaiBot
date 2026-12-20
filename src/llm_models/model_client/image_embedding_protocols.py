@@ -15,6 +15,7 @@ Provider 地址指向官方域名，或显式通过 `embedding_protocol` 指定�
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Tuple
 from urllib.parse import urlsplit
 
@@ -82,9 +83,6 @@ class NativeEmbeddingRequest:
     """extra_params.query 透传的查询参数。"""
 
 
-NativeImageEmbeddingRequest = NativeEmbeddingRequest
-
-
 @dataclass(frozen=True)
 class NativeEmbeddingResult:
     """原生多模态嵌入响应的统一解析结果。"""
@@ -94,9 +92,6 @@ class NativeEmbeddingResult:
 
     usage: UsageTuple | None
     """统一使用量元组；响应未提供 usage 时为 None。嵌入调用不含缓存字段，末位恒为未上报。"""
-
-
-NativeImageEmbeddingResult = NativeEmbeddingResult
 
 
 @dataclass(frozen=True)
@@ -121,38 +116,18 @@ class CompatibleImageEmbeddingPreset:
     input_template: Mapping[str, Any]
 
 
-_NATIVE_EMBEDDING_PROTOCOLS: Dict[str, NativeEmbeddingProtocolSpec] = {}
-_COMPATIBLE_IMAGE_EMBEDDING_PRESETS: Dict[str, CompatibleImageEmbeddingPreset] = {}
-
-
-def register_compatible_image_embedding_preset(preset: CompatibleImageEmbeddingPreset) -> None:
-    """注册标准 `/embeddings` 图片输入预设。"""
-    normalized_name = preset.name.strip().lower()
-    if not normalized_name:
-        raise ValueError("兼容图片嵌入预设名称不能为空")
-    _COMPATIBLE_IMAGE_EMBEDDING_PRESETS[normalized_name] = preset
-
-
-def register_native_embedding_protocol(spec: NativeEmbeddingProtocolSpec) -> None:
-    """注册原生多模态嵌入协议规格。"""
-    normalized_name = spec.name.strip().lower()
-    if not normalized_name:
-        raise ValueError("原生嵌入协议名称不能为空")
-    _NATIVE_EMBEDDING_PROTOCOLS[normalized_name] = spec
-
-
 def get_native_embedding_protocol(protocol: str) -> NativeEmbeddingProtocolSpec:
-    """根据协议标识获取已注册的原生嵌入协议规格。"""
+    """根据协议标识获取内置的原生嵌入协议规格。"""
     normalized = str(protocol or "").strip().lower()
     spec = _NATIVE_EMBEDDING_PROTOCOLS.get(normalized)
     if spec is None:
         supported = ", ".join(sorted(_NATIVE_EMBEDDING_PROTOCOLS))
-        raise ValueError(f"未知的嵌入原生协议: {protocol}（已注册: {supported or '无'}）")
+        raise ValueError(f"未知的嵌入原生协议: {protocol}（支持: {supported}）")
     return spec
 
 
 def resolve_native_embedding_protocol(base_url: str) -> str | None:
-    """识别已注册的官方多模态地址并返回对应原生协议；其他地址返回 None。"""
+    """识别内置官方多模态地址并返回对应原生协议；其他地址返回 None。"""
     parsed = urlsplit(normalize_openai_base_url(str(base_url or "")))
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         return None
@@ -162,11 +137,6 @@ def resolve_native_embedding_protocol(base_url: str) -> str | None:
         if spec.matches_base_url(hostname, path):
             return spec.name
     return None
-
-
-def resolve_native_image_embedding_protocol(base_url: str) -> str | None:
-    """向后兼容别名：识别官方多模态地址并返回对应原生协议。"""
-    return resolve_native_embedding_protocol(base_url)
 
 
 def _is_dashscope_hostname(hostname: str) -> bool:
@@ -198,13 +168,13 @@ def _matches_siliconflow_base_url(hostname: str, path: str) -> bool:
 
 
 def resolve_compatible_image_embedding_input(base_url: str) -> Dict[str, Any] | None:
-    """识别已注册的 `/embeddings` 兼容官方地址，并返回图片输入模板副本。"""
+    """识别内置 `/embeddings` 兼容官方地址，并返回图片输入模板副本。"""
     parsed = urlsplit(normalize_openai_base_url(str(base_url or "")))
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         return None
     hostname = parsed.hostname.lower()
     path = parsed.path.rstrip("/")
-    for preset in _COMPATIBLE_IMAGE_EMBEDDING_PRESETS.values():
+    for preset in _COMPATIBLE_IMAGE_EMBEDDING_PRESETS:
         if preset.matches_base_url(hostname, path):
             return deepcopy(dict(preset.input_template))
     return None
@@ -302,11 +272,6 @@ def parse_native_embedding_response(
     )
 
 
-def parse_native_image_embedding_response(protocol: str, raw_response: Any) -> NativeEmbeddingResult:
-    """向后兼容别名：按命中协议解析原生图片嵌入响应。"""
-    return parse_native_embedding_response(protocol, raw_response, media_label="图片")
-
-
 def extract_embedding_from_mapping(
     raw_response: Any,
     *,
@@ -376,11 +341,6 @@ def build_native_image_embedding_fingerprint(request: NativeEmbeddingRequest, mo
     return hashlib.sha256(
         json.dumps(fingerprint_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-
-
-def build_native_image_embedding_diagnostic_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
-    """构造可写入失败快照的请求体副本，图片 Data URI 以占位符代替。"""
-    return _redact_data_uris(payload)
 
 
 def _build_dashscope_multimodal_payload(
@@ -526,21 +486,6 @@ def validate_embedding_vector(embedding: Any, *, media_label: str = "图片") ->
     return validated
 
 
-_validate_embedding_vector = validate_embedding_vector
-
-
-def _redact_data_uris(value: Any) -> Any:
-    if isinstance(value, str):
-        if value.startswith("data:") and ";base64," in value:
-            return f"<data URI 已省略，原始长度 {len(value)} 字符>"
-        return value
-    if isinstance(value, Mapping):
-        return {str(key): _redact_data_uris(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_redact_data_uris(item) for item in value]
-    return value
-
-
 def _normalize_extra_params(extra_params: Mapping[str, Any] | None) -> Dict[str, Any]:
     if extra_params is None:
         return {}
@@ -565,34 +510,33 @@ def _reject_reserved_conflict(protocol: str, key: str) -> None:
     )
 
 
-register_native_embedding_protocol(
-    NativeEmbeddingProtocolSpec(
-        name=DASHSCOPE_PROTOCOL,
-        matches_base_url=_matches_dashscope_base_url,
-        build_endpoint_url=_build_dashscope_endpoint_url,
-        build_image_payload=_build_dashscope_image_payload,
-        build_text_payload=_build_dashscope_text_payload,
-        extract_embedding=_extract_dashscope_embedding,
-        extract_usage=_extract_total_tokens_usage,
-    )
+_NATIVE_EMBEDDING_PROTOCOLS: Mapping[str, NativeEmbeddingProtocolSpec] = MappingProxyType(
+    {
+        DASHSCOPE_PROTOCOL: NativeEmbeddingProtocolSpec(
+            name=DASHSCOPE_PROTOCOL,
+            matches_base_url=_matches_dashscope_base_url,
+            build_endpoint_url=_build_dashscope_endpoint_url,
+            build_image_payload=_build_dashscope_image_payload,
+            build_text_payload=_build_dashscope_text_payload,
+            extract_embedding=_extract_dashscope_embedding,
+            extract_usage=_extract_total_tokens_usage,
+        ),
+        ARK_PROTOCOL: NativeEmbeddingProtocolSpec(
+            name=ARK_PROTOCOL,
+            matches_base_url=_matches_ark_base_url,
+            build_endpoint_url=_build_ark_endpoint_url,
+            build_image_payload=_build_ark_image_payload,
+            build_text_payload=_build_ark_text_payload,
+            extract_embedding=_extract_ark_embedding,
+            extract_usage=_extract_total_tokens_usage,
+        ),
+    }
 )
 
-register_native_embedding_protocol(
-    NativeEmbeddingProtocolSpec(
-        name=ARK_PROTOCOL,
-        matches_base_url=_matches_ark_base_url,
-        build_endpoint_url=_build_ark_endpoint_url,
-        build_image_payload=_build_ark_image_payload,
-        build_text_payload=_build_ark_text_payload,
-        extract_embedding=_extract_ark_embedding,
-        extract_usage=_extract_total_tokens_usage,
-    )
-)
-
-register_compatible_image_embedding_preset(
+_COMPATIBLE_IMAGE_EMBEDDING_PRESETS: Tuple[CompatibleImageEmbeddingPreset, ...] = (
     CompatibleImageEmbeddingPreset(
         name="siliconflow",
         matches_base_url=_matches_siliconflow_base_url,
-        input_template={"image": "{data_uri}"},
-    )
+        input_template=MappingProxyType({"image": "{data_uri}"}),
+    ),
 )

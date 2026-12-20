@@ -13,7 +13,6 @@ import { getBotConfig, getBotConfigSchema, updateBotConfigSection } from '@/lib/
 import { FieldHookRegistry } from '@/lib/field-hooks'
 import { resolveFieldLabel } from '@/lib/config-label'
 import { useAutoSave } from '@/routes/config/bot/hooks/useAutoSave'
-import type { ConfigSchemaResponse } from '@/types/config-schema'
 
 const settingsQueryKey = ['desktop-pet', 'settings'] as const
 const settingsFieldHooks = new FieldHookRegistry()
@@ -34,9 +33,8 @@ export function DesktopPetSettings({ onSaved }: { onSaved: () => void }) {
   const settingsQuery = useQuery({
     queryKey: settingsQueryKey,
     queryFn: async () => {
-      const [config, schemaResponse] = await Promise.all([getBotConfig(), getBotConfigSchema()])
-      const { schema: botSchema } = schemaResponse as unknown as ConfigSchemaResponse
-      const schema = botSchema?.nested?.desktop_pet
+      const [config, botSchema] = await Promise.all([getBotConfig(), getBotConfigSchema()])
+      const schema = botSchema.nested?.desktop_pet
       const values = config.desktop_pet
       if (!schema || !values || typeof values !== 'object' || Array.isArray(values)) {
         throw new Error(t('observation.pet.settingsUnavailable'))

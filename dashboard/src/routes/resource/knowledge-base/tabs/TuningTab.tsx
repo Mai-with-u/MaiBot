@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 
 import { ChevronRight, FileText, ListTree, MoreHorizontal, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -27,11 +27,13 @@ import {
 } from '@/components/ui/select'
 import { TabsContent } from '@/components/ui/tabs'
 
-import type { UseMemoryTuningResult } from '../hooks/useMemoryTuning'
+import { useMemoryTuning, type UseMemoryTuningResult } from '../hooks/useMemoryTuning'
 import { formatImportTime, getImportStatusVariant } from '../utils'
 
 export interface TuningTabProps {
-  tuning: UseMemoryTuningResult
+  active?: boolean
+  onRuntimeChanged?: () => Promise<void> | void
+  tuning?: UseMemoryTuningResult
 }
 
 type SnapshotViewMode = 'summary' | 'toml'
@@ -604,7 +606,11 @@ function TuningTaskListCard({
   )
 }
 
-export function TuningTab({ tuning }: TuningTabProps) {
+const TuningTabContent = memo(function TuningTabContent({
+  tuning,
+}: {
+  tuning: UseMemoryTuningResult
+}) {
   const { t } = useTranslation()
   const {
     tuningObjective,
@@ -944,4 +950,29 @@ export function TuningTab({ tuning }: TuningTabProps) {
       </div>
     </TabsContent>
   )
+})
+
+function ConnectedTuningTab({
+  active = true,
+  onRuntimeChanged,
+}: {
+  active?: boolean
+  onRuntimeChanged?: () => Promise<void> | void
+}) {
+  const tuning = useMemoryTuning({
+    active,
+    onRuntimeChanged,
+  })
+  return <TuningTabContent tuning={tuning} />
 }
+
+export const TuningTab = memo(function TuningTab({
+  active = true,
+  onRuntimeChanged,
+  tuning,
+}: TuningTabProps) {
+  if (tuning) {
+    return <TuningTabContent tuning={tuning} />
+  }
+  return <ConnectedTuningTab active={active} onRuntimeChanged={onRuntimeChanged} />
+})

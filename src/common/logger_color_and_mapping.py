@@ -226,7 +226,6 @@ MODULE_ALIASES = {
     "model_client_registry": "模型客户端注册",
     "person_utils": "人物工具",
     "send_service": "消息发送服务",
-    "service_task_resolver": "服务任务解析",
     "services.html_render_service": "HTML渲染服务",
     "statistics_aggregation_service": "统计聚合服务",
     "statistics_service": "统计服务",

@@ -24,7 +24,6 @@ class DriverKind(str, Enum):
 class DeliveryStatus(str, Enum):
     """统一出站回执状态枚举。"""
 
-    PENDING = "pending"
     SENT = "sent"
     FAILED = "failed"
     DROPPED = "dropped"
@@ -46,6 +45,7 @@ class RouteKey:
     platform: str
     account_id: Optional[str] = None
     scope: Optional[str] = None
+    rejected: bool = False
 
     def __post_init__(self) -> None:
         """规范化并校验路由键字段。
@@ -63,6 +63,7 @@ class RouteKey:
         object.__setattr__(self, "platform", platform)
         object.__setattr__(self, "account_id", account_id or None)
         object.__setattr__(self, "scope", scope or None)
+        object.__setattr__(self, "rejected", bool(self.rejected))
 
     def resolution_order(self) -> List["RouteKey"]:
         """返回从最具体到最宽泛的路由匹配顺序。
@@ -70,6 +71,8 @@ class RouteKey:
         Returns:
             List[RouteKey]: 按回退优先级排序的候选路由键列表。
         """
+        if self.rejected:
+            return []
 
         keys: List[RouteKey] = [self]
 
@@ -86,17 +89,6 @@ class RouteKey:
             keys.append(default_key)
 
         return keys
-
-    def to_dedupe_scope(self) -> str:
-        """生成跨驱动共享的去重作用域字符串。
-
-        Returns:
-            str: 用于入站消息去重的稳定文本作用域键。
-        """
-
-        account_id = self.account_id or "*"
-        scope = self.scope or "*"
-        return f"{self.platform}:{account_id}:{scope}"
 
 
 @dataclass(frozen=True, slots=True)

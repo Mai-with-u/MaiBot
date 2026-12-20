@@ -68,16 +68,6 @@ def _normalize_pipe_address(pipe_name: Optional[str] = None) -> str:
     return f"{_PIPE_PREFIX}{sanitized_name}"
 
 
-class NamedPipeConnection(Connection):
-    """基于 Windows Named Pipe 的连接。
-    
-    封装了底层 StreamReader/StreamWriter，提供分帧读写能力。
-    """
-
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        super().__init__(reader, writer)
-
-
 class _NamedPipeServerProtocol(asyncio.StreamReaderProtocol):
     """Named Pipe 服务端协议实现。
     
@@ -95,12 +85,12 @@ class _NamedPipeServerProtocol(asyncio.StreamReaderProtocol):
         """连接建立时的回调。"""
         super().connection_made(transport)
         writer = asyncio.StreamWriter(cast(asyncio.WriteTransport, transport), self, self._reader, self._loop)
-        connection = NamedPipeConnection(self._reader, writer)
+        connection = Connection(self._reader, writer)
         # 使用 asyncio.create_task 确保任务正确调度
         self._handler_task = asyncio.create_task(self._run_handler(connection))
         self._handler_task.add_done_callback(self._on_handler_done)
 
-    async def _run_handler(self, connection: NamedPipeConnection) -> None:
+    async def _run_handler(self, connection: Connection) -> None:
         """运行连接处理器。"""
         try:
             await self._handler(connection)
@@ -162,10 +152,8 @@ class NamedPipeTransportServer(TransportServer):
         for server in self._servers:
             server.close()
         # 等待所有服务器句柄完全关闭
-        await asyncio.gather(
-            *[asyncio.sleep(0.1) for _ in self._servers],
-            return_exceptions=True
-        )
+        if self._servers:
+            await asyncio.sleep(0.1)
         self._servers.clear()
 
     def get_address(self) -> str:
@@ -185,7 +173,7 @@ class NamedPipeTransportClient(TransportClient):
         """建立到 Named Pipe 服务端的连接。
         
         Returns:
-            NamedPipeConnection: 连接对象
+            Connection: 连接对象
             
         Raises:
             NotImplementedError: 当在非 Windows 平台或事件循环不支持时
@@ -203,4 +191,4 @@ class NamedPipeTransportClient(TransportClient):
         transport, _protocol = await pipe_loop.create_pipe_connection(lambda: protocol, self._address)
         # 使用返回的 protocol 创建 StreamWriter
         writer = asyncio.StreamWriter(cast(asyncio.WriteTransport, transport), _protocol, reader, loop)
-        return NamedPipeConnection(reader, writer)
+        return Connection(reader, writer)

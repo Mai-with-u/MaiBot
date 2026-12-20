@@ -1,4 +1,4 @@
-import type { ModelInfo } from './types'
+import type { ModelInfo, ModelPricePeriod } from './types'
 
 /** 移除 TOML 不支持的 null；缓存价格留空按输入价解析，0 仍表示免费。 */
 export function serializeModel(model: ModelInfo): ModelInfo {
@@ -10,7 +10,20 @@ export function serializeModel(model: ModelInfo): ModelInfo {
     price_in: model.price_in ?? 0,
     price_out: model.price_out ?? 0,
     cache_price_in: model.cache_price_in ?? model.price_in ?? 0,
-    price_periods: model.price_periods?.map((period) => ({ ...period })),
+    price_periods: model.price_periods?.map((period) => {
+      const serialized: ModelPricePeriod = {
+        start_time: period.start_time,
+        end_time: period.end_time,
+        price_in: period.price_in,
+        price_out: period.price_out,
+        cache_price_in: period.cache_price_in,
+      }
+      if (period.weekdays_only) serialized.weekdays_only = true
+      return serialized
+    }),
+    price_excluded_dates: Array.from(
+      new Set((model.price_excluded_dates ?? []).map((item) => item.trim()).filter(Boolean))
+    ).sort(),
     send_temperature: model.send_temperature ?? true,
     visual: model.visual ?? false,
     max_images: model.max_images ?? 0,

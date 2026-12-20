@@ -2,8 +2,8 @@ import { render, screen } from '@testing-library/react'
 import { MotionGlobalConfig } from 'motion/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { AnimationContext } from '@/lib/animation-context'
 import { useMotion } from '@/lib/motion'
+import { setSetting } from '@/lib/settings-manager'
 import { ThemeProviderContext, type ThemeProviderState } from '@/lib/theme-context'
 import {
   DEFAULT_DASHBOARD_STYLE,
@@ -54,11 +54,14 @@ describe('MotionProvider and useMotion', () => {
   let previousSkipAnimations: boolean | undefined
 
   beforeEach(() => {
+    localStorage.clear()
     previousSkipAnimations = MotionGlobalConfig.skipAnimations
     MotionGlobalConfig.skipAnimations = false
   })
 
   afterEach(() => {
+    localStorage.clear()
+    document.documentElement.classList.remove('no-animations')
     MotionGlobalConfig.skipAnimations = previousSkipAnimations
   })
 
@@ -73,13 +76,9 @@ describe('MotionProvider and useMotion', () => {
   it('syncs style profile, CSS variables, and speed overrides onto documentElement', () => {
     render(
       <ThemeProviderContext.Provider value={makeThemeState('millennium', '100ms')}>
-        <AnimationContext.Provider
-          value={{ enableAnimations: true, setEnableAnimations: () => {} }}
-        >
-          <MotionProvider>
-            <MotionProbe />
-          </MotionProvider>
-        </AnimationContext.Provider>
+        <MotionProvider>
+          <MotionProbe />
+        </MotionProvider>
       </ThemeProviderContext.Provider>
     )
 
@@ -96,16 +95,13 @@ describe('MotionProvider and useMotion', () => {
     expect(Number(probe.getAttribute('data-stagger-99'))).toBeGreaterThan(0)
   })
 
-  it('disables motion globally when AnimationProvider turns animations off', () => {
+  it('disables motion globally when animations setting is turned off', () => {
+    setSetting('enableAnimations', false)
     render(
       <ThemeProviderContext.Provider value={makeThemeState('future-retro')}>
-        <AnimationContext.Provider
-          value={{ enableAnimations: false, setEnableAnimations: () => {} }}
-        >
-          <MotionProvider>
-            <MotionProbe />
-          </MotionProvider>
-        </AnimationContext.Provider>
+        <MotionProvider>
+          <MotionProbe />
+        </MotionProvider>
       </ThemeProviderContext.Provider>
     )
 

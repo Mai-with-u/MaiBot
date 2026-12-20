@@ -129,7 +129,10 @@ def extract_jargon_reference_contents(messages: Sequence[LLMContextMessage]) -> 
     for message in messages:
         if not isinstance(message, ReferenceMessage) or message.reference_type != ReferenceMessageType.JARGON:
             continue
-        contents.update(_extract_jargon_reference_contents_from_text(message.content))
+        if message.jargon_entries:
+            contents.update(content for content, _meaning in message.jargon_entries if content)
+        else:
+            contents.update(_extract_jargon_reference_contents_from_text(message.content))
     return contents
 
 

@@ -1,7 +1,7 @@
 /**
  * 模型列表 - 桌面端表格视图
  */
-import React from 'react'
+import React, { useMemo } from 'react'
 import { Loader2, Pencil, Trash2, Zap } from 'lucide-react'
 
 import type { ModelTestResult } from '@/lib/config-api'
@@ -29,8 +29,8 @@ interface ModelTableProps {
   allModels: ModelInfo[]
   /** 过滤后的模型列表 */
   filteredModels: ModelInfo[]
-  /** 已选中的模型索引集合 */
-  selectedModels: Set<number>
+  /** 已选中的模型名称 */
+  selectedModels: Set<string>
   /** 编辑模型回调 */
   onEdit: (model: ModelInfo, index: number) => void
   /** 删除模型回调 */
@@ -38,7 +38,7 @@ interface ModelTableProps {
   /** 测试模型回调 */
   onTest: (modelName: string) => void
   /** 切换选中状态回调 */
-  onToggleSelection: (index: number) => void
+  onToggleSelection: (name: string) => void
   /** 切换全选回调 */
   onToggleSelectAll: () => void
   /** 检查模型是否被使用 */
@@ -126,6 +126,23 @@ export const ModelTable = React.memo(function ModelTable({
   modelTestResults,
   searchQuery,
 }: ModelTableProps) {
+  const modelIndexMap = useMemo(() => {
+    const map = new Map<ModelInfo, number>()
+    for (let index = 0; index < allModels.length; index += 1) {
+      if (!map.has(allModels[index])) {
+        map.set(allModels[index], index)
+      }
+    }
+    return map
+  }, [allModels])
+
+  const allFilteredSelected = useMemo(
+    () =>
+      filteredModels.length > 0 &&
+      filteredModels.every((model) => selectedModels.has(model.name)),
+    [filteredModels, selectedModels]
+  )
+
   return (
     <DataPanel
       data-model-config-table-surface="true"
@@ -139,10 +156,7 @@ export const ModelTable = React.memo(function ModelTable({
         <TableHeader>
           <TableRow>
             <TableHead className="w-8">
-              <Checkbox
-                checked={selectedModels.size === filteredModels.length && filteredModels.length > 0}
-                onCheckedChange={onToggleSelectAll}
-              />
+              <Checkbox checked={allFilteredSelected} onCheckedChange={onToggleSelectAll} />
             </TableHead>
             <TableHead>模型</TableHead>
             <TableHead data-model-column="provider">厂商</TableHead>
@@ -166,18 +180,18 @@ export const ModelTable = React.memo(function ModelTable({
               </TableCell>
             </TableRow>
           ) : (
-            paginatedModels.map((model, displayIndex) => {
-              const actualIndex = allModels.findIndex((m) => m === model)
+            paginatedModels.map((model) => {
+              const actualIndex = modelIndexMap.get(model) ?? -1
               const used = isModelUsed(model.name)
               const isTesting = testingModels.has(model.name)
               const testResult = modelTestResults.get(model.name)
               const testStatus = getModelTestStatus(testResult, isTesting)
               return (
-                <TableRow key={displayIndex}>
+                <TableRow key={model.name}>
                   <TableCell>
                     <Checkbox
-                      checked={selectedModels.has(actualIndex)}
-                      onCheckedChange={() => onToggleSelection(actualIndex)}
+                      checked={selectedModels.has(model.name)}
+                      onCheckedChange={() => onToggleSelection(model.name)}
                     />
                   </TableCell>
                   <TableCell>

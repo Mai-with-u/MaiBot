@@ -117,7 +117,7 @@ async def test_corrupt_legacy_adapter_does_not_prevent_catalog_start(instance, m
     (source / "config.toml").write_bytes(bytes(32))
     manager = integration_module.PluginRuntimeManager()
     monkeypatch.setattr(integration_module.config_manager.get_global_config().plugin_runtime, "enabled", False)
-    pipeline = AsyncMock(side_effect=lambda _, initial_blocked_plugin_reasons: SimpleNamespace(
+    pipeline = AsyncMock(side_effect=lambda _, initial_blocked_plugin_reasons, **_kwargs: SimpleNamespace(
         blocked_plugin_reasons=initial_blocked_plugin_reasons, pending_plugin_ids=set(),
     ))
     monkeypatch.setattr(manager._plugin_dependency_pipeline, "execute", pipeline)

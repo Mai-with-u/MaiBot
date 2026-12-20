@@ -70,17 +70,23 @@ def _alias_source_signature(path: Path, database: Path) -> Tuple[Optional[int], 
     return (_file_mtime_ns(database), _file_mtime_ns(wal_path), _file_mtime_ns(path))
 
 
+def read_aliases_snapshot(path: Path, conn: Optional[sqlite3.Connection]) -> AliasMap:
+    """读取当前主库事务中的别名，首次迁移前沿用实例的 JSON 别名。"""
+    if conn is not None and conn.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='person_identity_state'"
+    ).fetchone():
+        row = conn.execute("SELECT payload FROM main.person_identity_state WHERE id=1").fetchone()
+        if row is not None:
+            return _decode_aliases(row[0])
+    raw = path.read_text(encoding="utf-8") if path.exists() else '{"version":1,"aliases":{},"private_routes":[]}'
+    return _decode_aliases(raw)
+
+
 def _read_aliases(path: Path, database: Path) -> AliasMap:
     if database.exists():
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
-            if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_identity_state'"
-            ).fetchone():
-                row = conn.execute("SELECT payload FROM person_identity_state WHERE id=1").fetchone()
-                if row is not None:
-                    return _decode_aliases(row[0])
-    raw = path.read_text(encoding="utf-8") if path.exists() else '{"version":1,"aliases":{},"private_routes":[]}'
-    return _decode_aliases(raw)
+            return read_aliases_snapshot(path, conn)
+    return read_aliases_snapshot(path, None)
 
 
 def load_aliases(path: Path) -> AliasMap:
