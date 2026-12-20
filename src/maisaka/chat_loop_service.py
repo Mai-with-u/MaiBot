@@ -12,6 +12,7 @@ import time
 from rich.console import RenderableType
 
 from src.chat.message_receive.chat_manager import chat_manager
+from src.chat.message_receive.message import SessionMessage
 
 from src.common.data_models.llm_service_data_models import LLMGenerationOptions, LLMResponseResult
 from src.common.data_models.message_component_data_model import AtComponent, ImageComponent
@@ -1768,6 +1769,7 @@ class MaisakaChatLoopService:
         request_kind: str = "planner",
         max_context_size: Optional[int] = None,
         is_group_chat: Optional[bool] = None,
+        priority_messages: Sequence[SessionMessage] = (),
     ) -> tuple[List[LLMContextMessage], str]:
         """选择LLM上下文消息"""
 
@@ -1788,14 +1790,31 @@ class MaisakaChatLoopService:
         if use_token_limit:
             # Token 模式保留完整活动历史，裁切由模型返回的实际输入用量触发。
             effective_context_size = max(MIN_RETAINED_CHAT_MESSAGES, len(filtered_history) + 1)
-        selected_indices: List[int] = []
-        counted_message_count = 0
+        # 先为本次新接入的迟到消息预留条数，最终仍按历史顺序发送。
+        priority_indices: set[int] = set()
+        if priority_messages and not use_token_limit:
+            priority = {id(message) for message in priority_messages[-effective_context_size:]}
+            for index in range(len(filtered_history) - 1, -1, -1):
+                message = filtered_history[index]
+                if (
+                    isinstance(message, SessionBackedMessage) and id(message.original_message) in priority
+                    and has_llm_context_content(message)
+                ):
+                    priority_indices.add(index)
+                    if len(priority_indices) == len(priority):
+                        break
+        selected_indices: List[int] = list(priority_indices)
+        counted_message_count = len(priority_indices)
 
         always_selected_indices = MaisakaChatLoopService._collect_always_selected_reference_indices(
             filtered_history,
         )
 
         for index in range(len(filtered_history) - 1, -1, -1):
+            if counted_message_count >= effective_context_size:
+                break
+            if index in priority_indices:
+                continue
             message = filtered_history[index]
             if not has_llm_context_content(message):
                 continue
@@ -1803,8 +1822,6 @@ class MaisakaChatLoopService:
             selected_indices.append(index)
             if message.count_in_context:
                 counted_message_count += 1
-                if counted_message_count >= effective_context_size:
-                    break
 
         selected_indices = sorted({*always_selected_indices, *selected_indices})
 

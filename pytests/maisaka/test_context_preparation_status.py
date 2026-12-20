@@ -10,13 +10,16 @@ import pytest
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import MessageSequence
 from src.maisaka import reasoning_engine
+from src.maisaka.chat_loop_service import MaisakaChatLoopService
 from src.maisaka.context.messages import ReferenceMessage, SessionBackedMessage
 from src.maisaka.runtime import MaisakaHeartFlowChatting
 
 
-@pytest.mark.parametrize("receive_late", [False, True])
+@pytest.mark.parametrize("receive_late,recall", [(False, "记忆"), (True, "记忆"), (True, ""), (True, RuntimeError())])
 @pytest.mark.asyncio
-async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.MonkeyPatch, receive_late: bool) -> None:
+async def test_context_status_tracks_parallel_injections(
+    monkeypatch: pytest.MonkeyPatch, receive_late: bool, recall: str | RuntimeError,
+) -> None:
     statuses = []
     logs = []
     started = asyncio.Event()
@@ -24,8 +27,7 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     profile_inputs = []
     image_inputs = []
 
-    async def memory(**kwargs):
-        return "记忆"
+    memory = AsyncMock(side_effect=[recall, ""])
 
     async def profile(**kwargs):
         profile_inputs.append(kwargs["pending_messages"])
@@ -113,19 +115,75 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
         assert planner_history[-1] is reference
         assert engine._runtime._chat_history == planner_history
         assert select_history.call_count == 2
-        assert profile_inputs[-1] == [late]
-        assert image_inputs[-1] == [late]
+        assert profile_inputs == image_inputs == [[], [late]]
     else:
-        select_history.assert_called_once_with([], request_kind="planner", max_context_size=100, is_group_chat=False)
+        select_history.assert_called_once_with(
+            [], request_kind="planner", max_context_size=100, is_group_chat=False, priority_messages=(),
+        )
         assert planner_history is history
     shared_history = engine._build_action_tool_definitions.call_args.kwargs["selected_history"]
     assert engine._refresh_jargon_reference_message.call_args.kwargs["selected_history"] is shared_history
     assert all(not call.kwargs["persist"] for call in engine._refresh_jargon_reference_message.await_args_list)
     assert shared_history == (planner_history[:-1] if receive_late else planner_history)
     assert reason == "test"
-    assert engine._run_interruptible_planner.call_args.kwargs["injected_user_messages"] == ["记忆", "画像", "图片"]
+    expected = ["记忆", "画像", "图片"] if recall == "记忆" else ["画像", "图片"]
+    assert engine._run_interruptible_planner.call_args.kwargs["injected_user_messages"] == expected
+    memory.assert_awaited_once_with(session_id="session")
     assert engine._run_interruptible_planner.call_args.kwargs["deferred_tools_reminder"] == "工具目录"
     (summary,) = [entry for entry in logs if "上下文准备" in entry]
     assert all(
         f"{name}=" in summary for name in ("总耗时", "可用工具", "黑话参考", "启发式记忆", "人物画像", "图片记忆")
     )
+    engine._refresh_jargon_reference_message = AsyncMock(return_value=None)
+    await engine._run_planner_request(
+        trigger_message=late, source_messages=[late], round_index=1, round_text="第 2 轮",
+        state=reasoning_engine.CycleRuntimeState(),
+    )
+    assert memory.await_count == 2
+    assert engine._run_interruptible_planner.call_args.kwargs["injected_user_messages"] == ["画像", "图片"]
+
+
+@pytest.mark.asyncio
+async def test_late_arrival_reaches_bounded_planner_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reasoning_engine.global_config.chat, "private_use_token_limit", False)
+    monkeypatch.setattr(reasoning_engine, "resolve_enable_visual_planner", lambda: True)
+    history = [
+        SessionBackedMessage.from_session_message(
+            SessionMessage(str(day), datetime(2026, 1, day), "test"),
+            raw_message=MessageSequence(components=[]), visible_text=str(day), source_kind="guided_reply",
+        ) for day in range(2, 8)
+    ]
+    late = SessionMessage("late", datetime(2026, 1, 1), "test")
+    late.session_id = "session"
+    service = SimpleNamespace(
+        select_llm_context_messages=MaisakaChatLoopService.select_llm_context_messages,
+        last_planner_prompt_tokens=0, planner_request_snapshot=None,
+    )
+    engine = reasoning_engine.MaisakaReasoningEngine(cast(MaisakaHeartFlowChatting, SimpleNamespace(
+        session_id="session", log_prefix="[测试]", _chat_history=history, _max_context_size=2,
+        chat_stream=SimpleNamespace(is_group_session=False), _cycle_counter=1, _consecutive_wait_count=0,
+        _chat_loop_service=service, _update_stage_status=Mock(), _has_pending_messages=lambda: False,
+        _max_context_tokens=None, _get_pending_wait_tool_call_ids=set,
+    )))
+    engine._build_history_message = Mock(return_value=SessionBackedMessage.from_session_message(
+        late, raw_message=MessageSequence(components=[]), visible_text="late",
+    ))
+    await engine._ingest_messages([late])
+    cycle = reasoning_engine.CycleDetail(cycle_id=1)
+    await engine._post_process_chat_history_after_cycle(cycle, enable_compaction=False, enable_learning=False)
+    engine._build_action_tool_definitions = AsyncMock(return_value=([], ""))
+    engine._refresh_jargon_reference_message = AsyncMock(return_value=None)
+    engine._build_planner_injected_user_messages = AsyncMock(return_value=[])
+    engine._emit_flow_step = AsyncMock()
+    engine._run_interruptible_planner = AsyncMock()
+    await engine._run_planner_request(
+        trigger_message=late, source_messages=[late], round_index=1, round_text="第 2 轮",
+        state=reasoning_engine.CycleRuntimeState(),
+    )
+    selected, _ = engine._run_interruptible_planner.call_args.kwargs["preselected_history"]
+    assert [message.message_id for message in selected] == ["late", "4", "5", "6", "7"]
+    assert engine._build_action_tool_definitions.call_args.kwargs["selected_history"] is selected
+    assert engine._refresh_jargon_reference_message.call_args.kwargs["selected_history"] is selected
+    assert [message.message_id for message in history] == ["late", "2", "3", "4", "5", "6", "7"]
+    await engine._post_process_chat_history_after_cycle(cycle, enable_compaction=False, enable_learning=False)
+    assert engine._runtime._chat_history == history[-5:]

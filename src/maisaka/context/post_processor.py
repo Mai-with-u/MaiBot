@@ -36,6 +36,7 @@ def process_chat_history_after_cycle(
     prompt_tokens: int = 0,
     pending_call_ids: set[str] | None = None,
     consume_references: bool = True,
+    defer_trim: bool = False,
 ) -> HistoryPostProcessResult:
     """在每轮结束后统一执行历史裁切与清理。"""
 
@@ -58,7 +59,8 @@ def process_chat_history_after_cycle(
         prompt_tokens >= max_context_tokens
         if max_context_tokens is not None else remaining_context_count >= max_context_size
     )
-    if should_trim:
+    # 时间回插的消息可能落在裁切前缀里，首次请求前仍需清理一次性引用和工具链。
+    if should_trim and not defer_trim:
         retained_base = remaining_context_count if max_context_tokens is not None else max_context_size
         target_context_count = max(MIN_RETAINED_CHAT_MESSAGES, int(retained_base * TRIM_TARGET_RATIO))
         removed_messages = _trim_history_to_context_target(

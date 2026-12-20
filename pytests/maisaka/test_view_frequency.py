@@ -380,9 +380,9 @@ async def test_first_round_merges_messages_received_after_turn_start(monkeypatch
     assert call.kwargs["trigger_message"] is late
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("interruptions", [0, 1, 2])
 @pytest.mark.asyncio
-async def test_preparation_messages_remain_in_next_request(monkeypatch: pytest.MonkeyPatch, interrupted: bool) -> None:
+async def test_preparation_messages_remain_in_next_request(monkeypatch: pytest.MonkeyPatch, interruptions: int) -> None:
     engine = make_engine(monkeypatch)
     runtime = engine._runtime
     runtime._internal_turn_queue = asyncio.Queue()
@@ -392,8 +392,12 @@ async def test_preparation_messages_remain_in_next_request(monkeypatch: pytest.M
     runtime._update_stage_status = Mock()
     first, late, newest = _session_message("first"), _session_message("late"), _session_message("newest")
     engine._prepare_turn_start_context = AsyncMock(return_value=TurnStartContext([first], first, False, False, False))
-    runtime._has_pending_messages = lambda: interrupted
-    engine._ingest_pending_messages = AsyncMock(side_effect=[[], [newest], []] if interrupted else [[], []])
+    extra, last = _session_message("extra"), _session_message("last")
+    runtime._has_pending_messages = lambda: bool(interruptions)
+    batches = [[], [newest], []] if interruptions else [[], []]
+    if interruptions == 2:
+        batches.extend([[last], []])
+    engine._ingest_pending_messages = AsyncMock(side_effect=batches)
     engine._start_cycle_round = AsyncMock(return_value=(SimpleNamespace(cycle_id=1, time_records={}), "round"))
     engine._refresh_visual_placeholders_for_cycle = AsyncMock()
     engine._post_process_chat_history_after_cycle = AsyncMock()
@@ -401,12 +405,15 @@ async def test_preparation_messages_remain_in_next_request(monkeypatch: pytest.M
     async def request(**kwargs) -> None:
         if kwargs["trigger_message"] is first:
             kwargs["state"].preparation_messages = [late]
-            if interrupted:
+            if interruptions:
                 raise ReqAbortException()
+        elif kwargs["trigger_message"] is newest and interruptions == 2:
+            kwargs["state"].preparation_messages = [extra]
+            raise ReqAbortException()
         kwargs["state"].response = planner_response()
 
     engine._run_planner_request = AsyncMock(side_effect=request)
-    engine._handle_planner_response_actions = AsyncMock(side_effect=[True] if interrupted else [False, True])
+    engine._handle_planner_response_actions = AsyncMock(side_effect=[True] if interruptions else [False, True])
     monkeypatch.setattr(
         runtime._message_turn_scheduler, "finish_planner_turn", lambda: setattr(runtime, "_running", False)
     )
@@ -414,8 +421,12 @@ async def test_preparation_messages_remain_in_next_request(monkeypatch: pytest.M
     await asyncio.wait_for(engine.run_loop(), timeout=2)
 
     second = engine._run_planner_request.await_args_list[1].kwargs
-    assert second["source_messages"] == ([late, newest] if interrupted else [first, late])
-    assert second["trigger_message"] is (newest if interrupted else late)
+    assert second["source_messages"] == ([late, newest] if interruptions else [first, late])
+    assert second["trigger_message"] is (newest if interruptions else late)
+    if interruptions == 2:
+        third = engine._run_planner_request.await_args_list[2].kwargs
+        assert third["source_messages"] == [late, newest, extra, last]
+        assert third["trigger_message"] is last
 
 
 def test_debt_carries_across_wait_and_frequency_changes(monkeypatch: pytest.MonkeyPatch) -> None:
