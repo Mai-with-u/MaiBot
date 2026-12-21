@@ -323,3 +323,29 @@ async def test_periodic_maintenance_skips_when_disabled_while_waiting_for_lock(
     result = await task
     assert scan_calls == 0
     assert result.removed_count == 0
+
+
+@pytest.mark.asyncio
+async def test_run_emoji_maintenance_once_raises_when_catalog_retries_exhausted(
+    isolated_emoji_env: tuple[Engine, EmojiManager],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _engine, manager = isolated_emoji_env
+    scan_calls = 0
+
+    def always_conflicting_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
+        nonlocal scan_calls
+        scan_calls += 1
+        manager._catalog_version += 1
+        return {}, 0, 0, 0.0, 0.0
+
+    async def fake_backfill() -> None:
+        return None
+
+    monkeypatch.setattr("src.emoji_system.semantic_match.backfill_emoji_index", fake_backfill)
+    monkeypatch.setattr(manager, "_scan_registered_emojis", always_conflicting_scan)
+
+    with pytest.raises(RuntimeError, match="持续变更"):
+        await manager.run_emoji_maintenance_once(scan_new=False, check_integrity=True, raise_on_error=True)
+
+    assert scan_calls == 3

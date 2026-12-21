@@ -1193,7 +1193,10 @@ class EmojiManager:
                             installed = True
                             break
                     if not installed:
-                        logger.warning("[完整性检查] 表情目录在扫描期间持续变更，本轮跳过覆盖内存目录")
+                        message = "表情目录在扫描期间持续变更，本轮跳过覆盖内存目录，请稍后重试"
+                        logger.warning(f"[完整性检查] {message}")
+                        if raise_on_error:
+                            raise RuntimeError(message)
                     logger.info(
                         f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {result.removed_count} 条，"
                         f"当前可发送表情包 {self._emoji_num} 个"
