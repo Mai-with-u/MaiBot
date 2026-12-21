@@ -257,6 +257,7 @@ class EmojiManager:
         _ensure_directories()
 
         self._emoji_by_hash: Dict[str, MaiEmoji] = {}
+        self._catalog_version: int = 0
         # 按成功发送顺序记录；重复发送也占一次，最近一次使用重新开始冷却。
         self.recent_emoji_hashes: Deque[str] = deque(maxlen=RECENT_EMOJI_WINDOW)
         self._maintenance_wakeup_event: asyncio.Event = asyncio.Event()
@@ -793,6 +794,7 @@ class EmojiManager:
         updated = dict(self._emoji_by_hash)
         updated.update(incoming_by_hash)
         self._emoji_by_hash = updated
+        self._catalog_version += 1
 
     def publish_registered_emoji(self, emoji: MaiEmoji) -> None:
         """在主循环中更新刚提交的可发送表情。"""
@@ -808,6 +810,7 @@ class EmojiManager:
             for file_hash, item in self._emoji_by_hash.items()
             if file_hash not in targets
         }
+        self._catalog_version += 1
 
     def get_emoji_by_hash_from_db(self, emoji_hash: str) -> Optional[MaiEmoji]:
         """
@@ -954,6 +957,7 @@ class EmojiManager:
                     if new_emoji.file_hash:
                         updated[new_emoji.file_hash] = new_emoji
                     self._emoji_by_hash = updated
+                    self._catalog_version += 1
                     schedule_emoji_index(new_emoji.file_hash)
                     logger.info(f"[register_emoji] 成功替换并注册新表情包: {new_emoji.description}")
                     return True
@@ -1110,11 +1114,14 @@ class EmojiManager:
         check_integrity: bool = True,
         max_candidates: int = 1,
         raise_on_error: bool = False,
+        is_periodic: bool = False,
     ) -> EmojiMaintenanceResult:
         """执行单轮表情包目录扫描、完整性校验与语义索引补算。"""
         from .semantic_match import backfill_emoji_index
 
         async with self._get_maintenance_lock():
+            if is_periodic and global_config.emoji.check_interval <= 0:
+                return EmojiMaintenanceResult(available_count=self._emoji_num)
             result = EmojiMaintenanceResult()
             await asyncio.to_thread(_ensure_directories)
 
@@ -1174,11 +1181,21 @@ class EmojiManager:
             if check_integrity:
                 try:
                     logger.info("[完整性检查] 开始检查表情包文件和注册记录一致性...")
-                    catalog, removed_count, _, _, _ = await asyncio.to_thread(self._scan_registered_emojis)
-                    self._emoji_by_hash = catalog
-                    result.removed_count = removed_count
+                    # 扫描在工作线程执行，若期间主循环发布/移除了表情，则重扫避免旧快照覆盖。
+                    installed = False
+                    for _attempt in range(3):
+                        version_before = self._catalog_version
+                        catalog, removed_count, _, _, _ = await asyncio.to_thread(self._scan_registered_emojis)
+                        result.removed_count += removed_count
+                        if self._catalog_version == version_before:
+                            self._emoji_by_hash = catalog
+                            self._catalog_version += 1
+                            installed = True
+                            break
+                    if not installed:
+                        logger.warning("[完整性检查] 表情目录在扫描期间持续变更，本轮跳过覆盖内存目录")
                     logger.info(
-                        f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {removed_count} 条，"
+                        f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {result.removed_count} 条，"
                         f"当前可发送表情包 {self._emoji_num} 个"
                     )
                 except Exception as e:
@@ -1217,7 +1234,7 @@ class EmojiManager:
                 except asyncio.TimeoutError:
                     self._maintenance_wakeup_event.clear()
 
-                await self.run_emoji_maintenance_once(max_candidates=1)
+                await self.run_emoji_maintenance_once(max_candidates=1, is_periodic=True)
         finally:
             if self._maintenance_loop is asyncio.get_running_loop():
                 self._maintenance_loop = None

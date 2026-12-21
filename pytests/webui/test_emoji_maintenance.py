@@ -253,3 +253,73 @@ def test_emoji_webui_stats_and_manual_refresh_endpoints(
             "available_count": 15,
         }
         assert captured_limits == [12]
+
+
+@pytest.mark.asyncio
+async def test_run_emoji_maintenance_once_retries_when_catalog_changes_during_scan(
+    isolated_emoji_env: tuple[Engine, EmojiManager],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _engine, manager = isolated_emoji_env
+    new_emoji_path = tmp_path / "b.png"
+    new_emoji_path.write_bytes(_png_bytes((10, 20, 30)))
+    new_emoji = MaiEmoji(full_path=new_emoji_path)
+    new_emoji.file_hash = "hash-b"
+    new_emoji.description = "开心"
+    new_emoji.emotion = ["开心"]
+
+    scan_calls = 0
+
+    def fake_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
+        nonlocal scan_calls
+        scan_calls += 1
+        if scan_calls == 1:
+            # 模拟工作线程刚读完旧快照时，主循环并发发布了新表情 B
+            manager.publish_registered_emoji(new_emoji)
+            return {}, 0, 0, 0.0, 0.0
+        return {"hash-b": new_emoji}, 0, 1, 0.0, 0.0
+
+    async def fake_backfill() -> None:
+        return None
+
+    monkeypatch.setattr("src.emoji_system.semantic_match.backfill_emoji_index", fake_backfill)
+    monkeypatch.setattr(manager, "_scan_registered_emojis", fake_scan)
+
+    result = await manager.run_emoji_maintenance_once(scan_new=False, check_integrity=True)
+
+    assert scan_calls == 2
+    assert result.available_count == 1
+    assert manager.get_emoji_by_hash("hash-b") is not None
+
+
+@pytest.mark.asyncio
+async def test_periodic_maintenance_skips_when_disabled_while_waiting_for_lock(
+    isolated_emoji_env: tuple[Engine, EmojiManager],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _engine, manager = isolated_emoji_env
+    scan_calls = 0
+
+    def fake_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return {}, 0, 0, 0.0, 0.0
+
+    async def fake_backfill() -> None:
+        return None
+
+    monkeypatch.setattr("src.emoji_system.semantic_match.backfill_emoji_index", fake_backfill)
+    monkeypatch.setattr(manager, "_scan_registered_emojis", fake_scan)
+    monkeypatch.setattr(emoji_manager_module.global_config.emoji, "check_interval", 5)
+
+    lock = manager._get_maintenance_lock()
+    await lock.acquire()
+    task = asyncio.create_task(manager.run_emoji_maintenance_once(scan_new=False, is_periodic=True))
+    await asyncio.sleep(0.02)
+    monkeypatch.setattr(emoji_manager_module.global_config.emoji, "check_interval", 0)
+    lock.release()
+
+    result = await task
+    assert scan_calls == 0
+    assert result.removed_count == 0
