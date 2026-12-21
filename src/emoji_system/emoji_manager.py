@@ -1,4 +1,5 @@
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -36,6 +37,18 @@ DATA_DIR = PROJECT_ROOT / "data"
 EmojiDescription = Tuple[str, List[str]]
 EmojiRegisterStatus = Literal["registered", "skipped", "failed"]
 EMOJI_DIR = DATA_DIR / "emoji"  # 表情包存储目录
+
+
+@dataclass
+class EmojiMaintenanceResult:
+    """单轮表情包库维护结果。"""
+
+    scanned_candidates: int = 0
+    registered_count: int = 0
+    skipped_count: int = 0
+    failed_count: int = 0
+    removed_count: int = 0
+    available_count: int = 0
 MAX_EMOJI_FOR_PROMPT = 20  # 最大允许的表情包描述数量于图片替换的 prompt 中
 RECENT_EMOJI_WINDOW = 2
 MIN_EMOTION_SIMILARITY = 0.5
@@ -247,6 +260,9 @@ class EmojiManager:
         # 按成功发送顺序记录；重复发送也占一次，最近一次使用重新开始冷却。
         self.recent_emoji_hashes: Deque[str] = deque(maxlen=RECENT_EMOJI_WINDOW)
         self._maintenance_wakeup_event: asyncio.Event = asyncio.Event()
+        self._maintenance_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._maintenance_lock: Optional[asyncio.Lock] = None
+        self._maintenance_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._pending_description_tasks: Dict[str, asyncio.Task[Optional[EmojiDescription]]] = {}
         self._emoji_save_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._reload_callback_registered: bool = False
@@ -265,10 +281,32 @@ class EmojiManager:
     def _emoji_num(self) -> int:
         return len(self._emoji_by_hash)
 
+    def _get_maintenance_lock(self) -> asyncio.Lock:
+        running_loop = asyncio.get_running_loop()
+        if self._maintenance_lock is None or self._maintenance_lock_loop is not running_loop:
+            self._maintenance_lock = asyncio.Lock()
+            self._maintenance_lock_loop = running_loop
+        return self._maintenance_lock
+
+    def _signal_maintenance_wakeup(self) -> None:
+        loop = self._maintenance_loop
+        if loop is not None and not loop.is_closed():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is not loop:
+                loop.call_soon_threadsafe(self._maintenance_wakeup_event.set)
+                return
+        self._maintenance_wakeup_event.set()
+
     def reload_runtime_config(self) -> None:
         """响应配置热重载，重置维护循环等待时间以应用最新配置。"""
-        self._maintenance_wakeup_event.set()
-        logger.info("[配置热重载] Emoji 模块配置已更新，将按新的检查间隔等待后执行维护")
+        self._signal_maintenance_wakeup()
+        if global_config.emoji.check_interval <= 0:
+            logger.info("[配置热重载] Emoji 模块配置已更新，自动定时检查已关闭")
+        else:
+            logger.info("[配置热重载] Emoji 模块配置已更新，将按新的检查间隔等待后执行维护")
 
     def shutdown(self) -> None:
         """清理 EmojiManager 生命周期资源。"""
@@ -276,7 +314,7 @@ class EmojiManager:
             return
         config_manager.unregister_reload_callback(self.reload_runtime_config)
         self._reload_callback_registered = False
-        self._maintenance_wakeup_event.set()
+        self._signal_maintenance_wakeup()
         logger.info("[关闭] Emoji 模块已注销配置热重载回调")
 
     def _cache_normalized_emotions(self, emoji: MaiEmoji) -> None:
@@ -1065,31 +1103,41 @@ class EmojiManager:
         except Exception as exc:
             logger.error(f"[register_emoji] 标记表情包 VLM 处理状态失败: {exc}")
 
-    async def periodic_emoji_maintenance(self) -> None:
-        """Run emoji maintenance tasks periodically."""
+    async def run_emoji_maintenance_once(
+        self,
+        *,
+        scan_new: Optional[bool] = None,
+        check_integrity: bool = True,
+        max_candidates: int = 1,
+        raise_on_error: bool = False,
+    ) -> EmojiMaintenanceResult:
+        """执行单轮表情包目录扫描、完整性校验与语义索引补算。"""
         from .semantic_match import backfill_emoji_index
 
-        try:
-            await backfill_emoji_index()
-        except Exception:
-            logger.exception("启动时补算表情包向量索引失败")
-        while True:
-            wait_seconds = max(global_config.emoji.check_interval * 60, 60)
-            try:
-                await asyncio.wait_for(self._maintenance_wakeup_event.wait(), timeout=wait_seconds)
-                self._maintenance_wakeup_event.clear()
-                continue
-            except asyncio.TimeoutError:
-                self._maintenance_wakeup_event.clear()
-
+        async with self._get_maintenance_lock():
+            result = EmojiMaintenanceResult()
             await asyncio.to_thread(_ensure_directories)
-            if global_config.emoji.steal_emoji and (
-                self._emoji_num < global_config.emoji.max_reg_num
-                or (self._emoji_num >= global_config.emoji.max_reg_num and global_config.emoji.do_replace)
+
+            should_scan_new = bool(global_config.emoji.steal_emoji) if scan_new is None else scan_new
+            if (
+                should_scan_new
+                and max_candidates > 0
+                and (
+                    self._emoji_num < global_config.emoji.max_reg_num
+                    or (self._emoji_num >= global_config.emoji.max_reg_num and global_config.emoji.do_replace)
+                )
             ):
                 known_paths = await asyncio.to_thread(self._collect_maintenance_known_paths)
                 logger.info("[emoji_maintenance] Scanning data/emoji for new emojis...")
+                processed = 0
                 for emoji_file, file_size in await asyncio.to_thread(self._list_maintenance_candidates, known_paths):
+                    if processed >= max_candidates:
+                        break
+                    if not (
+                        self._emoji_num < global_config.emoji.max_reg_num
+                        or (self._emoji_num >= global_config.emoji.max_reg_num and global_config.emoji.do_replace)
+                    ):
+                        break
                     if not _is_collected_emoji_size_allowed(file_size):
                         logger.info(
                             f"[emoji_maintenance] Emoji file exceeds size limit "
@@ -1104,34 +1152,75 @@ class EmojiManager:
                     if hook_result.aborted:
                         logger.info(f"插件跳过自动注册表情: {emoji_file.name} {HookAbortedError(hook_result)}")
                         continue
+                    processed += 1
+                    result.scanned_candidates += 1
                     try:
                         register_status = await self.register_emoji_by_filename(emoji_file)
                     except Exception as e:
                         logger.error(f"[emoji_maintenance] Failed to process {emoji_file.name}: {e}")
                         register_status = "failed"
                     if register_status == "registered":
-                        break
-                    if register_status == "skipped":
+                        result.registered_count += 1
+                    elif register_status == "skipped":
+                        result.skipped_count += 1
                         logger.debug(f"[emoji_maintenance] Emoji already registered, keep file: {emoji_file.name}")
                     else:
+                        result.failed_count += 1
                         logger.debug(f"[emoji_maintenance] Emoji not registered, keep file: {emoji_file.name}")
-                    # 拒绝替换或处理失败也结束本轮，避免积压文件连续触发模型请求。
-                    break
+                        if max_candidates == 1:
+                            # 拒绝替换或处理失败也结束本轮，避免积压文件连续触发模型请求。
+                            break
 
-            try:
-                logger.info("[完整性检查] 开始检查表情包文件和注册记录一致性...")
-                catalog, removed_count, _, _, _ = await asyncio.to_thread(self._scan_registered_emojis)
-                self._emoji_by_hash = catalog
-                logger.info(
-                    f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {removed_count} 条，"
-                    f"当前可发送表情包 {self._emoji_num} 个"
-                )
-            except Exception as e:
-                logger.error(f"[emoji_maintenance] Maintenance task failed: {e}")
+            if check_integrity:
+                try:
+                    logger.info("[完整性检查] 开始检查表情包文件和注册记录一致性...")
+                    catalog, removed_count, _, _, _ = await asyncio.to_thread(self._scan_registered_emojis)
+                    self._emoji_by_hash = catalog
+                    result.removed_count = removed_count
+                    logger.info(
+                        f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {removed_count} 条，"
+                        f"当前可发送表情包 {self._emoji_num} 个"
+                    )
+                except Exception as e:
+                    logger.error(f"[emoji_maintenance] Maintenance task failed: {e}")
+                    if raise_on_error:
+                        raise
+
+            result.available_count = self._emoji_num
             try:
                 await backfill_emoji_index()
             except Exception:
-                logger.exception("定时补算表情包向量索引失败")
+                logger.exception("补算表情包向量索引失败")
+            return result
+
+    async def periodic_emoji_maintenance(self) -> None:
+        """Run emoji maintenance tasks periodically."""
+        from .semantic_match import backfill_emoji_index
+
+        self._maintenance_loop = asyncio.get_running_loop()
+        try:
+            try:
+                await backfill_emoji_index()
+            except Exception:
+                logger.exception("启动时补算表情包向量索引失败")
+            while True:
+                interval_minutes = global_config.emoji.check_interval
+                if interval_minutes <= 0:
+                    await self._maintenance_wakeup_event.wait()
+                    self._maintenance_wakeup_event.clear()
+                    continue
+                wait_seconds = max(interval_minutes * 60, 60)
+                try:
+                    await asyncio.wait_for(self._maintenance_wakeup_event.wait(), timeout=wait_seconds)
+                    self._maintenance_wakeup_event.clear()
+                    continue
+                except asyncio.TimeoutError:
+                    self._maintenance_wakeup_event.clear()
+
+                await self.run_emoji_maintenance_once(max_candidates=1)
+        finally:
+            if self._maintenance_loop is asyncio.get_running_loop():
+                self._maintenance_loop = None
 
     def _collect_maintenance_known_paths(self) -> set[Path]:
         return _known_emoji_paths()

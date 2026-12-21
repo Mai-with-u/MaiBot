@@ -10,6 +10,7 @@ import type {
   EmojiDeleteResponse,
   EmojiDetailResponse,
   EmojiListResponse,
+  EmojiMaintenanceRefreshResponse,
   EmojiStatsResponse,
   EmojiStatus,
   EmojiUpdateRequest,
@@ -251,5 +252,17 @@ export async function preheatThumbnailCache(
 export async function clearAllThumbnailCache(): Promise<ThumbnailCleanupResponse> {
   return backendApi.delete<ThumbnailCleanupResponse>(`${API_BASE}/thumbnail-cache/clear`, {
     errorMessage: '清空缩略图缓存失败',
+  })
+}
+
+/**
+ * 手动触发一次表情包库刷新（扫描候选文件、校验文件一致性并补算索引）
+ */
+export async function refreshEmojiLibrary(
+  limit?: number
+): Promise<EmojiMaintenanceRefreshResponse> {
+  return backendApi.post<EmojiMaintenanceRefreshResponse>(`${API_BASE}/maintenance/refresh`, {
+    ...(limit === undefined ? {} : { query: { limit } }),
+    errorMessage: '刷新表情包库失败',
   })
 }

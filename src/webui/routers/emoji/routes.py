@@ -46,6 +46,7 @@ from .schemas import (
     EmojiFile,
     EmojiFiles,
     EmojiListResponse,
+    EmojiMaintenanceRefreshResponse,
     EmojiUpdateRequest,
     EmojiUpdateResponse,
     EmojiUploadResponse,
@@ -653,6 +654,7 @@ def get_emoji_stats() -> Dict[str, Any]:
             "collecting_enabled": global_config.emoji.steal_emoji,
             "max_reg_num": global_config.emoji.max_reg_num,
             "do_replace": global_config.emoji.do_replace,
+            "check_interval": global_config.emoji.check_interval,
             "registered": registered,
             "banned": banned,
             "unregistered": total - registered,
@@ -1361,4 +1363,39 @@ def clear_all_thumbnail_cache() -> ThumbnailCleanupResponse:
         message=f"已清空所有缩略图缓存：删除 {cleaned} 个文件",
         cleaned_count=cleaned,
         kept_count=0,
+    )
+
+
+@router.post("/maintenance/refresh", response_model=EmojiMaintenanceRefreshResponse)
+async def refresh_emoji_library(
+    limit: int = Query(20, ge=0, le=100, description="单次最多扫描处理的新候选表情数量"),
+) -> EmojiMaintenanceRefreshResponse:
+    """手动刷新表情包库（按配置扫描候选目录、校验已注册文件一致性并补算语义索引）。"""
+    from src.common.runtime_loop import run_on_main_loop
+    from src.emoji_system.emoji_manager import emoji_manager
+
+    try:
+        result = await run_on_main_loop(
+            emoji_manager.run_emoji_maintenance_once(
+                max_candidates=limit,
+                raise_on_error=True,
+            )
+        )
+    except Exception as exc:
+        logger.error(f"手动刷新表情包库失败: {exc}")
+        raise HTTPException(status_code=500, detail=f"刷新表情包库失败: {exc}") from exc
+
+    return EmojiMaintenanceRefreshResponse(
+        success=True,
+        message=(
+            f"刷新完成：新注册 {result.registered_count} 个，"
+            f"清理失效记录 {result.removed_count} 条，"
+            f"当前可用 {result.available_count} 个"
+        ),
+        scanned_candidates=result.scanned_candidates,
+        registered_count=result.registered_count,
+        skipped_count=result.skipped_count,
+        failed_count=result.failed_count,
+        removed_count=result.removed_count,
+        available_count=result.available_count,
     )

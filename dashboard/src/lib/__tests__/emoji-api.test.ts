@@ -18,6 +18,7 @@ import {
   getEmojiUploadUrl,
   getThumbnailCacheStats,
   preheatThumbnailCache,
+  refreshEmojiLibrary,
   registerEmoji,
   updateEmoji,
 } from '../emoji-api'
@@ -315,5 +316,52 @@ describe('缩略图缓存管理', () => {
     getMock.mockRejectedValue(new ApiError('获取缩略图缓存统计失败', { status: 503 }))
 
     await expect(getThumbnailCacheStats()).rejects.toMatchObject({ status: 503 })
+  })
+})
+
+describe('refreshEmojiLibrary', () => {
+  it('默认不传 limit 查询参数并调用手动刷新接口', async () => {
+    const response = {
+      success: true,
+      message: '刷新完成：新注册 1 个，清理失效记录 0 条，当前可用 12 个',
+      scanned_candidates: 1,
+      registered_count: 1,
+      skipped_count: 0,
+      failed_count: 0,
+      removed_count: 0,
+      available_count: 12,
+    }
+    postMock.mockResolvedValue(response)
+
+    await expect(refreshEmojiLibrary()).resolves.toBe(response)
+    expect(postMock).toHaveBeenCalledWith('/api/webui/emoji/maintenance/refresh', {
+      errorMessage: '刷新表情包库失败',
+    })
+  })
+
+  it('支持传入自定义单次候选处理上限 limit', async () => {
+    const response = {
+      success: true,
+      message: '刷新完成：新注册 0 个，清理失效记录 2 条，当前可用 10 个',
+      scanned_candidates: 0,
+      registered_count: 0,
+      skipped_count: 0,
+      failed_count: 0,
+      removed_count: 2,
+      available_count: 10,
+    }
+    postMock.mockResolvedValue(response)
+
+    await expect(refreshEmojiLibrary(15)).resolves.toBe(response)
+    expect(postMock).toHaveBeenCalledWith('/api/webui/emoji/maintenance/refresh', {
+      query: { limit: 15 },
+      errorMessage: '刷新表情包库失败',
+    })
+  })
+
+  it('手动刷新失败时向上抛出 ApiError', async () => {
+    postMock.mockRejectedValue(new ApiError('刷新表情包库失败', { status: 500 }))
+
+    await expect(refreshEmojiLibrary()).rejects.toBeInstanceOf(ApiError)
   })
 })
