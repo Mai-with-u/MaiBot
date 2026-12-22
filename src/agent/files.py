@@ -10,7 +10,9 @@ from urllib.parse import unquote, urlsplit
 import asyncio
 import base64
 import mimetypes
+import os
 import re
+import stat
 
 from src.files.network import download_chunks
 from src.files.service import get_file_service
@@ -22,6 +24,7 @@ MAX_INBOUND_FILES = 8
 MAX_FILENAME_LENGTH = 120
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _MIME_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$")
+_DELETED_SUFFIX = " (deleted)"
 
 
 def sanitize_filename(raw: Optional[str], fallback: str = "attachment.bin") -> str:
@@ -71,17 +74,48 @@ def _decode_data_uri(reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
     return data, sanitize_filename(name), mime_type
 
 
+def _opened_path(fd: int) -> Optional[Path]:
+    """返回已打开句柄实际指向的路径（Linux /proc/self/fd），无法确认时返回 None。
+
+    必须基于句柄而不是路径名复核：路径先按名字校验、再按同一路径读取存在
+    TOCTOU 竞态，并发写入者可以在两次操作之间把父目录换成指向工作区外的符号链接。
+    """
+    try:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+    if target.endswith(_DELETED_SUFFIX):
+        target = target[: -len(_DELETED_SUFFIX)]
+    try:
+        return Path(target).resolve()
+    except OSError:
+        return None
+
+
 def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
-    """读取 Agent 工作目录内的文件；越界路径、符号链接逃逸与非普通文件一律拒绝。"""
+    """读取 Agent 工作目录内的文件；校验与读取绑定在同一个已打开句柄上。
+
+    先按路径名做一次包含性预检（保留明确报错与工作区内符号链接的可用性），
+    随后打开句柄并对**该句柄**复核包含性、文件类型与大小，最后有界读取，
+    避免校验后路径被并发替换。
+    """
     workspace = service.workspace.resolve()
     path = (workspace / Path(reference).expanduser()).resolve()
     if not path.is_relative_to(workspace):
         raise ValueError("回传文件必须位于当前 Agent 工作目录内。")
-    if not path.is_file():
-        raise FileNotFoundError(f"工作目录中没有该文件：{reference}")
-    if path.stat().st_size > max_bytes:
-        raise ValueError("文件超过单文件上限")
-    data = path.read_bytes()
+    with open(path, "rb") as handle:
+        fd = handle.fileno()
+        opened = _opened_path(fd)
+        # /proc/self/fd 不可用时（如非 Linux 平台）只能依赖上面的路径预检。
+        if opened is not None and not opened.is_relative_to(workspace):
+            raise ValueError("回传文件必须位于当前 Agent 工作目录内。")
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("回传目标不是普通文件。")
+        if info.st_size > max_bytes:
+            raise ValueError("文件超过单文件上限")
+        # 有界读取：文件在打开后继续增长时也不会无上限占用内存。
+        data = handle.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError("文件超过单文件上限")
     mime_type = _normalize_mime_type(mimetypes.guess_type(path.name)[0] or "")
@@ -101,11 +135,13 @@ async def _fetch_http_file(
     mime_type = _normalize_mime_type(mimetypes.guess_type(parsed.path)[0] or "")
     chunks: List[bytes] = []
     total = 0
-    async for chunk in download_chunks(reference, trusted_origins, timeout):
-        total += len(chunk)
-        if total > max_bytes:
-            raise ValueError("文件超过单文件上限")
-        chunks.append(chunk)
+    # 统一总超时：download_chunks 只约束单次请求，重定向叠加后仍需整体上限。
+    async with asyncio.timeout(timeout):
+        async for chunk in download_chunks(reference, trusted_origins, timeout):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("文件超过单文件上限")
+            chunks.append(chunk)
     data = b"".join(chunks)
     if not data:
         raise ValueError("下载到的文件内容为空")
@@ -139,12 +175,19 @@ async def resolve_inbound_files(
         if scheme == "data":
             data, name, mime_type = _decode_data_uri(ref, max_bytes)
         elif scheme in {"http", "https"}:
-            data, name, mime_type = await _fetch_http_file(
-                ref,
-                max_bytes,
-                timeout=int(config.transfer_timeout),
-                trusted_origins=list(config.trusted_download_origins),
-            )
+            # 与现有文件传输共用并发名额：下载开始前取得，成功、失败与取消路径都释放，
+            # 避免绕过 max_concurrent_transfers 造成额外网络传输与内存占用。
+            if not file_service.acquire_read():
+                raise RuntimeError("文件传输并发数已满，请稍后重试")
+            try:
+                data, name, mime_type = await _fetch_http_file(
+                    ref,
+                    max_bytes,
+                    timeout=int(config.transfer_timeout),
+                    trusted_origins=list(config.trusted_download_origins),
+                )
+            finally:
+                file_service.release_read()
         else:
             data, name, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, ref, max_bytes)
         asset = await file_service.create(session_id, name, data, mime_type)

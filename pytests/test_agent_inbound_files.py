@@ -22,7 +22,7 @@ class _FakeAsset:
 
 
 class _FakeFileService:
-    def __init__(self, *, enabled: bool = True, max_file_mib: int = 1) -> None:
+    def __init__(self, *, enabled: bool = True, max_file_mib: int = 1, reader_slots: int = 4) -> None:
         self.store = SimpleNamespace(
             config=SimpleNamespace(
                 max_file_mib=max_file_mib,
@@ -31,11 +31,28 @@ class _FakeFileService:
             )
         )
         self._enabled = enabled
+        self.reader_slots = reader_slots
+        self.active_readers = 0
+        self.acquire_calls = 0
+        self.release_calls = 0
         self.created: List[Dict[str, Any]] = []
 
     def require_enabled(self) -> None:
         if not self._enabled:
             raise PermissionError("文件功能已关闭")
+
+    def acquire_read(self) -> bool:
+        self.acquire_calls += 1
+        if self.active_readers >= self.reader_slots:
+            return False
+        self.active_readers += 1
+        return True
+
+    def release_read(self) -> None:
+        if self.active_readers <= 0:
+            raise RuntimeError("文件读取名额重复释放")
+        self.active_readers -= 1
+        self.release_calls += 1
 
     async def create(
         self,
@@ -81,6 +98,8 @@ async def test_resolve_inbound_files_registers_workspace_data_uri_and_http(
     calls: List[Tuple[str, Sequence[str], int]] = []
 
     async def fake_download_chunks(url: str, trusted_origins: Sequence[str], timeout: int) -> AsyncIterator[bytes]:
+        # 下载开始前必须已经拿到与现有文件传输共用的并发名额。
+        assert fake.active_readers == 1
         calls.append((url, list(trusted_origins), timeout))
         yield b"pdf-"
         yield b"bytes"
@@ -106,6 +125,83 @@ async def test_resolve_inbound_files_registers_workspace_data_uri_and_http(
     assert fake.created[1]["content"] == b"inline-bytes"
     # 下载必须走文件服务自带的逐跳来源校验与 DNS 校验通道，并沿用配置的受信任来源与超时。
     assert calls == [("https://example.com/manual.pdf", ["https://trusted.example.com"], 30)]
+    # 名额用完即释放，不影响后续登记与其他传输。
+    assert (fake.acquire_calls, fake.release_calls, fake.active_readers) == (1, 1, 0)
+
+
+@pytest.mark.asyncio
+async def test_http_download_requires_shared_transfer_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake = _patch_file_service(monkeypatch, _FakeFileService(reader_slots=0))
+    started: List[str] = []
+
+    async def fake_download_chunks(url: str, trusted_origins: Sequence[str], timeout: int) -> AsyncIterator[bytes]:
+        started.append(url)
+        yield b"x"
+
+    monkeypatch.setattr(agent_files, "download_chunks", fake_download_chunks)
+
+    with pytest.raises(RuntimeError):
+        await agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", ["https://example.com/a.bin"])
+    # 名额不可用时不得启动任何网络传输。
+    assert started == []
+    assert (fake.acquire_calls, fake.release_calls, fake.active_readers) == (1, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_http_download_releases_slot_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake = _patch_file_service(monkeypatch, _FakeFileService())
+
+    async def failing_download_chunks(url: str, trusted_origins: Sequence[str], timeout: int) -> AsyncIterator[bytes]:
+        yield b"partial"
+        raise RuntimeError("下载中断")
+
+    monkeypatch.setattr(agent_files, "download_chunks", failing_download_chunks)
+
+    with pytest.raises(RuntimeError):
+        await agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", ["https://example.com/a.bin"])
+    # 失败路径同样要释放名额。
+    assert (fake.acquire_calls, fake.release_calls, fake.active_readers) == (1, 1, 0)
+
+
+@pytest.mark.asyncio
+async def test_workspace_symlink_inside_workspace_still_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "real.txt").write_bytes(b"inner-bytes")
+    (workspace / "alias.txt").symlink_to(workspace / "real.txt")
+    fake = _patch_file_service(monkeypatch, _FakeFileService())
+
+    registered = await agent_files.resolve_inbound_files(_service(workspace), "chat_1", ["alias.txt"])
+
+    # 文件名沿用解析后的真实文件名（与改动前一致），内容取自符号链接目标。
+    assert registered[0]["name"] == "real.txt"
+    assert fake.created[0]["content"] == b"inner-bytes"
+
+
+def test_opened_path_reports_handle_target_through_symlink(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside")
+    link = workspace / "link.txt"
+    link.symlink_to(outside)
+
+    with open(link, "rb") as handle:
+        opened = agent_files._opened_path(handle.fileno())
+
+    if opened is None:
+        pytest.skip("当前平台没有 /proc/self/fd")
+    # 校验必须基于句柄实际指向的对象，而不是请求的路径名。
+    assert not opened.is_relative_to(workspace.resolve())
 
 
 @pytest.mark.asyncio
