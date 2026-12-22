@@ -11,12 +11,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlsplit
 
+import anyio
 import asyncio
 import base64
 import mimetypes
 import os
 import re
 import stat
+import sys
 
 from src.files.network import download_chunks
 from src.files.service import get_file_service
@@ -26,6 +28,9 @@ if TYPE_CHECKING:
 
 MAX_INBOUND_FILES = 8
 MAX_FILENAME_LENGTH = 120
+# data URI 单独设小上限：MCP 请求体通常有 4 MiB 硬限制，base64 膨胀约 4/3，
+# 超过 2 MiB 的 data URI 在到达本函数前就会被网关/SDK 拦截，这里提前给出明确报错。
+MAX_DATA_URI_BYTES = 2 * 1024 * 1024
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _MIME_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$")
 
@@ -45,7 +50,12 @@ def _normalize_mime_type(raw: str) -> str:
 
 
 def _decode_data_uri(reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
-    """解析 data:<mime>;name=<文件名>;base64,<载荷>，只接受 base64 编码并限制大小。"""
+    """解析 data:<mime>;name=<文件名>;base64,<载荷>，只接受 base64 编码并限制大小。
+
+    上限取 min(max_bytes, MAX_DATA_URI_BYTES)：MCP 请求体通常有 4 MiB 硬限制，
+    base64 膨胀约 4/3，超过 2 MiB 的 data URI 在到达本函数前就会被拦截。
+    """
+    effective_max = min(max_bytes, MAX_DATA_URI_BYTES)
     header, separator, payload = reference.partition(",")
     if not separator or not header[:5].lower() == "data:":
         raise ValueError("data URI 格式无效")
@@ -64,16 +74,20 @@ def _decode_data_uri(reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
         raise ValueError("data URI 只支持 base64 编码")
     compact = "".join(payload.split())
     # base64 膨胀约 4/3，载荷本身就超限时无需解码即可拒绝。
-    if len(compact) > (max_bytes // 3 + 1) * 4 + 4:
-        raise ValueError("文件超过单文件上限")
+    if len(compact) > (effective_max // 3 + 1) * 4 + 4:
+        raise ValueError(
+            f"data URI 超过上限（{MAX_DATA_URI_BYTES // 1024 // 1024} MiB），请改用工作目录路径或 HTTP(S) 链接"
+        )
     try:
         data = base64.b64decode(compact, validate=True)
     except ValueError as exc:
         raise ValueError("data URI 的 base64 载荷无效") from exc
     if not data:
         raise ValueError("data URI 的内容为空")
-    if len(data) > max_bytes:
-        raise ValueError("文件超过单文件上限")
+    if len(data) > effective_max:
+        raise ValueError(
+            f"data URI 超过上限（{MAX_DATA_URI_BYTES // 1024 // 1024} MiB），请改用工作目录路径或 HTTP(S) 链接"
+        )
     return data, sanitize_filename(name), mime_type
 
 
@@ -107,7 +121,10 @@ def _opened_path(fd: int) -> Optional[Path]:
 
 
 def _no_block_opener(path: str, flags: int) -> int:
-    """以非阻塞方式打开：FIFO 等特殊文件不会挂住线程，随后由 fstat 判定并拒绝。"""
+    """以非阻塞方式打开：FIFO 等特殊文件不会挂住线程，随后由 fstat 判定并拒绝。
+
+    Windows 没有 os.O_NONBLOCK，调用方应在进入本函数前拒绝（见 _resolve_workspace_file）。
+    """
     return os.open(path, flags | os.O_NONBLOCK)
 
 
@@ -117,7 +134,11 @@ def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: 
     先按路径名做一次包含性预检（保留明确报错与工作区内符号链接的可用性），
     随后非阻塞打开句柄并对**该句柄**复核归属、文件类型与大小，最后有界读取，
     避免校验后路径被并发替换。无法按句柄确认归属时拒绝读取。
+
+    Windows 没有 os.O_NONBLOCK，且 /proc/self/fd 不可用，直接返回预期 ValueError。
     """
+    if sys.platform == "win32":
+        raise ValueError("Windows 不支持按句柄确认工作目录文件归属，请改用 data URI 或公开 HTTP(S) 链接。")
     workspace = service.workspace.resolve()
     path = (workspace / Path(reference).expanduser()).resolve()
     if not path.is_relative_to(workspace):
@@ -175,15 +196,18 @@ async def discard_registered_files(file_refs: Sequence[str]) -> None:
 
     仅用于确认未交接的路径：整批中途失败，或传话入队失败。清理失败不会掩盖
     原始错误，残留附件也不会被自动发送。
+
+    用 anyio.CancelScope(shield=True) 保护：即使外层被取消，也要把已登记的附件删完。
     """
     if not file_refs:
         return
     file_service = get_file_service()
-    for file_ref in file_refs:
-        try:
-            await asyncio.to_thread(file_service.store.remove, file_ref)
-        except Exception:  # noqa: BLE001
-            continue
+    with anyio.CancelScope(shield=True):
+        for file_ref in file_refs:
+            try:
+                await asyncio.to_thread(file_service.store.remove, file_ref)
+            except Exception:  # noqa: BLE001
+                continue
 
 
 async def resolve_inbound_files(

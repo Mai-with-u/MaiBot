@@ -157,7 +157,7 @@ async def test_http_download_requires_shared_transfer_slot(
 
     monkeypatch.setattr(agent_files, "download_chunks", fake_download_chunks)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="文件传输并发数已满"):
         await agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", ["https://example.com/a.bin"])
     # 名额不可用时不得启动任何网络传输。
     assert started == []
@@ -177,12 +177,13 @@ async def test_http_download_releases_slot_on_failure(
 
     monkeypatch.setattr(agent_files, "download_chunks", failing_download_chunks)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="下载中断"):
         await agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", ["https://example.com/a.bin"])
     # 失败路径同样要释放名额。
     assert (fake.acquire_calls, fake.release_calls, fake.active_readers) == (1, 1, 0)
 
 
+@requires_handle_ownership
 @pytest.mark.asyncio
 async def test_partial_batch_failure_discards_files_registered_in_this_call(
     monkeypatch: pytest.MonkeyPatch,
@@ -197,7 +198,7 @@ async def test_partial_batch_failure_discards_files_registered_in_this_call(
 
     monkeypatch.setattr(agent_files, "download_chunks", failing_download_chunks)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="下载中断"):
         await agent_files.resolve_inbound_files(
             _service(tmp_path), "chat_1", ["first.txt", "https://example.com/second.bin"]
         )
@@ -256,7 +257,7 @@ async def test_rejects_when_handle_ownership_cannot_be_confirmed(
     fake = _patch_file_service(monkeypatch, _FakeFileService())
     monkeypatch.setattr(agent_files, "_opened_path", lambda fd: None)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="无法按句柄确认回传文件归属"):
         await agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", ["a.txt"])
     # 无法按句柄确认归属时不得读取，也不得登记。
     assert fake.created == []
@@ -273,7 +274,7 @@ async def test_workspace_fifo_is_rejected_without_blocking(
     os.mkfifo(workspace / "pipe")
     fake = _patch_file_service(monkeypatch, _FakeFileService())
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="回传目标不是普通文件"):
         # 非阻塞打开后由 fstat 拒绝；若仍会阻塞，这里会超时而不是挂住整条测试。
         await asyncio.wait_for(
             agent_files.resolve_inbound_files(_service(workspace), "chat_1", ["pipe"]),
@@ -315,7 +316,10 @@ async def test_resolve_inbound_files_rejects_workspace_escape(
     service = _service(workspace)
 
     for reference in ("../secret.txt", str(outside), "escape.txt", "missing.txt"):
-        with pytest.raises((ValueError, FileNotFoundError)):
+        with pytest.raises(
+            (ValueError, FileNotFoundError),
+            match="回传文件必须位于当前 Agent 工作目录内|工作目录中没有该文件|No such file or directory",
+        ):
             await agent_files.resolve_inbound_files(service, "chat_1", [reference])
 
 
@@ -328,28 +332,28 @@ async def test_resolve_inbound_files_enforces_limits_and_argument_shape(
     fake = _patch_file_service(monkeypatch, _FakeFileService(max_file_mib=1))
     service = _service(tmp_path)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="文件超过单文件上限"):
         await agent_files.resolve_inbound_files(service, "chat_1", ["big.bin"])
     oversized_payload = base64.b64encode(b"y" * (1024 * 1024 + 16)).decode()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="data URI 超过上限"):
         await agent_files.resolve_inbound_files(
             service, "chat_1", [f"data:application/octet-stream;base64,{oversized_payload}"]
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="data URI 只支持 base64 编码"):
         await agent_files.resolve_inbound_files(service, "chat_1", ["data:text/plain,not-base64"])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="单次传话最多登记"):
         await agent_files.resolve_inbound_files(service, "chat_1", ["a.txt"] * (agent_files.MAX_INBOUND_FILES + 1))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="files 必须是非空文件引用组成的列表"):
         await agent_files.resolve_inbound_files(service, "chat_1", "a.txt")  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="files 必须是非空文件引用组成的列表"):
         await agent_files.resolve_inbound_files(service, "chat_1", {"a.txt": 1})  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="files 必须是非空文件引用组成的列表"):
         await agent_files.resolve_inbound_files(service, "chat_1", ["  "])
     assert fake.created == []
     assert await agent_files.resolve_inbound_files(service, "chat_1", []) == []
 
     _patch_file_service(monkeypatch, _FakeFileService(enabled=False))
-    with pytest.raises(PermissionError):
+    with pytest.raises(PermissionError, match="文件功能已关闭"):
         await agent_files.resolve_inbound_files(service, "chat_1", ["big.bin"])
 
 
@@ -409,7 +413,7 @@ async def test_tell_discards_registered_files_when_enqueue_fails(
     monkeypatch.setattr(heartflow_manager, "get_or_create_heartflow_chat", failing_get_chat)
     monkeypatch.setattr(agent_messaging, "resolve_chat", lambda session_id: SimpleNamespace(session_id=session_id))
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="无法创建聊天运行实例"):
         await agent_messaging.tell(_service(tmp_path), "__maibot_agent__", "", "chat_1", [], ["out.zip"])
 
     # 传话未入队即未交接：本次登记的附件必须清理，原样抛出原始错误。
@@ -424,5 +428,5 @@ async def test_tell_rejects_files_from_chat_caller(
     _patch_file_service(monkeypatch, _FakeFileService())
     monkeypatch.setattr(agent_messaging, "resolve_chat", lambda session_id: SimpleNamespace(session_id=session_id))
 
-    with pytest.raises(PermissionError):
+    with pytest.raises(PermissionError, match="files 只能由外部 Agent 回传到聊天"):
         await agent_messaging.tell(_service(tmp_path), "chat_1", "你好", "", [], ["out.zip"])
