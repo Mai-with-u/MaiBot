@@ -146,7 +146,7 @@ async def tell(
     images: Optional[List[str]] = None,
     files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    from .files import resolve_inbound_files
+    from .files import discard_registered_files, resolve_inbound_files
     from .images import resolve_images
 
     agent = service.require_agent()
@@ -178,13 +178,18 @@ async def tell(
     if from_agent:
         from src.chat.heart_flow.heartflow_manager import heartflow_manager
 
-        runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
-        receipt = runtime.enqueue_internal_task(
-            source_kind=service.relay_kind,
-            text=relay_text,
-            reason=service.name + "传话",
-            images=media,
-        )
+        try:
+            runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
+            receipt = runtime.enqueue_internal_task(
+                source_kind=service.relay_kind,
+                text=relay_text,
+                reason=service.name + "传话",
+                images=media,
+            )
+        except BaseException:
+            # 传话未入队：本次登记的附件尚未交接给聊天，清理后原样抛出，避免留下孤儿原件。
+            await discard_registered_files([item["file_ref"] for item in registered_files])
+            raise
     else:
         task_id = await agent.enqueue(relay_text, media, reply_to=caller)
         scope_key = agent.scope_key_for(caller)

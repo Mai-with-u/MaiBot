@@ -1,6 +1,10 @@
 """外部 Agent 回传文件：把工作目录文件、data URI 或公开 HTTP(S) 文件登记到目标聊天。
 
 登记完成后文件不会自动发送到群里，由群聊 Planner 通过 files_send 决定是否交付。
+
+工作目录路径会由宿主代表 Agent 读取，因此要求能按句柄确认归属：需要可用的
+`/proc/self/fd`（Linux）。无法确认时一律拒绝，Agent 可改用 data URI 或公开
+HTTP(S) 链接回传。
 """
 
 from pathlib import Path
@@ -24,7 +28,6 @@ MAX_INBOUND_FILES = 8
 MAX_FILENAME_LENGTH = 120
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _MIME_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$")
-_DELETED_SUFFIX = " (deleted)"
 
 
 def sanitize_filename(raw: Optional[str], fallback: str = "attachment.bin") -> str:
@@ -75,39 +78,58 @@ def _decode_data_uri(reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
 
 
 def _opened_path(fd: int) -> Optional[Path]:
-    """返回已打开句柄实际指向的路径（Linux /proc/self/fd），无法确认时返回 None。
+    """返回已打开句柄实际指向的规范化路径；无法按句柄身份确认时返回 None。
 
-    必须基于句柄而不是路径名复核：路径先按名字校验、再按同一路径读取存在
-    TOCTOU 竞态，并发写入者可以在两次操作之间把父目录换成指向工作区外的符号链接。
+    必须基于句柄而不是路径名复核：路径先按名字校验、再按同一路径读取存在 TOCTOU
+    竞态，并发写入者可以在两次操作之间把父目录换成指向工作区外的符号链接。
+
+    归属判定按文件描述符身份进行：读到的路径字符串必须仍指向同一个对象
+    （st_dev/st_ino 与 fstat 一致）。不能仅凭字符串是否以 " (deleted)" 结尾就裁剪
+    文件名——工作区内可能存在同名的合法文件；已删除或不可访问的对象一律视为
+    无法确认，由调用方拒绝。
     """
     try:
         target = os.readlink(f"/proc/self/fd/{fd}")
     except OSError:
         return None
-    if target.endswith(_DELETED_SUFFIX):
-        target = target[: -len(_DELETED_SUFFIX)]
+    try:
+        opened = os.stat(target)
+    except OSError:
+        # 已被删除或当前不可访问：无法确认归属。
+        return None
+    info = os.fstat(fd)
+    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+        return None
     try:
         return Path(target).resolve()
     except OSError:
         return None
 
 
+def _no_block_opener(path: str, flags: int) -> int:
+    """以非阻塞方式打开：FIFO 等特殊文件不会挂住线程，随后由 fstat 判定并拒绝。"""
+    return os.open(path, flags | os.O_NONBLOCK)
+
+
 def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
     """读取 Agent 工作目录内的文件；校验与读取绑定在同一个已打开句柄上。
 
     先按路径名做一次包含性预检（保留明确报错与工作区内符号链接的可用性），
-    随后打开句柄并对**该句柄**复核包含性、文件类型与大小，最后有界读取，
-    避免校验后路径被并发替换。
+    随后非阻塞打开句柄并对**该句柄**复核归属、文件类型与大小，最后有界读取，
+    避免校验后路径被并发替换。无法按句柄确认归属时拒绝读取。
     """
     workspace = service.workspace.resolve()
     path = (workspace / Path(reference).expanduser()).resolve()
     if not path.is_relative_to(workspace):
         raise ValueError("回传文件必须位于当前 Agent 工作目录内。")
-    with open(path, "rb") as handle:
+    with open(path, "rb", opener=_no_block_opener) as handle:
         fd = handle.fileno()
         opened = _opened_path(fd)
-        # /proc/self/fd 不可用时（如非 Linux 平台）只能依赖上面的路径预检。
-        if opened is not None and not opened.is_relative_to(workspace):
+        if opened is None:
+            raise ValueError(
+                "无法按句柄确认回传文件归属（需要可用的 /proc/self/fd）；请改用 data URI 或公开 HTTP(S) 链接。"
+            )
+        if not opened.is_relative_to(workspace):
             raise ValueError("回传文件必须位于当前 Agent 工作目录内。")
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -148,6 +170,22 @@ async def _fetch_http_file(
     return data, name, mime_type
 
 
+async def discard_registered_files(file_refs: Sequence[str]) -> None:
+    """清理本次调用登记、但确认尚未交接给聊天的附件（尽力而为）。
+
+    仅用于确认未交接的路径：整批中途失败，或传话入队失败。清理失败不会掩盖
+    原始错误，残留附件也不会被自动发送。
+    """
+    if not file_refs:
+        return
+    file_service = get_file_service()
+    for file_ref in file_refs:
+        try:
+            await asyncio.to_thread(file_service.store.remove, file_ref)
+        except Exception:  # noqa: BLE001
+            continue
+
+
 async def resolve_inbound_files(
     service: "AgentService",
     session_id: str,
@@ -169,34 +207,44 @@ async def resolve_inbound_files(
     config = file_service.store.config
     max_bytes = int(config.max_file_mib) * 1024**2
     registered: List[Dict[str, Any]] = []
-    for reference in references:
-        ref = reference.strip()
-        scheme = urlsplit(ref).scheme.lower()
-        if scheme == "data":
-            data, name, mime_type = _decode_data_uri(ref, max_bytes)
-        elif scheme in {"http", "https"}:
-            # 与现有文件传输共用并发名额：下载开始前取得，成功、失败与取消路径都释放，
-            # 避免绕过 max_concurrent_transfers 造成额外网络传输与内存占用。
-            if not file_service.acquire_read():
-                raise RuntimeError("文件传输并发数已满，请稍后重试")
-            try:
-                data, name, mime_type = await _fetch_http_file(
-                    ref,
-                    max_bytes,
-                    timeout=int(config.transfer_timeout),
-                    trusted_origins=list(config.trusted_download_origins),
-                )
-            finally:
-                file_service.release_read()
-        else:
-            data, name, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, ref, max_bytes)
-        asset = await file_service.create(session_id, name, data, mime_type)
-        registered.append(
-            {
-                "file_ref": asset.file_ref,
-                "name": asset.name,
-                "mime_type": asset.mime_type,
-                "size": asset.size,
-            }
-        )
+    created: List[str] = []
+    try:
+        for reference in references:
+            ref = reference.strip()
+            scheme = urlsplit(ref).scheme.lower()
+            if scheme == "data":
+                data, name, mime_type = _decode_data_uri(ref, max_bytes)
+            elif scheme in {"http", "https"}:
+                # 与现有文件传输共用并发名额：下载开始前取得，成功、失败与取消路径都释放，
+                # 避免绕过 max_concurrent_transfers 造成额外网络传输与内存占用。
+                if not file_service.acquire_read():
+                    raise RuntimeError("文件传输并发数已满，请稍后重试")
+                try:
+                    data, name, mime_type = await _fetch_http_file(
+                        ref,
+                        max_bytes,
+                        timeout=int(config.transfer_timeout),
+                        trusted_origins=list(config.trusted_download_origins),
+                    )
+                finally:
+                    file_service.release_read()
+            else:
+                data, name, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, ref, max_bytes)
+            asset = await file_service.create(session_id, name, data, mime_type)
+            created.append(asset.file_ref)
+            registered.append(
+                {
+                    "file_ref": asset.file_ref,
+                    "name": asset.name,
+                    "mime_type": asset.mime_type,
+                    "size": asset.size,
+                }
+            )
+    except BaseException:
+        # 整批未完成、传话尚未交接：清理本次已登记的附件，避免目标会话留下孤儿原件。
+        try:
+            await discard_registered_files(created)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
     return registered
