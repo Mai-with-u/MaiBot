@@ -25,7 +25,7 @@ def tool_specs() -> List[ToolSpec]:
     definitions = [
         (
             "agent_talk",
-            "与独立 Agent 双向图文传话。普通聊天 target 留空；Agent 回信填写 agent_chats 返回的真实 session_id。回执表示入队并触发 Planner，不代表已经向 IM 发言。",
+            "与独立 Agent 双向图文与文件传话。普通聊天 target 留空；Agent 回信填写 agent_chats 返回的真实 session_id。回执表示入队并触发 Planner，不代表已经向 IM 发言。",
             {
                 "text": {"type": "string"},
                 "target": {"type": "string"},
@@ -33,6 +33,11 @@ def tool_specs() -> List[ToolSpec]:
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "普通聊天填写当前带图消息 ID 或图片 hash；Agent 填工作目录图片路径。",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "仅 Agent 回传文件时填写：Agent 工作目录内的文件路径、data:<mime>;name=<文件名>;base64,... 或公开 HTTP(S) 文件链接。附件会登记到目标聊天但不会自动发送，需要由麦麦调用 files_send 交付。",
                 },
             },
             ["text"],
@@ -171,6 +176,7 @@ class AgentToolProvider:
                     args["text"],
                     args.get("target", ""),
                     args.get("images", []),
+                    args.get("files", []),
                 )
             elif name == "agent_status":
                 result = self.service.status(chat_id=None if trusted else context.session_id)
