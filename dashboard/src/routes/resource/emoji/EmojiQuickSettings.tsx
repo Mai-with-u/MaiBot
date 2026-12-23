@@ -79,11 +79,15 @@ export function EmojiQuickSettings({
     onSuccess: async (result) => {
       await onRefreshed?.()
       toast({
-        title: t('emojiMaintenance.refreshSuccessTitle'),
+        title: t('emojiMaintenance.refreshSuccessTitle', {
+          defaultValue: '表情包库已刷新',
+        }),
         description: t('emojiMaintenance.refreshSuccessDescription', {
           registered: result.registered_count,
           removed: result.removed_count,
           available: result.available_count,
+          defaultValue:
+            '刷新完成：新注册 {{registered}} 个，清理失效记录 {{removed}} 条，当前可用 {{available}} 个',
         }),
       })
     },
@@ -97,7 +101,10 @@ export function EmojiQuickSettings({
       className="space-y-2 border-t pt-3"
       onSubmit={(event) => {
         event.preventDefault()
-        if (dirty && valid && !save.isPending) save.mutate()
+        if (dirty && valid && !save.isPending) {
+          if (!refresh.isPending) refresh.reset()
+          save.mutate()
+        }
       }}
     >
       <div className="flex items-center justify-between gap-2">
@@ -127,9 +134,13 @@ export function EmojiQuickSettings({
             <div className="flex items-center justify-between gap-2">
               <Label
                 htmlFor="emoji-check-interval"
-                title={t('emojiMaintenance.checkIntervalTitle')}
+                title={t('emojiMaintenance.checkIntervalTitle', {
+                  defaultValue: '每隔多少分钟检查一次表情库状态；0 表示关闭自动检查',
+                })}
               >
-                {t('emojiMaintenance.checkIntervalLabel')}
+                {t('emojiMaintenance.checkIntervalLabel', {
+                  defaultValue: '检查间隔（分钟）',
+                })}
               </Label>
               <Input
                 id="emoji-check-interval"
@@ -143,7 +154,9 @@ export function EmojiQuickSettings({
               />
             </div>
             <p className="text-muted-foreground text-[11px]">
-              {t('emojiMaintenance.checkIntervalHint')}
+              {t('emojiMaintenance.checkIntervalHint', {
+                defaultValue: '0 表示关闭自动检查',
+              })}
             </p>
           </div>
         )}
@@ -170,12 +183,15 @@ export function EmojiQuickSettings({
         variant="outline"
         className="w-full"
         disabled={refresh.isPending || save.isPending}
-        onClick={() => refresh.mutate()}
+        onClick={() => {
+          save.reset()
+          refresh.mutate()
+        }}
       >
         <RefreshCw className={refresh.isPending ? 'animate-spin' : undefined} />
         {refresh.isPending
-          ? t('emojiMaintenance.refreshing')
-          : t('emojiMaintenance.refreshButton')}
+          ? t('emojiMaintenance.refreshing', { defaultValue: '刷新中…' })
+          : t('emojiMaintenance.refreshButton', { defaultValue: '刷新表情库' })}
       </Button>
       {!valid && <p className="text-destructive text-xs">请输入非负整数</p>}
       {actionError && (

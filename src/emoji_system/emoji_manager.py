@@ -1222,13 +1222,17 @@ class EmojiManager:
     def _load_active_registered_hashes(self) -> Set[str]:
         """读取数据库中仍有效（已注册、未禁用且文件可用）的表情哈希集合。"""
         with get_db_session(auto_commit=False) as session:
-            statement = select(Images.image_hash).filter_by(
+            statement = select(Images.image_hash, Images.full_path).filter_by(
                 image_type=ImageType.EMOJI,
                 is_registered=True,
                 is_banned=False,
                 no_file_flag=False,
             )
-            return {str(file_hash) for file_hash in session.exec(statement).all() if file_hash}
+            return {
+                str(file_hash)
+                for file_hash, raw_path in session.exec(statement).all()
+                if file_hash and _resolve_existing_emoji_path(raw_path) is not None
+            }
 
     async def _reconcile_deleted_emojis_from_db(self) -> int:
         """重试耗尽时，仅移除数据库中已失效且未在核对期间被重新发布的内存条目。"""

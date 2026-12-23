@@ -264,6 +264,8 @@ export async function refreshEmojiLibrary(
 ): Promise<EmojiMaintenanceRefreshResponse> {
   return backendApi.post<EmojiMaintenanceRefreshResponse>(`${API_BASE}/maintenance/refresh`, {
     ...(limit === undefined ? {} : { query: { limit } }),
-    errorMessage: i18n.t('emojiMaintenance.refreshFailed'),
+    errorMessage: i18n.t('emojiMaintenance.refreshFailed', {
+      defaultValue: '刷新表情包库失败',
+    }),
   })
 }

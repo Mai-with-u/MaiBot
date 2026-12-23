@@ -118,6 +118,59 @@ describe('EmojiQuickSettings', () => {
     })
   })
 
+  it('英文语言包尚未同步时回退到可读默认值而不展示原始键名', async () => {
+    await i18n.changeLanguage('en')
+    hoisted.refreshEmojiLibraryMock.mockResolvedValue({
+      success: true,
+      message: 'ignored',
+      scanned_candidates: 2,
+      registered_count: 2,
+      skipped_count: 0,
+      failed_count: 0,
+      removed_count: 1,
+      available_count: 20,
+    })
+    renderQuickSettings()
+
+    expect(screen.getByLabelText('检查间隔（分钟）')).toHaveValue(10)
+    expect(screen.getByText('0 表示关闭自动检查')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '刷新表情库' }))
+
+    await waitFor(() => {
+      expect(hoisted.toastMock).toHaveBeenCalledWith({
+        title: '表情包库已刷新',
+        description: '刷新完成：新注册 2 个，清理失效记录 1 条，当前可用 20 个',
+      })
+    })
+  })
+
+  it('保存与刷新错误提示在另一操作触发时双向清除', async () => {
+    hoisted.updateBotConfigSectionMock.mockRejectedValueOnce(new Error('保存失败'))
+    hoisted.refreshEmojiLibraryMock.mockRejectedValueOnce(new Error('刷新失败'))
+    hoisted.updateBotConfigSectionMock.mockResolvedValueOnce({ success: true })
+    renderQuickSettings({ checkInterval: 10 })
+
+    // 1. 保存失败显示保存错误
+    fireEvent.change(screen.getByLabelText('检查间隔（分钟）'), { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('保存失败')
+    })
+
+    // 2. 随后刷新失败，应清除旧保存错误并展示新刷新错误
+    fireEvent.click(screen.getByRole('button', { name: '刷新表情库' }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('刷新失败')
+    })
+
+    // 3. 再次保存成功，应清除旧刷新错误
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+  })
+
   it('切换语言为英文时本地化展示维护文案和刷新结果计数', async () => {
     i18n.addResourceBundle(
       'en',

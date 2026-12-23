@@ -362,6 +362,26 @@ describe('refreshEmojiLibrary', () => {
     })
   })
 
+  it('英文语言包尚未同步时回退到可读默认错误文案', async () => {
+    await i18n.changeLanguage('en')
+    postMock.mockResolvedValue({
+      success: true,
+      message: 'ignored',
+      scanned_candidates: 0,
+      registered_count: 0,
+      skipped_count: 0,
+      failed_count: 0,
+      removed_count: 0,
+      available_count: 0,
+    })
+
+    await refreshEmojiLibrary()
+    expect(postMock).toHaveBeenCalledWith('/api/webui/emoji/maintenance/refresh', {
+      errorMessage: '刷新表情包库失败',
+    })
+    await i18n.changeLanguage('zh')
+  })
+
   it('切换界面语言后使用对应语言的兜底错误文案', async () => {
     i18n.addResourceBundle(
       'en',

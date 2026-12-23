@@ -369,17 +369,21 @@ async def test_run_emoji_maintenance_once_reconciles_deletions_without_dropping_
         return emoji
 
     stale_emoji = make_emoji("stale.png", "hash-stale")
+    missing_file_emoji = make_emoji("missing-disk.png", "hash-missing-disk")
+    missing_file_emoji.full_path.unlink()
     republished_before_check = make_emoji("repub-before.png", "hash-repub-before")
     republished_during_check = make_emoji("repub-during.png", "hash-repub-during")
     concurrent_new = make_emoji("new.png", "hash-new")
     valid_existing = make_emoji("valid.png", "hash-valid")
 
-    manager.publish_registered_emojis([stale_emoji, republished_before_check, republished_during_check, valid_existing])
+    manager.publish_registered_emojis(
+        [stale_emoji, missing_file_emoji, republished_before_check, republished_during_check, valid_existing]
+    )
 
-    # DB 仅保留 valid 与 republished_before_check（模拟后者已被重新注册且文件可用）；
+    # DB 保留 valid、republished_before_check 与 missing_file_emoji（文件已从磁盘删除）；
     # stale 和 republished_during_check 在 DB 中均视为已被删除。
     with Session(engine) as session:
-        for emoji in (republished_before_check, valid_existing):
+        for emoji in (republished_before_check, valid_existing, missing_file_emoji):
             session.add(
                 Images(
                     image_hash=emoji.file_hash,
@@ -435,6 +439,7 @@ async def test_run_emoji_maintenance_once_reconciles_deletions_without_dropping_
 
     assert scan_calls == 3
     assert manager.get_emoji_by_hash("hash-stale") is None
+    assert manager.get_emoji_by_hash("hash-missing-disk") is None
     assert manager.get_emoji_by_hash("hash-valid") is not None
     assert manager.get_emoji_by_hash("hash-repub-before") is not None
     assert manager.get_emoji_by_hash("hash-repub-during") is not None
