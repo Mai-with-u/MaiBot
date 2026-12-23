@@ -1,150 +1,221 @@
 """外部 Agent 回传文件：把工作目录文件、data URI 或公开 HTTP(S) 文件登记到目标聊天。
 
-登记完成后文件不会自动发送到群里，由群聊 Planner 通过 files_send 决定是否交付。
+登记完成后文件不会自动发送到目标聊天，由聊天 Planner 通过 files_send 决定是否交付。
 
 工作目录路径会由宿主代表 Agent 读取，因此要求能按句柄确认归属：需要可用的
 `/proc/self/fd`（Linux）。无法确认时一律拒绝，Agent 可改用 data URI 或公开
 HTTP(S) 链接回传。
 """
 
+from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Coroutine, Dict, IO, List, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import unquote, urlsplit
 
-import anyio
+from aiohttp import ClientError
+
 import asyncio
 import base64
+import contextlib
 import mimetypes
 import os
 import re
 import stat
 import sys
+import unicodedata
 
-from src.files.network import download_chunks
-from src.files.service import get_file_service
+from src.files.network import download_chunks, validate_url
+from src.files.service import FileService, disk_call, get_file_service
+from src.files.store import FileBusyError, FileStore
 
 if TYPE_CHECKING:
     from .service import AgentService
 
+_T = TypeVar("_T")
+
 MAX_INBOUND_FILES = 8
 MAX_FILENAME_LENGTH = 120
-# data URI 单独设小上限：MCP 请求体通常有 4 MiB 硬限制，base64 膨胀约 4/3，
-# 超过 2 MiB 的 data URI 在到达本函数前就会被网关/SDK 拦截，这里提前给出明确报错。
+MAX_URL_LENGTH = 8192
+_CHUNK_SIZE = 256 * 1024
+# data URI 单条与单次调用累计上限：MCP Streamable HTTP 请求体存在 4 MiB 硬上限，
+# base64 膨胀约 4/3，把单条与单次调用合计均控制在 2 MiB（编码后约 2.67 MiB），
+# 可避免单文件或多文件组合撞上 4 MiB 传输墙。
 MAX_DATA_URI_BYTES = 2 * 1024 * 1024
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+MAX_TOTAL_DATA_URI_BYTES = 2 * 1024 * 1024
+_ASCII_WHITESPACE_DELETE = str.maketrans("", "", " \t\r\n\v\f")
+_FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _MIME_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$")
 
 
+def _format_size_limit(limit_bytes: int) -> str:
+    if limit_bytes > 0 and limit_bytes % (1024 * 1024) == 0:
+        return f"{limit_bytes // (1024 * 1024)} MiB"
+    return f"{limit_bytes} B"
+
+
+def _strip_forbidden_filename_chars(text: str) -> str:
+    return "".join(ch for ch in text if unicodedata.category(ch) not in _FORBIDDEN_NAME_CATEGORIES)
+
+
 def sanitize_filename(raw: Optional[str], fallback: str = "attachment.bin") -> str:
-    """只保留文件名本身：去掉目录层级、控制字符与超长内容。"""
-    name = (raw or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
-    name = _CONTROL_CHARS.sub("", name)
+    """只保留安全的文件名本身：去目录层级、控制/双向格式字符，保留扩展名截断。"""
+    name = (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = _strip_forbidden_filename_chars(name).strip()
     if not name or name in {".", ".."}:
         return fallback
-    return name[:MAX_FILENAME_LENGTH]
+    if len(name) > MAX_FILENAME_LENGTH:
+        suffix = Path(name).suffix
+        if 1 < len(suffix) <= 16 and len(suffix) < MAX_FILENAME_LENGTH:
+            stem_budget = MAX_FILENAME_LENGTH - len(suffix)
+            stem = name[: -len(suffix)][:stem_budget].rstrip()
+            name = f"{stem}{suffix}" if stem else name[:MAX_FILENAME_LENGTH].strip()
+        else:
+            name = name[:MAX_FILENAME_LENGTH].strip()
+    name = name.strip()
+    if not name or name in {".", ".."}:
+        return fallback
+    return name
 
 
 def _normalize_mime_type(raw: str) -> str:
-    candidate = (raw or "").strip()
+    candidate = raw.strip()
     return candidate if _MIME_TYPE.fullmatch(candidate) else "application/octet-stream"
 
 
-def _decode_data_uri(reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
-    """解析 data:<mime>;name=<文件名>;base64,<载荷>，只接受 base64 编码并限制大小。
+def _data_uri_limit_error(max_bytes: int, *, total_exceeded: bool = False) -> ValueError:
+    if total_exceeded:
+        return ValueError(
+            f"单次传话的 data URI 总大小超过上限（{_format_size_limit(MAX_TOTAL_DATA_URI_BYTES)}），"
+            "请改用工作目录路径或公开 HTTP(S) 链接"
+        )
+    if max_bytes < MAX_DATA_URI_BYTES:
+        return ValueError(f"文件超过单文件上限（{_format_size_limit(max_bytes)}）")
+    return ValueError(
+        f"data URI 超过上限（{_format_size_limit(MAX_DATA_URI_BYTES)}），请改用工作目录路径或公开 HTTP(S) 链接"
+    )
 
-    上限取 min(max_bytes, MAX_DATA_URI_BYTES)：MCP 请求体通常有 4 MiB 硬限制，
-    base64 膨胀约 4/3，超过 2 MiB 的 data URI 在到达本函数前就会被拦截。
-    """
-    effective_max = min(max_bytes, MAX_DATA_URI_BYTES)
+
+def _unquote_data_uri_name(raw_value: str) -> str:
+    cleaned = raw_value.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+        cleaned = cleaned[1:-1]
+    return unquote(cleaned)
+
+
+def _decode_data_uri(
+    reference: str,
+    max_bytes: int,
+    remaining_total_bytes: int,
+) -> Tuple[bytes, str, str]:
+    """解析 data:<mime>;name=<文件名>;base64,<载荷>，只接受 base64 编码并限制单条与累计大小。"""
     header, separator, payload = reference.partition(",")
-    if not separator or not header[:5].lower() == "data:":
+    if not separator or header[:5].lower() != "data:":
         raise ValueError("data URI 格式无效")
     parts = header[5:].split(";")
     mime_type = _normalize_mime_type(parts[0])
     name = ""
     base64_encoded = False
     for part in parts[1:]:
-        key, _, value = part.partition("=")
-        key = key.strip().lower()
-        if key == "base64":
-            base64_encoded = True
-        elif key == "name":
-            name = unquote(value.strip())
+        token = part.strip()
+        if not token:
+            continue
+        key, has_eq, value = token.partition("=")
+        key_lower = key.strip().lower()
+        if not has_eq:
+            if key_lower == "base64":
+                base64_encoded = True
+            continue
+        if key_lower == "base64":
+            raise ValueError("data URI 只支持 base64 编码")
+        if key_lower == "name":
+            name = _unquote_data_uri_name(value)
     if not base64_encoded:
         raise ValueError("data URI 只支持 base64 编码")
-    compact = "".join(payload.split())
-    # base64 膨胀约 4/3，载荷本身就超限时无需解码即可拒绝。
-    if len(compact) > (effective_max // 3 + 1) * 4 + 4:
-        raise ValueError(
-            f"data URI 超过上限（{MAX_DATA_URI_BYTES // 1024 // 1024} MiB），请改用工作目录路径或 HTTP(S) 链接"
-        )
+
+    per_item_limit = min(max_bytes, MAX_DATA_URI_BYTES)
+    effective_max = min(per_item_limit, remaining_total_bytes)
+    if effective_max <= 0:
+        raise _data_uri_limit_error(max_bytes, total_exceeded=True)
+
+    # 先按原始字符串长度 O(1) 拦截，避免先去空白或 split() 放大内存并阻塞线程/主循环。
+    max_b64_chars = ((effective_max + 2) // 3) * 4
+    # 允许标准 76 列换行（CRLF 约 +3%）及少量首尾空白，拒绝巨型空白填充载荷。
+    max_raw_payload_chars = max_b64_chars + max_b64_chars // 16 + 1024
+    if len(payload) > max_raw_payload_chars:
+        raise _data_uri_limit_error(max_bytes, total_exceeded=remaining_total_bytes < per_item_limit)
+
+    compact = payload.translate(_ASCII_WHITESPACE_DELETE)
+    if len(compact) > max_b64_chars:
+        raise _data_uri_limit_error(max_bytes, total_exceeded=remaining_total_bytes < per_item_limit)
+    if not compact:
+        raise ValueError("data URI 的内容为空")
     try:
         data = base64.b64decode(compact, validate=True)
     except ValueError as exc:
         raise ValueError("data URI 的 base64 载荷无效") from exc
     if not data:
         raise ValueError("data URI 的内容为空")
-    if len(data) > effective_max:
-        raise ValueError(
-            f"data URI 超过上限（{MAX_DATA_URI_BYTES // 1024 // 1024} MiB），请改用工作目录路径或 HTTP(S) 链接"
-        )
+    if len(data) > per_item_limit:
+        raise _data_uri_limit_error(max_bytes, total_exceeded=False)
+    if len(data) > remaining_total_bytes:
+        raise _data_uri_limit_error(max_bytes, total_exceeded=True)
     return data, sanitize_filename(name), mime_type
 
 
 def _opened_path(fd: int) -> Optional[Path]:
-    """返回已打开句柄实际指向的规范化路径；无法按句柄身份确认时返回 None。
+    """返回已打开句柄实际指向的内核规范路径；无法按句柄身份确认时返回 None。
 
-    必须基于句柄而不是路径名复核：路径先按名字校验、再按同一路径读取存在 TOCTOU
-    竞态，并发写入者可以在两次操作之间把父目录换成指向工作区外的符号链接。
-
-    归属判定按文件描述符身份进行：读到的路径字符串必须仍指向同一个对象
-    （st_dev/st_ino 与 fstat 一致）。不能仅凭字符串是否以 " (deleted)" 结尾就裁剪
-    文件名——工作区内可能存在同名的合法文件；已删除或不可访问的对象一律视为
-    无法确认，由调用方拒绝。
+    必须基于句柄而不是路径名复核，且身份校验后不再对路径字符串二次调用 resolve()，
+    避免两次名称解析之间的 TOCTOU 竞态。
     """
     try:
         target = os.readlink(f"/proc/self/fd/{fd}")
     except OSError:
         return None
+    target_path = Path(target)
+    if not target_path.is_absolute() or ".." in target_path.parts:
+        return None
     try:
-        opened = os.stat(target)
+        opened = os.lstat(target)
     except OSError:
         # 已被删除或当前不可访问：无法确认归属。
         return None
     info = os.fstat(fd)
     if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
         return None
-    try:
-        return Path(target).resolve()
-    except OSError:
-        return None
+    return target_path
 
 
-def _no_block_opener(path: str, flags: int) -> int:
-    """以非阻塞方式打开：FIFO 等特殊文件不会挂住线程，随后由 fstat 判定并拒绝。
+def _open_verified_workspace_file(
+    service: "AgentService",
+    reference: str,
+    max_bytes: int,
+) -> Tuple[IO[bytes], str, str]:
+    """校验并以流式只读句柄打开工作目录内文件；校验与后续分块读取绑定在同一句柄上。
 
-    Windows 没有 os.O_NONBLOCK，调用方应在进入本函数前拒绝（见 _resolve_workspace_file）。
+    先按路径名做一次工作区包含性预检（各平台一致拒绝明显越界路径，同时保留工作区内
+    符号链接可用性）；随后在支持的 POSIX 平台上以非阻塞、不获取控制终端方式打开，
+    先校验普通文件类型再按句柄确认真实归属与大小。
     """
-    return os.open(path, flags | os.O_NONBLOCK)
-
-
-def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
-    """读取 Agent 工作目录内的文件；校验与读取绑定在同一个已打开句柄上。
-
-    先按路径名做一次包含性预检（保留明确报错与工作区内符号链接的可用性），
-    随后非阻塞打开句柄并对**该句柄**复核归属、文件类型与大小，最后有界读取，
-    避免校验后路径被并发替换。无法按句柄确认归属时拒绝读取。
-
-    Windows 没有 os.O_NONBLOCK，且 /proc/self/fd 不可用，直接返回预期 ValueError。
-    """
-    if sys.platform == "win32":
-        raise ValueError("Windows 不支持按句柄确认工作目录文件归属，请改用 data URI 或公开 HTTP(S) 链接。")
     workspace = service.workspace.resolve()
-    path = (workspace / Path(reference).expanduser()).resolve()
+    path = (workspace / Path(reference)).resolve()
     if not path.is_relative_to(workspace):
         raise ValueError("回传文件必须位于当前 Agent 工作目录内。")
-    with open(path, "rb", opener=_no_block_opener) as handle:
+    if sys.platform == "win32":
+        raise ValueError(
+            "无法按句柄确认回传文件归属（需要可用的 /proc/self/fd）；请改用 data URI 或公开 HTTP(S) 链接。"
+        )
+
+    def _safe_opener(file_path: str, flags: int) -> int:
+        return os.open(file_path, flags | os.O_NONBLOCK | os.O_NOCTTY)
+
+    handle = open(path, "rb", opener=_safe_opener)
+    try:
         fd = handle.fileno()
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("回传目标不是普通文件。")
+        os.set_blocking(fd, True)
         opened = _opened_path(fd)
         if opened is None:
             raise ValueError(
@@ -152,43 +223,54 @@ def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: 
             )
         if not opened.is_relative_to(workspace):
             raise ValueError("回传文件必须位于当前 Agent 工作目录内。")
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("回传目标不是普通文件。")
+        if info.st_size <= 0:
+            raise ValueError("回传文件的内容为空")
         if info.st_size > max_bytes:
-            raise ValueError("文件超过单文件上限")
-        # 有界读取：文件在打开后继续增长时也不会无上限占用内存。
-        data = handle.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError("文件超过单文件上限")
-    mime_type = _normalize_mime_type(mimetypes.guess_type(path.name)[0] or "")
-    return data, sanitize_filename(path.name), mime_type
+            raise ValueError(f"文件超过单文件上限（{_format_size_limit(max_bytes)}）")
+        mime_type = _normalize_mime_type(mimetypes.guess_type(opened.name)[0] or "")
+        return handle, sanitize_filename(opened.name), mime_type
+    except BaseException:
+        handle.close()
+        raise
 
 
-async def _fetch_http_file(
-    reference: str,
-    max_bytes: int,
-    *,
-    timeout: int,
-    trusted_origins: List[str],
-) -> Tuple[bytes, str, str]:
-    """复用文件服务的下载通道（逐跳校验来源、实际连接时校验 DNS）拉取公开 HTTP(S) 文件。"""
-    parsed = urlsplit(reference)
-    name = sanitize_filename(unquote(parsed.path.rsplit("/", 1)[-1]))
-    mime_type = _normalize_mime_type(mimetypes.guess_type(parsed.path)[0] or "")
-    chunks: List[bytes] = []
-    total = 0
-    # 统一总超时：download_chunks 只约束单次请求，重定向叠加后仍需整体上限。
-    async with asyncio.timeout(timeout):
-        async for chunk in download_chunks(reference, trusted_origins, timeout):
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError("文件超过单文件上限")
-            chunks.append(chunk)
-    data = b"".join(chunks)
-    if not data:
-        raise ValueError("下载到的文件内容为空")
-    return data, name, mime_type
+async def _run_shielded(coro: Coroutine[Any, Any, _T]) -> _T:
+    """在独立 Task 中执行收尾协程，屏蔽 anyio 与原生 asyncio 取消直到清理完成。"""
+    work = asyncio.create_task(coro)
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if not work.cancelled():
+            work.exception()
+        raise
+
+
+async def _abort_upload(store: FileStore, file_ref: str, transfer_id: str, reason: str) -> None:
+    """清理未完成或取消瞬间刚提交的本次上传，确保不残留永久 local 孤儿或占用并发槽位。"""
+
+    async def _do_abort() -> None:
+        try:
+            await disk_call(store.fail, file_ref, transfer_id, reason)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await disk_call(store.remove, file_ref)
+        except (FileNotFoundError, FileBusyError):
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        await _run_shielded(_do_abort())
+    except asyncio.CancelledError:
+        pass
 
 
 async def discard_registered_files(file_refs: Sequence[str]) -> None:
@@ -196,18 +278,181 @@ async def discard_registered_files(file_refs: Sequence[str]) -> None:
 
     仅用于确认未交接的路径：整批中途失败，或传话入队失败。清理失败不会掩盖
     原始错误，残留附件也不会被自动发送。
-
-    用 anyio.CancelScope(shield=True) 保护：即使外层被取消，也要把已登记的附件删完。
     """
     if not file_refs:
         return
     file_service = get_file_service()
-    with anyio.CancelScope(shield=True):
-        for file_ref in file_refs:
+    refs = list(file_refs)
+
+    async def _do_discard() -> None:
+        for file_ref in refs:
             try:
-                await asyncio.to_thread(file_service.store.remove, file_ref)
+                await disk_call(file_service.store.remove, file_ref)
             except Exception:  # noqa: BLE001
                 continue
+
+    try:
+        await _run_shielded(_do_discard())
+    except asyncio.CancelledError:
+        pass
+
+
+async def _begin_tracked_upload(
+    store: FileStore,
+    session_id: str,
+    name: str,
+    mime_type: str,
+    started: List[Tuple[str, str]],
+) -> Tuple[str, str]:
+    """启动 FileStore 流式上传并记录 (file_ref, transfer_id)，即使在取消瞬间也能追踪回滚。"""
+
+    def _start() -> Tuple[str, str]:
+        asset = store.begin_upload(session_id, name, mime_type)
+        pair = (asset.file_ref, asset.transfer_id)
+        started.append(pair)
+        return pair
+
+    return await disk_call(_start)
+
+
+async def _register_bytes_stream(
+    file_service: FileService,
+    session_id: str,
+    name: str,
+    mime_type: str,
+    data: bytes,
+) -> Dict[str, Any]:
+    store: FileStore = file_service.store
+    started: List[Tuple[str, str]] = []
+    try:
+        file_ref, transfer_id = await _begin_tracked_upload(store, session_id, name, mime_type, started)
+        for offset in range(0, len(data), _CHUNK_SIZE):
+            file_service.require_enabled()
+            await disk_call(store.append, file_ref, transfer_id, data[offset : offset + _CHUNK_SIZE])
+        file_service.require_enabled()
+        finished = await disk_call(store.finish, file_ref, transfer_id)
+        return {
+            "file_ref": finished.file_ref,
+            "name": finished.name,
+            "mime_type": finished.mime_type,
+            "size": finished.size,
+        }
+    except BaseException as exc:
+        if started:
+            file_ref, transfer_id = started[0]
+            await _abort_upload(store, file_ref, transfer_id, f"回传失败: {type(exc).__name__}")
+        raise
+
+
+async def _register_workspace_file(
+    service: "AgentService",
+    file_service: FileService,
+    session_id: str,
+    reference: str,
+    max_bytes: int,
+) -> Dict[str, Any]:
+    opened_box: List[IO[bytes]] = []
+
+    def _open_tracked() -> Tuple[IO[bytes], str, str]:
+        opened_handle, opened_name, opened_mime = _open_verified_workspace_file(service, reference, max_bytes)
+        opened_box.append(opened_handle)
+        return opened_handle, opened_name, opened_mime
+
+    handle: Optional[IO[bytes]] = None
+    store: FileStore = file_service.store
+    started: List[Tuple[str, str]] = []
+    try:
+        handle, name, mime_type = await disk_call(_open_tracked)
+        file_ref, transfer_id = await _begin_tracked_upload(store, session_id, name, mime_type, started)
+        total = 0
+        while True:
+            chunk = await disk_call(handle.read, _CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"文件超过单文件上限（{_format_size_limit(max_bytes)}）")
+            file_service.require_enabled()
+            await disk_call(store.append, file_ref, transfer_id, chunk)
+        if total <= 0:
+            raise ValueError("回传文件的内容为空")
+        file_service.require_enabled()
+        finished = await disk_call(store.finish, file_ref, transfer_id)
+        return {
+            "file_ref": finished.file_ref,
+            "name": finished.name,
+            "mime_type": finished.mime_type,
+            "size": finished.size,
+        }
+    except BaseException as exc:
+        if started:
+            file_ref, transfer_id = started[0]
+            await _abort_upload(store, file_ref, transfer_id, f"回传失败: {type(exc).__name__}")
+        raise
+    finally:
+        if handle is not None:
+            handle.close()
+        elif opened_box:
+            opened_box[0].close()
+
+
+async def _register_http_file(
+    file_service: FileService,
+    session_id: str,
+    reference: str,
+    max_bytes: int,
+    *,
+    timeout: int,
+) -> Dict[str, Any]:
+    """复用文件服务的公开 HTTP(S) 下载与流式落盘通道，不透传内网适配器白名单。"""
+    if len(reference) > MAX_URL_LENGTH:
+        raise ValueError("外部附件 URL 过长")
+    # 外部 Agent URL 只允许公开地址，严禁透传管理员为内网适配器配置的 trusted_download_origins。
+    validate_url(reference, [])
+    parsed = urlsplit(reference)
+    name = sanitize_filename(unquote(parsed.path.rsplit("/", 1)[-1]))
+    mime_type = _normalize_mime_type(mimetypes.guess_type(parsed.path)[0] or "")
+    store: FileStore = file_service.store
+    started: List[Tuple[str, str]] = []
+    try:
+        file_ref, transfer_id = await _begin_tracked_upload(store, session_id, name, mime_type, started)
+        total = 0
+        # 统一总超时：download_chunks 只约束单次请求，重定向叠加后仍需整体上限。
+        raw_chunks = download_chunks(reference, [], timeout)
+        chunks_cm = (
+            contextlib.aclosing(raw_chunks)
+            if isinstance(raw_chunks, AsyncGenerator)
+            else contextlib.nullcontext(raw_chunks)
+        )
+        async with asyncio.timeout(timeout):
+            async with chunks_cm as chunks:
+                async for chunk in chunks:
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"文件超过单文件上限（{_format_size_limit(max_bytes)}）")
+                    file_service.require_enabled()
+                    await disk_call(store.append, file_ref, transfer_id, chunk)
+        if total <= 0:
+            raise ValueError("下载到的文件内容为空")
+        file_service.require_enabled()
+        finished = await disk_call(store.finish, file_ref, transfer_id)
+        return {
+            "file_ref": finished.file_ref,
+            "name": finished.name,
+            "mime_type": finished.mime_type,
+            "size": finished.size,
+        }
+    except BaseException as exc:
+        if started:
+            file_ref, transfer_id = started[0]
+            await _abort_upload(store, file_ref, transfer_id, f"下载失败: {type(exc).__name__}")
+        if isinstance(exc, ClientError):
+            raise RuntimeError(f"外部附件下载失败：{type(exc).__name__}") from exc
+        if isinstance(exc, TimeoutError):
+            raise RuntimeError("外部附件下载超时") from exc
+        raise
 
 
 async def resolve_inbound_files(
@@ -215,9 +460,9 @@ async def resolve_inbound_files(
     session_id: str,
     references: Sequence[str],
 ) -> List[Dict[str, Any]]:
-    """把外部 Agent 回传的文件登记到目标聊天，返回已登记附件的公开信息。
+    """把外部 Agent 回传的文件流式登记到目标聊天，返回已登记附件的公开信息。
 
-    登记后文件不会自动发送到群里；由群聊 Planner 调用 files_send 决定是否交付。
+    登记后文件不会自动发送到目标聊天；由聊天 Planner 调用 files_send 决定是否交付。
     """
     if not isinstance(references, (list, tuple)) or not all(isinstance(ref, str) and ref.strip() for ref in references):
         raise ValueError("files 必须是非空文件引用组成的列表")
@@ -228,42 +473,39 @@ async def resolve_inbound_files(
 
     file_service = get_file_service()
     file_service.require_enabled()
+    file_service.require_session(session_id)
     config = file_service.store.config
     max_bytes = int(config.max_file_mib) * 1024**2
     registered: List[Dict[str, Any]] = []
     created: List[str] = []
+    total_data_uri_bytes = 0
     try:
         for reference in references:
             ref = reference.strip()
-            scheme = urlsplit(ref).scheme.lower()
-            if scheme == "data":
-                data, name, mime_type = _decode_data_uri(ref, max_bytes)
-            elif scheme in {"http", "https"}:
-                # 与现有文件传输共用并发名额：下载开始前取得，成功、失败与取消路径都释放，
-                # 避免绕过 max_concurrent_transfers 造成额外网络传输与内存占用。
-                if not file_service.acquire_read():
-                    raise RuntimeError("文件传输并发数已满，请稍后重试")
-                try:
-                    data, name, mime_type = await _fetch_http_file(
-                        ref,
-                        max_bytes,
-                        timeout=int(config.transfer_timeout),
-                        trusted_origins=list(config.trusted_download_origins),
-                    )
-                finally:
-                    file_service.release_read()
+            # 用前缀判定 scheme，避免把大体积 data URI 塞进 urllib.parse.urlsplit 的全局 128 槽 LRU。
+            lower_prefix = ref[:8].lower()
+            if lower_prefix.startswith("data:"):
+                remaining_total = MAX_TOTAL_DATA_URI_BYTES - total_data_uri_bytes
+                data, name, mime_type = await asyncio.to_thread(
+                    _decode_data_uri,
+                    ref,
+                    max_bytes,
+                    remaining_total,
+                )
+                total_data_uri_bytes += len(data)
+                item = await _register_bytes_stream(file_service, session_id, name, mime_type, data)
+            elif lower_prefix.startswith(("http://", "https://")):
+                item = await _register_http_file(
+                    file_service,
+                    session_id,
+                    ref,
+                    max_bytes,
+                    timeout=int(config.transfer_timeout),
+                )
             else:
-                data, name, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, ref, max_bytes)
-            asset = await file_service.create(session_id, name, data, mime_type)
-            created.append(asset.file_ref)
-            registered.append(
-                {
-                    "file_ref": asset.file_ref,
-                    "name": asset.name,
-                    "mime_type": asset.mime_type,
-                    "size": asset.size,
-                }
-            )
+                item = await _register_workspace_file(service, file_service, session_id, ref, max_bytes)
+            created.append(item["file_ref"])
+            registered.append(item)
     except BaseException:
         # 整批未完成、传话尚未交接：清理本次已登记的附件，避免目标会话留下孤儿原件。
         try:
