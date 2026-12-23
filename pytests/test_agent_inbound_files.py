@@ -539,6 +539,8 @@ async def test_cancellation_rollback_propagation_and_deferred_daemon_cleanup(
         late_calls += 1
         if late_calls == 1:
             raise OSError("temporary get_file_service outage")
+        if late_calls == 2:
+            raise FileNotFoundError("temporary data dir missing")
         return file_service_late
 
     monkeypatch.setattr(agent_files, "get_file_service", flaky_get_fs)
@@ -547,6 +549,7 @@ async def test_cancellation_rollback_propagation_and_deferred_daemon_cleanup(
         await agent_files.discard_registered_files([late_asset.file_ref])
     assert scope_late.cancelled_caught is True
     assert await asyncio.to_thread(agent_files._wait_deferred_removals, 5.0) is True
+    assert late_calls == 3
     assert file_service_late.store.list("chat_1") == []
     monkeypatch.setattr(agent_files.asyncio, "shield", real_shield)
 
@@ -603,7 +606,9 @@ async def test_cancellation_rollback_propagation_and_deferred_daemon_cleanup(
     def flaky_fail(file_ref: str, transfer_id: str, error: str) -> None:
         nonlocal fail_attempts
         fail_attempts += 1
-        if fail_attempts <= 3:
+        if fail_attempts in (1, 3):
+            raise FileNotFoundError("temporary partial dir missing")
+        if fail_attempts == 2:
             raise OSError("transient fail error")
         real_fail5(file_ref, transfer_id, error)
 

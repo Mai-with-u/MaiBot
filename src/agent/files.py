@@ -365,9 +365,12 @@ def _deferred_cleanup_worker() -> None:
                 if remaining_transfer:
                     resolved_store.fail(file_ref, remaining_transfer, reason)
                     remaining_transfer = ""
-                resolved_store.remove(file_ref)
-                succeeded = True
-            except FileNotFoundError:
+                try:
+                    resolved_store.remove(file_ref)
+                except FileNotFoundError:
+                    # 仅 FileStore.remove 在记录不存在或已删除时抛 FileNotFoundError；
+                    # get_file_service / store.fail 的 FileNotFoundError 按 OSError 继续退避重试。
+                    pass
                 succeeded = True
             except (FileBusyError, OSError):
                 pass
@@ -463,9 +466,10 @@ async def _cleanup_file_with_retry(
             if pending_transfer:
                 await disk_call(store.fail, file_ref, pending_transfer, reason)
                 pending_transfer = ""
-            await disk_call(store.remove, file_ref)
-            return
-        except FileNotFoundError:
+            try:
+                await disk_call(store.remove, file_ref)
+            except FileNotFoundError:
+                return
             return
         except (FileBusyError, OSError):
             if attempt < len(_INLINE_BUSY_RETRY_DELAYS):
