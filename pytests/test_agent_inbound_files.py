@@ -7,7 +7,7 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional,
 from aiohttp import ClientResponseError, RequestInfo
 from multidict import CIMultiDict, CIMultiDictProxy
 from sqlalchemy import Engine, create_engine
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, Session
 from yarl import URL
 
 import anyio
@@ -15,6 +15,7 @@ import asyncio
 import base64
 import os
 import sys
+import time
 
 import pytest
 
@@ -24,6 +25,7 @@ from src.agent.provider import AgentToolProvider
 from src.agent.service import AgentService
 from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolInvocation
 from src.files.config import FilesConfig
+from src.files.models import FileAsset
 from src.files.service import FileService
 from src.files.store import FileLimitError, FileStore
 
@@ -83,6 +85,7 @@ def make_file_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     try:
         yield _create
     finally:
+        agent_files._deferred_removals.clear()
         for engine in engines:
             engine.dispose()
 
@@ -220,35 +223,47 @@ async def test_resolve_inbound_files_streams_workspace_files_into_real_store(
 
 
 @pytest.mark.asyncio
-async def test_http_rejects_trusted_intranet_origin_and_converts_client_error_with_aclosing(
+async def test_http_rejects_trusted_intranet_origin_and_closes_stream_on_early_exit(
     make_file_service: FileServiceFactory,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    file_service = make_file_service(trusted_download_origins=["http://127.0.0.1:9000"])
+    file_service = make_file_service(max_file_mib=1, trusted_download_origins=["http://127.0.0.1:9000"])
     service = _service(tmp_path)
 
-    # 即便管理员配置了内网适配器白名单，外部 Agent 的 HTTP URL 也绝不能访问内网。
+    # 1. 即便管理员配置了内网适配器白名单，外部 Agent 的 HTTP URL 也绝不能访问内网。
     with pytest.raises(PermissionError, match="禁止访问内网地址"):
         await agent_files.resolve_inbound_files(service, "chat_1", ["http://127.0.0.1:9000/internal.bin"])
     assert file_service.store.list("chat_1") == []
 
-    # aiohttp.ClientResponseError 必须转换为脱敏 RuntimeError，且触发 aclosing 与上传回滚。
-    closed = False
+    # 2. 消费端因超限提前中断暂停在 yield 的异步生成器时，aclosing 必须在退出前立即执行 finally。
+    early_closed = False
 
-    async def failing_chunks(url: str, trusted_origins: Sequence[str], timeout: int) -> AsyncIterator[bytes]:
-        nonlocal closed
+    async def oversized_chunks(url: str, trusted_origins: Sequence[str], timeout: int) -> AsyncIterator[bytes]:
+        nonlocal early_closed
         try:
-            yield b"partial"
-            req_info = RequestInfo(URL(url), "GET", CIMultiDictProxy(CIMultiDict()), URL(url))
-            raise ClientResponseError(req_info, (), status=404, message="Not Found")
+            yield b"x" * (1024 * 1024 + 16)
+            yield b"never-reached"
         finally:
-            closed = True
+            early_closed = True
+
+    monkeypatch.setattr(agent_files, "download_chunks", oversized_chunks)
+    with pytest.raises(ValueError, match=r"文件超过单文件上限（1 MiB）"):
+        await agent_files.resolve_inbound_files(service, "chat_1", ["https://example.com/huge.bin"])
+    assert early_closed is True
+    assert file_service.store.list("chat_1") == []
+
+    # 3. aiohttp.ClientResponseError 必须转换为脱敏 RuntimeError 且切断异常链，并触发上传回滚。
+    async def failing_chunks(url: str, trusted_origins: Sequence[str], timeout: int) -> AsyncIterator[bytes]:
+        yield b"partial"
+        req_info = RequestInfo(URL(url), "GET", CIMultiDictProxy(CIMultiDict()), URL(url))
+        raise ClientResponseError(req_info, (), status=404, message="Not Found")
 
     monkeypatch.setattr(agent_files, "download_chunks", failing_chunks)
-    with pytest.raises(RuntimeError, match="外部附件下载失败：ClientResponseError"):
-        await agent_files.resolve_inbound_files(service, "chat_1", ["https://example.com/missing.bin"])
-    assert closed is True
+    with pytest.raises(RuntimeError, match="外部附件下载失败：ClientResponseError") as exc_info:
+        await agent_files.resolve_inbound_files(service, "chat_1", ["https://example.com/missing.bin?token=secret"])
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
     assert file_service.store.list("chat_1") == []
 
 
@@ -309,13 +324,23 @@ async def test_data_uri_validation_limits_and_anti_dos(
         await agent_files.resolve_inbound_files(service, "chat_1", [uri_1_5m, uri_1_5m])
     assert file_service_10m.store.list("chat_1") == []
 
-    # 4. base64=false 与无 base64 均必须拒绝。
+    # 4. base64=false、无 base64、超长头部均必须拒绝。
     with pytest.raises(ValueError, match="data URI 只支持 base64 编码"):
         await agent_files.resolve_inbound_files(service, "chat_1", ["data:text/plain;base64=false,aGVsbG8="])
     with pytest.raises(ValueError, match="data URI 只支持 base64 编码"):
         await agent_files.resolve_inbound_files(service, "chat_1", ["data:text/plain,not-base64"])
+    with pytest.raises(ValueError, match="data URI 格式无效"):
+        await agent_files.resolve_inbound_files(
+            service, "chat_1", ["data:text/plain;name=" + ("a" * 2048) + ";base64,YQ=="]
+        )
 
-    # 5. 巨型空白填充与 split 放大攻击在 O(1) 长度检查即被拒绝。
+    # 5. 前置/尾随巨型空白与 split 放大载荷在 strip/partition/split 之前即被 O(1) 拒绝。
+    trailing_spaces = "data:text/plain;base64,YQ==" + (" " * 3_200_000)
+    with pytest.raises(ValueError, match=r"data URI 超过上限（2 MiB）"):
+        await agent_files.resolve_inbound_files(service, "chat_1", [trailing_spaces])
+    leading_spaces = (" " * 3_200_000) + "data:text/plain;base64,YQ=="
+    with pytest.raises(ValueError, match="files 必须是非空文件引用组成的列表"):
+        await agent_files.resolve_inbound_files(service, "chat_1", [leading_spaces])
     huge_spaces = "data:text/plain;base64," + (" " * 5_000_000) + "YQ=="
     with pytest.raises(ValueError, match=r"data URI 超过上限（2 MiB）"):
         await agent_files.resolve_inbound_files(service, "chat_1", [huge_spaces])
@@ -348,11 +373,13 @@ async def test_partial_batch_failure_discards_files_across_all_platforms(
 
 
 @pytest.mark.asyncio
-async def test_finish_cancellation_and_discard_cancellation_leave_no_local_orphans(
+async def test_cancellation_rollback_propagation_and_busy_deferred_cleanup(
     make_file_service: FileServiceFactory,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    loop = asyncio.get_running_loop()
+
     # 1. 模拟 disk_call(store.finish) 已提交 ready 后抛出 CancelledError：必须立即移除刚提交的 local 原件。
     file_service = make_file_service()
     real_disk_call = agent_files.disk_call
@@ -373,34 +400,30 @@ async def test_finish_cancellation_and_discard_cancellation_leave_no_local_orpha
     assert file_service.store.list("chat_1") == []
     assert not file_service.store.path(committed_refs[0]).exists()
 
-    # 2. 原生 asyncio 多次取消下，discard_registered_files 必须完整删完所有文件。
+    # 2. 原生 asyncio 取消打断正常异常回滚时：必须先完成清理，再传播 CancelledError（不吞取消）。
     monkeypatch.setattr(agent_files, "disk_call", real_disk_call)
     file_service2 = make_file_service()
-    refs = []
-    for idx in range(3):
-        a = file_service2.store.begin_upload("chat_1", f"f{idx}.txt")
-        file_service2.store.append(a.file_ref, a.transfer_id, b"data")
-        file_service2.store.finish(a.file_ref, a.transfer_id)
-        refs.append(a.file_ref)
-
     first_started = asyncio.Event()
     real_remove = file_service2.store.remove
 
     def slow_remove(file_ref: str, *, cache_only: bool = False) -> None:
-        if file_ref == refs[0]:
-            first_started.set()
+        loop.call_soon_threadsafe(first_started.set)
+        time.sleep(0.05)
         real_remove(file_ref, cache_only=cache_only)
 
     monkeypatch.setattr(file_service2.store, "remove", slow_remove)
-    discard_task = asyncio.create_task(agent_files.discard_registered_files(refs))
-    await first_started.wait()
-    discard_task.cancel()
-    await asyncio.sleep(0)
-    discard_task.cancel()
-    await discard_task
+    second_bad_uri = "data:text/plain,not-base64"
+    task = asyncio.create_task(
+        agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", [data_uri, second_bad_uri])
+    )
+    await asyncio.wait_for(first_started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled() is True
     assert file_service2.store.list("chat_1") == []
 
-    # 3. anyio.CancelScope 取消下，discard_registered_files 同样必须完整删完所有文件。
+    # 3. anyio.CancelScope 取消下：清理完成且不吞取消，屏蔽期间零高频自旋。
     file_service3 = make_file_service()
     refs3 = []
     for idx in range(2):
@@ -409,10 +432,51 @@ async def test_finish_cancellation_and_discard_cancellation_leave_no_local_orpha
         file_service3.store.finish(a.file_ref, a.transfer_id)
         refs3.append(a.file_ref)
 
+    real_remove3 = file_service3.store.remove
+
+    def slow_remove3(file_ref: str, *, cache_only: bool = False) -> None:
+        time.sleep(0.03)
+        real_remove3(file_ref, cache_only=cache_only)
+
+    monkeypatch.setattr(file_service3.store, "remove", slow_remove3)
+    after_ran = False
     with anyio.CancelScope() as scope:
         scope.cancel()
         await agent_files.discard_registered_files(refs3)
+        after_ran = True
+    assert scope.cancelled_caught is True
+    assert after_ran is False
     assert file_service3.store.list("chat_1") == []
+
+    # 4. 回滚时目标附件正被并发读取租约占用（FileBusyError）：短重试后转入延迟清理，租约释放即彻底删除。
+    monkeypatch.setattr(agent_files, "_INLINE_BUSY_RETRY_DELAYS", (0.01,))
+    monkeypatch.setattr(agent_files, "_DEFERRED_REMOVE_INITIAL_DELAY", 0.02)
+    file_service4 = make_file_service()
+    busy_asset = file_service4.store.begin_upload("chat_1", "busy.txt")
+    file_service4.store.append(busy_asset.file_ref, busy_asset.transfer_id, b"busy-bytes")
+    file_service4.store.finish(busy_asset.file_ref, busy_asset.transfer_id)
+    with Session(file_service4.store.engine) as session:
+        row = session.get(FileAsset, busy_asset.file_ref)
+        assert row is not None
+        row.open_readers = 1
+        session.add(row)
+        session.commit()
+
+    await agent_files.discard_registered_files([busy_asset.file_ref])
+    assert busy_asset.file_ref in agent_files._deferred_removals
+    assert agent_files._deferred_cleanup_task is not None
+
+    # 释放读租约，等待后台延迟清理任务自动删净原件与磁盘文件。
+    with Session(file_service4.store.engine) as session:
+        row = session.get(FileAsset, busy_asset.file_ref)
+        assert row is not None
+        row.open_readers = 0
+        session.add(row)
+        session.commit()
+    await asyncio.wait_for(agent_files._deferred_cleanup_task, timeout=5)
+    assert busy_asset.file_ref not in agent_files._deferred_removals
+    assert file_service4.store.list("chat_1") == []
+    assert not file_service4.store.path(busy_asset.file_ref).exists()
 
 
 @requires_handle_ownership
@@ -667,7 +731,7 @@ async def test_provider_schema_and_file_only_invoke_contract(
     assert chat_res.success is False
     assert "files 只能由外部 Agent 回传到聊天" in chat_res.error_message
 
-    # HTTP ClientResponseError 在 provider.invoke 中也必须被优雅转换为失败结果，不得穿透。
+    # HTTP ClientResponseError 在 provider.invoke 中必须脱敏返回，且回执不得包含带签名的原始 URL。
     async def err_chunks(url: str, trusted_origins: Sequence[str], timeout: int) -> AsyncIterator[bytes]:
         req_info = RequestInfo(URL(url), "GET", CIMultiDictProxy(CIMultiDict()), URL(url))
         raise ClientResponseError(req_info, (), status=500, message="Server Error")
@@ -675,11 +739,16 @@ async def test_provider_schema_and_file_only_invoke_contract(
 
     monkeypatch.setattr(agent_files, "download_chunks", err_chunks)
     err_res = await provider.invoke(
-        ToolInvocation("agent_talk", {"target": "chat_1", "files": ["https://example.com/500.bin"]}),
+        ToolInvocation(
+            "agent_talk",
+            {"target": "chat_1", "files": ["https://example.com/500.bin?token=super-secret-token"]},
+        ),
         ToolExecutionContext(session_id="__maibot_agent__"),
     )
     assert err_res.success is False
     assert "外部附件下载失败：ClientResponseError" in err_res.error_message
+    assert "super-secret-token" not in err_res.error_message
+    assert "https://example.com/500.bin" not in err_res.error_message
 
 
 @pytest.mark.asyncio
