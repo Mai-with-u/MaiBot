@@ -119,6 +119,25 @@ describe('EmojiQuickSettings', () => {
   })
 
   it('切换语言为英文时本地化展示维护文案和刷新结果计数', async () => {
+    i18n.addResourceBundle(
+      'en',
+      'translation',
+      {
+        emojiMaintenance: {
+          checkIntervalLabel: 'Check interval (min)',
+          checkIntervalTitle:
+            'How often (in minutes) to check the emoji library; 0 disables automatic checks',
+          checkIntervalHint: '0 disables automatic checks',
+          refreshButton: 'Refresh emoji library',
+          refreshing: 'Refreshing…',
+          refreshSuccessTitle: 'Emoji library refreshed',
+          refreshSuccessDescription:
+            'Refresh complete: {{registered}} registered, {{removed}} stale removed, {{available}} available',
+        },
+      },
+      true,
+      true
+    )
     await i18n.changeLanguage('en')
     hoisted.refreshEmojiLibraryMock.mockResolvedValue({
       success: true,

@@ -363,6 +363,13 @@ describe('refreshEmojiLibrary', () => {
   })
 
   it('切换界面语言后使用对应语言的兜底错误文案', async () => {
+    i18n.addResourceBundle(
+      'en',
+      'translation',
+      { emojiMaintenance: { refreshFailed: 'Failed to refresh emoji library' } },
+      true,
+      true
+    )
     await i18n.changeLanguage('en')
     postMock.mockResolvedValue({
       success: true,
