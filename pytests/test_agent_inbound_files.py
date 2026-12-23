@@ -499,29 +499,55 @@ async def test_cancellation_rollback_propagation_and_deferred_daemon_cleanup(
     assert scope_init.cancelled_caught is True
     assert shield_calls <= 4
 
-    # 第一条成功、第二条失败进入回滚时，若外层 CancelScope 已取消且回滚中 get_file_service 抛 OSError，必须传播取消。
+    # 第一条成功、第二条失败进入回滚时：沿用登记时持有的 FileStore，即使 get_file_service 之后抛错也能立刻删净附件且不漏掉取消。
     file_service_err = make_file_service()
     get_fs_count = 0
 
-    def fail_on_rollback_get_fs() -> FileService:
+    def fail_after_first_get_fs() -> FileService:
         nonlocal get_fs_count
         get_fs_count += 1
         if get_fs_count == 1:
             return file_service_err
         raise OSError("rollback db unavailable")
 
-    monkeypatch.setattr(agent_files, "get_file_service", fail_on_rollback_get_fs)
+    monkeypatch.setattr(agent_files, "get_file_service", fail_after_first_get_fs)
     real_discard = agent_files.discard_registered_files
     with anyio.CancelScope() as scope_rb:
 
-        async def cancel_before_discard(file_refs: Sequence[str]) -> None:
+        async def cancel_before_discard(file_refs: Sequence[str], *, store: Any = None) -> None:
             scope_rb.cancel()
-            await real_discard(file_refs)
+            await real_discard(file_refs, store=store)
 
         monkeypatch.setattr(agent_files, "discard_registered_files", cancel_before_discard)
         await agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", [data_uri, second_bad_uri])
     assert scope_rb.cancelled_caught is True
+    assert get_fs_count == 1
+    assert file_service_err.store.list("chat_1") == []
     monkeypatch.setattr(agent_files, "discard_registered_files", real_discard)
+
+    # 无 store 直接调用 discard_registered_files 时，get_file_service 暂时抛 OSError：既传播取消又入队，恢复后删净。
+    monkeypatch.setattr(agent_files, "_DEFERRED_REMOVE_INITIAL_DELAY", 0.01)
+    monkeypatch.setattr(agent_files, "_DEFERRED_REMOVE_MAX_DELAY", 0.02)
+    file_service_late = make_file_service()
+    late_asset = file_service_late.store.begin_upload("chat_1", "late.txt")
+    file_service_late.store.append(late_asset.file_ref, late_asset.transfer_id, b"late-bytes")
+    file_service_late.store.finish(late_asset.file_ref, late_asset.transfer_id)
+    late_calls = 0
+
+    def flaky_get_fs() -> FileService:
+        nonlocal late_calls
+        late_calls += 1
+        if late_calls == 1:
+            raise OSError("temporary get_file_service outage")
+        return file_service_late
+
+    monkeypatch.setattr(agent_files, "get_file_service", flaky_get_fs)
+    with anyio.CancelScope() as scope_late:
+        scope_late.cancel()
+        await agent_files.discard_registered_files([late_asset.file_ref])
+    assert scope_late.cancelled_caught is True
+    assert await asyncio.to_thread(agent_files._wait_deferred_removals, 5.0) is True
+    assert file_service_late.store.list("chat_1") == []
     monkeypatch.setattr(agent_files.asyncio, "shield", real_shield)
 
     # 4. 短重试遇 FileBusyError -> OSError，入队后连续 6 次 OSError 再恢复，且不依赖原事件循环仍能删净原件。
@@ -567,6 +593,61 @@ async def test_cancellation_rollback_propagation_and_deferred_daemon_cleanup(
     assert flaky_calls >= 9
     assert file_service4.store.list("chat_1") == []
     assert not file_service4.store.path(busy_asset.file_ref).exists()
+
+    # 5. 上传未 finish 时 store.fail() 连续抛 OSError，transfer_id 保留在延迟记录中，恢复后先 fail 释放槽位再 remove。
+    file_service5 = make_file_service(max_concurrent_transfers=1)
+    aborted_asset = file_service5.store.begin_upload("chat_1", "aborted.bin")
+    real_fail5 = file_service5.store.fail
+    fail_attempts = 0
+
+    def flaky_fail(file_ref: str, transfer_id: str, error: str) -> None:
+        nonlocal fail_attempts
+        fail_attempts += 1
+        if fail_attempts <= 3:
+            raise OSError("transient fail error")
+        real_fail5(file_ref, transfer_id, error)
+
+    monkeypatch.setattr(file_service5.store, "fail", flaky_fail)
+    await agent_files._abort_upload(file_service5.store, aborted_asset.file_ref, aborted_asset.transfer_id, "test")
+    assert await asyncio.to_thread(agent_files._wait_deferred_removals, 5.0) is True
+    assert fail_attempts == 4
+    assert file_service5.store.list("chat_1") == []
+    # 传输槽位已释放：可立刻发起新的上传。
+    next_asset = file_service5.store.begin_upload("chat_1", "next.bin")
+    file_service5.store.fail(next_asset.file_ref, next_asset.transfer_id, "cleanup")
+
+    # 6. 新条目入队不得打断已在退避中的旧条目的重试间隔。
+    monkeypatch.setattr(agent_files, "_DEFERRED_REMOVE_INITIAL_DELAY", 0.05)
+    monkeypatch.setattr(agent_files, "_DEFERRED_REMOVE_MAX_DELAY", 0.4)
+    file_service6 = make_file_service()
+    old_asset = file_service6.store.begin_upload("chat_1", "old.txt")
+    file_service6.store.append(old_asset.file_ref, old_asset.transfer_id, b"old")
+    file_service6.store.finish(old_asset.file_ref, old_asset.transfer_id)
+    old_calls = 0
+    real_remove6 = file_service6.store.remove
+
+    def counting_busy_remove(file_ref: str, *, cache_only: bool = False) -> None:
+        nonlocal old_calls
+        if file_ref == old_asset.file_ref:
+            old_calls += 1
+            if old_calls <= 2:
+                raise FileBusyError("still busy")
+        real_remove6(file_ref, cache_only=cache_only)
+
+    monkeypatch.setattr(file_service6.store, "remove", counting_busy_remove)
+    agent_files._schedule_deferred_removal(file_service6.store, old_asset.file_ref)
+    # 等旧条目至少尝试一次进入退避后，连续注入 5 条新记录，旧条目不应被立即反复重扫。
+    await asyncio.sleep(0.08)
+    calls_before_burst = old_calls
+    for idx in range(5):
+        fresh = file_service6.store.begin_upload("chat_1", f"fresh_{idx}.txt")
+        file_service6.store.append(fresh.file_ref, fresh.transfer_id, b"x")
+        file_service6.store.finish(fresh.file_ref, fresh.transfer_id)
+        agent_files._schedule_deferred_removal(file_service6.store, fresh.file_ref)
+        await asyncio.sleep(0.005)
+    assert old_calls <= calls_before_burst + 1
+    assert await asyncio.to_thread(agent_files._wait_deferred_removals, 5.0) is True
+    assert file_service6.store.list("chat_1") == []
 
 
 @requires_handle_ownership

@@ -8,6 +8,7 @@ HTTP(S) 链接回传。
 """
 
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, IO, List, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import unquote, urlsplit
@@ -56,10 +57,20 @@ _ASCII_WHITESPACE_DELETE = str.maketrans("", "", " \t\r\n\v\f")
 _FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _MIME_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$")
 
-# 记录因并发读租约或暂时性错误未能立即删除的未交接附件，由与事件循环解耦的守护线程退避重试。
+
+@dataclass
+class _DeferredRemoval:
+    store: Optional[FileStore]
+    transfer_id: str = ""
+    reason: str = ""
+    delay: float = _DEFERRED_REMOVE_INITIAL_DELAY
+    next_retry_at: float = 0.0
+
+
+# 记录因并发读租约或暂时性错误未能立即删除的未交接附件，由与事件循环解耦的守护线程按条目退避重试。
 _deferred_lock = threading.Lock()
 _deferred_cond = threading.Condition(_deferred_lock)
-_deferred_removals: Dict[str, FileStore] = {}
+_deferred_removals: Dict[str, _DeferredRemoval] = {}
 _deferred_thread: Optional[threading.Thread] = None
 
 
@@ -325,46 +336,85 @@ async def _sync_call(function: Callable[..., _T], *args: Any, **kwargs: Any) -> 
 
 
 def _deferred_cleanup_worker() -> None:
-    """独立守护线程消费者：对繁忙或遇暂时性错误的未交接附件持续退避重试，与事件循环解耦。"""
+    """独立守护线程消费者：按条目独立退避重试未交接附件的 fail/remove，与事件循环解耦。"""
     global _deferred_thread
-    delay = _DEFERRED_REMOVE_INITIAL_DELAY
     while True:
         with _deferred_cond:
             if not _deferred_removals:
                 _deferred_thread = None
                 _deferred_cond.notify_all()
                 return
-            _deferred_cond.wait(timeout=delay)
-            items = list(_deferred_removals.items())
-            if not items:
-                _deferred_thread = None
-                _deferred_cond.notify_all()
-                return
-        progress = False
-        for file_ref, store in items:
-            try:
-                store.remove(file_ref)
-            except FileNotFoundError:
-                with _deferred_cond:
-                    _deferred_removals.pop(file_ref, None)
-                progress = True
-            except (FileBusyError, OSError):
+            now = time.monotonic()
+            due: List[Tuple[str, Optional[FileStore], str, str]] = [
+                (file_ref, entry.store, entry.transfer_id, entry.reason)
+                for file_ref, entry in _deferred_removals.items()
+                if entry.next_retry_at <= now
+            ]
+            if not due:
+                next_due = min(entry.next_retry_at for entry in _deferred_removals.values())
+                _deferred_cond.wait(timeout=max(0.0, next_due - now))
                 continue
+
+        for file_ref, store, transfer_id, reason in due:
+            resolved_store = store
+            remaining_transfer = transfer_id
+            succeeded = False
+            try:
+                if resolved_store is None:
+                    resolved_store = get_file_service().store
+                if remaining_transfer:
+                    resolved_store.fail(file_ref, remaining_transfer, reason)
+                    remaining_transfer = ""
+                resolved_store.remove(file_ref)
+                succeeded = True
+            except FileNotFoundError:
+                succeeded = True
+            except (FileBusyError, OSError):
+                pass
             except Exception:  # noqa: BLE001
                 logger.warning("延迟清理未交接附件遇到异常，将继续退避重试: file_ref=%s", file_ref, exc_info=True)
-                continue
-            else:
-                with _deferred_cond:
+
+            with _deferred_cond:
+                entry = _deferred_removals.get(file_ref)
+                if entry is None:
+                    continue
+                if succeeded:
                     _deferred_removals.pop(file_ref, None)
-                progress = True
-        delay = _DEFERRED_REMOVE_INITIAL_DELAY if progress else min(delay * 2, _DEFERRED_REMOVE_MAX_DELAY)
+                    continue
+                if resolved_store is not None:
+                    entry.store = resolved_store
+                if not remaining_transfer:
+                    entry.transfer_id = ""
+                entry.delay = min(entry.delay * 2, _DEFERRED_REMOVE_MAX_DELAY)
+                entry.next_retry_at = time.monotonic() + entry.delay
 
 
-def _schedule_deferred_removal(store: FileStore, file_ref: str) -> None:
-    """线程安全地登记待清理附件；跨任意事件循环共享单一懒启动守护线程。"""
+def _schedule_deferred_removal(
+    store: Optional[FileStore],
+    file_ref: str,
+    *,
+    transfer_id: str = "",
+    reason: str = "",
+) -> None:
+    """线程安全地登记待清理附件；按条目独立调度，不打断已有条目的退避计时。"""
     global _deferred_thread
+    now = time.monotonic()
     with _deferred_cond:
-        _deferred_removals[file_ref] = store
+        existing = _deferred_removals.get(file_ref)
+        if existing is not None:
+            if store is not None and existing.store is None:
+                existing.store = store
+            if transfer_id and not existing.transfer_id:
+                existing.transfer_id = transfer_id
+                existing.reason = reason
+        else:
+            _deferred_removals[file_ref] = _DeferredRemoval(
+                store=store,
+                transfer_id=transfer_id,
+                reason=reason,
+                delay=_DEFERRED_REMOVE_INITIAL_DELAY,
+                next_retry_at=now + _DEFERRED_REMOVE_INITIAL_DELAY,
+            )
         if _deferred_thread is None or not _deferred_thread.is_alive():
             thread = threading.Thread(
                 target=_deferred_cleanup_worker,
@@ -399,10 +449,20 @@ def _clear_deferred_removals(timeout: float = 2.0) -> None:
         thread.join(timeout=timeout)
 
 
-async def _remove_file_with_retry(store: FileStore, file_ref: str) -> None:
-    """删除未交接附件；遇到并发读租约或暂时性错误时短重试并转入后台线程持续退避清理。"""
+async def _cleanup_file_with_retry(
+    store: FileStore,
+    file_ref: str,
+    *,
+    transfer_id: str = "",
+    reason: str = "",
+) -> None:
+    """中止并删除未交接附件；fail 或 remove 遇繁忙/暂时性错误时短重试并转入后台按条目退避。"""
+    pending_transfer = transfer_id
     for attempt in range(len(_INLINE_BUSY_RETRY_DELAYS) + 1):
         try:
+            if pending_transfer:
+                await disk_call(store.fail, file_ref, pending_transfer, reason)
+                pending_transfer = ""
             await disk_call(store.remove, file_ref)
             return
         except FileNotFoundError:
@@ -411,46 +471,46 @@ async def _remove_file_with_retry(store: FileStore, file_ref: str) -> None:
             if attempt < len(_INLINE_BUSY_RETRY_DELAYS):
                 await asyncio.sleep(_INLINE_BUSY_RETRY_DELAYS[attempt])
                 continue
-            logger.warning("未交接附件暂时无法删除，已转入后台持续退避清理: file_ref=%s", file_ref)
-            _schedule_deferred_removal(store, file_ref)
+            logger.warning("未交接附件暂时无法清理，已转入后台持续退避重试: file_ref=%s", file_ref)
+            _schedule_deferred_removal(store, file_ref, transfer_id=pending_transfer, reason=reason)
             return
         except Exception:  # noqa: BLE001
-            logger.warning("清理未交接附件遇到异常，已转入后台持续退避清理: file_ref=%s", file_ref, exc_info=True)
-            _schedule_deferred_removal(store, file_ref)
+            logger.warning("清理未交接附件遇到异常，已转入后台持续退避重试: file_ref=%s", file_ref, exc_info=True)
+            _schedule_deferred_removal(store, file_ref, transfer_id=pending_transfer, reason=reason)
             return
 
 
 async def _abort_upload(store: FileStore, file_ref: str, transfer_id: str, reason: str) -> None:
     """清理未完成或取消瞬间刚提交的本次上传，确保不残留永久 local 孤儿或占用并发槽位。"""
-
-    async def _do_abort() -> None:
-        try:
-            await disk_call(store.fail, file_ref, transfer_id, reason)
-        except Exception:  # noqa: BLE001
-            pass
-        await _remove_file_with_retry(store, file_ref)
-
-    await _run_shielded(_do_abort())
+    await _run_shielded(_cleanup_file_with_retry(store, file_ref, transfer_id=transfer_id, reason=reason))
 
 
-async def discard_registered_files(file_refs: Sequence[str]) -> None:
+async def discard_registered_files(
+    file_refs: Sequence[str],
+    *,
+    store: Optional[FileStore] = None,
+) -> None:
     """清理本次调用登记、但确认尚未交接给聊天的附件（尽力而为）。
 
-    仅用于确认未交接的路径：整批中途失败，或传话入队失败。清理完成前会屏蔽取消，
-    清理结束后若期间收到取消则如实传播 CancelledError。
+    仅用于确认未交接的路径：整批中途失败，或传话入队失败。优先沿用登记时持有的 FileStore；
+    清理完成前会屏蔽取消，清理结束后若期间收到取消则如实传播 CancelledError。
     """
     if not file_refs:
         return
     refs = list(file_refs)
 
     async def _do_discard() -> None:
-        try:
-            file_service = await disk_call(get_file_service)
-        except Exception:  # noqa: BLE001
-            logger.warning("回滚清理时获取文件服务失败，跳过本次即时清理", exc_info=True)
-            return
+        target_store = store
+        if target_store is None:
+            try:
+                target_store = (await disk_call(get_file_service)).store
+            except Exception:  # noqa: BLE001
+                logger.warning("回滚清理时获取文件服务失败，已转入后台持续退避重试", exc_info=True)
+                for file_ref in refs:
+                    _schedule_deferred_removal(None, file_ref)
+                return
         for file_ref in refs:
-            await _remove_file_with_retry(file_service.store, file_ref)
+            await _cleanup_file_with_retry(target_store, file_ref)
 
     await _run_shielded(_do_discard())
 
@@ -692,9 +752,9 @@ async def resolve_inbound_files(
             created.append(item["file_ref"])
             registered.append(item)
     except BaseException:
-        # 整批未完成、传话尚未交接：清理本次已登记的附件，避免目标会话留下孤儿原件。
+        # 整批未完成、传话尚未交接：沿用登记时持有的 FileStore 清理本次已登记附件，避免留下孤儿原件。
         try:
-            await discard_registered_files(created)
+            await discard_registered_files(created, store=file_service.store)
         except Exception:  # noqa: BLE001
             pass
         raise
