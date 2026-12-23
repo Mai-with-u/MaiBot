@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -27,6 +28,7 @@ export function EmojiQuickSettings({
   onSaved,
   onRefreshed,
 }: Props) {
+  const { t } = useTranslation()
   const [limit, setLimit] = useState<string>()
   const [intervalValue, setIntervalValue] = useState<string>()
   const [register, setRegister] = useState<boolean>()
@@ -77,8 +79,12 @@ export function EmojiQuickSettings({
     onSuccess: async (result) => {
       await onRefreshed?.()
       toast({
-        title: '表情包库已刷新',
-        description: result.message,
+        title: t('emojiMaintenance.refreshSuccessTitle'),
+        description: t('emojiMaintenance.refreshSuccessDescription', {
+          registered: result.registered_count,
+          removed: result.removed_count,
+          available: result.available_count,
+        }),
       })
     },
     meta: { suppressErrorToast: true },
@@ -121,9 +127,9 @@ export function EmojiQuickSettings({
             <div className="flex items-center justify-between gap-2">
               <Label
                 htmlFor="emoji-check-interval"
-                title="每隔多少分钟检查一次表情库状态；0 表示关闭自动检查"
+                title={t('emojiMaintenance.checkIntervalTitle')}
               >
-                检查间隔（分钟）
+                {t('emojiMaintenance.checkIntervalLabel')}
               </Label>
               <Input
                 id="emoji-check-interval"
@@ -136,7 +142,9 @@ export function EmojiQuickSettings({
                 onChange={(event) => setIntervalValue(event.target.value)}
               />
             </div>
-            <p className="text-muted-foreground text-[11px]">0 表示关闭自动检查</p>
+            <p className="text-muted-foreground text-[11px]">
+              {t('emojiMaintenance.checkIntervalHint')}
+            </p>
           </div>
         )}
         <div className="flex items-center justify-between gap-2">
@@ -165,7 +173,9 @@ export function EmojiQuickSettings({
         onClick={() => refresh.mutate()}
       >
         <RefreshCw className={refresh.isPending ? 'animate-spin' : undefined} />
-        {refresh.isPending ? '刷新中…' : '刷新表情库'}
+        {refresh.isPending
+          ? t('emojiMaintenance.refreshing')
+          : t('emojiMaintenance.refreshButton')}
       </Button>
       {!valid && <p className="text-destructive text-xs">请输入非负整数</p>}
       {actionError && (

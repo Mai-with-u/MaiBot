@@ -349,3 +349,94 @@ async def test_run_emoji_maintenance_once_raises_when_catalog_retries_exhausted(
         await manager.run_emoji_maintenance_once(scan_new=False, check_integrity=True, raise_on_error=True)
 
     assert scan_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_run_emoji_maintenance_once_reconciles_deletions_without_dropping_republished_entries(
+    isolated_emoji_env: tuple[Engine, EmojiManager],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, manager = isolated_emoji_env
+
+    def make_emoji(name: str, file_hash: str) -> MaiEmoji:
+        path = tmp_path / name
+        path.write_bytes(_png_bytes((10, 20, 30)))
+        emoji = MaiEmoji(full_path=path)
+        emoji.file_hash = file_hash
+        emoji.description = "开心"
+        emoji.emotion = ["开心"]
+        return emoji
+
+    stale_emoji = make_emoji("stale.png", "hash-stale")
+    republished_before_check = make_emoji("repub-before.png", "hash-repub-before")
+    republished_during_check = make_emoji("repub-during.png", "hash-repub-during")
+    concurrent_new = make_emoji("new.png", "hash-new")
+    valid_existing = make_emoji("valid.png", "hash-valid")
+
+    manager.publish_registered_emojis([stale_emoji, republished_before_check, republished_during_check, valid_existing])
+
+    # DB 仅保留 valid 与 republished_before_check（模拟后者已被重新注册且文件可用）；
+    # stale 和 republished_during_check 在 DB 中均视为已被删除。
+    with Session(engine) as session:
+        for emoji in (republished_before_check, valid_existing):
+            session.add(
+                Images(
+                    image_hash=emoji.file_hash,
+                    description=emoji.description,
+                    full_path=str(emoji.full_path),
+                    image_type=ImageType.EMOJI,
+                    is_registered=True,
+                    is_banned=False,
+                    no_file_flag=False,
+                )
+            )
+        session.commit()
+
+    scan_calls = 0
+
+    def always_conflicting_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
+        nonlocal scan_calls
+        scan_calls += 1
+        with Session(engine) as session:
+            exists = session.exec(select(Images).filter_by(image_hash=concurrent_new.file_hash)).first()
+            if exists is None:
+                session.add(
+                    Images(
+                        image_hash=concurrent_new.file_hash,
+                        description=concurrent_new.description,
+                        full_path=str(concurrent_new.full_path),
+                        image_type=ImageType.EMOJI,
+                        is_registered=True,
+                        is_banned=False,
+                        no_file_flag=False,
+                    )
+                )
+                session.commit()
+        manager.publish_registered_emoji(concurrent_new)
+        return {}, 1, 1, 0.0, 0.0
+
+    real_load_active = manager._load_active_registered_hashes
+
+    def load_active_with_concurrent_republish() -> set[str]:
+        active = real_load_active()
+        # 模拟核对 DB 期间主循环重新发布了同哈希表情（甚至是同一对象实例）。
+        manager.publish_registered_emoji(republished_during_check)
+        return active
+
+    async def fake_backfill() -> None:
+        return None
+
+    monkeypatch.setattr("src.emoji_system.semantic_match.backfill_emoji_index", fake_backfill)
+    monkeypatch.setattr(manager, "_scan_registered_emojis", always_conflicting_scan)
+    monkeypatch.setattr(manager, "_load_active_registered_hashes", load_active_with_concurrent_republish)
+
+    result = await manager.run_emoji_maintenance_once(scan_new=False, check_integrity=True, raise_on_error=False)
+
+    assert scan_calls == 3
+    assert manager.get_emoji_by_hash("hash-stale") is None
+    assert manager.get_emoji_by_hash("hash-valid") is not None
+    assert manager.get_emoji_by_hash("hash-repub-before") is not None
+    assert manager.get_emoji_by_hash("hash-repub-during") is not None
+    assert manager.get_emoji_by_hash("hash-new") is not None
+    assert result.available_count == 4

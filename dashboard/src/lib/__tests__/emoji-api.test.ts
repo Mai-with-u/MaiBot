@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import i18n from '@/i18n'
 import { ApiError, backendApi } from '@/lib/http'
 
 import {
@@ -321,6 +322,7 @@ describe('缩略图缓存管理', () => {
 
 describe('refreshEmojiLibrary', () => {
   it('默认不传 limit 查询参数并调用手动刷新接口', async () => {
+    await i18n.changeLanguage('zh')
     const response = {
       success: true,
       message: '刷新完成：新注册 1 个，清理失效记录 0 条，当前可用 12 个',
@@ -340,6 +342,7 @@ describe('refreshEmojiLibrary', () => {
   })
 
   it('支持传入自定义单次候选处理上限 limit', async () => {
+    await i18n.changeLanguage('zh')
     const response = {
       success: true,
       message: '刷新完成：新注册 0 个，清理失效记录 2 条，当前可用 10 个',
@@ -357,6 +360,26 @@ describe('refreshEmojiLibrary', () => {
       query: { limit: 15 },
       errorMessage: '刷新表情包库失败',
     })
+  })
+
+  it('切换界面语言后使用对应语言的兜底错误文案', async () => {
+    await i18n.changeLanguage('en')
+    postMock.mockResolvedValue({
+      success: true,
+      message: 'ignored',
+      scanned_candidates: 0,
+      registered_count: 0,
+      skipped_count: 0,
+      failed_count: 0,
+      removed_count: 0,
+      available_count: 0,
+    })
+
+    await refreshEmojiLibrary()
+    expect(postMock).toHaveBeenCalledWith('/api/webui/emoji/maintenance/refresh', {
+      errorMessage: 'Failed to refresh emoji library',
+    })
+    await i18n.changeLanguage('zh')
   })
 
   it('手动刷新失败时向上抛出 ApiError', async () => {

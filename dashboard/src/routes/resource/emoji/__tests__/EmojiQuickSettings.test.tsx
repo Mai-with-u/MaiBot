@@ -1,7 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { I18nextProvider } from 'react-i18next'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import i18n from '@/i18n'
 import { EmojiQuickSettings } from '../EmojiQuickSettings'
 
 const hoisted = vi.hoisted(() => ({
@@ -17,6 +19,10 @@ vi.mock('@/lib/config-api', () => ({
 vi.mock('@/lib/emoji-api', () => ({
   refreshEmojiLibrary: hoisted.refreshEmojiLibraryMock,
 }))
+
+beforeEach(async () => {
+  await i18n.changeLanguage('zh')
+})
 
 afterEach(() => {
   cleanup()
@@ -36,17 +42,19 @@ function renderQuickSettings(
   const onRefreshed = vi.fn().mockResolvedValue(undefined)
 
   render(
-    <QueryClientProvider client={queryClient}>
-      <EmojiQuickSettings
-        maxCount={64}
-        autoRegister={true}
-        replaceWhenFull={true}
-        checkInterval={10}
-        onSaved={onSaved}
-        onRefreshed={onRefreshed}
-        {...overrides}
-      />
-    </QueryClientProvider>
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={queryClient}>
+        <EmojiQuickSettings
+          maxCount={64}
+          autoRegister={true}
+          replaceWhenFull={true}
+          checkInterval={10}
+          onSaved={onSaved}
+          onRefreshed={onRefreshed}
+          {...overrides}
+        />
+      </QueryClientProvider>
+    </I18nextProvider>
   )
 
   return { onSaved, onRefreshed }
@@ -88,7 +96,7 @@ describe('EmojiQuickSettings', () => {
   it('点击刷新表情库时触发手动刷新接口并回调刷新列表数据', async () => {
     hoisted.refreshEmojiLibraryMock.mockResolvedValue({
       success: true,
-      message: '刷新完成：新注册 2 个，清理失效记录 1 条，当前可用 20 个',
+      message: '后端固定中文文案不应直接展示',
       scanned_candidates: 2,
       registered_count: 2,
       skipped_count: 0,
@@ -107,6 +115,33 @@ describe('EmojiQuickSettings', () => {
     expect(hoisted.toastMock).toHaveBeenCalledWith({
       title: '表情包库已刷新',
       description: '刷新完成：新注册 2 个，清理失效记录 1 条，当前可用 20 个',
+    })
+  })
+
+  it('切换语言为英文时本地化展示维护文案和刷新结果计数', async () => {
+    await i18n.changeLanguage('en')
+    hoisted.refreshEmojiLibraryMock.mockResolvedValue({
+      success: true,
+      message: '后端固定中文文案不应直接展示',
+      scanned_candidates: 3,
+      registered_count: 2,
+      skipped_count: 1,
+      failed_count: 0,
+      removed_count: 1,
+      available_count: 20,
+    })
+    renderQuickSettings()
+
+    expect(screen.getByLabelText('Check interval (min)')).toHaveValue(10)
+    expect(screen.getByText('0 disables automatic checks')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh emoji library' }))
+
+    await waitFor(() => {
+      expect(hoisted.toastMock).toHaveBeenCalledWith({
+        title: 'Emoji library refreshed',
+        description: 'Refresh complete: 2 registered, 1 stale removed, 20 available',
+      })
     })
   })
 

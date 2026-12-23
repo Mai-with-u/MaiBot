@@ -258,6 +258,7 @@ class EmojiManager:
 
         self._emoji_by_hash: Dict[str, MaiEmoji] = {}
         self._catalog_version: int = 0
+        self._hash_publish_versions: Dict[str, int] = {}
         # 按成功发送顺序记录；重复发送也占一次，最近一次使用重新开始冷却。
         self.recent_emoji_hashes: Deque[str] = deque(maxlen=RECENT_EMOJI_WINDOW)
         self._maintenance_wakeup_event: asyncio.Event = asyncio.Event()
@@ -795,6 +796,8 @@ class EmojiManager:
         updated.update(incoming_by_hash)
         self._emoji_by_hash = updated
         self._catalog_version += 1
+        for file_hash in incoming_by_hash:
+            self._hash_publish_versions[file_hash] = self._catalog_version
 
     def publish_registered_emoji(self, emoji: MaiEmoji) -> None:
         """在主循环中更新刚提交的可发送表情。"""
@@ -958,6 +961,8 @@ class EmojiManager:
                         updated[new_emoji.file_hash] = new_emoji
                     self._emoji_by_hash = updated
                     self._catalog_version += 1
+                    if new_emoji.file_hash:
+                        self._hash_publish_versions[new_emoji.file_hash] = self._catalog_version
                     schedule_emoji_index(new_emoji.file_hash)
                     logger.info(f"[register_emoji] 成功替换并注册新表情包: {new_emoji.description}")
                     return True
@@ -1193,8 +1198,9 @@ class EmojiManager:
                             installed = True
                             break
                     if not installed:
+                        reconciled_count = await self._reconcile_deleted_emojis_from_db()
                         message = "表情目录在扫描期间持续变更，本轮跳过覆盖内存目录，请稍后重试"
-                        logger.warning(f"[完整性检查] {message}")
+                        logger.warning(f"[完整性检查] {message}（已同步清理失效内存条目 {reconciled_count} 个）")
                         if raise_on_error:
                             raise RuntimeError(message)
                     logger.info(
@@ -1212,6 +1218,39 @@ class EmojiManager:
             except Exception:
                 logger.exception("补算表情包向量索引失败")
             return result
+
+    def _load_active_registered_hashes(self) -> Set[str]:
+        """读取数据库中仍有效（已注册、未禁用且文件可用）的表情哈希集合。"""
+        with get_db_session(auto_commit=False) as session:
+            statement = select(Images.image_hash).filter_by(
+                image_type=ImageType.EMOJI,
+                is_registered=True,
+                is_banned=False,
+                no_file_flag=False,
+            )
+            return {str(file_hash) for file_hash in session.exec(statement).all() if file_hash}
+
+    async def _reconcile_deleted_emojis_from_db(self) -> int:
+        """重试耗尽时，仅移除数据库中已失效且未在核对期间被重新发布的内存条目。"""
+        if not self._emoji_by_hash:
+            return 0
+        snapshot_items = dict(self._emoji_by_hash)
+        snapshot_versions = {file_hash: self._hash_publish_versions.get(file_hash, 0) for file_hash in snapshot_items}
+        active_hashes = await asyncio.to_thread(self._load_active_registered_hashes)
+        stale_hashes = {
+            file_hash
+            for file_hash in snapshot_items
+            if file_hash not in active_hashes
+            and self._emoji_by_hash.get(file_hash) is snapshot_items[file_hash]
+            and self._hash_publish_versions.get(file_hash, 0) == snapshot_versions[file_hash]
+        }
+        if not stale_hashes:
+            return 0
+        self._emoji_by_hash = {
+            file_hash: item for file_hash, item in self._emoji_by_hash.items() if file_hash not in stale_hashes
+        }
+        self._catalog_version += 1
+        return len(stale_hashes)
 
     async def periodic_emoji_maintenance(self) -> None:
         """Run emoji maintenance tasks periodically."""

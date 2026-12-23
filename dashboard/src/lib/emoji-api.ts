@@ -4,6 +4,7 @@
  * 请求样板（认证、解析、错误格式化）由 @/lib/http 的请求客户端承担；
  * 本文件只声明 endpoint 与业务错误文案。请求失败时抛出 ApiError（throw 契约）。
  */
+import i18n from '@/i18n'
 import { backendApi } from '@/lib/http'
 import { scopeBotResourcePath } from '@/host/state'
 import type {
@@ -263,6 +264,6 @@ export async function refreshEmojiLibrary(
 ): Promise<EmojiMaintenanceRefreshResponse> {
   return backendApi.post<EmojiMaintenanceRefreshResponse>(`${API_BASE}/maintenance/refresh`, {
     ...(limit === undefined ? {} : { query: { limit } }),
-    errorMessage: '刷新表情包库失败',
+    errorMessage: i18n.t('emojiMaintenance.refreshFailed'),
   })
 }
