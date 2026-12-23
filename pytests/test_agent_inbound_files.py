@@ -15,6 +15,7 @@ import asyncio
 import base64
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -27,7 +28,7 @@ from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, Tool
 from src.files.config import FilesConfig
 from src.files.models import FileAsset
 from src.files.service import FileService
-from src.files.store import FileLimitError, FileStore
+from src.files.store import FileBusyError, FileLimitError, FileStore
 
 _PROC_FD_AVAILABLE = sys.platform != "win32" and os.path.isdir("/proc/self/fd")
 requires_handle_ownership = pytest.mark.skipif(
@@ -85,7 +86,7 @@ def make_file_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     try:
         yield _create
     finally:
-        agent_files._deferred_removals.clear()
+        agent_files._clear_deferred_removals()
         for engine in engines:
             engine.dispose()
 
@@ -147,6 +148,15 @@ async def test_resolve_inbound_files_streams_data_uri_and_http_across_platforms(
 ) -> None:
     file_service = make_file_service(max_file_mib=4)
     calls: List[Tuple[str, Sequence[str], int]] = []
+    loop_thread_id = threading.get_ident()
+    guess_thread_ids: List[int] = []
+    real_guess_type = agent_files.mimetypes.guess_type
+
+    def spy_guess_type(url: Any, strict: bool = True) -> Tuple[Optional[str], Optional[str]]:
+        guess_thread_ids.append(threading.get_ident())
+        return real_guess_type(url, strict=strict)
+
+    monkeypatch.setattr(agent_files.mimetypes, "guess_type", spy_guess_type)
 
     async def fake_download_chunks(url: str, trusted_origins: Sequence[str], timeout: int) -> AsyncIterator[bytes]:
         # 下载必须走 FileStore 的 DB 级并发槽位，绝不占用读池 acquire_read()。
@@ -158,7 +168,8 @@ async def test_resolve_inbound_files_streams_data_uri_and_http_across_platforms(
     monkeypatch.setattr(agent_files, "download_chunks", fake_download_chunks)
 
     payload = base64.b64encode(b"inline-bytes").decode()
-    data_uri_dq = f'data:text/plain;name="note.txt";base64,{payload}'
+    # 验证 28 空格前置 data:、25 空格前置 https:// 与尾部全角空格 U+3000 均正常识别。
+    data_uri_dq = f'{" " * 28}data:text/plain;name="note.txt";base64,{payload}\u3000'
     data_uri_sq = f"data:text/plain;name='single%20quote.txt';base64,{payload}"
     urlsplit_calls: List[str] = []
     real_urlsplit = agent_files.urlsplit
@@ -174,7 +185,7 @@ async def test_resolve_inbound_files_streams_data_uri_and_http_across_platforms(
         [
             data_uri_dq,
             data_uri_sq,
-            "https://example.com/manual.pdf",
+            f"{' ' * 25}https://example.com/manual.pdf ",
         ],
     )
 
@@ -190,6 +201,9 @@ async def test_resolve_inbound_files_streams_data_uri_and_http_across_platforms(
     assert file_service._active_readers == 0
     # 只有 HTTP(S) 分支才会调用 urlsplit，data URI 不得进入 urllib.parse 的全局 128 槽 LRU。
     assert urlsplit_calls == ["https://example.com/manual.pdf"]
+    # HTTP 的 mimetypes.guess_type 必须在线程池执行，避免冷启动阻塞事件循环。
+    assert len(guess_thread_ids) == 1
+    assert guess_thread_ids[0] != loop_thread_id
 
 
 @requires_handle_ownership
@@ -373,7 +387,7 @@ async def test_partial_batch_failure_discards_files_across_all_platforms(
 
 
 @pytest.mark.asyncio
-async def test_cancellation_rollback_propagation_and_busy_deferred_cleanup(
+async def test_cancellation_rollback_propagation_and_deferred_daemon_cleanup(
     make_file_service: FileServiceFactory,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -423,8 +437,17 @@ async def test_cancellation_rollback_propagation_and_busy_deferred_cleanup(
     assert task.cancelled() is True
     assert file_service2.store.list("chat_1") == []
 
-    # 3. anyio.CancelScope 取消下：清理完成且不吞取消，屏蔽期间零高频自旋。
+    # 3. anyio.CancelScope 下：清理零高频自旋，且即便回滚中 get_file_service() 抛 OSError 也不得漏掉取消。
     file_service3 = make_file_service()
+    shield_calls = 0
+    real_shield = agent_files.asyncio.shield
+
+    def counting_shield(arg: Any) -> Any:
+        nonlocal shield_calls
+        shield_calls += 1
+        return real_shield(arg)
+
+    monkeypatch.setattr(agent_files.asyncio, "shield", counting_shield)
     refs3 = []
     for idx in range(2):
         a = file_service3.store.begin_upload("chat_1", f"anyio_{idx}.txt")
@@ -435,7 +458,7 @@ async def test_cancellation_rollback_propagation_and_busy_deferred_cleanup(
     real_remove3 = file_service3.store.remove
 
     def slow_remove3(file_ref: str, *, cache_only: bool = False) -> None:
-        time.sleep(0.03)
+        time.sleep(0.04)
         real_remove3(file_ref, cache_only=cache_only)
 
     monkeypatch.setattr(file_service3.store, "remove", slow_remove3)
@@ -446,11 +469,65 @@ async def test_cancellation_rollback_propagation_and_busy_deferred_cleanup(
         after_ran = True
     assert scope.cancelled_caught is True
     assert after_ran is False
+    # 屏蔽期间不得触发数百次高频重派（外层 _run_shielded 仅 1 次 shield，内部 3 次 disk_call 各 1 次）。
+    assert shield_calls <= 6
     assert file_service3.store.list("chat_1") == []
 
-    # 4. 回滚时目标附件正被并发读取租约占用（FileBusyError）：短重试后转入延迟清理，租约释放即彻底删除。
+    # 首次 get_file_service() 途中被 anyio 取消时，同样零高频自旋并传播取消。
+    shield_calls = 0
+    init_started = asyncio.Event()
+    orig_get_fs = agent_files.get_file_service
+
+    def slow_get_fs() -> FileService:
+        loop.call_soon_threadsafe(init_started.set)
+        time.sleep(0.05)
+        return orig_get_fs()
+
+    monkeypatch.setattr(agent_files, "get_file_service", slow_get_fs)
+    scope_init = anyio.CancelScope()
+
+    async def _cancel_after_start() -> None:
+        await asyncio.wait_for(init_started.wait(), timeout=5)
+        scope_init.cancel()
+
+    canceller = asyncio.create_task(_cancel_after_start())
+    try:
+        with scope_init:
+            await agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", [data_uri])
+    finally:
+        await canceller
+    assert scope_init.cancelled_caught is True
+    assert shield_calls <= 4
+
+    # 第一条成功、第二条失败进入回滚时，若外层 CancelScope 已取消且回滚中 get_file_service 抛 OSError，必须传播取消。
+    file_service_err = make_file_service()
+    get_fs_count = 0
+
+    def fail_on_rollback_get_fs() -> FileService:
+        nonlocal get_fs_count
+        get_fs_count += 1
+        if get_fs_count == 1:
+            return file_service_err
+        raise OSError("rollback db unavailable")
+
+    monkeypatch.setattr(agent_files, "get_file_service", fail_on_rollback_get_fs)
+    real_discard = agent_files.discard_registered_files
+    with anyio.CancelScope() as scope_rb:
+
+        async def cancel_before_discard(file_refs: Sequence[str]) -> None:
+            scope_rb.cancel()
+            await real_discard(file_refs)
+
+        monkeypatch.setattr(agent_files, "discard_registered_files", cancel_before_discard)
+        await agent_files.resolve_inbound_files(_service(tmp_path), "chat_1", [data_uri, second_bad_uri])
+    assert scope_rb.cancelled_caught is True
+    monkeypatch.setattr(agent_files, "discard_registered_files", real_discard)
+    monkeypatch.setattr(agent_files.asyncio, "shield", real_shield)
+
+    # 4. 短重试遇 FileBusyError -> OSError，入队后连续 6 次 OSError 再恢复，且不依赖原事件循环仍能删净原件。
     monkeypatch.setattr(agent_files, "_INLINE_BUSY_RETRY_DELAYS", (0.01,))
-    monkeypatch.setattr(agent_files, "_DEFERRED_REMOVE_INITIAL_DELAY", 0.02)
+    monkeypatch.setattr(agent_files, "_DEFERRED_REMOVE_INITIAL_DELAY", 0.01)
+    monkeypatch.setattr(agent_files, "_DEFERRED_REMOVE_MAX_DELAY", 0.02)
     file_service4 = make_file_service()
     busy_asset = file_service4.store.begin_upload("chat_1", "busy.txt")
     file_service4.store.append(busy_asset.file_ref, busy_asset.transfer_id, b"busy-bytes")
@@ -462,19 +539,32 @@ async def test_cancellation_rollback_propagation_and_busy_deferred_cleanup(
         session.add(row)
         session.commit()
 
+    real_remove4 = file_service4.store.remove
+    flaky_calls = 0
+
+    def flaky_remove(file_ref: str, *, cache_only: bool = False) -> None:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        if flaky_calls == 1:
+            raise FileBusyError("reader active")
+        if flaky_calls <= 8:
+            raise OSError("temporary disk lock")
+        real_remove4(file_ref, cache_only=cache_only)
+
+    monkeypatch.setattr(file_service4.store, "remove", flaky_remove)
     await agent_files.discard_registered_files([busy_asset.file_ref])
     assert busy_asset.file_ref in agent_files._deferred_removals
-    assert agent_files._deferred_cleanup_task is not None
 
-    # 释放读租约，等待后台延迟清理任务自动删净原件与磁盘文件。
+    # 释放读租约后，守护线程在经历连续 6+ 次 OSError 后仍保留记录，恢复即彻底删净原件与磁盘文件。
     with Session(file_service4.store.engine) as session:
         row = session.get(FileAsset, busy_asset.file_ref)
         assert row is not None
         row.open_readers = 0
         session.add(row)
         session.commit()
-    await asyncio.wait_for(agent_files._deferred_cleanup_task, timeout=5)
-    assert busy_asset.file_ref not in agent_files._deferred_removals
+    drained = await asyncio.to_thread(agent_files._wait_deferred_removals, 5.0)
+    assert drained is True
+    assert flaky_calls >= 9
     assert file_service4.store.list("chat_1") == []
     assert not file_service4.store.path(busy_asset.file_ref).exists()
 

@@ -9,7 +9,7 @@ HTTP(S) 链接回传。
 
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Coroutine, Dict, IO, List, Optional, Sequence, Tuple, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, IO, List, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import unquote, urlsplit
 
 from aiohttp import ClientError
@@ -22,6 +22,8 @@ import os
 import re
 import stat
 import sys
+import threading
+import time
 import unicodedata
 
 from src.common.logger import get_logger
@@ -40,6 +42,7 @@ MAX_INBOUND_FILES = 8
 MAX_FILENAME_LENGTH = 120
 MAX_URL_LENGTH = 8192
 MAX_DATA_URI_HEADER_CHARS = 1024
+_MAX_PREFIX_SCAN = 128
 _CHUNK_SIZE = 256 * 1024
 # data URI 单条与单次调用累计上限：MCP Streamable HTTP 请求体存在 4 MiB 硬上限，
 # base64 膨胀约 4/3，把单条与单次调用合计均控制在 2 MiB（编码后约 2.67 MiB），
@@ -49,14 +52,15 @@ MAX_TOTAL_DATA_URI_BYTES = 2 * 1024 * 1024
 _INLINE_BUSY_RETRY_DELAYS = (0.05, 0.1)
 _DEFERRED_REMOVE_INITIAL_DELAY = 0.2
 _DEFERRED_REMOVE_MAX_DELAY = 5.0
-_DEFERRED_REMOVE_MAX_ERRORS = 5
 _ASCII_WHITESPACE_DELETE = str.maketrans("", "", " \t\r\n\v\f")
 _FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _MIME_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$")
 
-# 记录因并发读租约暂时返回 FileBusyError 的未交接附件，待租约释放后由后台任务完成删除。
-_deferred_removals: Dict[str, Tuple[FileStore, int]] = {}
-_deferred_cleanup_task: Optional[asyncio.Task[None]] = None
+# 记录因并发读租约或暂时性错误未能立即删除的未交接附件，由与事件循环解耦的守护线程退避重试。
+_deferred_lock = threading.Lock()
+_deferred_cond = threading.Condition(_deferred_lock)
+_deferred_removals: Dict[str, FileStore] = {}
+_deferred_thread: Optional[threading.Thread] = None
 
 
 def _format_size_limit(limit_bytes: int) -> str:
@@ -113,6 +117,19 @@ def _max_raw_data_uri_payload_chars(effective_max: int) -> int:
     return max_b64_chars + max_b64_chars // 16 + 1024
 
 
+def _find_non_whitespace_start(text: str) -> Optional[int]:
+    """在固定前缀预算内定位首个非空白字符，避免对巨型空白串整段 strip()。"""
+    limit = min(len(text), _MAX_PREFIX_SCAN)
+    for idx in range(limit):
+        if not text[idx].isspace():
+            return idx
+    if len(text) <= MAX_URL_LENGTH:
+        for idx in range(limit, len(text)):
+            if not text[idx].isspace():
+                return idx
+    return None
+
+
 def _unquote_data_uri_name(raw_value: str) -> str:
     cleaned = raw_value.strip()
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
@@ -131,16 +148,20 @@ def _decode_data_uri(
     if effective_max <= 0:
         raise _data_uri_limit_error(max_bytes, total_exceeded=True)
 
+    start = _find_non_whitespace_start(reference)
+    if start is None:
+        raise ValueError("data URI 格式无效")
+
     max_b64_chars = ((effective_max + 2) // 3) * 4
     max_raw_payload_chars = _max_raw_data_uri_payload_chars(effective_max)
     # 在任何 strip/partition/split 之前先以 O(1) 拦截超长原始引用，避免内存放大。
-    if len(reference) > MAX_DATA_URI_HEADER_CHARS + max_raw_payload_chars:
+    if len(reference) - start > MAX_DATA_URI_HEADER_CHARS + max_raw_payload_chars:
         raise _data_uri_limit_error(max_bytes, total_exceeded=remaining_total_bytes < per_item_limit)
 
-    comma = reference.find(",", 0, MAX_DATA_URI_HEADER_CHARS + 1)
+    comma = reference.find(",", start, start + MAX_DATA_URI_HEADER_CHARS + 1)
     if comma == -1:
         raise ValueError("data URI 格式无效")
-    header = reference[:comma].lstrip()
+    header = reference[start:comma]
     if header[:5].lower() != "data:":
         raise ValueError("data URI 格式无效")
     if len(reference) - comma - 1 > max_raw_payload_chars:
@@ -167,7 +188,8 @@ def _decode_data_uri(
     if not base64_encoded:
         raise ValueError("data URI 只支持 base64 编码")
 
-    payload = reference[comma + 1 :]
+    # 原始长度已确认有界，此时在线程中安全剥离首尾 Unicode 空白（含全角空格等）与内部 ASCII 空白。
+    payload = reference[comma + 1 :].strip()
     compact = payload.translate(_ASCII_WHITESPACE_DELETE)
     if len(compact) > max_b64_chars:
         raise _data_uri_limit_error(max_bytes, total_exceeded=remaining_total_bytes < per_item_limit)
@@ -266,102 +288,135 @@ def _anyio_cancel_scope_factory() -> Optional[Any]:
 
 
 async def _run_shielded(coro: Coroutine[Any, Any, _T]) -> _T:
-    """在独立 Task 中执行收尾协程，屏蔽 anyio 与原生 asyncio 取消直到清理完成再传播取消。"""
+    """在独立 Task 中执行收尾协程，屏蔽 anyio 与原生 asyncio 取消直到完成后再传播取消。"""
     work = asyncio.create_task(coro)
     cancel_scope = _anyio_cancel_scope_factory()
     shield_cm: contextlib.AbstractContextManager[Any] = (
         cancel_scope(shield=True) if cancel_scope is not None else contextlib.nullcontext()
     )
-    with shield_cm:
-        try:
-            result = await asyncio.shield(work)
-        except asyncio.CancelledError:
-            while not work.done():
-                try:
-                    await asyncio.shield(work)
-                except asyncio.CancelledError:
-                    continue
-                except BaseException:
-                    break
-            if not work.cancelled():
-                work.exception()
-            raise
-    if cancel_scope is not None:
-        # 退出 anyio shield 后让出一次事件循环检查点，把待投递的外部取消传播给调用方。
-        await asyncio.sleep(0)
-    return result
-
-
-async def _deferred_cleanup_loop() -> None:
-    """对因并发读租约暂时繁忙的未交接附件持续重试删除，直到租约释放。"""
-    global _deferred_cleanup_task
-    delay = _DEFERRED_REMOVE_INITIAL_DELAY
     cancelled = False
     try:
-        while _deferred_removals:
-            await asyncio.sleep(delay)
-            progress = False
-            for file_ref, (store, errors) in list(_deferred_removals.items()):
-                try:
-                    await disk_call(store.remove, file_ref)
-                except FileNotFoundError:
-                    _deferred_removals.pop(file_ref, None)
-                    progress = True
-                except FileBusyError:
-                    continue
-                except Exception:  # noqa: BLE001
-                    next_errors = errors + 1
-                    if next_errors >= _DEFERRED_REMOVE_MAX_ERRORS:
-                        logger.warning(
-                            "延迟清理未交接附件多次失败，停止重试: file_ref=%s",
-                            file_ref,
-                            exc_info=True,
-                        )
-                        _deferred_removals.pop(file_ref, None)
-                    else:
-                        _deferred_removals[file_ref] = (store, next_errors)
-                    continue
-                else:
-                    _deferred_removals.pop(file_ref, None)
-                    progress = True
-            delay = _DEFERRED_REMOVE_INITIAL_DELAY if progress else min(delay * 2, _DEFERRED_REMOVE_MAX_DELAY)
-    except asyncio.CancelledError:
-        cancelled = True
-        raise
-    finally:
-        if _deferred_cleanup_task is asyncio.current_task():
-            _deferred_cleanup_task = None
-        if not cancelled and _deferred_removals:
+        with shield_cm:
             try:
-                _deferred_cleanup_task = asyncio.create_task(_deferred_cleanup_loop())
-            except RuntimeError:
-                pass
+                return await asyncio.shield(work)
+            except asyncio.CancelledError:
+                cancelled = True
+                while not work.done():
+                    try:
+                        await asyncio.shield(work)
+                    except asyncio.CancelledError:
+                        continue
+                    except BaseException:
+                        break
+                if not work.cancelled():
+                    work.exception()
+                raise
+    finally:
+        if cancel_scope is not None and not cancelled:
+            # 退出 anyio shield 后无论正常返回还是抛普通异常，都让出一次检查点以传播外部取消。
+            await asyncio.sleep(0)
+
+
+async def _sync_call(function: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """通过 disk_call 在线程池执行同步步骤；已取消时不启动新工作，途中取消时零自旋等待收尾。"""
+    if _anyio_cancel_scope_factory() is not None:
+        await asyncio.sleep(0)
+    return await _run_shielded(disk_call(function, *args, **kwargs))
+
+
+def _deferred_cleanup_worker() -> None:
+    """独立守护线程消费者：对繁忙或遇暂时性错误的未交接附件持续退避重试，与事件循环解耦。"""
+    global _deferred_thread
+    delay = _DEFERRED_REMOVE_INITIAL_DELAY
+    while True:
+        with _deferred_cond:
+            if not _deferred_removals:
+                _deferred_thread = None
+                _deferred_cond.notify_all()
+                return
+            _deferred_cond.wait(timeout=delay)
+            items = list(_deferred_removals.items())
+            if not items:
+                _deferred_thread = None
+                _deferred_cond.notify_all()
+                return
+        progress = False
+        for file_ref, store in items:
+            try:
+                store.remove(file_ref)
+            except FileNotFoundError:
+                with _deferred_cond:
+                    _deferred_removals.pop(file_ref, None)
+                progress = True
+            except (FileBusyError, OSError):
+                continue
+            except Exception:  # noqa: BLE001
+                logger.warning("延迟清理未交接附件遇到异常，将继续退避重试: file_ref=%s", file_ref, exc_info=True)
+                continue
+            else:
+                with _deferred_cond:
+                    _deferred_removals.pop(file_ref, None)
+                progress = True
+        delay = _DEFERRED_REMOVE_INITIAL_DELAY if progress else min(delay * 2, _DEFERRED_REMOVE_MAX_DELAY)
 
 
 def _schedule_deferred_removal(store: FileStore, file_ref: str) -> None:
-    global _deferred_cleanup_task
-    _deferred_removals[file_ref] = (store, 0)
-    if _deferred_cleanup_task is None or _deferred_cleanup_task.done() or _deferred_cleanup_task.get_loop().is_closed():
-        _deferred_cleanup_task = asyncio.create_task(_deferred_cleanup_loop())
+    """线程安全地登记待清理附件；跨任意事件循环共享单一懒启动守护线程。"""
+    global _deferred_thread
+    with _deferred_cond:
+        _deferred_removals[file_ref] = store
+        if _deferred_thread is None or not _deferred_thread.is_alive():
+            thread = threading.Thread(
+                target=_deferred_cleanup_worker,
+                name="agent-file-deferred-cleanup",
+                daemon=True,
+            )
+            _deferred_thread = thread
+            thread.start()
+        else:
+            _deferred_cond.notify_all()
+
+
+def _wait_deferred_removals(timeout: float = 5.0) -> bool:
+    """等待后台延迟清理队列清空（主要供测试验证与优雅收尾使用）。"""
+    deadline = time.monotonic() + timeout
+    with _deferred_cond:
+        while _deferred_removals:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _deferred_cond.wait(timeout=remaining)
+        return True
+
+
+def _clear_deferred_removals(timeout: float = 2.0) -> None:
+    """清空延迟清理队列并等待守护线程退出（供测试夹具在释放数据库连接前调用）。"""
+    with _deferred_cond:
+        _deferred_removals.clear()
+        _deferred_cond.notify_all()
+        thread = _deferred_thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=timeout)
 
 
 async def _remove_file_with_retry(store: FileStore, file_ref: str) -> None:
-    """删除未交接附件；遇到并发读租约（FileBusyError）时短重试并转入后台延迟重试。"""
+    """删除未交接附件；遇到并发读租约或暂时性错误时短重试并转入后台线程持续退避清理。"""
     for attempt in range(len(_INLINE_BUSY_RETRY_DELAYS) + 1):
         try:
             await disk_call(store.remove, file_ref)
             return
         except FileNotFoundError:
             return
-        except FileBusyError:
+        except (FileBusyError, OSError):
             if attempt < len(_INLINE_BUSY_RETRY_DELAYS):
                 await asyncio.sleep(_INLINE_BUSY_RETRY_DELAYS[attempt])
                 continue
-            logger.warning("未交接附件存在并发读取租约，已转入后台延迟清理: file_ref=%s", file_ref)
+            logger.warning("未交接附件暂时无法删除，已转入后台持续退避清理: file_ref=%s", file_ref)
             _schedule_deferred_removal(store, file_ref)
             return
         except Exception:  # noqa: BLE001
-            logger.warning("清理未交接附件失败: file_ref=%s", file_ref, exc_info=True)
+            logger.warning("清理未交接附件遇到异常，已转入后台持续退避清理: file_ref=%s", file_ref, exc_info=True)
+            _schedule_deferred_removal(store, file_ref)
             return
 
 
@@ -389,7 +444,11 @@ async def discard_registered_files(file_refs: Sequence[str]) -> None:
     refs = list(file_refs)
 
     async def _do_discard() -> None:
-        file_service = await disk_call(get_file_service)
+        try:
+            file_service = await disk_call(get_file_service)
+        except Exception:  # noqa: BLE001
+            logger.warning("回滚清理时获取文件服务失败，跳过本次即时清理", exc_info=True)
+            return
         for file_ref in refs:
             await _remove_file_with_retry(file_service.store, file_ref)
 
@@ -411,7 +470,7 @@ async def _begin_tracked_upload(
         started.append(pair)
         return pair
 
-    return await disk_call(_start)
+    return await _sync_call(_start)
 
 
 async def _register_bytes_stream(
@@ -427,9 +486,9 @@ async def _register_bytes_stream(
         file_ref, transfer_id = await _begin_tracked_upload(store, session_id, name, mime_type, started)
         for offset in range(0, len(data), _CHUNK_SIZE):
             file_service.require_enabled()
-            await disk_call(store.append, file_ref, transfer_id, data[offset : offset + _CHUNK_SIZE])
+            await _sync_call(store.append, file_ref, transfer_id, data[offset : offset + _CHUNK_SIZE])
         file_service.require_enabled()
-        finished = await disk_call(store.finish, file_ref, transfer_id)
+        finished = await _sync_call(store.finish, file_ref, transfer_id)
         return {
             "file_ref": finished.file_ref,
             "name": finished.name,
@@ -461,22 +520,22 @@ async def _register_workspace_file(
     store: FileStore = file_service.store
     started: List[Tuple[str, str]] = []
     try:
-        handle, name, mime_type = await disk_call(_open_tracked)
+        handle, name, mime_type = await _sync_call(_open_tracked)
         file_ref, transfer_id = await _begin_tracked_upload(store, session_id, name, mime_type, started)
         total = 0
         while True:
-            chunk = await disk_call(handle.read, _CHUNK_SIZE)
+            chunk = await _sync_call(handle.read, _CHUNK_SIZE)
             if not chunk:
                 break
             total += len(chunk)
             if total > max_bytes:
                 raise ValueError(f"文件超过单文件上限（{_format_size_limit(max_bytes)}）")
             file_service.require_enabled()
-            await disk_call(store.append, file_ref, transfer_id, chunk)
+            await _sync_call(store.append, file_ref, transfer_id, chunk)
         if total <= 0:
             raise ValueError("回传文件的内容为空")
         file_service.require_enabled()
-        finished = await disk_call(store.finish, file_ref, transfer_id)
+        finished = await _sync_call(store.finish, file_ref, transfer_id)
         return {
             "file_ref": finished.file_ref,
             "name": finished.name,
@@ -510,7 +569,9 @@ async def _register_http_file(
     validate_url(reference, [])
     parsed = urlsplit(reference)
     name = sanitize_filename(unquote(parsed.path.rsplit("/", 1)[-1]))
-    mime_type = _normalize_mime_type(mimetypes.guess_type(parsed.path)[0] or "")
+    # 冷启动下 mimetypes.guess_type 会读取系统 MIME 表文件，放入线程池避免阻塞事件循环。
+    guessed_mime, _ = await asyncio.to_thread(mimetypes.guess_type, parsed.path)
+    mime_type = _normalize_mime_type(guessed_mime or "")
     store: FileStore = file_service.store
     started: List[Tuple[str, str]] = []
     try:
@@ -532,11 +593,11 @@ async def _register_http_file(
                     if total > max_bytes:
                         raise ValueError(f"文件超过单文件上限（{_format_size_limit(max_bytes)}）")
                     file_service.require_enabled()
-                    await disk_call(store.append, file_ref, transfer_id, chunk)
+                    await _sync_call(store.append, file_ref, transfer_id, chunk)
         if total <= 0:
             raise ValueError("下载到的文件内容为空")
         file_service.require_enabled()
-        finished = await disk_call(store.finish, file_ref, transfer_id)
+        finished = await _sync_call(store.finish, file_ref, transfer_id)
         return {
             "file_ref": finished.file_ref,
             "name": finished.name,
@@ -570,15 +631,16 @@ async def resolve_inbound_files(
         return []
     if len(references) > MAX_INBOUND_FILES:
         raise ValueError(f"单次传话最多登记 {MAX_INBOUND_FILES} 个文件")
+    starts: List[int] = []
     for reference in references:
         if not isinstance(reference, str) or not reference:
             raise ValueError("files 必须是非空文件引用组成的列表")
-        # 仅检查前 32 字符前缀，避免在事件循环里对巨型字符串整段 strip()。
-        head = reference[:32].lstrip()
-        if not head and (len(reference) > MAX_URL_LENGTH or not reference.strip()):
+        start = _find_non_whitespace_start(reference)
+        if start is None:
             raise ValueError("files 必须是非空文件引用组成的列表")
+        starts.append(start)
 
-    file_service = await disk_call(get_file_service)
+    file_service = await _sync_call(get_file_service)
     file_service.require_enabled()
     file_service.require_session(session_id)
     config = file_service.store.config
@@ -587,21 +649,17 @@ async def resolve_inbound_files(
     created: List[str] = []
     total_data_uri_bytes = 0
     try:
-        for reference in references:
-            head_lower = reference[:32].lstrip().lower()
-            if not head_lower:
-                # 预检已确保此处 len(reference) <= MAX_URL_LENGTH，可安全 strip。
-                reference = reference.strip()
-                head_lower = reference[:8].lower()
-            # 用前缀判定 scheme，避免把大体积 data URI 塞进 urllib.parse.urlsplit 的全局 128 槽 LRU。
-            if head_lower.startswith("data:"):
+        for reference, start in zip(references, starts, strict=True):
+            # 在固定非空白起点后探测 scheme，避免把大体积 data URI 塞进 urllib.parse.urlsplit 的全局 LRU。
+            scheme_probe = reference[start : start + 8].lower()
+            if scheme_probe.startswith("data:"):
                 remaining_total = MAX_TOTAL_DATA_URI_BYTES - total_data_uri_bytes
                 per_item_limit = min(max_bytes, MAX_DATA_URI_BYTES)
                 effective_max = min(per_item_limit, remaining_total)
                 if effective_max <= 0:
                     raise _data_uri_limit_error(max_bytes, total_exceeded=True)
                 max_raw_uri_chars = MAX_DATA_URI_HEADER_CHARS + _max_raw_data_uri_payload_chars(effective_max)
-                if len(reference) > max_raw_uri_chars:
+                if len(reference) - start > max_raw_uri_chars:
                     raise _data_uri_limit_error(max_bytes, total_exceeded=remaining_total < per_item_limit)
                 data, name, mime_type = await asyncio.to_thread(
                     _decode_data_uri,
@@ -611,20 +669,26 @@ async def resolve_inbound_files(
                 )
                 total_data_uri_bytes += len(data)
                 item = await _register_bytes_stream(file_service, session_id, name, mime_type, data)
-            elif head_lower.startswith(("http://", "https://")):
-                if len(reference) > MAX_URL_LENGTH + 32:
+            elif scheme_probe.startswith(("http://", "https://")):
+                if len(reference) - start > MAX_URL_LENGTH + _MAX_PREFIX_SCAN:
                     raise ValueError("外部附件 URL 过长")
                 item = await _register_http_file(
                     file_service,
                     session_id,
-                    reference.strip(),
+                    reference[start:].strip(),
                     max_bytes,
                     timeout=int(config.transfer_timeout),
                 )
             else:
-                if len(reference) > MAX_URL_LENGTH:
+                if len(reference) - start > MAX_URL_LENGTH:
                     raise ValueError("回传文件路径过长")
-                item = await _register_workspace_file(service, file_service, session_id, reference.strip(), max_bytes)
+                item = await _register_workspace_file(
+                    service,
+                    file_service,
+                    session_id,
+                    reference[start:].strip(),
+                    max_bytes,
+                )
             created.append(item["file_ref"])
             registered.append(item)
     except BaseException:
