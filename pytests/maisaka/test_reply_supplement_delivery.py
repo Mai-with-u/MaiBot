@@ -7,11 +7,15 @@ import pytest
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
-from src.common.data_models.message_component_data_model import ImageComponent
+from src.common.data_models.message_component_data_model import (
+    AtComponent,
+    ImageComponent,
+    TextComponent,
+)
 from src.common.data_models.reply_generation_data_models import LLMCompletionResult, ReplyGenerationResult
 from src.maisaka import reasoning_engine, reply_supplement
 from src.maisaka.builtin_tool import reply
-from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
+from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext, ResolvedReplyAttachments
 from src.maisaka.context.messages import ReferenceMessage
 
 
@@ -165,6 +169,227 @@ async def test_reply_keeps_delivered_segment_when_storage_fails(delivery: Simple
     assert result.metadata["sent_message_ids"] == ["sent"]
     (receipt,) = result.metadata["send_results"]
     assert receipt["success"] and receipt["post_delivery_errors"] == ["storage"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip_post_process", [False, True])
+async def test_pure_label_reply_text_is_stripped_not_sent(monkeypatch, delivery, skip_post_process):
+    """整条回复正文只是自编标签时在源头剥离：不发送、不进断句清理，也不报失败。"""
+    monkeypatch.setattr(
+        reply, "_invoke_before_post_process_hook",
+        AsyncMock(return_value=("[表情包: 傲娇,捂耳]", {
+            "skip_post_process": skip_post_process,
+            "enable_splitter": True,
+            "enable_chinese_typo": False,
+        })),
+    )
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime),
+        {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply",
+        target_message=delivery.target,
+    )
+
+    delivery.send.assert_not_awaited()
+    assert result.success
+    assert result.structured_content["reply_text"] == ""
+    assert result.structured_content["reply_segments"] == []
+    assert result.metadata["send_results"] == []
+    assert "表情包标签" in result.content
+
+
+@pytest.mark.asyncio
+async def test_label_line_stripped_before_post_processing(monkeypatch, delivery):
+    """多行回复只剥离整行标签，正文行照常走原有后处理与发送流程。"""
+    monkeypatch.setattr(
+        reply, "_invoke_before_post_process_hook",
+        AsyncMock(return_value=("好呀\n[表情包: 开心]\n哈哈", {
+            "skip_post_process": True,
+            "enable_splitter": False,
+            "enable_chinese_typo": False,
+        })),
+    )
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime),
+        {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply",
+        target_message=delivery.target,
+    )
+
+    delivery.send.assert_awaited_once()
+    assert delivery.send.await_args.kwargs["processed_plain_text"] == "好呀\n哈哈"
+    assert result.success
+    assert result.structured_content["reply_text"] == "好呀\n哈哈"
+    (receipt,) = result.metadata["send_results"]
+    assert receipt["success"] and receipt["segment"] == "好呀\n哈哈"
+
+
+@pytest.mark.asyncio
+async def test_pure_label_reply_with_supplement_sends_attachments_only(monkeypatch, delivery):
+    """正文全部为标签但带补充附件时，仅发送附件并按成功回执如实说明。"""
+    monkeypatch.setattr(
+        reply, "_invoke_before_post_process_hook",
+        AsyncMock(return_value=("[表情包: 开心]", {
+            "skip_post_process": True,
+            "enable_splitter": False,
+            "enable_chinese_typo": False,
+        })),
+    )
+    image = ImageComponent(binary_hash="image", binary_data=b"image")
+
+    async def supplement_runner():
+        plan = reply_supplement.ReplySupplementPlan.model_validate(
+            {"parts": [{"type": "pic", "source": "incoming", "index": 0}, {"type": "reply"}]}
+        )
+        resources = reply_supplement.SupplementResources(
+            messages={}, pictures={"incoming": [image]}, allow_at=False, allow_quote=False,
+            context_emojis={}, session_id="session",
+        )
+        return reply_supplement.resolve_supplement(plan, resources, {})
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply", target_message=delivery.target, supplement_runner=supplement_runner,
+    )
+
+    delivery.send.assert_awaited_once()
+    sent_sequence = delivery.send.await_args.kwargs["message_sequence"]
+    assert [type(component) for component in sent_sequence.components] == [ImageComponent]
+    assert result.success
+    assert result.structured_content["reply_text"] == "[图片，识别中.....]"
+
+
+@pytest.mark.asyncio
+async def test_label_only_residual_whitespace_is_treated_as_empty(monkeypatch, delivery):
+    """剥离标签后只剩空白行时同样按无正文处理，不误报发送失败。"""
+    monkeypatch.setattr(
+        reply, "_invoke_before_post_process_hook",
+        AsyncMock(return_value=("[表情包]\n\n\n[表情包]", {
+            "skip_post_process": True,
+            "enable_splitter": False,
+            "enable_chinese_typo": False,
+        })),
+    )
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime),
+        {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply",
+        target_message=delivery.target,
+    )
+
+    delivery.send.assert_not_awaited()
+    assert result.success
+    assert result.structured_content["reply_text"] == ""
+    assert "表情包标签" in result.content
+
+
+@pytest.mark.asyncio
+async def test_label_only_reply_with_attachment_free_supplement_returns_strip_receipt(monkeypatch, delivery):
+    """纯标签正文搭配只有 reply 占位（无实际附件）的补充器时，仍返回剥离说明的成功回执。"""
+    monkeypatch.setattr(
+        reply, "_invoke_before_post_process_hook",
+        AsyncMock(return_value=("[表情包: 开心]", {
+            "skip_post_process": True,
+            "enable_splitter": False,
+            "enable_chinese_typo": False,
+        })),
+    )
+
+    async def supplement_runner():
+        plan = reply_supplement.ReplySupplementPlan.model_validate({"parts": [{"type": "reply"}]})
+        resources = reply_supplement.SupplementResources(
+            messages={}, pictures={}, allow_at=False, allow_quote=False,
+            context_emojis={}, session_id="session",
+        )
+        return reply_supplement.resolve_supplement(plan, resources, {})
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply", target_message=delivery.target, supplement_runner=supplement_runner,
+    )
+
+    delivery.send.assert_not_awaited()
+    assert result.success
+    assert result.structured_content["reply_text"] == ""
+    assert "表情包标签" in result.content
+
+
+@pytest.mark.asyncio
+async def test_label_only_mentions_merge_into_first_attachment(monkeypatch, delivery):
+    """纯标签正文的 @ 前缀并入首个附件消息；无媒体附件时不单独发送 @ 消息。"""
+    monkeypatch.setattr(
+        reply, "_invoke_before_post_process_hook",
+        AsyncMock(return_value=("[表情包: 开心]", {
+            "skip_post_process": True,
+            "enable_splitter": False,
+            "enable_chinese_typo": False,
+        })),
+    )
+    image = ImageComponent(binary_hash="image", binary_data=b"image")
+
+    async def fake_resolve(self, attachments):
+        del attachments
+        return ResolvedReplyAttachments(
+            mentions=[AtComponent(target_user_id="user-1")],
+            images=[image],
+            emoji=None,
+        )
+
+    monkeypatch.setattr(BuiltinToolRuntimeContext, "resolve_reply_attachments", fake_resolve)
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime),
+        {"chat_anlyze": "发言指导", "msg_id": "incoming", "attach_at": {"user_id": "user-1"}, "attach_pic": {}},
+        call_id="reply",
+        target_message=delivery.target,
+    )
+
+    delivery.send.assert_awaited_once()
+    sent_components = delivery.send.await_args.kwargs["message_sequence"].components
+    assert [type(component) for component in sent_components] == [AtComponent, TextComponent, ImageComponent]
+    assert result.success
+
+
+@pytest.mark.asyncio
+async def test_label_only_partial_attachment_delivery_failure_is_reported(monkeypatch, delivery):
+    """纯标签回复的附件存在投递失败时如实返回失败，不因部分送达而豁免。"""
+    monkeypatch.setattr(
+        reply, "_invoke_before_post_process_hook",
+        AsyncMock(return_value=("[表情包: 开心]", {
+            "skip_post_process": True,
+            "enable_splitter": False,
+            "enable_chinese_typo": False,
+        })),
+    )
+    first_image = ImageComponent(binary_hash="image-1", binary_data=b"image-1")
+    second_image = ImageComponent(binary_hash="image-2", binary_data=b"image-2")
+
+    async def supplement_runner():
+        plan = reply_supplement.ReplySupplementPlan.model_validate(
+            {"parts": [
+                {"type": "pic", "source": "incoming", "index": 0},
+                {"type": "pic", "source": "incoming", "index": 1},
+                {"type": "reply"},
+            ]}
+        )
+        resources = reply_supplement.SupplementResources(
+            messages={}, pictures={"incoming": [first_image, second_image]}, allow_at=False, allow_quote=False,
+            context_emojis={}, session_id="session",
+        )
+        return reply_supplement.resolve_supplement(plan, resources, {})
+
+    delivery.send.side_effect = [_sent_message("first"), None]
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "incoming"},
+        call_id="reply", target_message=delivery.target, supplement_runner=supplement_runner,
+    )
+
+    assert delivery.send.await_count == 2
+    assert not result.success
 
 
 @pytest.mark.asyncio
