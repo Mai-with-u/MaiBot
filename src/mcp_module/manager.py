@@ -69,6 +69,7 @@ class MCPManager:
         self._server_configs: dict[str, MCPServerItemConfig] = {}
         self._tool_to_server: dict[str, str] = {}
         self._cached_tool_specs: Optional[Tuple[ToolSpec, ...]] = None
+        self._status_change_callbacks: List[Callable[[], None]] = []
 
     @classmethod
     async def from_app_config(
@@ -113,6 +114,65 @@ class MCPManager:
         """
 
         self._server_configs = {config.name.strip(): config for config in configs}
+        connection_results = await self._connect_batch(configs)
+
+        for config, connection, success in connection_results:
+            server_name = config.name.strip()
+            if not success:
+                error_detail = connection.last_error or "连接失败"
+                self._connection_errors[server_name] = error_detail
+                logger.warning(
+                    f"MCP 服务器连接失败: name={server_name} transport={config.transport} error={error_detail}"
+                )
+                continue
+
+            registered_tool_count = self._register_connection(server_name, connection)
+            console.print(
+                f"[success]✓ MCP 服务器 '{server_name}' 已连接[/success] "
+                f"[muted](工具 {registered_tool_count})[/muted]"
+            )
+        self._invalidate_tool_cache()
+
+    async def retry_failed_servers(self) -> None:
+        """只重建建连失败的服务器，已连接的健康服务器不受影响。
+
+        重试成功的服务器补注册进连接表与工具表并挂接断连回调；仍失败的
+        保留最新错误详情，等待下一轮退避或显式重载。
+        """
+
+        retry_configs = [self._server_configs[server_name] for server_name in self._connection_errors]
+        if not retry_configs:
+            return
+
+        connection_results = await self._connect_batch(retry_configs)
+        for config, connection, success in connection_results:
+            server_name = config.name.strip()
+            if not success:
+                error_detail = connection.last_error or "连接失败"
+                self._connection_errors[server_name] = error_detail
+                logger.warning(
+                    f"MCP 服务器重连失败: name={server_name} transport={config.transport} error={error_detail}"
+                )
+                continue
+
+            self._connection_errors.pop(server_name, None)
+            registered_tool_count = self._register_connection(server_name, connection)
+            console.print(
+                f"[success]✓ MCP 服务器 '{server_name}' 重连成功[/success] "
+                f"[muted](工具 {registered_tool_count})[/muted]"
+            )
+        self._invalidate_tool_cache()
+
+    async def _connect_batch(
+        self,
+        configs: list["MCPServerItemConfig"],
+    ) -> List[Tuple["MCPServerItemConfig", MCPConnection, bool]]:
+        """并行建连一批服务器，返回保持配置顺序的结果。
+
+        建连批次被取消时，先连同仍在建连的连接一起完成清理，再传播原始
+        异常，避免遗留半启动的子进程或会话。
+        """
+
         pending_connections: List[MCPConnection] = []
 
         async def connect_one(config: "MCPServerItemConfig") -> tuple["MCPServerItemConfig", MCPConnection, bool]:
@@ -141,40 +201,45 @@ class MCPManager:
             return config, connection, success
 
         try:
-            connection_results = await asyncio.gather(*(connect_one(config) for config in configs))
+            return await asyncio.gather(*(connect_one(config) for config in configs))
         except BaseException:
-            # 建连批次被取消时，已成功的连接尚未注册，但其持有任务仍在运行。
-            # 必须连同仍在建连的连接一起关闭，再传播原始异常。
-            await asyncio.shield(asyncio.gather(*(connection.close() for connection in pending_connections)))
+            # 已成功的连接尚未注册，但其持有任务仍在运行；先连同仍在建连
+            # 的连接一起完成清理，再传播原始异常
+            cleanup = asyncio.gather(*(connection.close() for connection in pending_connections))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
             raise
 
-        for config, connection, success in connection_results:
-            server_name = config.name.strip()
-            if not success:
-                error_detail = connection.last_error or "连接失败"
-                self._connection_errors[server_name] = error_detail
-                logger.warning(
-                    f"MCP 服务器连接失败: name={server_name} transport={config.transport} error={error_detail}"
-                )
-                continue
+    def _register_connection(self, server_name: str, connection: MCPConnection) -> int:
+        """登记已建连的服务器：注册工具并挂接断连回调。"""
 
-            self._connections[server_name] = connection
-            if connection._lifecycle_task is not None:
-                connection._lifecycle_task.add_done_callback(lambda _task: self._invalidate_tool_cache())
-            registered_tool_count = self._register_tools(server_name, connection)
-            console.print(
-                f"[success]✓ MCP 服务器 '{server_name}' 已连接[/success] "
-                f"[muted](工具 {registered_tool_count})[/muted]"
-            )
+        self._connections[server_name] = connection
+        if connection._lifecycle_task is not None:
+            connection._lifecycle_task.add_done_callback(lambda _task: self._on_connection_finished())
+        return self._register_tools(server_name, connection)
+
+    def _on_connection_finished(self) -> None:
+        """连接持有任务结束：失效工具缓存并通知状态订阅者。"""
+
         self._invalidate_tool_cache()
+        for callback in self._status_change_callbacks:
+            callback()
 
     def add_status_change_callback(self, callback: Callable[[], None]) -> None:
-        """在连接持有任务结束后通知订阅者刷新状态；须在管理器建连完成后调用。"""
+        """注册连接状态变化回调，在连接持有任务结束后被调用。
 
-        for connection in self._connections.values():
-            task = connection._lifecycle_task
-            if task is not None:
-                task.add_done_callback(lambda _task: callback())
+        须在管理器建连完成后调用；重试建连成功的新连接同样会触发通知。
+        """
+
+        self._status_change_callbacks.append(callback)
+
+    @property
+    def connection_errors(self) -> dict[str, str]:
+        """返回建连失败的服务器名到错误详情的映射。"""
+
+        return dict(self._connection_errors)
 
     def get_status_snapshot(self) -> dict[str, Any]:
         """返回可跨线程读取的纯数据连接状态快照。"""
