@@ -1385,17 +1385,22 @@ async def refresh_emoji_library(
         logger.error(f"手动刷新表情包库失败: {exc}")
         raise HTTPException(status_code=500, detail=f"刷新表情包库失败: {exc}") from exc
 
+    message = (
+        f"刷新完成：新注册 {result.registered_count} 个，"
+        f"清理失效记录 {result.removed_count} 条，"
+        f"当前可用 {result.available_count} 个"
+    )
+    if not result.index_backfill_ok:
+        message += "（向量索引补算失败，可稍后重试）"
+
     return EmojiMaintenanceRefreshResponse(
         success=True,
-        message=(
-            f"刷新完成：新注册 {result.registered_count} 个，"
-            f"清理失效记录 {result.removed_count} 条，"
-            f"当前可用 {result.available_count} 个"
-        ),
+        message=message,
         scanned_candidates=result.scanned_candidates,
         registered_count=result.registered_count,
         skipped_count=result.skipped_count,
         failed_count=result.failed_count,
         removed_count=result.removed_count,
         available_count=result.available_count,
+        index_backfill_ok=result.index_backfill_ok,
     )

@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { I18nextProvider } from 'react-i18next'
+import { createInstance } from 'i18next'
+import { I18nextProvider, initReactI18next } from 'react-i18next'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '@/i18n'
@@ -118,8 +119,14 @@ describe('EmojiQuickSettings', () => {
     })
   })
 
-  it('英文语言包尚未同步时回退到可读默认值而不展示原始键名', async () => {
-    await i18n.changeLanguage('en')
+  it('目标语言缺失词条时回退到可读默认值而不展示原始键名', async () => {
+    const isolatedI18n = createInstance()
+    await isolatedI18n.use(initReactI18next).init({
+      lng: 'en',
+      fallbackLng: false,
+      resources: { en: { translation: {} } },
+      interpolation: { escapeValue: false },
+    })
     hoisted.refreshEmojiLibraryMock.mockResolvedValue({
       success: true,
       message: 'ignored',
@@ -130,7 +137,23 @@ describe('EmojiQuickSettings', () => {
       removed_count: 1,
       available_count: 20,
     })
-    renderQuickSettings()
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+    render(
+      <I18nextProvider i18n={isolatedI18n}>
+        <QueryClientProvider client={queryClient}>
+          <EmojiQuickSettings
+            maxCount={64}
+            autoRegister={true}
+            replaceWhenFull={true}
+            checkInterval={10}
+            onSaved={vi.fn().mockResolvedValue(undefined)}
+            onRefreshed={vi.fn().mockResolvedValue(undefined)}
+          />
+        </QueryClientProvider>
+      </I18nextProvider>
+    )
 
     expect(screen.getByLabelText('检查间隔（分钟）')).toHaveValue(10)
     expect(screen.getByText('0 表示关闭自动检查')).toBeInTheDocument()
@@ -164,34 +187,38 @@ describe('EmojiQuickSettings', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('刷新失败')
     })
 
-    // 3. 再次保存成功，应清除旧刷新错误
+    // 3. 再次保存成功，应先确认保存成功再校验错误告警已清除
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
     await waitFor(() => {
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(hoisted.toastMock).toHaveBeenCalledWith({ title: '表情包设置已保存' })
     })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('切换语言为英文时本地化展示维护文案和刷新结果计数', async () => {
-    i18n.addResourceBundle(
-      'en',
-      'translation',
-      {
-        emojiMaintenance: {
-          checkIntervalLabel: 'Check interval (min)',
-          checkIntervalTitle:
-            'How often (in minutes) to check the emoji library; 0 disables automatic checks',
-          checkIntervalHint: '0 disables automatic checks',
-          refreshButton: 'Refresh emoji library',
-          refreshing: 'Refreshing…',
-          refreshSuccessTitle: 'Emoji library refreshed',
-          refreshSuccessDescription:
-            'Refresh complete: {{registered}} registered, {{removed}} stale removed, {{available}} available',
+    const isolatedI18n = createInstance()
+    await isolatedI18n.use(initReactI18next).init({
+      lng: 'en',
+      fallbackLng: false,
+      resources: {
+        en: {
+          translation: {
+            emojiMaintenance: {
+              checkIntervalLabel: 'Check interval (min)',
+              checkIntervalTitle:
+                'How often (in minutes) to check the emoji library; 0 disables automatic checks',
+              checkIntervalHint: '0 disables automatic checks',
+              refreshButton: 'Refresh emoji library',
+              refreshing: 'Refreshing…',
+              refreshSuccessTitle: 'Emoji library refreshed',
+              refreshSuccessDescription:
+                'Refresh complete: {{registered}} registered, {{removed}} stale removed, {{available}} available',
+            },
+          },
         },
       },
-      true,
-      true
-    )
-    await i18n.changeLanguage('en')
+      interpolation: { escapeValue: false },
+    })
     hoisted.refreshEmojiLibraryMock.mockResolvedValue({
       success: true,
       message: '后端固定中文文案不应直接展示',
@@ -202,7 +229,23 @@ describe('EmojiQuickSettings', () => {
       removed_count: 1,
       available_count: 20,
     })
-    renderQuickSettings()
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+    render(
+      <I18nextProvider i18n={isolatedI18n}>
+        <QueryClientProvider client={queryClient}>
+          <EmojiQuickSettings
+            maxCount={64}
+            autoRegister={true}
+            replaceWhenFull={true}
+            checkInterval={10}
+            onSaved={vi.fn().mockResolvedValue(undefined)}
+            onRefreshed={vi.fn().mockResolvedValue(undefined)}
+          />
+        </QueryClientProvider>
+      </I18nextProvider>
+    )
 
     expect(screen.getByLabelText('Check interval (min)')).toHaveValue(10)
     expect(screen.getByText('0 disables automatic checks')).toBeInTheDocument()

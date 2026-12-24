@@ -251,6 +251,7 @@ def test_emoji_webui_stats_and_manual_refresh_endpoints(
             "failed_count": 0,
             "removed_count": 1,
             "available_count": 15,
+            "index_backfill_ok": True,
         }
         assert captured_limits == [12]
 
@@ -445,3 +446,137 @@ async def test_run_emoji_maintenance_once_reconciles_deletions_without_dropping_
     assert manager.get_emoji_by_hash("hash-repub-during") is not None
     assert manager.get_emoji_by_hash("hash-new") is not None
     assert result.available_count == 4
+
+
+@pytest.mark.asyncio
+async def test_load_active_registered_hashes_skips_unresolvable_row(
+    isolated_emoji_env: tuple[Engine, EmojiManager],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, manager = isolated_emoji_env
+    valid_path = tmp_path / "ok.png"
+    valid_path.write_bytes(_png_bytes((10, 20, 30)))
+
+    with Session(engine) as session:
+        session.add(
+            Images(
+                image_hash="hash-bad-path",
+                description="bad",
+                full_path="bad://path",
+                image_type=ImageType.EMOJI,
+                is_registered=True,
+                is_banned=False,
+                no_file_flag=False,
+            )
+        )
+        session.add(
+            Images(
+                image_hash="hash-ok",
+                description="ok",
+                full_path=str(valid_path),
+                image_type=ImageType.EMOJI,
+                is_registered=True,
+                is_banned=False,
+                no_file_flag=False,
+            )
+        )
+        session.commit()
+
+    def fake_resolve(raw_path: object) -> Path | None:
+        if str(raw_path) == "bad://path":
+            raise OSError("invalid path")
+        return valid_path
+
+    monkeypatch.setattr(emoji_manager_module, "_resolve_existing_emoji_path", fake_resolve)
+    assert manager._load_active_registered_hashes() == {"hash-ok"}
+
+
+def test_remove_emojis_by_hash_clears_publish_version(
+    isolated_emoji_env: tuple[Engine, EmojiManager],
+    tmp_path: Path,
+) -> None:
+    _engine, manager = isolated_emoji_env
+    path = tmp_path / "drop.png"
+    path.write_bytes(_png_bytes((10, 20, 30)))
+    emoji = MaiEmoji(full_path=path)
+    emoji.file_hash = "hash-drop"
+    emoji.description = "drop"
+    emoji.emotion = ["drop"]
+
+    manager.publish_registered_emoji(emoji)
+    assert "hash-drop" in manager._hash_publish_versions
+
+    manager.remove_emojis_by_hash(["hash-drop"])
+    assert manager.get_emoji_by_hash("hash-drop") is None
+    assert "hash-drop" not in manager._hash_publish_versions
+
+
+@pytest.mark.asyncio
+async def test_refresh_reports_index_backfill_failure_and_committed_counts_on_error(
+    isolated_emoji_env: tuple[Engine, EmojiManager],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _engine, manager = isolated_emoji_env
+
+    async def failing_backfill() -> None:
+        raise RuntimeError("index boom")
+
+    monkeypatch.setattr("src.emoji_system.semantic_match.backfill_emoji_index", failing_backfill)
+    result = await manager.run_emoji_maintenance_once(scan_new=False, check_integrity=False)
+    assert result.index_backfill_ok is False
+
+    monkeypatch.setattr(emoji_manager_module, "emoji_manager", manager)
+    app = FastAPI()
+    app.include_router(emoji_routes.router, prefix="/api/webui")
+    with TestClient(app) as client:
+        resp = client.post("/api/webui/emoji/maintenance/refresh?limit=0")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["index_backfill_ok"] is False
+        assert "向量索引补算失败" in body["message"]
+
+    scan_calls = 0
+
+    def always_conflicting_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
+        nonlocal scan_calls
+        scan_calls += 1
+        manager._catalog_version += 1
+        return {}, 2, 0, 0.0, 0.0
+
+    monkeypatch.setattr(manager, "_scan_registered_emojis", always_conflicting_scan)
+    with pytest.raises(RuntimeError, match="已提交：新注册 0 个，清理失效记录 6 条"):
+        await manager.run_emoji_maintenance_once(scan_new=False, check_integrity=True, raise_on_error=True)
+
+
+@pytest.mark.asyncio
+async def test_get_emoji_description_inplace_restore_bumps_publish_version(
+    isolated_emoji_env: tuple[Engine, EmojiManager],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _engine, manager = isolated_emoji_env
+    png_data = _png_bytes((30, 60, 90))
+    missing_path = tmp_path / "gone.png"
+    missing_path.write_bytes(png_data)
+    restored_path = tmp_path / "restored.png"
+    restored_path.write_bytes(png_data)
+
+    emoji = MaiEmoji(full_path=missing_path)
+    emoji.file_hash = "hash-restore"
+    emoji.description = "开心"
+    emoji.emotion = ["开心"]
+    manager.publish_registered_emoji(emoji)
+    missing_path.unlink()
+    version_before = manager._hash_publish_versions["hash-restore"]
+
+    restored_emoji = MaiEmoji(full_path=restored_path)
+    restored_emoji.file_hash = "hash-restore"
+
+    async def fake_ensure_saved(*_args: object, **_kwargs: object) -> MaiEmoji:
+        return restored_emoji
+
+    monkeypatch.setattr(manager, "ensure_emoji_saved", fake_ensure_saved)
+    await manager.get_emoji_description(emoji_bytes=png_data, emoji_hash="hash-restore")
+    assert manager._hash_publish_versions["hash-restore"] > version_before
+    assert manager.get_emoji_by_hash("hash-restore").full_path == restored_path

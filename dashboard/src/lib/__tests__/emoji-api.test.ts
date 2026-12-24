@@ -362,27 +362,45 @@ describe('refreshEmojiLibrary', () => {
     })
   })
 
-  it('英文语言包尚未同步时回退到可读默认错误文案', async () => {
+  it('目标语言缺失词条时回退到可读默认错误文案', async () => {
+    const previousBundle = i18n.getResourceBundle('en', 'translation')
+    const isolatedBundle = structuredClone(
+      previousBundle && typeof previousBundle === 'object' ? previousBundle : {}
+    ) as Record<string, unknown>
+    delete isolatedBundle.emojiMaintenance
+    i18n.removeResourceBundle('en', 'translation')
+    i18n.addResourceBundle('en', 'translation', isolatedBundle, false, true)
     await i18n.changeLanguage('en')
-    postMock.mockResolvedValue({
-      success: true,
-      message: 'ignored',
-      scanned_candidates: 0,
-      registered_count: 0,
-      skipped_count: 0,
-      failed_count: 0,
-      removed_count: 0,
-      available_count: 0,
-    })
+    try {
+      postMock.mockResolvedValue({
+        success: true,
+        message: 'ignored',
+        scanned_candidates: 0,
+        registered_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        removed_count: 0,
+        available_count: 0,
+      })
 
-    await refreshEmojiLibrary()
-    expect(postMock).toHaveBeenCalledWith('/api/webui/emoji/maintenance/refresh', {
-      errorMessage: '刷新表情包库失败',
-    })
-    await i18n.changeLanguage('zh')
+      await refreshEmojiLibrary()
+      expect(postMock).toHaveBeenCalledWith('/api/webui/emoji/maintenance/refresh', {
+        errorMessage: '刷新表情包库失败',
+      })
+    } finally {
+      i18n.removeResourceBundle('en', 'translation')
+      if (previousBundle && typeof previousBundle === 'object') {
+        i18n.addResourceBundle('en', 'translation', previousBundle, false, true)
+      }
+      await i18n.changeLanguage('zh')
+    }
   })
 
   it('切换界面语言后使用对应语言的兜底错误文案', async () => {
+    const previousBundle = i18n.getResourceBundle('en', 'translation')
+    const restoredBundle = structuredClone(
+      previousBundle && typeof previousBundle === 'object' ? previousBundle : {}
+    ) as Record<string, unknown>
     i18n.addResourceBundle(
       'en',
       'translation',
@@ -391,22 +409,29 @@ describe('refreshEmojiLibrary', () => {
       true
     )
     await i18n.changeLanguage('en')
-    postMock.mockResolvedValue({
-      success: true,
-      message: 'ignored',
-      scanned_candidates: 0,
-      registered_count: 0,
-      skipped_count: 0,
-      failed_count: 0,
-      removed_count: 0,
-      available_count: 0,
-    })
+    try {
+      postMock.mockResolvedValue({
+        success: true,
+        message: 'ignored',
+        scanned_candidates: 0,
+        registered_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        removed_count: 0,
+        available_count: 0,
+      })
 
-    await refreshEmojiLibrary()
-    expect(postMock).toHaveBeenCalledWith('/api/webui/emoji/maintenance/refresh', {
-      errorMessage: 'Failed to refresh emoji library',
-    })
-    await i18n.changeLanguage('zh')
+      await refreshEmojiLibrary()
+      expect(postMock).toHaveBeenCalledWith('/api/webui/emoji/maintenance/refresh', {
+        errorMessage: 'Failed to refresh emoji library',
+      })
+    } finally {
+      i18n.removeResourceBundle('en', 'translation')
+      if (previousBundle && typeof previousBundle === 'object') {
+        i18n.addResourceBundle('en', 'translation', restoredBundle, false, true)
+      }
+      await i18n.changeLanguage('zh')
+    }
   })
 
   it('手动刷新失败时向上抛出 ApiError', async () => {
