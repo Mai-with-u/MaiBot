@@ -287,3 +287,114 @@ async def test_stop_waits_for_write_and_cleans_up_even_before_dispatch_starts(mo
     assert await pending
     assert not manager._inbound_dispatch_tasks
     assert not manager._inbound_pending_keys
+
+
+@pytest.mark.asyncio
+async def test_stopped_runtime_during_storage_is_refetched_for_register_and_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale_chat = SimpleNamespace(
+        _running=True,
+        stop_pending=False,
+        chat_stream=SimpleNamespace(is_group_session=False),
+        register_message=AsyncMock(side_effect=AssertionError("旧运行时已停止时不应再调用 register_message")),
+    )
+    fresh_chat = SimpleNamespace(
+        _running=True,
+        stop_pending=False,
+        chat_stream=SimpleNamespace(is_group_session=False),
+        register_message=AsyncMock(),
+    )
+
+    get_chat = AsyncMock(side_effect=[stale_chat, fresh_chat])
+    monkeypatch.setattr(processor.heartflow_manager, "get_or_create_heartflow_chat", get_chat)
+    monkeypatch.setattr(processor.chat_pause_state, "is_paused", lambda *_: False)
+
+    async def store_and_stop_old(_msg: object) -> None:
+        stale_chat._running = False
+        stale_chat.stop_pending = True
+
+    monkeypatch.setattr(processor.MessageUtils, "store_message_to_db_async", store_and_stop_old)
+    on_incoming = AsyncMock()
+    monkeypatch.setattr("src.services.memory_flow_service.memory_automation_service.on_incoming_message", on_incoming)
+    monkeypatch.setattr(processor.chat_manager, "get_session_name", lambda _: "test")
+    monkeypatch.setattr(processor.Person, "has_unchanged_registration", lambda **_: True)
+
+    message = Mock(
+        message_id="msg-1",
+        session_id="session-1",
+        platform="qq",
+        processed_plain_text="hello",
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="user", user_nickname="nick"), group_info=None),
+    )
+    await processor.HeartFCMessageReceiver().process_message(message)
+
+    assert get_chat.await_count == 2
+    fresh_chat.register_message.assert_awaited_once_with(message)
+    on_incoming.assert_awaited_once_with(message)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_runtime_stop_during_register_refetches_and_handles_policy_denial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    concurrent_stopped_chat = SimpleNamespace(
+        _running=True,
+        stop_pending=False,
+        chat_stream=SimpleNamespace(is_group_session=False),
+    )
+
+    async def fail_on_stop(_msg: object) -> None:
+        concurrent_stopped_chat._running = False
+        raise RuntimeError("聊天运行时已停止")
+
+    concurrent_stopped_chat.register_message = AsyncMock(side_effect=fail_on_stop)
+    get_chat = AsyncMock(side_effect=[concurrent_stopped_chat, processor.HeartflowPolicyDeniedError("blocked")])
+    monkeypatch.setattr(processor.heartflow_manager, "get_or_create_heartflow_chat", get_chat)
+    monkeypatch.setattr(processor.chat_pause_state, "is_paused", lambda *_: False)
+    monkeypatch.setattr(processor.MessageUtils, "store_message_to_db_async", AsyncMock())
+    on_incoming = AsyncMock()
+    monkeypatch.setattr("src.services.memory_flow_service.memory_automation_service.on_incoming_message", on_incoming)
+    monkeypatch.setattr(processor.chat_manager, "get_session_name", lambda _: "test")
+    monkeypatch.setattr(processor.Person, "has_unchanged_registration", lambda **_: True)
+
+    message = Mock(
+        message_id="msg-2",
+        session_id="session-2",
+        platform="qq",
+        processed_plain_text="hello",
+        message_info=SimpleNamespace(user_info=SimpleNamespace(user_id="user", user_nickname="nick"), group_info=None),
+    )
+    await processor.HeartFCMessageReceiver().process_message(message)
+
+    assert get_chat.await_count == 2
+    on_incoming.assert_awaited_once_with(message)
+
+
+def test_deduplicator_ordered_dict_and_platform_io_dead_code_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.platform_io import dedupe as dedupe_module
+    from src.platform_io.drivers.base import PlatformIODriver
+    from src.platform_io.route_key_factory import RouteKeyFactory
+    from src.platform_io.types import DeliveryStatus
+
+    now = 100.0
+    monkeypatch.setattr(dedupe_module.time, "monotonic", lambda: now)
+    deduper = dedupe_module.MessageDeduplicator(ttl_seconds=10.0, max_entries=2)
+    assert not hasattr(deduper, "_expire_heap")
+    assert deduper.mark_seen("a") is True
+    now += 1.0
+    assert deduper.mark_seen("b") is True
+    assert deduper.mark_seen("a") is False
+    now += 1.0
+    assert deduper.mark_seen("c") is True
+    assert deduper.has_seen("a") is False
+    assert deduper.has_seen("b") is True
+    now += 15.0
+    assert deduper.has_seen("b") is False
+    assert deduper.has_seen("c") is False
+
+    assert not hasattr(DeliveryStatus, "PENDING")
+    assert not hasattr(RouteKey, "to_dedupe_scope")
+    assert not hasattr(RouteKeyFactory, "from_platform")
+    assert not hasattr(PlatformIODriver, "emit_inbound")
+    assert not hasattr(PlatformIOManager, "build_route_key_from_message_dict")

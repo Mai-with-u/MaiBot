@@ -16,7 +16,6 @@ logger = get_logger("ConfigBase")
 
 # 只按源文件和类保留提取后的字段说明与额外方法名，源码和 AST 用完即丢。
 _FILE_CLASS_DOCS_CACHE: Dict[str, Dict[str, Tuple[Dict[str, str], Tuple[str, ...]]]] = {}
-_FIELD_DOCS_CACHE: Dict[Tuple[type, bool], Dict[str, str]] = {}
 
 
 def _extract_class_node_docs(class_node: ast.ClassDef) -> Tuple[Dict[str, str], Tuple[str, ...]]:
@@ -82,39 +81,35 @@ class AttrDocBase:
 
     @classmethod
     def get_class_field_docs(cls) -> Dict[str, str]:
-        return dict(cls._cached_field_docs(cls, False))
+        if "field_docs" in cls.__dict__:
+            return dict(cls.field_docs)
+        return cls._extract_field_docs()
 
     @classmethod
-    def _cached_field_docs(cls, owner: type, allow_extra_methods: bool) -> Dict[str, str]:
-        cache_key = (owner, allow_extra_methods)
-        cached = _FIELD_DOCS_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-
+    def _extract_field_docs(cls) -> Dict[str, str]:
         docs: Dict[str, str] = {}
-        for base in reversed(owner.__mro__):
-            if base in (owner, AttrDocBase, ConfigBase, BaseModel, object):
+        for base in reversed(cls.__mro__):
+            if base in (cls, AttrDocBase, ConfigBase, BaseModel, object):
                 continue
             if issubclass(base, AttrDocBase):
                 docs.update(base.field_docs)
 
         try:
-            source_file = inspect.getfile(owner)
+            source_file = inspect.getfile(cls)
         except (OSError, TypeError):
             source_file = ""
 
         if source_file:
             file_docs = AttrDocBase._get_file_class_docs(source_file)
-            entry = file_docs.get(owner.__qualname__)
+            entry = file_docs.get(cls.__qualname__)
             if entry is not None:
                 own_docs, extra_methods = entry
-                if not allow_extra_methods and extra_methods:
+                if extra_methods:
                     raise AttributeError(
                         f"Methods are not allowed in AttrDocBase subclasses except model_post_init, found {extra_methods[0]}"
                     ) from None
                 docs.update(own_docs)
 
-        _FIELD_DOCS_CACHE[cache_key] = docs
         return docs
 
     @classmethod
@@ -155,7 +150,7 @@ class ConfigBase(BaseModel, AttrDocBase):
         super().__pydantic_init_subclass__(**kwargs)
         cls._validate_field_annotations()
         # 为每个子类分配独立 dict，避免共享基类可变字典导致互相覆盖
-        cls.field_docs = dict(cls._cached_field_docs(cls, False))
+        cls.field_docs = cls._extract_field_docs()
 
     @classmethod
     def from_dict(cls, attribute_data: AttributeData, data: Mapping[str, Any]):

@@ -14,3 +14,7 @@ display_name = "对话分析参考"
 advanced = true
 description = "对话局面与关键事实的消息文案；分析内容来自 reply 工具的 chat_anlyze。"
 
+[reply_intent_guidance]
+display_name = "回复意图指引"
+advanced = true
+description = "本轮回复意图与核心方向的消息文案，明确归属于当前 Bot 自身；内容来自 reply 工具的 reply_intent。"

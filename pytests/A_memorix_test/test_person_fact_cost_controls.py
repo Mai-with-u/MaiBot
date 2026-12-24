@@ -1,10 +1,59 @@
 from pathlib import Path
+from threading import get_ident
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, cast
 
 import pytest
 
 from src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
+from src.A_memorix.core.runtime.services.feedback_correction_service import MemoryFeedbackCorrectionService
 from src.A_memorix.core.storage.metadata_store import MetadataStore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["", "reported", "exception"])
+async def test_profile_refresh_queue_database_operations_run_in_worker(failure: str) -> None:
+    loop_thread = get_ident()
+    calls = []
+
+    def fetch(**kwargs):
+        assert get_ident() != loop_thread
+        calls.append("fetch")
+        return [{"person_id": "person-1", "requested_at": 123.0}]
+
+    def mark(status: str, person_id: str, error: str = "", *, requested_at: float):
+        assert get_ident() != loop_thread
+        assert person_id == "person-1" and requested_at == 123.0
+        if status == "failed":
+            assert error == failure
+        calls.append(status)
+        return True
+
+    async def refresh(person_id: str, **kwargs):
+        assert get_ident() == loop_thread
+        if failure == "exception":
+            raise RuntimeError(failure)
+        return {"success": not failure, "error": failure, "profile_version": 1}
+
+    store = SimpleNamespace(
+        fetch_person_profile_refresh_batch=fetch,
+        mark_person_profile_refresh_running=lambda *args, **kwargs: mark("running", *args, **kwargs),
+        mark_person_profile_refresh_done=lambda *args, **kwargs: mark("done", *args, **kwargs),
+        mark_person_profile_refresh_failed=lambda *args, **kwargs: mark("failed", *args, **kwargs),
+    )
+    kernel = SimpleNamespace(
+        metadata_store=store,
+        person_profile_service=object(),
+        refresh_person_profile=refresh,
+        _cfg=lambda key, default: default,
+    )
+    service = MemoryFeedbackCorrectionService(cast(SDKMemoryKernel, kernel))
+    result = await service._process_feedback_profile_refresh_batch(limit=1, max_retry=3)
+
+    assert calls == ["fetch", "running", "failed" if failure else "done"]
+    assert result["processed"] == 1
+    assert result["failed"] == int(bool(failure))
+    assert result["refreshed"] == int(not failure)
 
 
 class _FakeMetadataStore:
@@ -42,9 +91,7 @@ class _FakeMetadataStore:
         return payload
 
     def update_paragraph_metadata(self, paragraph_hash: str, patch: Dict[str, Any], *, merge: bool):
-        self.paragraph_metadata_updates.append(
-            {"paragraph_hash": paragraph_hash, "patch": dict(patch), "merge": merge}
-        )
+        self.paragraph_metadata_updates.append({"paragraph_hash": paragraph_hash, "patch": dict(patch), "merge": merge})
         return dict(patch)
 
     def enqueue_person_profile_refresh(
@@ -118,6 +165,21 @@ def _build_kernel(tmp_path, config: Dict[str, Any]) -> tuple[SDKMemoryKernel, _F
 
 
 @pytest.mark.asyncio
+async def test_automated_writeback_cannot_claim_manual_trust_without_evidence(tmp_path) -> None:
+    kernel, store = _build_kernel(tmp_path, config={})
+    result = await kernel.ingest_text(
+        external_id="fake-manual",
+        source_type="person_fact",
+        text="测试用户喜欢猫。",
+        person_ids=["person-1"],
+        chat_id="stream",
+        metadata={"writeback_source": "memory_flow_service", "fact_claim": {"trust": "manual_confirmed"}},
+    )
+    assert result["detail"] == "attribution_insufficient"
+    assert not store.fact_claims and not store.paragraphs
+
+
+@pytest.mark.asyncio
 async def test_person_fact_ingest_skips_episode_and_debounces_profile_refresh(tmp_path) -> None:
     kernel, metadata_store = _build_kernel(tmp_path, config={})
 
@@ -128,10 +190,11 @@ async def test_person_fact_ingest_skips_episode_and_debounces_profile_refresh(tm
         person_ids=["person-1"],
         participants=["测试用户"],
         metadata={
-            "writeback_source": "memory_flow_service",
+            "writeback_source": "manual",
             "evidence_source": "user_supported",
             "fact_claim": {
                 "authority": "manual",
+                "trust": "manual_confirmed",
                 "stability": "stable",
                 "profile_section": "stable_facts",
             },
@@ -165,7 +228,7 @@ async def test_only_explicit_manual_confirmation_promotes_person_fact_to_stable(
         text="测试用户喜欢猫。",
         person_ids=["person-1"],
         metadata={
-            "writeback_source": "memory_flow_service",
+            "writeback_source": "manual",
             "evidence_source": "user_supported",
             "fact_claim": {
                 "trust": "manual_confirmed",

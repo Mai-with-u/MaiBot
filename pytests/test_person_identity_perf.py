@@ -17,6 +17,11 @@ from src.person_info.identity import invalidate_alias_cache
 from src.person_info.person_info import Person
 
 
+@pytest.mark.parametrize("platform", ["qq", "adapter-qq"])
+def test_person_id_preserves_historical_database_key(platform: str) -> None:
+    assert identity.person_id_for(platform, "1001") == "1bc8b8291fd69e22a81527169ba22c7d"
+
+
 def _alias_payload() -> str:
     return json.dumps(
         {

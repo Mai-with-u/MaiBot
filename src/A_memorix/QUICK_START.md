@@ -114,7 +114,6 @@ active_window_hours = 72
 max_refresh_per_cycle = 50
 top_k_evidence = 12
 evidence_classification_max_tokens = 1200
-evidence_classification_temperature = 0.1
 
 [memory]
 enabled = true
@@ -202,7 +201,6 @@ python src/A_memorix/scripts/import_lpmm_json.py data/a-memorix/imports/source/l
 python src/A_memorix/scripts/convert_lpmm.py -i data/a-memorix/imports/source/lpmm/<数据集> -o data/a-memorix/imports/converted/<数据集>
 python src/A_memorix/scripts/migrate_chat_history.py --help
 python src/A_memorix/scripts/migrate_maibot_memory.py --help
-python src/A_memorix/scripts/migrate_person_memory_points.py --help
 ```
 
 ## 5. 核心 Tool 调用

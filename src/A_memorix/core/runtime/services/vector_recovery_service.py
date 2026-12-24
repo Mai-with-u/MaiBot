@@ -11,6 +11,7 @@ import uuid
 
 import numpy as np
 
+from src.common.atomic_file import replace_file
 from src.common.logger import get_logger
 
 from ...storage import ReadOnlyVectorStoreView, VectorStoreIntegrityError
@@ -65,18 +66,24 @@ class MemoryVectorRecoveryService(KernelServiceBase):
     def _v1_valid_hashes_for_pool(self, pool: str) -> List[str]:
         if self.metadata_store is None:
             raise RuntimeError("V1 向量对账时 MetadataStore 尚未连接")
+        pool_token = str(pool or "").strip().lower()
+        if pool_token not in {"single", "paragraph", "graph"}:
+            raise ValueError(f"未知 V1 向量池类型: {pool}")
         hashes_by_type: Dict[str, List[str]] = {}
         for item_type, table in (("paragraph", "paragraphs"), ("entity", "entities"), ("relation", "relations")):
+            if pool_token == "paragraph" and item_type != "paragraph":
+                continue
+            if pool_token == "graph" and item_type == "paragraph":
+                continue
             active_filter = self._active_row_filter_sql(table)
             hashes_by_type[item_type] = [
                 str(row["hash"])
-                for row in self.metadata_store.query(
+                for row in self.metadata_store.iter_query(
                     f"SELECT hash FROM {table} WHERE {active_filter} ORDER BY hash ASC"
                 )
-                if str(row.get("hash", "") or "").strip()
+                if str(row["hash"] or "").strip()
             ]
 
-        pool_token = str(pool or "").strip().lower()
         if pool_token == "paragraph":
             return hashes_by_type["paragraph"]
         if pool_token == "graph":
@@ -85,8 +92,6 @@ class MemoryVectorRecoveryService(KernelServiceBase):
                 for item_type in ("entity", "relation")
                 for hash_value in hashes_by_type[item_type]
             ]
-        if pool_token != "single":
-            raise ValueError(f"未知 V1 向量池类型: {pool}")
 
         owner_counts: Dict[str, int] = {}
         for values in hashes_by_type.values():
@@ -110,7 +115,7 @@ class MemoryVectorRecoveryService(KernelServiceBase):
         candidate["updated_at"] = time.time()
         tmp_path = path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(candidate, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, path)
+        replace_file(tmp_path, path)
 
     @classmethod
     def _stage_at_least(cls, current: str, target: str) -> bool:

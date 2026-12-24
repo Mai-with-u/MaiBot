@@ -645,7 +645,7 @@
       "scopeShared": "Shared",
       "concurrencyBadge": "Concurrency {{active}}/{{max}}",
       "planTitle": "Execution plan",
-      "tokensBadge": "{{count}} tokens",
+      "tokensBadge": "{{formattedCount}} tokens",
       "permissionRequests": "Pending permission requests",
       "permissionTitle": "Tool permission approval",
       "allowOnce": "Allow once",

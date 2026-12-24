@@ -230,12 +230,14 @@ async def initialize_storage_async(plugin: Any) -> None:
         dimension=detected_dimension,
         quantization_type=quantization_type,
         data_dir=data_dir / "vectors" / "paragraph",
+        index_cache_mib=int(plugin.get_config("embedding.paragraph_index_cache_mib", 0)),
     )
     plugin.paragraph_vector_store.min_train_threshold = plugin.get_config("embedding.min_train_threshold", 40)
     plugin.graph_vector_store = VectorStore(
         dimension=detected_dimension,
         quantization_type=quantization_type,
         data_dir=data_dir / "vectors" / "graph",
+        index_cache_mib=int(plugin.get_config("embedding.graph_index_cache_mib", 0)),
     )
     plugin.graph_vector_store.min_train_threshold = plugin.get_config("embedding.min_train_threshold", 40)
     vector_pools_cfg = plugin.get_config("retrieval.vector_pools", {}) or {}
@@ -263,6 +265,8 @@ async def initialize_storage_async(plugin: Any) -> None:
     plugin.graph_store = GraphStore(
         matrix_format=matrix_format,
         data_dir=data_dir / "graph",
+        snapshot_retention=int(plugin.get_config("storage.graph_snapshot_retention", 2)),
+        snapshot_tmp_max_age_hours=int(plugin.get_config("storage.graph_snapshot_tmp_max_age_hours", 24)),
     )
     logger.debug("图存储初始化完成")
 

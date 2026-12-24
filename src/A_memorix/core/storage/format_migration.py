@@ -18,6 +18,7 @@ import time
 from src.common.logger import get_logger
 
 from ..utils.io import atomic_write
+from .vector_metadata import read_vector_metadata
 
 logger = get_logger("A_Memorix.FormatMigration")
 
@@ -356,7 +357,7 @@ def _load_vector_metadata_from_pickle(path: Path) -> Dict[str, Any]:
 
 
 def _validate_vector_metadata_json(path: Path) -> None:
-    _prepare_vector_metadata_payload(_read_json_dict(path), path)
+    _prepare_vector_metadata_payload(read_vector_metadata(path, header_only=True), path)
 
 
 def _recover_vector_metadata_from_backup(vector_dir: Path, json_path: Path, backups: List[Path]) -> Dict[str, Any]:

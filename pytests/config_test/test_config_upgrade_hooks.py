@@ -38,36 +38,25 @@ def test_migrate_talk_rules_to_default_group(old_version, old_switch, expected_e
     assert not apply_config_upgrade_hooks(data, "bot_config.toml", "8.16.18", "8.16.18").migrated
 
 
-def test_removed_expression_selection_mode_upgrade_hook():
-    config_data = {"expression": {"expression_selection_mode": "vector"}}
-
-    result = apply_config_upgrade_hooks(
-        config_data,
-        config_name="bot_config.toml",
-        old_ver="8.14.39",
-        new_ver="8.14.40",
-    )
+def test_expression_defaults_reset_once_and_remove_old_mode():
+    config_data = {
+        "expression": {
+            "expression_checked_only": True,
+            "expression_self_reflect": True,
+            "expression_selection_mode": "vector",
+        },
+        "webui": {"host": "127.0.0.1", "port": 8001},
+    }
+    result = apply_config_upgrade_hooks(config_data, "bot_config.toml", "8.14.39", "8.15.62")
 
     assert result.migrated is True
-    assert result.data["expression"]["expression_selection_mode"] == "vector_intent"
-    assert result.reason == "8.14.40:expression.expression_selection_mode"
-
-
-def test_removed_expression_selection_mode_hook_preserves_supported_modes():
-    config_data = {"expression": {"expression_selection_mode": "legacy"}}
-
-    result = apply_config_upgrade_hooks(
-        config_data,
-        config_name="bot_config.toml",
-        old_ver="8.14.39",
-        new_ver="8.14.40",
-    )
-
-    assert result.migrated is False
-    assert result.data["expression"]["expression_selection_mode"] == "legacy"
-
-
-def test_expression_defaults_reset_once_and_remove_old_mode():
+    assert result.data["expression"] == {
+        "expression_checked_only": False,
+        "expression_self_reflect": True,
+        "use_vector_expression": False,
+    }
+    assert "http" not in result.data
+    assert result.data["webui"] == {"host": "127.0.0.1", "port": 8001}
     config_data = {
         "expression": {
             "expression_checked_only": True,
@@ -310,3 +299,15 @@ def test_planner_message_steering_moves_to_reply_timing():
     assert "planner_message_steering" not in result.data["experimental"]
     assert result.data["chat"]["reply_timing"]["planner_message_steering"] is True
     assert result.reason == "8.15.37:chat.reply_timing.planner_message_steering"
+
+
+def test_label_legacy_model_types_handles_missing_models_key():
+    result = apply_config_upgrade_hooks(
+        {"model_task_config": {"replyer": {"model_list": []}}},
+        config_name="model_config.toml",
+        old_ver="1.17.16",
+        new_ver="1.17.17",
+    )
+
+    assert result.migrated is False
+    assert result.reason == ""

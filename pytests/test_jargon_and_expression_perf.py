@@ -551,3 +551,22 @@ def test_index_payload_cache_enforces_ttl_and_lru(tmp_path: Path, monkeypatch: p
         assert paths[2] in expression_index_module._index_payload_cache
     finally:
         expression_index_module.clear_index_payload_cache()
+
+
+def test_jargon_evidence_rejects_ambiguous_message_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+
+    from src.learners import jargon_miner
+
+    rows = [
+        SimpleNamespace(platform="qq", message_id="1", session_id=chat, raw_content=chat)
+        for chat in ["other", "current"]
+    ]
+    session = SimpleNamespace(exec=lambda statement: SimpleNamespace(all=lambda: rows))
+    monkeypatch.setattr(jargon_miner, "get_db_session", lambda **kwargs: nullcontext(session))
+    monkeypatch.setattr(jargon_miner.MessageUtils, "from_db_record_msg_to_MaiSeq", lambda raw: raw)
+    monkeypatch.setattr(jargon_miner, "extract_learning_text", lambda sequence: sequence)
+    refs = [[{"platform": "qq", "message_id": "1"}]]
+    miner = jargon_miner.JargonMiner.__new__(jargon_miner.JargonMiner)
+    assert miner._load_evidence_contexts("词条", refs, {"current"}) == ["[1] current"]
+    assert miner._load_evidence_contexts("词条", refs, {"current", "other"}) == []

@@ -248,11 +248,16 @@ async def _invoke_send_hook(
     return hook_result, message
 
 
-def _inherit_platform_io_route_metadata(target_stream: BotChatSession) -> Dict[str, object]:
+def _inherit_platform_io_route_metadata(
+    target_stream: BotChatSession,
+    *,
+    resolved_transport_user_id: Optional[str] = None,
+) -> Dict[str, object]:
     """从目标会话继承 Platform IO 路由元数据。
 
     Args:
         target_stream: 当前消息要发送到的会话对象。
+        resolved_transport_user_id: 可选的预解析私聊传输用户 ID；未传入时同步回退解析。
 
     Returns:
         Dict[str, object]: 可安全透传到出站消息 ``additional_config`` 中的
@@ -279,13 +284,30 @@ def _inherit_platform_io_route_metadata(target_stream: BotChatSession) -> Dict[s
         inherited_metadata["platform_io_target_group_id"] = normalized_group_id
 
     if target_stream.user_id and (normalized_user_id := str(target_stream.user_id).strip()):
-        from src.person_info.identity import resolve_private_transport_user
+        if resolved_transport_user_id is None:
+            from src.person_info.identity import resolve_private_transport_user
 
-        inherited_metadata["platform_io_target_user_id"] = resolve_private_transport_user(
-            target_stream.platform, normalized_user_id, target_stream.account_id, target_stream.scope,
-        )
+            resolved_transport_user_id = resolve_private_transport_user(
+                target_stream.platform, normalized_user_id, target_stream.account_id, target_stream.scope,
+            )
+        inherited_metadata["platform_io_target_user_id"] = resolved_transport_user_id
 
     return inherited_metadata
+
+
+async def _resolve_private_transport_user_async(target_stream: BotChatSession) -> Optional[str]:
+    """在工作线程解析私聊目标传输身份，避免别名库读取阻塞事件循环。"""
+    if not target_stream.user_id or not (normalized_user_id := str(target_stream.user_id).strip()):
+        return None
+    from src.person_info.identity import resolve_private_transport_user
+
+    return await asyncio.to_thread(
+        resolve_private_transport_user,
+        target_stream.platform,
+        normalized_user_id,
+        target_stream.account_id,
+        target_stream.scope,
+    )
 
 
 def _build_binary_component_from_base64(component_type: str, raw_data: str) -> StandardMessageComponents:
@@ -483,6 +505,8 @@ def _build_outbound_session_message(
     processed_plain_text: str = "",
     reply_message: Optional[MaiMessage] = None,
     selected_expressions: Optional[List[int]] = None,
+    *,
+    resolved_transport_user_id: Optional[str] = None,
 ) -> Optional[SessionMessage]:
     """根据目标会话构建待发送的内部消息对象。
 
@@ -524,7 +548,6 @@ def _build_outbound_session_message(
     current_time = time.time()
     # 适配器的异步回送可能只有临时 ID，同一毫秒发送的多条消息也要能独立定位。
     message_id = f"send_api_{uuid4().hex}"
-    anchor_message = reply_message.deepcopy() if reply_message is not None else None
 
     group_info: Optional[GroupInfo] = None
     if target_stream.group_id:
@@ -542,7 +565,10 @@ def _build_outbound_session_message(
             group_name=group_name,
         )
 
-    additional_config: Dict[str, object] = _inherit_platform_io_route_metadata(target_stream)
+    additional_config: Dict[str, object] = _inherit_platform_io_route_metadata(
+        target_stream,
+        resolved_transport_user_id=resolved_transport_user_id,
+    )
     if selected_expressions is not None:
         additional_config["selected_expressions"] = selected_expressions
 
@@ -566,7 +592,7 @@ def _build_outbound_session_message(
     outbound_message.processed_plain_text = processed_plain_text.strip() or _build_processed_plain_text(
         outbound_message
     )
-    outbound_message.reply_to = anchor_message.message_id if anchor_message is not None else None
+    outbound_message.reply_to = reply_message.message_id if reply_message is not None else None
     message_flags = _detect_outbound_message_flags(outbound_message.raw_message)
     outbound_message.is_emoji = message_flags["is_emoji"]
     outbound_message.is_picture = message_flags["is_picture"]
@@ -1031,15 +1057,20 @@ async def _send_to_target_with_message(
         if show_log:
             logger.debug(f"[SendService] 发送{_describe_message_sequence(message_sequence)}消息到 {stream_id}")
 
-        if _chat_manager.get_session_by_session_id(stream_id) is None:
-            await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, stream_id)
+        target_stream = _chat_manager.get_session_by_session_id(stream_id)
+        if target_stream is None:
+            target_stream = await asyncio.to_thread(_chat_manager.get_existing_session_by_session_id, stream_id)
 
+        resolved_transport_user_id = (
+            await _resolve_private_transport_user_async(target_stream) if target_stream is not None else None
+        )
         outbound_message = _build_outbound_session_message(
             message_sequence=message_sequence,
             stream_id=stream_id,
             processed_plain_text=processed_plain_text,
             reply_message=reply_message,
             selected_expressions=selected_expressions,
+            resolved_transport_user_id=resolved_transport_user_id,
         )
         if outbound_message is None:
             return None

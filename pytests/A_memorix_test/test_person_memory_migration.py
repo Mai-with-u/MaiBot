@@ -39,6 +39,14 @@ def test_memory_identity_facts_evidence_profiles_and_vectors_merge(tmp_path: Pat
                 "VALUES (?,1,?,1,9999999999,?)", (person, user, json.dumps([old_claim if person == source else target_claim])),
             )
             conn.execute("INSERT INTO person_profile_active_persons VALUES ('group',?,?,1)", (user, person))
+        conn.execute("INSERT INTO observed_person_names VALUES ('qq','group','alias',?)", (source,))
+        conn.execute("INSERT INTO identity_binding_conflicts VALUES ('qq','old',?,'audit')", (source,))
+        conn.execute("INSERT INTO person_fact_verification(paragraph_hash,person_id,fact,revision,state,proof) "
+                     "VALUES ('paragraph',?,'fact','old','verified','proof')", (source,))
+    store.hold_writeback_candidate("old", source, {
+        "text": "我喜欢猫", "external_id": f"person_fact:{source}", "person_ids": [source], "chat_id": "old-session",
+        "metadata": {"platform": "qq", "evidence_message_ids": ["m1"]},
+    })
     store.close()
     database = tmp_path / "metadata.db"
     context = {"platform": "qq", "source": "old", "target": "new", "source_person": source, "target_person": target,
@@ -88,4 +96,11 @@ def test_memory_identity_facts_evidence_profiles_and_vectors_merge(tmp_path: Pat
         ref = conn.execute("SELECT * FROM external_memory_refs").fetchone()
         assert ref["external_id"] == f"person_fact:{target}:hash"
         assert json.loads(ref["metadata_json"])["claim_ids"] == [new_claim]
+        assert conn.execute("SELECT person_id FROM observed_person_names").fetchone()[0] == target
+        assert tuple(conn.execute("SELECT user_id,expected_id FROM identity_binding_conflicts").fetchone()) == ("new", target)
+        assert tuple(conn.execute("SELECT person_id,state,proof FROM person_fact_verification").fetchone()) == (target, "pending", "")
+        candidate = conn.execute("SELECT * FROM person_writeback_candidates").fetchone()
+        assert candidate["person_id"] == target and candidate["id"] != "old"
+        assert json.loads(candidate["payload"])["chat_id"] == "new-session"
+        assert json.loads(candidate["payload"])["person_ids"] == [target]
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()

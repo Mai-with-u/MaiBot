@@ -148,6 +148,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     """会话级别的 Maisaka 运行时。"""
 
     _focus_group: Optional["FocusGroupRuntime"] = None
+    _running: bool = False
     stop_pending: bool = False
 
     _STATE_RUNNING: Literal["running"] = "running"
@@ -548,31 +549,37 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self.stop_pending = True
         self._running = False
         self._message_turn_scheduler.close()
-        # 先向普通推理循环发出取消，再等待 Focus、学习器或子代理的清理。
-        # 否则后台服务退出期间仍可能继续规划和调用即将销毁的插件。
-        if self._internal_loop_task is not None:
-            self._internal_loop_task.cancel()
-        await focus_mode_manager.detach(self)
-        self._fixed_message_debouncer.consume()
-        self._mark_message_turn_unscheduled()
-        self._cancel_deferred_message_turn_task()
-        self._cancel_wait_timeout_task()
-        await self._cancel_trimmed_history_learning_task()
-        await self._stop_background_subagents()
-        while not self._internal_turn_queue.empty():
-            _ = self._internal_turn_queue.get_nowait()
+        # 先向普通推理循环发出取消并等待其收尾退出，再等待 Focus、学习器或子代理的清理。
+        # 否则后台服务退出期间仍可能继续规划和调用即将销毁的插件，或新建孤儿后台任务。
+        loop_error: Optional[Exception] = None
+        try:
+            if self._internal_loop_task is not None:
+                self._internal_loop_task.cancel()
+                try:
+                    await self._internal_loop_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    loop_error = exc
+                finally:
+                    self._internal_loop_task = None
+        finally:
+            await focus_mode_manager.detach(self)
+            self._fixed_message_debouncer.consume()
+            self._mark_message_turn_unscheduled()
+            self._cancel_deferred_message_turn_task()
+            self._cancel_wait_timeout_task()
+            await self._cancel_trimmed_history_learning_task()
+            await self._stop_background_subagents()
+            while not self._internal_turn_queue.empty():
+                _ = self._internal_turn_queue.get_nowait()
 
-        if self._internal_loop_task is not None:
-            try:
-                await self._internal_loop_task
-            except asyncio.CancelledError:
-                pass
-            finally:
-                self._internal_loop_task = None
+            await self._tool_registry.close()
+            remove_stage_status(self.session_id)
+            self.stop_pending = False
 
-        await self._tool_registry.close()
-        remove_stage_status(self.session_id)
-        self.stop_pending = False
+        if loop_error is not None:
+            raise loop_error
 
         logger.debug(f"{self.log_prefix} Maisaka 运行时已停止")
 
@@ -1133,7 +1140,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         except asyncio.CancelledError:
             return
         finally:
-            self._deferred_message_turn_task = None
+            if self._deferred_message_turn_task is asyncio.current_task():
+                self._deferred_message_turn_task = None
 
     def _update_message_trigger_state(self, message: SessionMessage) -> None:
         """补齐消息中的 @/提及 标记，并在命中时启用强制触发。"""
@@ -1285,6 +1293,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         model_task_name: str = "planner",
         response_format: RespFormat | None = None,
         tool_definitions: Optional[Sequence[ToolDefinitionInput]] = None,
+        tool_provider_types: Optional[Sequence[str]] = None,
         include_parent_context: bool = True,
     ) -> ChatResponse:
         """运行一个可选继承父上下文的临时子代理，并在完成后立即销毁。"""
@@ -1317,6 +1326,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             request_kind=request_kind,
             response_format=response_format,
             tool_definitions=[] if tool_definitions is None else tool_definitions,
+            tool_provider_types=[] if tool_definitions is None else tool_provider_types,
             max_context_size=context_message_limit,
             preselected_history=(sub_agent_history, selection_reason) if selected_parent_context else None,
         )
@@ -1369,7 +1379,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             tool_call.call_id
             for message in selected_history
             if isinstance(message, ModelOutputContextMessage)
-            for tool_call in message.tool_calls
+            for tool_call in message.tool_call_refs
             if tool_call.func_name == "tool_search" and tool_call.call_id
         }
         discovered_tool_names: set[str] = set()
@@ -1480,7 +1490,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
     def _schedule_message_turn(self) -> None:
         """为当前待处理消息安排一次内部 turn。"""
-        if self._focus_group is not None:
+        if not self._running or self._focus_group is not None:
             return
         self._message_turn_scheduler.schedule_message_turn()
 
@@ -1720,6 +1730,9 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         if not context_messages:
             await report_skip("没有可用于学习的裁切消息")
             return
+        if not self._running:
+            await report_skip("运行时已停止")
+            return
         enable_expression_learning = self._enable_expression_learning
         enable_jargon_learning = self._enable_jargon_learning
         enable_high_frequency_learning = enable_expression_learning or enable_jargon_learning
@@ -1880,7 +1893,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 changed = False
             finally:
                 item["contents"] = contents
-                await publish("running")
+                if item["status"] != "cancelled":
+                    await publish("running")
             return changed
 
         await publish("running")
