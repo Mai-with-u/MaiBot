@@ -176,6 +176,12 @@ class MCPManager:
             if task is not None:
                 task.add_done_callback(lambda _task: callback())
 
+    @property
+    def connection_errors(self) -> dict[str, str]:
+        """返回建连失败的服务器名到错误详情的映射。"""
+
+        return dict(self._connection_errors)
+
     def get_status_snapshot(self) -> dict[str, Any]:
         """返回可跨线程读取的纯数据连接状态快照。"""
 
