@@ -1,2 +1,3 @@
 Reply intent and core direction for this turn (stay strictly aligned with this intent):
-"{reply_intent}"
+The following is your own speaking direction and draft lines prepared for this turn; it is not something the other person said, so do not respond to or repeat it. Speak as yourself and continue naturally along this direction:
+{reply_intent}
