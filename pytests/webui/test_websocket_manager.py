@@ -1,11 +1,12 @@
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, List
 
 import asyncio
 import json
 import logging
+import sys
 import threading
 import time
 
@@ -192,6 +193,31 @@ async def test_unified_ws_manager_atomic_topic_subscribers_and_chat_convergence(
     assert len(errors) == 1
 
     await manager.disconnect("c1")
+
+
+def test_log_subscriber_check_tolerates_partially_initialized_manager_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 复现 #2649：manager 模块因循环导入已进 sys.modules，但模块级单例尚未创建。
+    partial_module = ModuleType(ws_manager_module.__name__)
+    monkeypatch.setitem(sys.modules, ws_manager_module.__name__, partial_module)
+
+    assert logger_module._has_log_subscribers() is False
+
+    handler = WebSocketLogHandler()
+    errors: List[logging.LogRecord] = []
+    handler.handleError = lambda record: errors.append(record)  # type: ignore[method-assign]
+    handler.emit(logging.LogRecord("t", logging.INFO, __file__, 1, "msg", (), None))
+    assert errors == []
+
+    # 单例创建后，订阅判定继续委托给管理器本身。
+    monkeypatch.setattr(
+        partial_module,
+        "websocket_manager",
+        SimpleNamespace(has_log_subscribers=lambda: True),
+        raising=False,
+    )
+    assert logger_module._has_log_subscribers() is True
 
 
 @pytest.mark.asyncio

@@ -260,7 +260,9 @@ def _has_log_subscribers() -> bool:
     manager_module = sys.modules.get("src.webui.routers.websocket.manager")
     if manager_module is None:
         return False
-    return manager_module.websocket_manager.has_log_subscribers()
+    # 循环导入时 manager 模块已进 sys.modules 但模块级单例尚未创建，此时必然没有订阅者。
+    websocket_manager = getattr(manager_module, "websocket_manager", None)
+    return websocket_manager is not None and websocket_manager.has_log_subscribers()
 
 
 async def stop_ws_broadcasts() -> None:
