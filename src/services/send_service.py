@@ -18,6 +18,7 @@ from uuid import uuid4
 import asyncio
 import base64
 import hashlib
+import re
 import time
 
 from src.chat.message_receive.chat_manager import BotChatSession
@@ -652,6 +653,49 @@ def _ensure_reply_component(
     message.raw_message.components.insert(0, _build_reply_component(reply_message_id, reply_message))
 
 
+# 入站表情（message.py 的 _process_emoji_component）与出站表情组件
+# （builtin_tool/context.py 的 load_emoji_attachment）都渲染为「[表情包: 描述]」，
+# 模型会模仿这一形状在回复正文里自编标签文字（提示词层禁令实测拦不住）。
+# 因此出站链路只做整段匹配剥离：文本段恰好是「[表情包]」或「[表情包: 任意不含 ] 的描述]」
+# 两种形状之一时才剥掉；部分包含标签的长文本（如「好呀[表情包: 开心]」）是正常正文，必须原样保留。
+_EMOJI_LABEL_TEXT_PATTERN = re.compile(r"\[表情包(?::[^\]]*)?\]")
+
+
+def _strip_model_emoji_label_text(message: SessionMessage) -> bool:
+    """剥离模型在回复正文里自编的整段表情包标签文本。
+
+    剥离后同步重建纯文本摘要与出站标记，保证日志、数据库写入和 Maisaka 历史
+    记录的都是与实际发送一致的内容。
+
+    Args:
+        message: 待发送的内部消息对象。
+
+    Returns:
+        bool: 剥离后消息仍保有组件可发送时返回 True；整条消息只剩标签文本时返回 False。
+    """
+    remaining_components: List[StandardMessageComponents] = []
+    stripped_labels: List[str] = []
+    for component in message.raw_message.components:
+        label_text = component.text.strip() if isinstance(component, TextComponent) else ""
+        if label_text and _EMOJI_LABEL_TEXT_PATTERN.fullmatch(label_text):
+            stripped_labels.append(label_text)
+            continue
+        remaining_components.append(component)
+
+    if not stripped_labels:
+        return True
+
+    logger.info(f"[SendService] 消息 {message.message_id} 剥离模型自编的表情包标签文本: {stripped_labels}")
+    message.raw_message.components = remaining_components
+    # 纯文本摘要必须与剩余组件一致，避免日志、入库与历史里残留已剥离的标签。
+    message.processed_plain_text = _build_processed_plain_text(message)
+    message_flags = _detect_outbound_message_flags(message.raw_message)
+    message.is_emoji = message_flags["is_emoji"]
+    message.is_picture = message_flags["is_picture"]
+    message.is_command = message_flags["is_command"]
+    return bool(remaining_components)
+
+
 async def _prepare_message_for_platform_io(
     message: SessionMessage,
     *,
@@ -898,6 +942,10 @@ async def _send_via_platform_io(
         show_log = bool(before_kwargs["show_log"])
     raw_reply_message_id = before_kwargs.get("reply_message_id", reply_message_id)
     reply_message_id = None if raw_reply_message_id in {None, ""} else str(raw_reply_message_id)
+
+    if not _strip_model_emoji_label_text(message):
+        logger.info(f"[SendService] 消息 {message.message_id} 剥离表情包标签后已无可发送内容，跳过发送")
+        return None
 
     platform_io_manager = get_platform_io_manager()
     await platform_io_manager.ensure_send_pipeline_ready()
