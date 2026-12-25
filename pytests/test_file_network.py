@@ -1,6 +1,6 @@
 """文件下载网络层测试：URL 规范化防 SSRF、受信任来源匹配、重定向校验与压缩响应处理。"""
 
-from typing import Any, List, Tuple
+from typing import Any, AsyncIterator, List, Sequence, Tuple
 
 from aiohttp import web
 
@@ -38,6 +38,25 @@ async def local_http_server() -> Any:
 
     async def handle_multi_gzip(request: web.Request) -> web.Response:
         body = b"".join(gzip.compress(f"m{i:02d}|".encode()) for i in range(64))
+        return web.Response(body=body, headers={"Content-Encoding": "gzip"})
+
+    async def handle_gzip_trailing_zero(request: web.Request) -> web.Response:
+        return web.Response(
+            body=gzip.compress(b"gzip-single-zero") + b"\x00",
+            headers={"Content-Encoding": "gzip"},
+        )
+
+    async def handle_gzip_trailing_zeros_chunked(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(status=200, headers={"Content-Encoding": "gzip"})
+        await resp.prepare(request)
+        await resp.write(gzip.compress(b"gzip-chunked-zeros"))
+        await resp.write(b"\x00\x00")
+        await resp.write(b"\x00\x00\x00")
+        await resp.write_eof()
+        return resp
+
+    async def handle_gzip_padded_multi(request: web.Request) -> web.Response:
+        body = gzip.compress(b"part1-") + (b"\x00" * 4) + gzip.compress(b"part2") + (b"\x00" * 2)
         return web.Response(body=body, headers={"Content-Encoding": "gzip"})
 
     async def handle_many_tiny_gzip(request: web.Request) -> web.Response:
@@ -190,6 +209,9 @@ async def local_http_server() -> Any:
     app.router.add_get("/中文", handle_echo_raw)
     app.router.add_get("/forced-gzip", handle_forced_gzip)
     app.router.add_get("/multi-gzip", handle_multi_gzip)
+    app.router.add_get("/gzip-trailing-zero", handle_gzip_trailing_zero)
+    app.router.add_get("/gzip-trailing-zeros-chunked", handle_gzip_trailing_zeros_chunked)
+    app.router.add_get("/gzip-padded-multi", handle_gzip_padded_multi)
     app.router.add_get("/many-tiny-gzip", handle_many_tiny_gzip)
     app.router.add_get("/empty-valid-gzip", handle_empty_valid_gzip)
     app.router.add_get("/zero-byte-gzip", handle_zero_byte_gzip)
@@ -439,6 +461,9 @@ async def test_download_chunks_preserves_signed_urls_and_handles_compression_saf
     assert b"".join(await collect("/forced-gzip")) == b"forced-gzip-body"
     expected_multi = b"".join(f"m{i:02d}|".encode() for i in range(64))
     assert b"".join(await collect("/multi-gzip")) == expected_multi
+    assert b"".join(await collect("/gzip-trailing-zero")) == b"gzip-single-zero"
+    assert b"".join(await collect("/gzip-trailing-zeros-chunked")) == b"gzip-chunked-zeros"
+    assert b"".join(await collect("/gzip-padded-multi")) == b"part1-part2"
     callback_ran_during_gzip = False
     loop = asyncio.get_running_loop()
     collected_tiny: List[bytes] = []
@@ -633,3 +658,82 @@ async def test_download_chunks_redirect_rfc3986_and_total_timeout(local_http_ser
     with pytest.raises(TimeoutError):
         async for _ in network.download_chunks(f"{origin}/redirect-slow", [origin], timeout=1):
             pass
+
+
+@pytest.mark.asyncio
+async def test_iter_decompressed_chunks_gzip_zero_padding_matches_stdlib() -> None:
+    async def feed(chunks: Sequence[bytes]) -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            yield chunk
+
+    async def decompress_stream(chunks: Sequence[bytes], encoding: str = "gzip") -> List[bytes]:
+        return [piece async for piece in network._iter_decompressed_chunks(feed(chunks), encoding)]
+
+    member_a = gzip.compress(b"hello")
+    member_b = gzip.compress(b" world")
+    empty_member = gzip.compress(b"")
+
+    # 1. 单字节/多字节 0x00 填充、跨分片零填充、以及 0x00 填充后紧跟合法新成员均与 stdlib gzip.decompress 一致。
+    valid_cases: List[Tuple[Sequence[bytes], str]] = [
+        ([member_a + b"\x00"], "gzip"),
+        ([member_a + b"\x00"], "x-gzip"),
+        ([member_a + (b"\x00" * 16)], "gzip"),
+        ([member_a] + [b"\x00" * 4] * 16, "gzip"),
+        ([member_a, b"\x00", b"\x00\x00", b"\x00"], "gzip"),
+        ([member_a + b"\x00\x00", b"\x00" * 6], "gzip"),
+        ([member_a + b"\x00" + member_b], "gzip"),
+        ([member_a + (b"\x00" * 8) + member_b + (b"\x00" * 4)], "gzip"),
+        ([member_a + b"\x00", b"\x00\x00", b"\x00" + member_b, b"\x00"], "gzip"),
+        ([bytes([byte]) for byte in (member_a + (b"\x00" * 3) + member_b + (b"\x00" * 2))], "gzip"),
+        ([member_a + member_b], "gzip"),
+        ([empty_member + b"\x00"], "gzip"),
+        ([empty_member + b"\x00" + member_a], "gzip"),
+    ]
+    for chunks, encoding in valid_cases:
+        raw_payload = b"".join(chunks)
+        expected = gzip.decompress(raw_payload)
+        assert b"".join(await decompress_stream(chunks, encoding)) == expected
+
+    # 2. 跨分块上限的大成员 + 零填充 + 后续成员：每块输出仍严格受限 <= _CHUNK_SIZE 且完整还原。
+    large_raw = b"A" * (network._CHUNK_SIZE + 17)
+    large_member = gzip.compress(large_raw)
+    large_payload = large_member + (b"\x00" * 5) + member_b + (b"\x00" * 3)
+    split_at = len(large_member) + 2
+    large_pieces = await decompress_stream([large_payload[:split_at], large_payload[split_at:]])
+    assert all(len(piece) <= network._CHUNK_SIZE for piece in large_pieces)
+    assert b"".join(large_pieces) == gzip.decompress(large_payload) == large_raw + b" world"
+
+    # 3. 合法成员 + 0x00 填充后跟非零非法字节或截断成员、前导 0x00、CRC/ISIZE 篡改均必须拒收。
+    incomplete_cases: List[Sequence[bytes]] = [
+        [member_a + b"\x00X"],
+        [member_a, b"\x00", b"X"],
+        [member_a + b"\x00\x1f"],
+        [member_a + b"\x00" + member_b[:-4]],
+        [member_a + member_b[:-1]],
+        [b"\x00"],
+    ]
+    for chunks in incomplete_cases:
+        with pytest.raises((gzip.BadGzipFile, EOFError)):
+            gzip.decompress(b"".join(chunks))
+        with pytest.raises(ValueError, match="压缩响应数据不完整"):
+            await decompress_stream(chunks)
+
+    bad_crc = member_a[:-8] + bytes([member_a[-8] ^ 0xFF]) + member_a[-7:]
+    bad_isize = member_a[:-4] + bytes([member_a[-4] ^ 0xFF]) + member_a[-3:]
+    corrupt_cases: List[Sequence[bytes]] = [
+        [member_a + b"\x00XX"],
+        [member_a + (b"\x00" * 4) + b"bad"],
+        [b"\x00\x00"],
+        [b"\x00" + member_a],
+        [bad_crc + b"\x00"],
+        [bad_isize + b"\x00"],
+    ]
+    for chunks in corrupt_cases:
+        with pytest.raises(gzip.BadGzipFile):
+            gzip.decompress(b"".join(chunks))
+        with pytest.raises(ValueError, match="压缩响应内容损坏"):
+            await decompress_stream(chunks)
+
+    # 4. deflate 不允许在流结束后跟随 0x00 填充字节。
+    with pytest.raises(ValueError, match="包含多余尾部数据"):
+        await decompress_stream([zlib.compress(b"deflate-body") + b"\x00"], encoding="deflate")

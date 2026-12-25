@@ -28,6 +28,7 @@ _DOWNLOAD_HEADERS = {"Accept-Encoding": "identity"}
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _URI_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
 _PERCENT_ESCAPE = re.compile(r"(%[0-9A-Fa-f]{2})")
+_NON_ZERO_BYTE = re.compile(rb"[^\x00]")
 _SAFE_PATH_CHARS = "/:@!$&'()*+,;=-._~"
 _SAFE_QUERY_CHARS = "/?:@!$&'()*+,;=-._~"
 
@@ -544,6 +545,15 @@ async def _iter_decompressed_chunks(raw_chunks: AsyncIterator[bytes], encoding: 
             while offset < len(view):
                 if decompressor.eof:
                     if is_gzip:
+                        if view[offset] == 0:
+                            match = _NON_ZERO_BYTE.search(view, offset)
+                            if match is None:
+                                decompress_steps += 1
+                                if decompress_steps >= _DECOMPRESS_YIELD_STEPS:
+                                    decompress_steps = 0
+                                    await asyncio.sleep(0)
+                                break
+                            offset = match.start()
                         decompressor = zlib.decompressobj(wbits)
                     else:
                         raise ValueError("附件压缩响应包含多余尾部数据")
