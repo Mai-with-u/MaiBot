@@ -4,13 +4,14 @@
 旧规则会把“20 个”“1200 帧”“接 WAN”从空格处切成两条消息。修复后在中文与
 字母数字相邻的空格处不再切分。
 
-断言方式：受保护短语内部的空格全部属于豁免名单，且短语内没有其他分隔符，
-因此短语必然完整落在某一个分段里——以此做确定性断言，不受随机合并影响。
+断言方式：受保护短语内部的空格全部属于豁免名单，且短语内没有其他分隔符；
+同时通过 autouse fixture 固定 `random.random` 禁用概率合并，避免错误切分被随机拼回
+而掩盖回归，确保短语整体落在同一分段中的断言具有确定性。
 """
 
 from __future__ import annotations
 
-from unittest import mock
+import pytest
 
 from src.chat.utils.utils import _split_into_sentence_segments
 
@@ -25,6 +26,12 @@ REPLY_WITH_LINK = (
 )
 REPLY_WITH_QUOTE = "“收到，下午把那两个 NAS 问题一起处理” “不过这台机器的存储口应该不接 WAN”先进机房确认一下再说。"
 REPLY_WITH_ENGLISH_NAME = "Taylor Swift 的演唱会门票还剩 2 张，要的抓紧，我这边先垫了 3 张。"
+
+
+@pytest.fixture(autouse=True)
+def _disable_random_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定随机数禁用概率合并，避免错误切分被随机拼回而掩盖回归。"""
+    monkeypatch.setattr("src.chat.utils.utils.random.random", lambda: 0.99)
 
 
 def _segments_contain(segments: list[tuple[str, str]], phrase: str) -> bool:
@@ -48,9 +55,9 @@ def test_code_name_and_unit_stay_whole() -> None:
 
 
 def test_link_trailing_digit_stays_whole() -> None:
-    """以数字结尾的链接本体不再被切开。"""
+    """以数字结尾的链接与后续汉字之间的空格不再切开（跨越“987654321 打开”边界）。"""
     segments = _split_into_sentence_segments(REPLY_WITH_LINK)
-    assert _segments_contain(segments, "example.com/docs/987654321")
+    assert _segments_contain(segments, "example.com/docs/987654321 打开")
 
 
 def test_english_name_with_space_stays_whole() -> None:
@@ -68,9 +75,8 @@ def test_quote_reply_english_code_name_not_split() -> None:
 
 
 def test_punctuation_split_still_works() -> None:
-    """句号切分边界本身生效：固定随机数避免随机合并，逐段精确断言。"""
-    with mock.patch("random.random", return_value=0.99):
-        segments = _split_into_sentence_segments("今天不错。明天继续。AE2 的 obtain 推进 1200 刻没进展")
+    """句号切分边界本身生效：由模块 fixture 禁用随机合并，逐段精确断言。"""
+    segments = _split_into_sentence_segments("今天不错。明天继续。AE2 的 obtain 推进 1200 刻没进展")
     assert [(text, sep) for text, sep in segments] == [
         ("今天不错", "。"),
         ("明天继续", "。"),
