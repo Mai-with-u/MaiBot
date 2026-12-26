@@ -34,6 +34,11 @@ def is_english_letter(char: str) -> bool:
     return "a" <= char.lower() <= "z"
 
 
+def is_chinese_char(char: str) -> bool:
+    """检查单个字符是否为常用汉字（CJK 统一表意文字基本区）"""
+    return "\u4e00" <= char <= "\u9fff"
+
+
 def parse_platform_accounts(platforms: list[str]) -> dict[str, str]:
     """解析 platforms 列表，返回平台到账号的映射
 
@@ -242,6 +247,12 @@ def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
                             next_is_alnum = next_char.isdigit() or is_english_letter(next_char)
                             if prev_is_alnum and next_is_alnum:
                                 can_split = False
+                            # 不分割中文和字母数字之间的空格，避免切开数量短语（“4 个”、“12 位”、“3 次”）、代号与说明（“AE2 终端”）。
+                            # 这类混排中，LLM通常会加上空格，如果误切，会很明显地看出不对劲，而保留空格代价更小，故采用保守规则
+                            elif (is_chinese_char(prev_char) and next_is_alnum) or (
+                                is_chinese_char(next_char) and prev_is_alnum
+                            ):
+                                can_split = False
 
             if can_split:
                 # 只有当当前段不为空时才添加
@@ -399,9 +410,7 @@ class _PreparedResponse:
     kaomoji_mapping: Optional[Dict[str, str]] = None
 
 
-_CHINESE_BRACKET_CONTENT_PATTERN = re.compile(
-    r"[(\[（][^()\[\]（）\r\n]*[\u4e00-\u9fff][^()\[\]（）\r\n]*[)\]）]"
-)
+_CHINESE_BRACKET_CONTENT_PATTERN = re.compile(r"[(\[（][^()\[\]（）\r\n]*[\u4e00-\u9fff][^()\[\]（）\r\n]*[)\]）]")
 
 
 def _remove_chinese_bracket_content(text: str) -> str:
