@@ -173,36 +173,26 @@ def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
 
     # 先标记哪些位置位于成对引号内部，避免在引号内部进行句子分割
     # 支持的引号包括：中英文单/双引号和常见中文书名号/引号
-    quote_chars = {
-        '"',
-        "'",
-        "“",
-        "”",
-        "‘",
-        "’",
-        "「",
-        "」",
-        "『",
-        "』",
+    quote_pairs = {
+        '"': '"',
+        "'": "'",
+        "“": "”",
+        "‘": "’",
+        "「": "」",
+        "『": "』",
     }
     inside_quote = [False] * len_text
-    in_quote = False
-    current_quote_char = ""
+    closing_quote_char = ""
     for idx, ch in enumerate(text):
-        if ch in quote_chars:
-            # 遇到引号时切换状态（英文引号本身开闭相同，用同一个字符表示）
-            if not in_quote:
-                in_quote = True
-                current_quote_char = ch
-                inside_quote[idx] = False
-            else:
-                # 只有遇到同一类引号才视为关闭
-                if ch == current_quote_char or ch in {'"', "'"} and current_quote_char in {'"', "'"}:
-                    in_quote = False
-                    current_quote_char = ""
-                inside_quote[idx] = False
+        if closing_quote_char:
+            inside_quote[idx] = ch != closing_quote_char
+            if ch == closing_quote_char:
+                closing_quote_char = ""
+        elif ch in quote_pairs:
+            closing_quote_char = quote_pairs[ch]
+            inside_quote[idx] = False
         else:
-            inside_quote[idx] = in_quote
+            inside_quote[idx] = False
 
     # 定义分隔符（包含换行符）
     separators = {"，", ",", " ", "。", ";", "\n"}
