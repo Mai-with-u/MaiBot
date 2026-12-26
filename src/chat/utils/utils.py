@@ -34,6 +34,11 @@ def is_english_letter(char: str) -> bool:
     return "a" <= char.lower() <= "z"
 
 
+def is_chinese_char(char: str) -> bool:
+    """检查单个字符是否为常用汉字（CJK 统一表意文字基本区）"""
+    return "\u4e00" <= char <= "\u9fff"
+
+
 def parse_platform_accounts(platforms: list[str]) -> dict[str, str]:
     """解析 platforms 列表，返回平台到账号的映射
 
@@ -139,7 +144,7 @@ def _has_at_component_targeting_bot(message: SessionMessage, platform: str) -> b
 
 def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
     """将文本分割成 (句子, 尾随分隔符) 元组，并根据概率合并
-    1. 识别分割点（, ， 。 ; 空格），但如果分割点左右都是英文字母则不分割。
+    1. 识别分割点（, ， 。 ; 空格），但字母数字之间、汉字与字母数字之间的空格不分割。
     2. 将文本分割成 (内容, 分隔符) 的元组。
     3. 根据原始文本长度计算合并概率，概率性地合并相邻段落。
     注意：此函数假定颜文字已在上层被保护。
@@ -241,6 +246,12 @@ def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
                             prev_is_alnum = prev_char.isdigit() or is_english_letter(prev_char)
                             next_is_alnum = next_char.isdigit() or is_english_letter(next_char)
                             if prev_is_alnum and next_is_alnum:
+                                can_split = False
+                            # 不分割中文和字母数字之间的空格，避免切开数量短语（“4 个”、“12 位”、“3 次”）、代号与说明（“AE2 终端”）。
+                            # 这类混排中，LLM通常会加上空格，如果误切，会很明显地看出不对劲，而保留空格代价更小，故采用保守规则
+                            elif (is_chinese_char(prev_char) and next_is_alnum) or (
+                                is_chinese_char(next_char) and prev_is_alnum
+                            ):
                                 can_split = False
 
             if can_split:
@@ -399,9 +410,7 @@ class _PreparedResponse:
     kaomoji_mapping: Optional[Dict[str, str]] = None
 
 
-_CHINESE_BRACKET_CONTENT_PATTERN = re.compile(
-    r"[(\[（][^()\[\]（）\r\n]*[\u4e00-\u9fff][^()\[\]（）\r\n]*[)\]）]"
-)
+_CHINESE_BRACKET_CONTENT_PATTERN = re.compile(r"[(\[（][^()\[\]（）\r\n]*[\u4e00-\u9fff][^()\[\]（）\r\n]*[)\]）]")
 
 
 def _remove_chinese_bracket_content(text: str) -> str:
