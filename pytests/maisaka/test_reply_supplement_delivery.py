@@ -354,6 +354,41 @@ async def test_label_only_mentions_merge_into_first_attachment(monkeypatch, deli
 
 
 @pytest.mark.asyncio
+async def test_label_only_mentions_without_media_returns_strip_receipt(monkeypatch, delivery):
+    """纯标签正文仅含 @（无媒体附件）时，不发送空 @ 且返回剥离说明的成功回执。"""
+    monkeypatch.setattr(
+        reply, "_invoke_before_post_process_hook",
+        AsyncMock(return_value=("[表情包: 开心]", {
+            "skip_post_process": True,
+            "enable_splitter": False,
+            "enable_chinese_typo": False,
+        })),
+    )
+
+    async def fake_resolve(self, attachments):
+        del attachments
+        return ResolvedReplyAttachments(
+            mentions=[AtComponent(target_user_id="user-1")],
+            images=[],
+            emoji=None,
+        )
+
+    monkeypatch.setattr(BuiltinToolRuntimeContext, "resolve_reply_attachments", fake_resolve)
+
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime),
+        {"chat_anlyze": "发言指导", "msg_id": "incoming", "attach_at": {"user_id": "user-1"}},
+        call_id="reply",
+        target_message=delivery.target,
+    )
+
+    delivery.send.assert_not_awaited()
+    assert result.success
+    assert result.structured_content["reply_text"] == ""
+    assert "表情包标签" in result.content
+
+
+@pytest.mark.asyncio
 async def test_label_only_partial_attachment_delivery_failure_is_reported(monkeypatch, delivery):
     """纯标签回复的附件存在投递失败时如实返回失败，不因部分送达而豁免。"""
     monkeypatch.setattr(

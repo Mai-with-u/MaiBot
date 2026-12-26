@@ -1,10 +1,10 @@
 """reply 工具适配与共用回复执行服务。"""
 
-import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple, cast
 
 import asyncio
+import re
 
 from src.chat.message_receive.message import SessionMessage
 from src.chat.replyer.replyer_manager import replyer_manager
@@ -817,10 +817,10 @@ async def _execute_reply(
                         media_components.append(cast(StandardMessageComponents, component))
                 if supplement.attachment_failures:
                     record_attachment_failures(supplement.attachment_failures)
-            if not media_components and not at_components and not (
+            if not media_components and not (
                 supplement is not None and supplement.attachment_failures
             ):
-                # 剥离后无正文也无附件：直接返回剥离说明的成功回执
+                # 剥离后无正文也无可发送的媒体附件：直接返回剥离说明的成功回执
                 reply_result.completion.response_text = ""
                 reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
                 bot_name = config_module.global_config.bot.nickname.strip() or "MaiSaka"
