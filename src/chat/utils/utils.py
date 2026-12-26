@@ -144,7 +144,7 @@ def _has_at_component_targeting_bot(message: SessionMessage, platform: str) -> b
 
 def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
     """将文本分割成 (句子, 尾随分隔符) 元组，并根据概率合并
-    1. 识别分割点（, ， 。 ; 空格），但如果分割点左右都是英文字母则不分割。
+    1. 识别分割点（, ， 。 ; 空格），但字母数字之间、汉字与字母数字之间的空格不分割。
     2. 将文本分割成 (内容, 分隔符) 的元组。
     3. 根据原始文本长度计算合并概率，概率性地合并相邻段落。
     注意：此函数假定颜文字已在上层被保护。
