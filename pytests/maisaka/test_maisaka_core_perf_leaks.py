@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator, List, cast
+from typing import Any, Iterator, List, Optional, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import asyncio
@@ -1040,25 +1040,24 @@ async def test_focus_compact_preserves_quiet_session_and_handles_mixed_timestamp
     assert quiet_member._chat_history == [quiet_pre_summary, quiet_pre_msg, quiet_pre_internal]
 
 
-@pytest.mark.asyncio
-async def test_stop_runtime_runs_all_cleanup_and_reraises_loop_exception(
+def _build_stop_runtime_stub(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def failing_loop() -> None:
-        raise RuntimeError("planner loop exploded")
-
-    failed_task = asyncio.create_task(failing_loop())
-    await asyncio.sleep(0)
-
+    *,
+    session_id: str,
+    internal_loop_task: Optional[asyncio.Task[None]],
+) -> tuple[MaisakaHeartFlowChatting, Mock, AsyncMock, AsyncMock, Mock]:
     runtime = object.__new__(MaisakaHeartFlowChatting)
-    runtime.session_id = "s-stop-crash"
+    runtime.session_id = session_id
     runtime.log_prefix = "[test]"
     runtime._running = True
     runtime.stop_pending = False
     consume_mock = Mock()
     close_mock = AsyncMock()
+    detach_mock = AsyncMock()
+    remove_stage_mock = Mock()
+
     runtime._message_turn_scheduler = cast(Any, SimpleNamespace(close=Mock()))
-    runtime._internal_loop_task = failed_task
+    runtime._internal_loop_task = internal_loop_task
     runtime._fixed_message_debouncer = cast(Any, SimpleNamespace(consume=consume_mock))
     runtime._mark_message_turn_unscheduled = Mock()  # type: ignore[method-assign]
     runtime._cancel_deferred_message_turn_task = Mock()  # type: ignore[method-assign]
@@ -1069,26 +1068,89 @@ async def test_stop_runtime_runs_all_cleanup_and_reraises_loop_exception(
     runtime._internal_turn_queue.put_nowait("message")
     runtime._tool_registry = cast(Any, SimpleNamespace(close=close_mock))
 
-    detach_mock = AsyncMock()
-    remove_stage_mock = Mock()
     monkeypatch.setattr("src.maisaka.runtime.focus_mode_manager.detach", detach_mock)
     monkeypatch.setattr("src.maisaka.runtime.remove_stage_status", remove_stage_mock)
+    return runtime, consume_mock, close_mock, detach_mock, remove_stage_mock
 
-    with pytest.raises(RuntimeError, match="planner loop exploded"):
-        await runtime._stop_runtime()
+
+@pytest.mark.asyncio
+async def test_stop_runtime_runs_all_cleanup_and_logs_historical_loop_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing_loop() -> None:
+        raise RuntimeError("planner loop exploded")
+
+    failed_task = asyncio.create_task(failing_loop())
+    await asyncio.sleep(0)
+
+    runtime, consume_mock, close_mock, detach_mock, remove_stage_mock = _build_stop_runtime_stub(
+        monkeypatch,
+        session_id="s-stop-crash",
+        internal_loop_task=failed_task,
+    )
+    error_mock = Mock()
+    monkeypatch.setattr("src.maisaka.runtime.logger.error", error_mock)
+
+    await runtime._stop_runtime()
 
     assert runtime._internal_loop_task is None
     assert runtime.stop_pending is False
     assert runtime._internal_turn_queue.empty()
+    error_mock.assert_called_once()
+    assert "planner loop exploded" in str(error_mock.call_args.args[0])
+    exc_info = error_mock.call_args.kwargs.get("exc_info")
+    assert isinstance(exc_info, tuple) and isinstance(exc_info[1], RuntimeError)
     detach_mock.assert_awaited_once_with(runtime)
     consume_mock.assert_called_once()
-    runtime._mark_message_turn_unscheduled.assert_called_once()
-    runtime._cancel_deferred_message_turn_task.assert_called_once()
-    runtime._cancel_wait_timeout_task.assert_called_once()
-    runtime._cancel_trimmed_history_learning_task.assert_awaited_once()
-    runtime._stop_background_subagents.assert_awaited_once()
+    cast(Mock, runtime._mark_message_turn_unscheduled).assert_called_once()
+    cast(Mock, runtime._cancel_deferred_message_turn_task).assert_called_once()
+    cast(Mock, runtime._cancel_wait_timeout_task).assert_called_once()
+    cast(AsyncMock, runtime._cancel_trimmed_history_learning_task).assert_awaited_once()
+    cast(AsyncMock, runtime._stop_background_subagents).assert_awaited_once()
     close_mock.assert_awaited_once()
     remove_stage_mock.assert_called_once_with("s-stop-crash")
+
+
+@pytest.mark.asyncio
+async def test_stop_runtime_propagates_caller_cancellation_and_preserves_stop_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered_cleanup = asyncio.Event()
+
+    async def slow_cancel_loop() -> None:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            entered_cleanup.set()
+            await asyncio.Event().wait()
+            raise
+
+    loop_task = asyncio.create_task(slow_cancel_loop())
+    await asyncio.sleep(0)
+
+    runtime, _, close_mock, detach_mock, remove_stage_mock = _build_stop_runtime_stub(
+        monkeypatch,
+        session_id="s-stop-caller-cancel",
+        internal_loop_task=loop_task,
+    )
+
+    stop_task = asyncio.create_task(runtime._stop_runtime())
+    await entered_cleanup.wait()
+    stop_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+
+    assert runtime.stop_pending is True
+    assert runtime._internal_loop_task is None
+    detach_mock.assert_awaited_once_with(runtime)
+    close_mock.assert_awaited_once()
+
+    await runtime._stop_runtime()
+
+    assert runtime.stop_pending is False
+    assert runtime._internal_loop_task is None
+    assert remove_stage_mock.call_count == 2
 
 
 def test_focus_checkpoint_preserves_part_order_and_skips_complex_raw_refs(

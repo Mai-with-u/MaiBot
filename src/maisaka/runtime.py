@@ -551,18 +551,35 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._message_turn_scheduler.close()
         # 先向普通推理循环发出取消并等待其收尾退出，再等待 Focus、学习器或子代理的清理。
         # 否则后台服务退出期间仍可能继续规划和调用即将销毁的插件，或新建孤儿后台任务。
-        loop_error: Optional[Exception] = None
         try:
-            if self._internal_loop_task is not None:
-                self._internal_loop_task.cancel()
-                try:
-                    await self._internal_loop_task
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:
-                    loop_error = exc
-                finally:
+            task = self._internal_loop_task
+            if task is not None:
+                if task.done():
                     self._internal_loop_task = None
+                    if not task.cancelled():
+                        loop_error = task.exception()
+                        if isinstance(loop_error, Exception):
+                            logger.error(
+                                f"{self.log_prefix} 停止 Maisaka 运行时，内部推理循环此前已异常退出: {loop_error}",
+                                exc_info=(type(loop_error), loop_error, loop_error.__traceback__),
+                            )
+                        elif loop_error is not None:
+                            raise loop_error
+                else:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        current_task = asyncio.current_task()
+                        if current_task is not None and current_task.cancelling() > 0:
+                            raise
+                    except Exception as exc:
+                        logger.error(
+                            f"{self.log_prefix} 停止 Maisaka 运行时，内部推理循环退出时发生异常: {exc}",
+                            exc_info=True,
+                        )
+                    finally:
+                        self._internal_loop_task = None
         finally:
             await focus_mode_manager.detach(self)
             self._fixed_message_debouncer.consume()
@@ -576,10 +593,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
 
             await self._tool_registry.close()
             remove_stage_status(self.session_id)
-            self.stop_pending = False
 
-        if loop_error is not None:
-            raise loop_error
+        self.stop_pending = False
 
         logger.debug(f"{self.log_prefix} Maisaka 运行时已停止")
 
