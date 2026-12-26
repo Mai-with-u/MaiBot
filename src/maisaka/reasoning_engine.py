@@ -162,6 +162,8 @@ class CycleRuntimeState:
     planned_tools: Dict[str, ToolSpec] = field(default_factory=dict)
     response: Optional[ChatResponse] = None
     reply_target_message: Optional[SessionMessage] = None
+    preparation_messages: list[SessionMessage] = field(default_factory=list)
+    heuristic_memory_message: Optional[str] = None
     planner_extra_lines: list[str] = field(default_factory=list)
     planner_interrupted: bool = False
     private_screen: bool = False
@@ -183,6 +185,8 @@ class PlannerInterruptResult:
 
 class MaisakaReasoningEngine:
     """负责内部思考、推理与工具执行。"""
+
+    _unplanned_late_messages: tuple[SessionMessage, ...] = ()
 
     def __init__(self, runtime: "MaisakaHeartFlowChatting") -> None:
         self._runtime = runtime
@@ -342,19 +346,26 @@ class MaisakaReasoningEngine:
         source_messages: list[SessionMessage],
         round_text: Optional[str] = None,
         context_timings: Optional[Dict[str, float]] = None,
+        state: Optional[CycleRuntimeState] = None,
     ) -> list[str]:
         """构造本轮 planner 的一次性注入消息。"""
 
         injected_messages: list[str] = []
 
         async def build_heuristic_memory_message() -> str:
+            # 同一请求补收消息时复用首次召回，不把人物证据缓存到下一轮。
+            if state is not None and state.heuristic_memory_message is not None:
+                return state.heuristic_memory_message
             try:
-                return await heuristic_memory_injector.build_injection_message(
+                message = await heuristic_memory_injector.build_injection_message(
                     session_id=self._runtime.session_id,
                 )
             except Exception as exc:
                 logger.warning(f"{self._runtime.log_prefix} 启发式记忆自然拉起失败，已跳过: {exc}", exc_info=True)
-                return ""
+                message = ""
+            if state is not None:
+                state.heuristic_memory_message = message
+            return message
 
         async def build_profile_messages() -> list[str]:
             started = time.perf_counter()
@@ -753,6 +764,7 @@ class MaisakaReasoningEngine:
             request_kind="planner",
             max_context_size=runtime._max_context_size,
             is_group_chat=runtime.chat_stream.is_group_session,
+            priority_messages=self._unplanned_late_messages,
         )
 
     async def _run_planner_request(
@@ -784,7 +796,7 @@ class MaisakaReasoningEngine:
             self._runtime._update_stage_status("组织上下文", "正在准备：黑话参考", round_text=round_text)
             started = time.perf_counter()
             try:
-                message = await self._refresh_jargon_reference_message(selected_history=selected_history)
+                message = await self._refresh_jargon_reference_message(selected_history=selected_history, persist=False)
                 if message is not None:
                     logger.debug(f"{self._runtime.log_prefix} 已刷新黑话参考消息")
                 return message
@@ -794,20 +806,37 @@ class MaisakaReasoningEngine:
             finally:
                 context_timings["黑话参考"] = time.perf_counter() - started
 
-        (action_tool_definitions, deferred_tools_reminder), jargon_reference_message = await asyncio.gather(
-            prepare_tools(),
-            prepare_jargon(),
-        )
+        # 最多补收一次，避免连续来消息时无限延迟请求。
+        while True:
+            (action_tool_definitions, deferred_tools_reminder), jargon_reference_message = await asyncio.gather(
+                prepare_tools(),
+                prepare_jargon(),
+            )
+            injected_user_messages = await self._build_planner_injected_user_messages(
+                profile_message=trigger_message,
+                source_messages=source_messages,
+                round_text=round_text,
+                context_timings=context_timings,
+                state=state,
+            )
+            if state.preparation_messages or not (pending_messages := await self._ingest_pending_messages()):
+                break
+            state.preparation_messages = pending_messages
+            trigger_message = pending_messages[-1]
+            source_messages = [*source_messages, *pending_messages]
+            selected_history, selection_reason = self._select_shared_planner_history()
+
+        visual_planner = resolve_enable_visual_planner()
+        if state.preparation_messages and not visual_planner:
+            # 补收后的上下文准备期间识图可能完成；只刷新一次，不再等待识图。
+            if await self._refresh_chat_history_visual_placeholders_once(self._runtime._chat_history):
+                selected_history, selection_reason = self._select_shared_planner_history()
+
         action_tool_definitions = self._limit_tools_for_forced_reply(action_tool_definitions)
         if jargon_reference_message is not None:
+            self._runtime._chat_history.append(jargon_reference_message)
             selected_history = [*selected_history, jargon_reference_message]
-        injected_user_messages = await self._build_planner_injected_user_messages(
-            profile_message=trigger_message,
-            source_messages=source_messages,
-            round_text=round_text,
-            context_timings=context_timings,
-        )
-        if not resolve_enable_visual_planner():
+        if not visual_planner:
             await asyncio.to_thread(
                 log_pending_image_recognition_before_text_planner,
                 self._runtime._chat_history,
@@ -836,6 +865,7 @@ class MaisakaReasoningEngine:
                 (
                     message.original_message for message in reversed(self._runtime._chat_history)
                     if isinstance(message, SessionBackedMessage)
+                    and message.source_kind != "guided_reply"
                     and message.original_message.session_id == self._runtime.session_id
                     and not message.original_message.is_notify
                 ),
@@ -859,6 +889,7 @@ class MaisakaReasoningEngine:
                 tool_provider_types=action_tool_provider_types,
                 preselected_history=(selected_history, selection_reason),
             )
+            self._unplanned_late_messages = ()
         finally:
             state.planner_ended_at = time.time()
             state.planner_duration_ms = (state.planner_ended_at - planner_started_at) * 1000
@@ -1223,6 +1254,7 @@ class MaisakaReasoningEngine:
         try:
             while self._runtime._running:
                 queued_trigger = await self._runtime._internal_turn_queue.get()
+                self._unplanned_late_messages = ()
                 turn_start_context = await self._prepare_turn_start_context(queued_trigger)
                 if turn_start_context.trigger_message is None:
                     continue
@@ -1231,6 +1263,7 @@ class MaisakaReasoningEngine:
                 trigger_message = turn_start_context.trigger_message
 
                 if turn_start_context.silent_reply_frequency:
+                    self._unplanned_late_messages = ()
                     await self._handle_silent_turn(
                         cached_messages=cached_messages,
                         timeout_triggered=turn_start_context.timeout_triggered,
@@ -1250,11 +1283,15 @@ class MaisakaReasoningEngine:
                     self._turn_tool_call_counts = {}
                     self._force_reply_without_tools = False
                     self._turn_has_visible_reply = False
+                    retrying = False
                     while round_index < self._runtime._max_internal_rounds:
                         # 工具执行或整理上下文期间收到的消息，在下一次模型请求前补齐。
-                        pending_round_messages = await self._ingest_pending_messages() if round_index > 0 else []
+                        pending_round_messages = await self._ingest_pending_messages()
                         if pending_round_messages:
-                            cached_messages = pending_round_messages
+                            cached_messages = (
+                                cached_messages + pending_round_messages
+                                if round_index == 0 or retrying else pending_round_messages
+                            )
                             trigger_message = pending_round_messages[-1]
                         if (
                             round_index == self._runtime._max_internal_rounds - 1
@@ -1277,6 +1314,10 @@ class MaisakaReasoningEngine:
                                 round_text=round_text,
                                 state=state,
                             )
+                            if state.preparation_messages:
+                                cached_messages = [*cached_messages, *state.preparation_messages]
+                                trigger_message = state.preparation_messages[-1]
+                            retrying = False
                             cycle_detail.time_records["planner"] = state.planner_duration_ms / 1000
                             # logger.info(
                             #     f"{self._runtime.log_prefix} 规划器执行完成: "
@@ -1311,7 +1352,13 @@ class MaisakaReasoningEngine:
                             if not interrupt_result.retry_messages:
                                 break
 
-                            cached_messages = interrupt_result.retry_messages
+                            # 连续打断仍属于同一轮，保留上次重试已接手的批次。
+                            if not retrying:
+                                cached_messages = []
+                            cached_messages = [
+                                *cached_messages, *state.preparation_messages, *interrupt_result.retry_messages,
+                            ]
+                            retrying = True
                             trigger_message = interrupt_result.retry_messages[-1]
                             continue
                         except asyncio.CancelledError:
@@ -1330,6 +1377,7 @@ class MaisakaReasoningEngine:
                                 round_index += 1
                 finally:
                     reasoning_trace_id.reset(trace_token)
+                    self._unplanned_late_messages = ()
                     self._turn_passive_replyer = None
                     self._runtime._chat_loop_service.passive_replyer_override = None
                     self._active_logical_turn_id = None
@@ -1443,12 +1491,17 @@ class MaisakaReasoningEngine:
 
     async def _ingest_messages(self, messages: list[SessionMessage]) -> None:
         """处理传入消息列表，将其转换为历史消息并加入聊天历史缓存。"""
+        has_late_message = False
         for message in messages:
             history_message = self._build_history_message(message)
             if history_message is None:
                 continue
 
-            self._insert_chat_history_message(history_message)
+            index = self._insert_chat_history_message(history_message)
+            if index < len(self._runtime._chat_history) - 1:
+                has_late_message = True
+        if has_late_message or self._unplanned_late_messages:
+            self._unplanned_late_messages += tuple(messages)
 
     def _build_history_message(
         self,
@@ -1533,9 +1586,17 @@ class MaisakaReasoningEngine:
         )
 
     def _insert_chat_history_message(self, message: LLMContextMessage) -> int:
-        """将消息按处理顺序追加到聊天历史末尾。"""
-        self._runtime._chat_history.append(message)
-        return len(self._runtime._chat_history) - 1
+        """在连续的真实消息中按时间插入，不跨越内部上下文边界。"""
+        history = self._runtime._chat_history
+        index = len(history)
+        if isinstance(message, SessionBackedMessage):
+            while index > 0:
+                previous = history[index - 1]
+                if not isinstance(previous, SessionBackedMessage) or previous.timestamp <= message.timestamp:
+                    break
+                index -= 1
+        history.insert(index, message)
+        return index
 
     def _start_cycle(self) -> CycleDetail:
         """开始一轮 Maisaka 思考循环。"""
@@ -1588,6 +1649,7 @@ class MaisakaReasoningEngine:
             prompt_tokens=self._runtime._chat_loop_service.last_planner_prompt_tokens,
             pending_call_ids=self._runtime._get_pending_wait_tool_call_ids(),
             consume_references=consume_references,
+            defer_trim=bool(self._unplanned_late_messages),
         )
         if process_result.changed_count <= 0:
             return
