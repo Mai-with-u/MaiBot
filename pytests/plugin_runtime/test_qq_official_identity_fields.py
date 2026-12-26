@@ -101,6 +101,22 @@ def test_mentions_use_group_card_and_preserve_platform_fields() -> None:
     assert message["message_info"]["additional_config"]["qq_official_mentions"] == data["mentions"]
 
 
+@pytest.mark.parametrize("is_you", [True, False])
+def test_full_group_message_uses_official_self_mention_flag(is_you: bool) -> None:
+    data = payload()
+    data["content"] = "<@group-member-openid> 你好"
+    data["mentions"] = [{
+        "id": "group-member-openid",
+        "member_openid": "group-member-openid",
+        "is_you": is_you,
+    }]
+
+    message, _, _ = decode_message("GROUP_MESSAGE_CREATE", data, "gateway-bot-id")
+
+    assert message["is_at"] is is_you
+    assert message["is_mentioned"] is is_you
+
+
 @pytest.mark.asyncio
 async def test_message_avatar_is_available_under_openid_and_mapped_id(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = QQOfficialAdapterPlugin()
