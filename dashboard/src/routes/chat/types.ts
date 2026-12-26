@@ -85,6 +85,7 @@ export interface MessageSegment {
     | 'forward'
     | 'unknown'
   data: string | number | object
+  playback_url?: string
   original_type?: string
 }
 

@@ -496,6 +496,7 @@ function MessageMediaItemBody({
     canShowOriginal && (item.kind === 'voice' || Boolean(item.default_original))
   )
   const [resolvedSource, setResolvedSource] = useState(inlineSource)
+  const [playbackUrl, setPlaybackUrl] = useState<string>()
   const [loadState, setLoadState] = useState<'idle' | 'loading' | 'error'>(
     showOriginal && !inlineSource ? 'loading' : 'idle'
   )
@@ -513,6 +514,8 @@ function MessageMediaItemBody({
     void backendApi
       .get<Blob>(remoteSource, {
         parse: 'blob',
+        // 旧版原件可能缓存为 application/octet-stream，显式区分原件和回放请求。
+        query: item.kind === 'voice' ? { playback: false } : undefined,
         cache: 'force-cache',
         errorMessage: `读取${label}原文件失败`,
       })
@@ -521,6 +524,7 @@ function MessageMediaItemBody({
           return
         }
         objectUrl = URL.createObjectURL(blob)
+        setPlaybackUrl(blob.type === 'audio/silk' ? `${remoteSource}?playback=true` : undefined)
         setResolvedSource(objectUrl)
         setLoadState('idle')
       })
@@ -536,10 +540,12 @@ function MessageMediaItemBody({
         URL.revokeObjectURL(objectUrl)
       }
     }
-  }, [inlineSource, label, loadRequestId, remoteSource])
+  }, [inlineSource, item.kind, label, loadRequestId, remoteSource])
 
   if (item.kind === 'voice') {
-    if (resolvedSource) return <VoicePlayer key={resolvedSource} src={resolvedSource} />
+    if (resolvedSource) {
+      return <VoicePlayer key={resolvedSource} src={resolvedSource} playbackUrl={playbackUrl} />
+    }
     if (loadState === 'error') {
       return (
         <Button
