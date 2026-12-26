@@ -144,37 +144,54 @@ async def tell(
     text: str,
     target: str = "",
     images: Optional[List[str]] = None,
+    files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    from .files import discard_registered_files, resolve_inbound_files
     from .images import resolve_images
 
     agent = service.require_agent()
-    if not text.strip() and not images:
+    if not text.strip() and not images and not files:
         raise ValueError("传话内容不能为空。")
     from_agent = caller == service.agent_id
+    runtime: Any = None
     if from_agent:
         resolve_chat(target)
+        from src.chat.heart_flow.heartflow_manager import heartflow_manager
+
+        # 先确认目标聊天运行实例可用，再落盘登记附件，避免会话被拒时先写入再回滚。
+        runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
     else:
         resolve_chat(caller)
         if target and target != service.agent_id:
             raise PermissionError("普通聊天只能向指定 Agent 传话。")
+        if files:
+            raise PermissionError("files 只能由外部 Agent 回传到聊天。")
         target = service.agent_id
     media, attachments = await resolve_images(service, caller, images if images is not None else [])
+    registered_files = await resolve_inbound_files(service, target, files) if from_agent and files is not None else []
     relay_id = uuid4().hex
     name = service.name if from_agent else chat_manager.get_session_name(caller)
     relay_text = f"[传话 {relay_id}，来自 {name}，回复目标 {caller}]\n{text}\n"
     if attachments:
         relay_text += "附图：" + json.dumps(attachments, ensure_ascii=False) + "\n"
+    if registered_files:
+        relay_text += "附件（已登记，尚未发送到当前聊天）：" + json.dumps(registered_files, ensure_ascii=False) + "\n"
+        relay_text += (
+            "需要把附件交付到当前聊天时，请调用 files_send 并填写对应 file_ref；在调用成功前不要声称附件已发送。\n"
+        )
     relay_text += f"这是传话内容，可通过 {service.relay_tool} 回复；按需要回复，不必礼貌性来回传话。"
     if from_agent:
-        from src.chat.heart_flow.heartflow_manager import heartflow_manager
-
-        runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
-        receipt = runtime.enqueue_internal_task(
-            source_kind=service.relay_kind,
-            text=relay_text,
-            reason=service.name + "传话",
-            images=media,
-        )
+        try:
+            receipt = runtime.enqueue_internal_task(
+                source_kind=service.relay_kind,
+                text=relay_text,
+                reason=service.name + "传话",
+                images=media,
+            )
+        except BaseException:
+            # 传话未入队：本次登记的附件尚未交接给聊天，清理后原样抛出，避免留下孤儿原件。
+            await discard_registered_files([item["file_ref"] for item in registered_files])
+            raise
     else:
         task_id = await agent.enqueue(relay_text, media, reply_to=caller)
         scope_key = agent.scope_key_for(caller)
@@ -209,6 +226,7 @@ async def tell(
         "target": target,
         "name": chat_manager.get_session_name(target) if from_agent else service.name,
         "images": attachments,
+        "files": registered_files,
         **receipt,
     }
 
