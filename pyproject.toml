@@ -51,6 +51,7 @@ dependencies = [
     "rich>=14.0.0",
     "rlottie-python>=1.3.7,<2",
     "scipy>=1.7.0",
+    "silk-python>=0.2.9,<0.3",
     "sqlalchemy>=2.0.40",
     "sqlmodel>=0.0.24",
     "structlog>=25.4.0",
