@@ -292,7 +292,7 @@ async def test_run_emoji_maintenance_once_merges_concurrent_changes_in_single_sc
 
     scan_calls = 0
 
-    def fake_scan() -> tuple[dict[str, MaiEmoji], set[str], int, int, float, float]:
+    def fake_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
         nonlocal scan_calls
         scan_calls += 1
         # 模拟工作线程扫描期间，主循环并发发布新表情 B、替换 hash-updated 并删除 hash-deleted
@@ -304,7 +304,6 @@ async def test_run_emoji_maintenance_once_merges_concurrent_changes_in_single_sc
                 "hash-updated": updated_before,
                 "hash-deleted": deleted_concurrent,
             },
-            {"hash-broken"},
             1,
             4,
             0.0,
@@ -337,10 +336,10 @@ async def test_periodic_maintenance_skips_when_disabled_while_waiting_for_lock(
     _engine, manager = isolated_emoji_env
     scan_calls = 0
 
-    def fake_scan() -> tuple[dict[str, MaiEmoji], set[str], int, int, float, float]:
+    def fake_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
         nonlocal scan_calls
         scan_calls += 1
-        return {}, set(), 0, 0, 0.0, 0.0
+        return {}, 0, 0, 0.0, 0.0
 
     async def fake_backfill() -> None:
         return None
@@ -394,10 +393,10 @@ def test_manual_refresh_endpoint_rejects_concurrent_requests_with_409(
     scan_entered = threading.Event()
     release_scan = threading.Event()
 
-    def slow_scan() -> tuple[dict[str, MaiEmoji], set[str], int, int, float, float]:
+    def slow_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
         scan_entered.set()
         assert release_scan.wait(timeout=5.0)
-        return {}, set(), 0, 0, 0.0, 0.0
+        return {}, 0, 0, 0.0, 0.0
 
     async def fake_backfill() -> None:
         return None
@@ -492,7 +491,7 @@ async def test_refresh_reports_index_backfill_failure_and_scan_error(
         assert body["index_backfill_ok"] is False
         assert "向量索引补算失败" in body["message"]
 
-    def failing_scan() -> tuple[dict[str, MaiEmoji], set[str], int, int, float, float]:
+    def failing_scan() -> tuple[dict[str, MaiEmoji], int, int, float, float]:
         raise RuntimeError("db scan exploded")
 
     monkeypatch.setattr(manager, "_scan_registered_emojis", failing_scan)

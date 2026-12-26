@@ -374,7 +374,6 @@ class EmojiManager:
                 restored_emoji = await self.ensure_emoji_saved(emoji_bytes, emoji_hash=emoji_hash)
                 emoji.full_path = restored_emoji.full_path
                 emoji.file_name = restored_emoji.file_name
-                self.publish_registered_emoji(emoji)
             return emoji.description, _normalize_emoji_tag_text(emoji.description)
         cached = await asyncio.to_thread(self._read_emoji_description_record, emoji_hash)
         if cached is not None:
@@ -527,12 +526,11 @@ class EmojiManager:
                 image_record.mark_file_present()
                 session.add(image_record)
 
-    def _scan_registered_emojis(self) -> Tuple[Dict[str, MaiEmoji], Set[str], int, int, float, float]:
-        """扫描已注册且未禁用的表情包，清理破损记录并返回新的哈希目录与确认失效的哈希集合。"""
+    def _scan_registered_emojis(self) -> Tuple[Dict[str, MaiEmoji], int, int, float, float]:
+        """扫描已注册且未禁用的表情包，清理破损记录并返回新的哈希目录。"""
         _ensure_directories()
         started_at = perf_counter()
         catalog: Dict[str, MaiEmoji] = {}
-        removed_hashes: Set[str] = set()
         removed_record_count = 0
         with get_db_session(auto_commit=False) as session:
             # 在数据库中筛选，避免为普通图片和未启用表情构造 ORM 对象。
@@ -546,15 +544,12 @@ class EmojiManager:
             query_elapsed = perf_counter() - started_at
             build_started_at = perf_counter()
             for record in results:
-                record_hash = str(record.image_hash or "").strip()
                 try:
                     if record.no_file_flag or _resolve_existing_emoji_path(record.full_path) is None:
                         logger.warning(
                             f"[数据库] 已注册表情包缺少实际文件，删除破损注册记录: "
                             f"id={record.id}, path={record.full_path}"
                         )
-                        if record_hash:
-                            removed_hashes.add(record_hash)
                         session.delete(record)
                         removed_record_count += 1
                         continue
@@ -567,15 +562,12 @@ class EmojiManager:
                         f"[数据库] 加载表情包记录时出错，将删除异常记录: {e}\n"
                         f"记录ID: {record.id}, 路径: {record.full_path}"
                     )
-                    if record_hash:
-                        removed_hashes.add(record_hash)
                     session.delete(record)
                     removed_record_count += 1
             build_elapsed = perf_counter() - build_started_at
             if removed_record_count > 0:
                 session.commit()
-        removed_hashes.difference_update(catalog.keys())
-        return catalog, removed_hashes, removed_record_count, len(results), query_elapsed, build_elapsed
+        return catalog, removed_record_count, len(results), query_elapsed, build_elapsed
 
     def load_emojis_from_db(self) -> None:
         """
@@ -587,7 +579,7 @@ class EmojiManager:
         started_at = perf_counter()
         logger.debug("[数据库] 开始加载已注册且未禁用的表情包记录...")
         try:
-            catalog, _, removed_record_count, candidate_count, query_elapsed, build_elapsed = (
+            catalog, removed_record_count, candidate_count, query_elapsed, build_elapsed = (
                 self._scan_registered_emojis()
             )
             self._emoji_by_hash = catalog
@@ -1122,7 +1114,6 @@ class EmojiManager:
         self,
         catalog_before: Dict[str, MaiEmoji],
         scanned_catalog: Dict[str, MaiEmoji],
-        removed_hashes: Set[str],
     ) -> None:
         """在主事件循环中将单次扫描快照与扫描期间的并发内存变更进行一次增量合并。"""
         current = self._emoji_by_hash
@@ -1142,9 +1133,6 @@ class EmojiManager:
                 continue
             if file_hash not in catalog_before or current_emoji is not catalog_before[file_hash]:
                 merged[file_hash] = current_emoji
-            elif file_hash not in removed_hashes:
-                # 若条目已从数据库注册激活集移除，则同样不保留。
-                continue
 
         self._emoji_by_hash = merged
 
@@ -1239,11 +1227,11 @@ class EmojiManager:
                 try:
                     logger.info("[完整性检查] 开始检查表情包文件和注册记录一致性...")
                     catalog_before = dict(self._emoji_by_hash)
-                    scanned_catalog, removed_hashes, removed_count, _, _, _ = await asyncio.to_thread(
+                    scanned_catalog, removed_count, _, _, _ = await asyncio.to_thread(
                         self._scan_registered_emojis
                     )
                     result.removed_count += removed_count
-                    self._merge_scanned_catalog(catalog_before, scanned_catalog, removed_hashes)
+                    self._merge_scanned_catalog(catalog_before, scanned_catalog)
                     logger.info(
                         f"[完整性检查] 表情包完整性检查完成，删除数据库记录 {result.removed_count} 条，"
                         f"当前可发送表情包 {self._emoji_num} 个"
