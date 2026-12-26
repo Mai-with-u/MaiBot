@@ -527,4 +527,6 @@ async def test_get_emoji_description_inplace_restore_updates_catalog(
 
     monkeypatch.setattr(manager, "ensure_emoji_saved", fake_ensure_saved)
     await manager.get_emoji_description(emoji_bytes=png_data, emoji_hash="hash-restore")
-    assert manager.get_emoji_by_hash("hash-restore").full_path == restored_path
+    updated = manager.get_emoji_by_hash("hash-restore")
+    assert updated is not None
+    assert updated.full_path == restored_path
