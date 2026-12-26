@@ -4528,7 +4528,7 @@ class EmojiConfig(ConfigBase):
 
     check_interval: int = Field(
         default=10,
-        ge=1,
+        ge=0,
         json_schema_extra={
             "label": {
                 "zh_CN": "检查间隔",
@@ -4538,7 +4538,7 @@ class EmojiConfig(ConfigBase):
             "x-widget": "input",
         },
     )
-    """每隔多少分钟检查一次表情库状态。"""
+    """每隔多少分钟检查一次表情库状态；0 表示关闭自动检查，仅在手动刷新时执行。"""
 
     steal_emoji: bool = Field(
         default=True,

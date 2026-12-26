@@ -359,7 +359,9 @@ export function EmojiManagementPage({
         maxCount={stats.max_reg_num}
         autoRegister={stats.collecting_enabled}
         replaceWhenFull={stats.do_replace}
+        checkInterval={stats.check_interval}
         onSaved={() => statsQuery.refetch()}
+        onRefreshed={refreshData}
       />
     )
 
