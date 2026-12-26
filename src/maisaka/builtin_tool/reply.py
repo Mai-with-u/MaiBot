@@ -1,7 +1,8 @@
 """reply 工具适配与共用回复执行服务。"""
 
+import re
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple, cast
 
 import asyncio
 
@@ -9,7 +10,13 @@ from src.chat.message_receive.message import SessionMessage
 from src.chat.replyer.replyer_manager import replyer_manager
 from src.chat.utils.utils import get_bot_account, is_bot_self
 from src.cli.maisaka_cli_sender import CLI_PLATFORM_NAME, render_cli_message
-from src.common.data_models.message_component_data_model import TextComponent, VoiceComponent
+from src.common.data_models.message_component_data_model import (
+    AtComponent,
+    MessageSequence,
+    StandardMessageComponents,
+    TextComponent,
+    VoiceComponent,
+)
 from src.common.data_models.reply_generation_data_models import ReplyGenerationResult, build_reply_monitor_detail
 from src.common.logger import get_logger
 from src.config import config as config_module
@@ -48,6 +55,32 @@ _DUPLICATE_TARGET_REPLY_REMINDER_TEMPLATE = (
     "你刚刚已经回复过这条消息，你刚刚的发言是：“{previous_reply}”\n"
     "你现在想再次回复这条消息，进行补充，注意请不要和之前你的发言重复。"
 )
+
+# 入站表情（message.py 的 _process_emoji_component）与出站表情组件
+# （builtin_tool/context.py 的 load_emoji_attachment）都渲染为「[表情包: 描述]」，
+# 模型会模仿这一形状在回复正文里自编同款标签文字（#2186，提示词层禁令拦不住）。
+# 只做整行匹配剥离；部分包含标签的行（如「好呀[表情包: 开心]」）是正常正文，原样保留。
+_EMOJI_LABEL_TEXT_PATTERN = re.compile(r"\[表情包(?::[^\]]*)?\]")
+
+
+def _strip_model_emoji_label_lines(reply_text: str) -> Tuple[str, int]:
+    """剥离整行都是模型自编表情包标签的回复文本行。
+
+    Returns:
+        Tuple[str, int]: 剥离后的文本与剥离的行数；未剥离时原文原样返回。
+    """
+
+    kept_lines: List[str] = []
+    stripped_line_count = 0
+    for line in reply_text.splitlines():
+        line_text = line.strip()
+        if line_text and _EMOJI_LABEL_TEXT_PATTERN.fullmatch(line_text):
+            stripped_line_count += 1
+            continue
+        kept_lines.append(line)
+    if not stripped_line_count:
+        return reply_text, 0
+    return "\n".join(kept_lines), stripped_line_count
 
 
 def _use_expression_intent() -> bool:
@@ -750,18 +783,84 @@ async def _execute_reply(
             _build_monitor_metadata(reply_result, extension_execution.reply_id),
         )
 
-    try:
-        reply_items = await tool_ctx.post_process_reply_message_items_async(
-            reply_text,
-            resolved_attachments=resolved_attachments,
-            skip_post_process=post_process_options["skip_post_process"],
-            enable_splitter=post_process_options["enable_splitter"],
-            enable_chinese_typo=post_process_options["enable_chinese_typo"],
+    # 在正文进入断句 / 括号清理 / TTS 之前剥离整行匹配的表情包标签文本：
+    # 下沉到发送层会因括号清理与断句改写而拦截不到，且标签会被语音朗读
+    stripped_reply_text, stripped_label_lines = _strip_model_emoji_label_lines(reply_text)
+    if stripped_label_lines:
+        logger.info(
+            f"{tool_ctx.runtime.log_prefix} 剥离模型自编的表情包标签文本 {stripped_label_lines} 行: "
+            f"目标消息编号={target_message_id}"
         )
-        if supplement is not None:
-            reply_items = await supplement.compose(reply_items)
-            if supplement.attachment_failures:
-                record_attachment_failures(supplement.attachment_failures)
+        reply_text = stripped_reply_text
+    label_only_reply = not reply_text.strip()
+
+    try:
+        if label_only_reply:
+            # 正文全部为模型自编的表情包标签：后处理与补充器的交错合并都
+            # 要求非空正文，此处改为仅发送附件；@ 前缀并入首个附件消息
+            resolved = (
+                await resolved_attachments
+                if resolved_attachments is not None
+                else ResolvedReplyAttachments(mentions=[], images=[], emoji=None)
+            )
+            at_components: List[StandardMessageComponents] = list(resolved.mentions)
+            media_components: List[StandardMessageComponents] = list(resolved.images)
+            if resolved.emoji is not None:
+                media_components.append(resolved.emoji)
+            if supplement is not None:
+                for component in await supplement.attachments:
+                    if component is None:
+                        continue
+                    if isinstance(component, AtComponent):
+                        at_components.append(component)
+                    else:
+                        media_components.append(cast(StandardMessageComponents, component))
+                if supplement.attachment_failures:
+                    record_attachment_failures(supplement.attachment_failures)
+            if not media_components and not at_components and not (
+                supplement is not None and supplement.attachment_failures
+            ):
+                # 剥离后无正文也无附件：直接返回剥离说明的成功回执
+                reply_result.completion.response_text = ""
+                reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
+                bot_name = config_module.global_config.bot.nickname.strip() or "MaiSaka"
+                reply_metadata = _build_monitor_metadata(reply_result, extension_execution.reply_id)
+                reply_metadata["sent_message_ids"] = []
+                reply_metadata["send_results"] = []
+                return tool_ctx.build_success_result(
+                    "reply",
+                    f'"{bot_name}"生成的回复正文均为模型自编的表情包标签，已剥离，未发送文本',
+                    structured_content={
+                        "msg_id": target_message_id,
+                        "set_quote": False,
+                        "reply_text": "",
+                        "reply_segments": [],
+                        "send_results": [],
+                        "target_user_name": "",
+                    },
+                    metadata=reply_metadata,
+                )
+            reply_items = [
+                PostProcessedReplyMessage(sequence=MessageSequence([component]))
+                for component in media_components
+            ]
+            if at_components and reply_items:
+                at_prefix: List[StandardMessageComponents] = []
+                for at_component in at_components:
+                    at_prefix.extend([at_component, TextComponent(" ")])
+                reply_items[0].sequence.components = at_prefix + reply_items[0].sequence.components
+        else:
+            reply_items = await tool_ctx.post_process_reply_message_items_async(
+                reply_text,
+                resolved_attachments=resolved_attachments,
+                skip_post_process=post_process_options["skip_post_process"],
+                enable_splitter=post_process_options["enable_splitter"],
+                enable_chinese_typo=post_process_options["enable_chinese_typo"],
+            )
+            if supplement is not None:
+                reply_items = await supplement.compose(reply_items)
+                if supplement.attachment_failures:
+                    record_attachment_failures(supplement.attachment_failures)
     except Exception as exc:
         reply_result.completion.response_text = reply_text
         reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
@@ -945,17 +1044,22 @@ async def _execute_reply(
         )
 
     if not primary_sent:
-        return tool_ctx.build_failure_result(
-            "reply",
-            "可见回复生成成功，但发送失败。",
-            structured_content={
-                "msg_id": target_message_id,
-                "set_quote": set_quote,
-                "reply_segments": reply_segments,
-                "send_results": send_results,
-            },
-            metadata=reply_metadata,
-        )
+        if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
+            # 正文剥离为空且全部附件送达成功：不计为发送失败，落入成功回执；
+            # 存在任何投递失败的分段时仍如实返回失败
+            pass
+        else:
+            return tool_ctx.build_failure_result(
+                "reply",
+                "可见回复生成成功，但发送失败。",
+                structured_content={
+                    "msg_id": target_message_id,
+                    "set_quote": set_quote,
+                    "reply_segments": reply_segments,
+                    "send_results": send_results,
+                },
+                metadata=reply_metadata,
+            )
 
     delivered_segments = [receipt["segment"] for receipt in send_results if receipt["success"]]
     if delivered_segments != reply_segments:
