@@ -83,6 +83,7 @@ export interface EmojiStats {
   collecting_enabled?: boolean
   max_reg_num?: number
   do_replace?: boolean
+  check_interval?: number
   registered: number
   banned: number
   unregistered: number
@@ -106,4 +107,18 @@ export interface EmojiStats {
 export interface EmojiStatsResponse {
   success: boolean
   data: EmojiStats
+}
+
+/**
+ * 手动刷新表情包库响应
+ */
+export interface EmojiMaintenanceRefreshResponse {
+  success: boolean
+  message: string
+  scanned_candidates: number
+  registered_count: number
+  skipped_count: number
+  failed_count: number
+  removed_count: number
+  available_count: number
 }

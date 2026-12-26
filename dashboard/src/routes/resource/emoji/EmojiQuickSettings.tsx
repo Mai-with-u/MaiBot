@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
+import { RefreshCw } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -7,23 +9,56 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { useToast } from '@/hooks/use-toast'
 import { updateBotConfigSection } from '@/lib/config-api'
+import { refreshEmojiLibrary } from '@/lib/emoji-api'
 
 interface Props {
   maxCount: number
   autoRegister: boolean
   replaceWhenFull: boolean
+  checkInterval?: number
   onSaved: () => Promise<unknown>
+  onRefreshed?: () => Promise<unknown> | void
 }
 
-export function EmojiQuickSettings({ maxCount, autoRegister, replaceWhenFull, onSaved }: Props) {
+export function EmojiQuickSettings({
+  maxCount,
+  autoRegister,
+  replaceWhenFull,
+  checkInterval,
+  onSaved,
+  onRefreshed,
+}: Props) {
+  const { t } = useTranslation()
   const [limit, setLimit] = useState<string>()
+  const [intervalValue, setIntervalValue] = useState<string>()
   const [register, setRegister] = useState<boolean>()
   const [replace, setReplace] = useState<boolean>()
   const { toast } = useToast()
   const number = limit === undefined ? maxCount : Number(limit)
-  const valid = limit !== '' && Number.isSafeInteger(number) && number >= 0
-  const patch: { max_reg_num?: number; steal_emoji?: boolean; do_replace?: boolean } = {}
+  const limitValid = limit !== '' && Number.isSafeInteger(number) && number >= 0
+  const intervalNumber = intervalValue === undefined ? checkInterval : Number(intervalValue)
+  const intervalValid =
+    checkInterval == null ||
+    (intervalValue !== '' &&
+      intervalNumber !== undefined &&
+      Number.isSafeInteger(intervalNumber) &&
+      intervalNumber >= 0)
+  const valid = limitValid && intervalValid
+  const patch: {
+    max_reg_num?: number
+    check_interval?: number
+    steal_emoji?: boolean
+    do_replace?: boolean
+  } = {}
   if (limit !== undefined && number !== maxCount) patch.max_reg_num = number
+  if (
+    checkInterval != null &&
+    intervalValue !== undefined &&
+    intervalNumber !== undefined &&
+    intervalNumber !== checkInterval
+  ) {
+    patch.check_interval = intervalNumber
+  }
   if (register !== undefined && register !== autoRegister) patch.steal_emoji = register
   if (replace !== undefined && replace !== replaceWhenFull) patch.do_replace = replace
   const dirty = Object.keys(patch).length > 0
@@ -32,12 +67,33 @@ export function EmojiQuickSettings({ maxCount, autoRegister, replaceWhenFull, on
     onSuccess: async () => {
       await onSaved()
       setLimit(undefined)
+      setIntervalValue(undefined)
       setRegister(undefined)
       setReplace(undefined)
       toast({ title: '表情包设置已保存' })
     },
     meta: { suppressErrorToast: true },
   })
+  const refresh = useMutation({
+    mutationFn: () => refreshEmojiLibrary(),
+    onSuccess: async (result) => {
+      await onRefreshed?.()
+      toast({
+        title: t('emojiMaintenance.refreshSuccessTitle', {
+          defaultValue: '表情包库已刷新',
+        }),
+        description: t('emojiMaintenance.refreshSuccessDescription', {
+          registered: result.registered_count,
+          removed: result.removed_count,
+          available: result.available_count,
+          defaultValue:
+            '刷新完成：新注册 {{registered}} 个，清理失效记录 {{removed}} 条，当前可用 {{available}} 个',
+        }),
+      })
+    },
+    meta: { suppressErrorToast: true },
+  })
+  const actionError = save.error ?? refresh.error
 
   return (
     <form
@@ -45,7 +101,10 @@ export function EmojiQuickSettings({ maxCount, autoRegister, replaceWhenFull, on
       className="space-y-2 border-t pt-3"
       onSubmit={(event) => {
         event.preventDefault()
-        if (dirty && valid && !save.isPending) save.mutate()
+        if (dirty && valid && !save.isPending) {
+          if (!refresh.isPending) refresh.reset()
+          save.mutate()
+        }
       }}
     >
       <div className="flex items-center justify-between gap-2">
@@ -70,6 +129,37 @@ export function EmojiQuickSettings({ maxCount, autoRegister, replaceWhenFull, on
             onChange={(event) => setLimit(event.target.value)}
           />
         </div>
+        {checkInterval != null && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <Label
+                htmlFor="emoji-check-interval"
+                title={t('emojiMaintenance.checkIntervalTitle', {
+                  defaultValue: '每隔多少分钟检查一次表情库状态；0 表示关闭自动检查',
+                })}
+              >
+                {t('emojiMaintenance.checkIntervalLabel', {
+                  defaultValue: '检查间隔（分钟）',
+                })}
+              </Label>
+              <Input
+                id="emoji-check-interval"
+                controlSize="sm"
+                type="number"
+                min={0}
+                step={1}
+                className="w-20"
+                value={intervalValue ?? checkInterval}
+                onChange={(event) => setIntervalValue(event.target.value)}
+              />
+            </div>
+            <p className="text-muted-foreground text-[11px]">
+              {t('emojiMaintenance.checkIntervalHint', {
+                defaultValue: '0 表示关闭自动检查',
+              })}
+            </p>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-2">
           <Label htmlFor="emoji-auto-register">自动注册</Label>
           <Switch
@@ -87,10 +177,26 @@ export function EmojiQuickSettings({ maxCount, autoRegister, replaceWhenFull, on
           />
         </div>
       </fieldset>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="w-full"
+        disabled={refresh.isPending || save.isPending}
+        onClick={() => {
+          save.reset()
+          refresh.mutate()
+        }}
+      >
+        <RefreshCw className={refresh.isPending ? 'animate-spin' : undefined} />
+        {refresh.isPending
+          ? t('emojiMaintenance.refreshing', { defaultValue: '刷新中…' })
+          : t('emojiMaintenance.refreshButton', { defaultValue: '刷新表情库' })}
+      </Button>
       {!valid && <p className="text-destructive text-xs">请输入非负整数</p>}
-      {save.error && (
+      {actionError && (
         <p role="alert" className="text-destructive text-xs">
-          {save.error.message}
+          {actionError.message}
         </p>
       )}
     </form>

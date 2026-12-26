@@ -135,6 +135,20 @@ class ThumbnailPreheatResponse(BaseModel):
     failed_count: int
 
 
+class EmojiMaintenanceRefreshResponse(BaseModel):
+    """手动刷新表情包库响应"""
+
+    success: bool
+    message: str
+    scanned_candidates: int
+    registered_count: int
+    skipped_count: int
+    failed_count: int
+    removed_count: int
+    available_count: int
+    index_backfill_ok: bool = True
+
+
 def emoji_to_response(image: Images) -> EmojiResponse:
     """将表情包模型转换为响应对象。
 

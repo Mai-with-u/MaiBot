@@ -4,12 +4,14 @@
  * 请求样板（认证、解析、错误格式化）由 @/lib/http 的请求客户端承担；
  * 本文件只声明 endpoint 与业务错误文案。请求失败时抛出 ApiError（throw 契约）。
  */
+import i18n from '@/i18n'
 import { backendApi } from '@/lib/http'
 import { scopeBotResourcePath } from '@/host/state'
 import type {
   EmojiDeleteResponse,
   EmojiDetailResponse,
   EmojiListResponse,
+  EmojiMaintenanceRefreshResponse,
   EmojiStatsResponse,
   EmojiStatus,
   EmojiUpdateRequest,
@@ -251,5 +253,19 @@ export async function preheatThumbnailCache(
 export async function clearAllThumbnailCache(): Promise<ThumbnailCleanupResponse> {
   return backendApi.delete<ThumbnailCleanupResponse>(`${API_BASE}/thumbnail-cache/clear`, {
     errorMessage: '清空缩略图缓存失败',
+  })
+}
+
+/**
+ * 手动触发一次表情包库刷新（扫描候选文件、校验文件一致性并补算索引）
+ */
+export async function refreshEmojiLibrary(
+  limit?: number
+): Promise<EmojiMaintenanceRefreshResponse> {
+  return backendApi.post<EmojiMaintenanceRefreshResponse>(`${API_BASE}/maintenance/refresh`, {
+    ...(limit === undefined ? {} : { query: { limit } }),
+    errorMessage: i18n.t('emojiMaintenance.refreshFailed', {
+      defaultValue: '刷新表情包库失败',
+    }),
   })
 }

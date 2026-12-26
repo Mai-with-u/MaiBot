@@ -2564,5 +2564,15 @@
     "applied": "当前已应用的版本",
     "chooseFromDirectory": "从左侧目录选择第二个 Prompt",
     "exit": "退出双栏"
+  },
+  "emojiMaintenance": {
+    "checkIntervalLabel": "检查间隔（分钟）",
+    "checkIntervalTitle": "每隔多少分钟检查一次表情库状态；0 表示关闭自动检查",
+    "checkIntervalHint": "0 表示关闭自动检查",
+    "refreshButton": "刷新表情库",
+    "refreshing": "刷新中…",
+    "refreshSuccessTitle": "表情包库已刷新",
+    "refreshSuccessDescription": "刷新完成：新注册 {{registered}} 个，清理失效记录 {{removed}} 条，当前可用 {{available}} 个",
+    "refreshFailed": "刷新表情包库失败"
   }
 }
