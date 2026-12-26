@@ -61,3 +61,30 @@ def test_apostrophe_inside_double_quotes_does_not_close_quote_early() -> None:
 def test_unclosed_quote_remains_conservative_and_skips_inner_separators() -> None:
     segments = _split_into_sentence_segments("他说：“今天天气真好，我们下午再出发")
     assert segments == [("他说：“今天天气真好，我们下午再出发", "")]
+
+
+def test_word_apostrophe_before_double_quotes_does_not_invert_quote_state() -> None:
+    segments = _split_into_sentence_segments('Don\'t say "it\'s fine", 然后停一下。再继续。')
+    assert segments == [
+        ("Don't say", " "),
+        ('"it\'s fine"', ","),
+        ("然后停一下", "。"),
+        ("再继续", "。"),
+    ]
+
+
+def test_curly_apostrophe_inside_curly_single_quotes_does_not_close_early() -> None:
+    segments = _split_into_sentence_segments("她说：‘Don’t worry, it’s fine’，然后离开。")
+    assert segments == [
+        ("她说：‘Don’t worry, it’s fine’", "，"),
+        ("然后离开", "。"),
+    ]
+
+
+def test_ascii_apostrophe_inside_ascii_single_quotes_does_not_close_early() -> None:
+    segments = _split_into_sentence_segments("She said 'don't worry, it's fine', then left.")
+    assert segments == [
+        ("She said", " "),
+        ("'don't worry, it's fine'", ","),
+        ("then left.", ""),
+    ]
