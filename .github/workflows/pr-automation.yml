@@ -68,7 +68,7 @@ jobs:
             const isTrusted = isTrustedAutomatedPr(baseInput);
 
             let openPrCountByAuthor = 1;
-            if (!isTrusted && ['FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'NONE'].includes(authorAssociation)) {
+            if (!isTrusted && !isPrivileged) {
               const openPulls = await github.paginate(github.rest.pulls.list, {
                 owner,
                 repo,
