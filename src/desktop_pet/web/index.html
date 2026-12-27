@@ -1677,9 +1677,10 @@
     tick.addEventListener("click", async () => {
       // 归档后不能恢复，习惯性勾掉“今天这一次”会停掉整个重复事项，因此先提示、再点一次才执行。
       const hint = `「${item.text}」是重复事项，再点一次会停止重复并归档；只完成这一次不用勾选`;
-      if (repeating && (todoError.textContent !== hint || todoError.dataset.todoId !== item.id)) {
+      // 按版本核对：提示之后事项在聊天里改过，或点的是另一条同名事项，都要重新确认。
+      if (repeating && (todoError.textContent !== hint || todoError.dataset.revision !== item.revision)) {
         todoError.textContent = hint;
-        todoError.dataset.todoId = item.id;
+        todoError.dataset.revision = item.revision;
         updateRegion();
         return;
       }

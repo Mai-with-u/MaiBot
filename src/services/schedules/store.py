@@ -15,7 +15,7 @@ import uuid
 from src.common.atomic_file import quarantine_file, write_private
 from src.common.logger import get_logger
 
-from .recurrence import NO_REPEAT, REPEAT_CHOICES, next_occurrence
+from .recurrence import MONTHS_PER_REPEAT, NO_REPEAT, REPEAT_CHOICES, next_occurrence
 
 logger = get_logger("schedule")
 
@@ -228,6 +228,7 @@ class TodoStore:
     def _apply_repeat(item: Dict[str, Any], options: Dict[str, Any], previous_due: Optional[float]) -> None:
         """设置重复周期，并把触发时间落到符合周期的第一个时刻。previous_due 是修改前的下一次触发时间。"""
         retimed = "due_at" in options or "delay_seconds" in options
+        previous_weekdays = item["repeat_weekdays"]
         if "repeat" in options:
             if options["repeat"] not in REPEAT_CHOICES:
                 raise ValueError("重复周期必须为 " + "、".join(REPEAT_CHOICES))
@@ -264,19 +265,24 @@ class TodoStore:
                 item["repeat_weekdays"] = [due.isoweekday()]
             start = due
             if (
-                item["repeat_start"] is not None
+                item["repeat"] in MONTHS_PER_REPEAT
+                and item["repeat_start"] is not None
                 and previous_due is not None
                 and datetime.fromtimestamp(previous_due).date() == due.date()
             ):
-                # 只改了钟点：每月 31 日在小月显示为月底，日子仍要按 31 日保留，不能被改成 28 日。
                 first = datetime.fromtimestamp(item["repeat_start"])
-                start = due.replace(year=first.year, month=first.month, day=first.day)
+                if first.day != due.day:
+                    # 只改了钟点：每月 31 日在小月显示为月底，日子仍要按 31 日保留，不能被改成 28 日。
+                    # 每月重复借一月来记日子：一月有 31 天，也不会遇到夏令时拨快而缺掉新钟点。
+                    month = 1 if item["repeat"] == "monthly" else first.month
+                    start = due.replace(year=first.year, month=month, day=first.day)
             item["repeat_start"] = start.timestamp()
             # 从新设定的时间找起；从现在找起的话，今天已触发过的日程会在今天的新钟点再响一次。
             after = max(after, item["due_at"] - 1)
         elif item["repeat_start"] is None:
             item["repeat_start"] = item["due_at"]
-        elif "repeat_weekdays" not in options:
+        elif item["repeat_weekdays"] == previous_weekdays:
+            # 周期、时间和星期都没变，保留已到点但还没领取的这一次。
             return
         # 首次时间不在指定的星期里，或拿一条已过期的单次日程改成重复时，顺延到下一个符合的时刻。
         due_at = next_occurrence(item["repeat_start"], item["repeat"], item["repeat_weekdays"], after)

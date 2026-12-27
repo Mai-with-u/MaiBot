@@ -261,6 +261,45 @@ def test_resending_the_same_repeat_keeps_the_weekdays(tmp_path: Path, monkeypatc
     assert (item["repeat_weekdays"], local(item["due_at"])) == ([], "2030-01-08 07:30")
 
 
+def test_editing_text_does_not_skip_an_overdue_occurrence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = Clock(monkeypatch, "2030-01-04 00:00")
+    store = TodoStore(tmp_path / "group.json")
+    todo_id = store.add("起床", due_at="2030-01-04T08:00:00", repeat="weekly", repeat_weekdays=[1, 5])["id"]
+    # 桌宠离线时，到点的用户提醒会一直等着领取；改文字时原样带上周期和星期，不能把这一次跳过去。
+    clock.move("2030-01-04 09:00")
+    item = store.update(todo_id, "起床，带伞", repeat="weekly", repeat_weekdays=[5, 1])
+    assert local(item["due_at"]) == "2030-01-04 08:00"
+    assert [due["id"] for due in store.claim_due()] == [todo_id]
+
+
+@pytest.mark.parametrize(
+    ("zone", "start", "repeat", "changed", "expected"),
+    [
+        # 首次那天凌晨两点拨快到三点，02:30 只在那一天不存在，不能因此把之后都改成 03:30。
+        ("America/New_York", "2030-03-10T03:30:00", "daily", "2030-03-11T02:30:00", "2030-03-12 02:30"),
+        ("America/New_York", "2030-03-10T03:30:00", "monthly", "2030-04-10T02:30:00", "2030-05-10 02:30"),
+        ("Europe/Berlin", "2030-03-31T03:30:00", "monthly", "2030-04-30T02:30:00", "2030-05-31 02:30"),
+    ],
+)
+def test_new_hour_missing_on_the_first_day_is_kept(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_timezone: Callable[[str], None],
+    zone: str,
+    start: str,
+    repeat: str,
+    changed: str,
+    expected: str,
+) -> None:
+    use_timezone(zone)
+    clock = Clock(monkeypatch, "2030-03-01 00:00")
+    store = TodoStore(tmp_path / "group.json")
+    todo_id = store.add("喝水", due_at=start, repeat=repeat)["id"]
+    fire(store, clock)
+    store.update(todo_id, due_at=changed)
+    assert [fire(store, clock) for _ in range(2)] == [changed.replace("T", " ")[:16], expected]
+
+
 def test_moving_to_another_weekday(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     Clock(monkeypatch, "2030-01-01 00:00")
     store = TodoStore(tmp_path / "group.json")
