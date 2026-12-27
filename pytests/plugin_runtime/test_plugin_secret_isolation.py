@@ -95,7 +95,7 @@ async def test_spawned_runner_does_not_inherit_unrelated_secrets(monkeypatch: py
     monkeypatch.setattr(supervisor_module.asyncio, "create_subprocess_exec", spawn)
     supervisor = PluginRunnerSupervisor(plugin_dirs=[])
     await supervisor._spawn_runner()
-    env = spawn.await_args.kwargs["env"]
+    env = spawn.await_args_list[0].kwargs["env"]
     assert "OTHER_TOKEN" not in env
     # Runner 启动必需的变量照常注入
     assert env["PATH"] and env["MAIBOT_SESSION_TOKEN"] and env["MAIBOT_IPC_ADDRESS"]
