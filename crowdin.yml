@@ -11,9 +11,10 @@ export_languages:
 files:
   - source: /locales/zh-CN/*.json
     translation: /locales/%locale%/%original_file_name%
-
-  - source: /prompts/zh-CN/**/*.prompt
-    translation: /prompts/%locale%/**/%original_file_name%
+    # 韩语的 %locale% 默认是 ko-KR，仓库目录是 locales/ko，需要显式映射。
+    languages_mapping:
+      locale:
+        ko: ko
 
   - source: /dashboard/src/i18n/locales/zh.json
     translation: /dashboard/src/i18n/locales/%two_letters_code%.json
