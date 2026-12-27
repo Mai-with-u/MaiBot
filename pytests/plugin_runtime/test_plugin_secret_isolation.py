@@ -1,4 +1,4 @@
-"""插件拿不到主程序令牌，也不继承无关环境变量。"""
+"""插件拿不到主程序令牌和宿主维护通道。"""
 
 from types import SimpleNamespace
 from typing import Any, Dict
@@ -13,7 +13,6 @@ from src.config.official_configs import MCPAuthorizationConfig, MCPServerItemCon
 from src.config.secret_fields import dump_public_config
 from src.plugin_runtime.capabilities import core as core_module
 from src.plugin_runtime.host import supervisor as supervisor_module
-from src.plugin_runtime.host.runner_environment import ENV_RUNNER_EXTRA_ENV, select_runner_environment
 from src.plugin_runtime.host.supervisor import PluginRunnerSupervisor
 
 _SECRET = "placeholder-secret"
@@ -73,29 +72,16 @@ def test_dump_public_config_drops_secrets_at_every_level() -> None:
     assert provider["name"] == "demo" and "api_key" not in provider
 
 
-def test_select_runner_environment_only_passes_known_names() -> None:
-    environ = {
-        "PATH": "/bin",
-        "https_proxy": "http://127.0.0.1:1",
-        "MAIBOT_LOCALE": "zh-CN",
-        "MAIBOT_HOST_CONTROL_ENDPOINT": "endpoint",
-        "DEMO_API_KEY": _SECRET,
-        "OTHER_TOKEN": _SECRET,
-        ENV_RUNNER_EXTRA_ENV: "DEMO_API_KEY, ",
-    }
-    inherited, withheld = select_runner_environment(environ)
-    assert set(inherited) == {"PATH", "https_proxy", "MAIBOT_LOCALE", "DEMO_API_KEY", ENV_RUNNER_EXTRA_ENV}
-    assert withheld == ["MAIBOT_HOST_CONTROL_ENDPOINT", "OTHER_TOKEN"]
-
-
 @pytest.mark.asyncio
-async def test_spawned_runner_does_not_inherit_unrelated_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OTHER_TOKEN", _SECRET)
+async def test_spawned_runner_inherits_environment_except_host_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEMO_API_KEY", _SECRET)
+    monkeypatch.setenv("MAIBOT_HOST_CONTROL_ENDPOINT", "endpoint")
     spawn = AsyncMock(return_value=SimpleNamespace(pid=4242, returncode=None, stderr=None))
     monkeypatch.setattr(supervisor_module.asyncio, "create_subprocess_exec", spawn)
     supervisor = PluginRunnerSupervisor(plugin_dirs=[])
     await supervisor._spawn_runner()
     env = spawn.await_args_list[0].kwargs["env"]
-    assert "OTHER_TOKEN" not in env
-    # Runner 启动必需的变量照常注入
+    # 插件会从系统环境变量读取自己的配置，不能过滤掉
+    assert env["DEMO_API_KEY"] == _SECRET
+    assert "MAIBOT_HOST_CONTROL_ENDPOINT" not in env
     assert env["PATH"] and env["MAIBOT_SESSION_TOKEN"] and env["MAIBOT_IPC_ADDRESS"]
