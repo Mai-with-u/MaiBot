@@ -4,6 +4,7 @@
 > - 原 `crowdin-bootstrap.yml` 已并入 [`crowdin-sync.yml`](../.github/workflows/crowdin-sync.yml)（通过 `workflow_dispatch` 的 `mode=bootstrap` 触发）；
 > - 原 `precheck.yml` 已并入 [`pr-automation.yml`](../.github/workflows/pr-automation.yml)（`triage-labels`）；
 > - 原 `ruff-pr.yml` 已并入 [`python-ci.yml`](../.github/workflows/python-ci.yml)（`lint-and-deps`）。
+> - Crowdin 同步只覆盖 `dev` 分支的界面文案（`locales/` 与 dashboard），不再上传 `prompts/`，也不再处理 `main`。
 > 最新操作命令请以 [`docs/i18n.md`](./i18n.md) 为准。
 
 ## Scope

@@ -117,7 +117,7 @@ uvx pre-commit install
 
 - **`src/A_memorix/`**：该目录为上游 `A_memorix` 同步子树。修改前必须先阅读 [src/A_memorix/MODIFICATION_POLICY.md](src/A_memorix/MODIFICATION_POLICY.md)，核心逻辑优先向上游提交。
 - **`src/config/legacy_migration.py`**：历史迁移文件已固定，禁止修改。
-- **`prompts/` 与 `locales/`**：涉及 `zh-CN` 提示词模板改动请保持英文与日文对齐；常规翻译以 Crowdin -> `l10n_*` PR 回流为准，详见 [docs/i18n.md](docs/i18n.md)。
+- **`prompts/` 与 `locales/`**：涉及 `zh-CN` 提示词模板改动请在同一 PR 内同步英文与日文；`locales/` 等界面文案的常规翻译以 Crowdin -> `l10n_dev` PR 回流为准，详见 [docs/i18n.md](docs/i18n.md)。
 - **插件开发**：独立插件请在 `/plugins` 下以独立仓库形式开发，参考 [maibot-plugin-sdk 指南](https://github.com/Mai-with-u/maibot-plugin-sdk/blob/main/docs/guide.md)。
 
 ---
