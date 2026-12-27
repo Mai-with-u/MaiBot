@@ -100,6 +100,7 @@ from .hook_spec_registry import HookSpecRegistry
 from .logger_bridge import RunnerLogBridge
 from .message_utils import PluginMessageUtils
 from .rpc_server import RPCServer
+from .runner_environment import ENV_RUNNER_EXTRA_ENV, select_runner_environment
 from .status_badges import RuntimeStatusBadges
 
 if TYPE_CHECKING:
@@ -2008,7 +2009,11 @@ class PluginRunnerSupervisor:
 
         self._clear_runner_state()
 
-        env = os.environ.copy()
+        env, withheld_names = select_runner_environment(os.environ)
+        if withheld_names:
+            self._logger.debug(
+                f"未传给 Runner 的环境变量（插件需要时把名称写进 {ENV_RUNNER_EXTRA_ENV}）: {', '.join(withheld_names)}"
+            )
         env.update(self._build_runner_environment())
         local_sdk_pythonpath = build_pythonpath_with_local_sdk(env)
         if local_sdk_pythonpath is not None:

@@ -5164,6 +5164,7 @@ class MaimMessageConfig(ConfigBase):
     auth_token: list[str] = Field(
         default_factory=lambda: [],
         json_schema_extra={
+            "x-secret": True,
             "label": {
                 "zh_CN": "旧版认证令牌",
                 "en_US": "Legacy auth tokens",
@@ -5190,6 +5191,7 @@ class MaimMessageConfig(ConfigBase):
     api_server_allowed_api_keys: list[str] = Field(
         default_factory=lambda: [],
         json_schema_extra={
+            "x-secret": True,
             "label": {
                 "zh_CN": "新版 API Key 白名单",
                 "en_US": "New API key allowlist",
@@ -5259,6 +5261,7 @@ class MCPAuthorizationConfig(ConfigBase):
     bearer_token: str = Field(
         default="",
         json_schema_extra={
+            "x-secret": True,
             "label": {"zh_CN": "Bearer Token"},
             "x-widget": "password",
         },
@@ -5500,6 +5503,7 @@ class MCPServerItemConfig(ConfigBase):
     args: list[str] = Field(
         default_factory=lambda: [],
         json_schema_extra={
+            "x-secret": True,
             "label": {"zh_CN": "命令参数"},
             "x-widget": "custom",
         },
@@ -5509,6 +5513,7 @@ class MCPServerItemConfig(ConfigBase):
     env: dict[str, str] = Field(
         default_factory=lambda: {},
         json_schema_extra={
+            "x-secret": True,
             "label": {"zh_CN": "环境变量"},
             "x-widget": "custom",
         },
@@ -5518,6 +5523,7 @@ class MCPServerItemConfig(ConfigBase):
     url: str = Field(
         default="",
         json_schema_extra={
+            "x-secret": True,
             "label": {"zh_CN": "服务 URL"},
             "x-widget": "input",
         },
@@ -5527,6 +5533,7 @@ class MCPServerItemConfig(ConfigBase):
     headers: dict[str, str] = Field(
         default_factory=lambda: {},
         json_schema_extra={
+            "x-secret": True,
             "label": {"zh_CN": "请求 Headers"},
             "x-widget": "custom",
         },

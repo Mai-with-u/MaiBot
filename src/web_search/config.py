@@ -21,7 +21,7 @@ class WebServiceConfig(ConfigBase):
     base_url: str = ""
     """HTTP API 根地址；留空使用适配器的官方地址。"""
 
-    api_key: str = Field(default="", repr=False)
+    api_key: str = Field(default="", repr=False, json_schema_extra={"x-secret": True})
     """HTTP API 密钥。MCP 服务的鉴权由已有 MCP 连接管理。"""
 
     server_ref: str = ""

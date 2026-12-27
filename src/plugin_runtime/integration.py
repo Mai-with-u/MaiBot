@@ -44,6 +44,7 @@ from src.common.shutdown import is_shutdown_requested
 from src.common.startup_diagnostics import diagnostic_stage
 from src.config.config import config_manager
 from src.config.file_watcher import FileChange, FileWatcher
+from src.config.secret_fields import dump_public_config
 from src.platform_io import InboundMessageEnvelope, get_platform_io_manager
 from src.plugin_runtime.capabilities import (
     RuntimeComponentCapabilityMixin,
@@ -1706,6 +1707,7 @@ class PluginRuntimeManager(
 
         广播在后台任务中执行，不阻塞热重载触发方（如 WebUI 保存请求）；
         连续多次热重载会合并发送，且发送时才序列化配置快照，插件拿到的是最新配置。
+        快照不含令牌、API Key 等敏感字段。
 
         Args:
             changed_scopes: 本次热重载命中的配置范围列表。
@@ -1731,9 +1733,9 @@ class PluginRuntimeManager(
             self._pending_config_broadcast_scopes.discard(scope)
             try:
                 if scope == "bot":
-                    config_data = config_manager.get_global_config().model_dump(mode="json")
+                    config_data = dump_public_config(config_manager.get_global_config())
                 else:
-                    config_data = config_manager.get_model_config().model_dump(mode="json")
+                    config_data = dump_public_config(config_manager.get_model_config())
                 await self._broadcast_config_reload(scope, config_data)
             except asyncio.CancelledError:
                 raise

@@ -5,7 +5,8 @@ import asyncio
 import base64
 
 from src.common.logger import get_logger
-from src.config.config import global_config
+from src.config.config import config_manager
+from src.config.secret_fields import SecretConfigError, read_public_config_value
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
@@ -861,7 +862,7 @@ class RuntimeCoreCapabilityMixin:
             return {"success": False, "error": str(exc)}
 
     async def _cap_config_get(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        """读取宿主全局配置中的单个字段。
+        """读取宿主全局配置中的单个字段；令牌等敏感字段以及包含它们的上级配置不可读取。
 
         Args:
             plugin_id: 插件标识。
@@ -871,15 +872,18 @@ class RuntimeCoreCapabilityMixin:
         Returns:
             Any: 配置读取结果。
         """
-        del plugin_id, capability
+        del capability
         key = str(args.get("key", ""))
         default = args.get("default")
         if not key:
             return {"success": False, "value": None, "error": "缺少必要参数 key"}
 
         try:
-            value = _get_nested_config_value(global_config, key, default)
+            value = read_public_config_value(config_manager.get_global_config(), key, default)
             return {"success": True, "value": value}
+        except SecretConfigError as exc:
+            logger.warning(f"[cap.config.get] 拒绝插件 {plugin_id} 读取敏感配置: {exc}")
+            return {"success": False, "value": None, "error": str(exc)}
         except Exception as exc:
             return {"success": False, "value": None, "error": str(exc)}
 

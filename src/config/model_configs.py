@@ -63,6 +63,7 @@ class APIProvider(ConfigBase):
         default_factory=str,
         repr=False,
         json_schema_extra={
+            "x-secret": True,
             "x-widget": "input",
         },
     )
@@ -111,6 +112,7 @@ class APIProvider(ConfigBase):
     default_headers: dict[str, str] = Field(
         default_factory=dict,
         json_schema_extra={
+            "x-secret": True,
             "x-widget": "custom",
         },
     )
@@ -119,6 +121,7 @@ class APIProvider(ConfigBase):
     default_query: dict[str, str] = Field(
         default_factory=dict,
         json_schema_extra={
+            "x-secret": True,
             "x-widget": "custom",
         },
     )
