@@ -11,14 +11,6 @@ on:
         options:
           - sync
           - bootstrap
-      base_branch:
-        description: "目标分支（手动触发时生效）"
-        required: false
-        default: "dev"
-        type: choice
-        options:
-          - main
-          - dev
       confirm_bootstrap:
         description: "仅当 mode=bootstrap 时必须选择 yes-bootstrap-current-target-translations 以显式确认"
         required: false
@@ -31,12 +23,10 @@ on:
     - cron: "17 */6 * * *"
   push:
     branches:
-      - main
       - dev
     paths:
       - "crowdin.yml"
       - "locales/zh-CN/*.json"
-      - "prompts/zh-CN/**/*.prompt"
       - "dashboard/src/i18n/locales/zh.json"
 
 concurrency:
@@ -45,22 +35,23 @@ concurrency:
 
 permissions: {}
 
+# 只同步 dev：main 与 dev 在 Crowdin 里共用同一套源文件，两边都上传会互相覆盖。
+# main 的译文随发版从 dev 合入。
+env:
+  BASE_BRANCH: dev
+
 jobs:
   sync:
     permissions:
       contents: write
       pull-requests: write
-    name: Sync Translations (${{ matrix.base_branch }})
+    name: Sync Translations (dev)
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'bootstrap'
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        base_branch: ${{ fromJSON(github.event_name == 'schedule' && '["main", "dev"]' || format('["{0}"]', inputs.base_branch || github.ref_name)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ matrix.base_branch }}
+          ref: ${{ env.BASE_BRANCH }}
           persist-credentials: false
 
       - name: Sync translations with Crowdin
@@ -71,11 +62,11 @@ jobs:
           upload_sources: true
           upload_translations: false
           download_translations: true
-          localization_branch_name: l10n_${{ matrix.base_branch }}
+          localization_branch_name: l10n_${{ env.BASE_BRANCH }}
           create_pull_request: true
           pull_request_title: "chore(i18n): sync Crowdin translations"
           pull_request_body: "Automated translation sync from Crowdin."
-          pull_request_base_branch_name: ${{ matrix.base_branch }}
+          pull_request_base_branch_name: ${{ env.BASE_BRANCH }}
           commit_message: "chore(i18n): sync Crowdin translations"
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -83,7 +74,7 @@ jobs:
           CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
 
   bootstrap:
-    name: Bootstrap Target Translations (${{ inputs.base_branch }})
+    name: Bootstrap Target Translations (dev)
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'bootstrap'
     runs-on: ubuntu-24.04
     permissions:
@@ -98,7 +89,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.base_branch }}
+          ref: ${{ env.BASE_BRANCH }}
           persist-credentials: false
 
       - name: Bootstrap committed target translations into Crowdin
@@ -116,8 +107,6 @@ jobs:
           CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
 
       - name: Summarize bootstrap outcome
-        env:
-          BASE_BRANCH: ${{ inputs.base_branch }}
         run: |
           {
             echo "## Crowdin bootstrap completed"
