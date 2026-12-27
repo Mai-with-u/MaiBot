@@ -13,27 +13,77 @@ ENV_RUNNER_EXTRA_ENV = "MAIBOT_RUNNER_EXTRA_ENV"
 _INHERITED_NAMES = frozenset(
     {
         # 用户、路径与终端
-        "HOME", "LOGNAME", "PATH", "PWD", "SHELL", "TERM", "TMPDIR", "TZ", "USER",
+        "HOME",
+        "LOGNAME",
+        "PATH",
+        "PWD",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "TZ",
+        "USER",
         # 语言
-        "LANG", "LANGUAGE",
+        "LANG",
+        "LANGUAGE",
         # Windows 系统目录与进程启动
-        "ALLUSERSPROFILE", "APPDATA", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432",
-        "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "NUMBER_OF_PROCESSORS", "OS", "PATHEXT",
-        "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
-        "PROGRAMW6432", "PUBLIC", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERDOMAIN", "USERNAME",
-        "USERPROFILE", "WINDIR",
+        "ALLUSERSPROFILE",
+        "APPDATA",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMMONPROGRAMW6432",
+        "COMSPEC",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LOCALAPPDATA",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+        "PATHEXT",
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_IDENTIFIER",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "PUBLIC",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "USERDOMAIN",
+        "USERNAME",
+        "USERPROFILE",
+        "WINDIR",
         # 动态库与虚拟环境
-        "CONDA_PREFIX", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "LD_PRELOAD",
+        "CONDA_PREFIX",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
         "VIRTUAL_ENV",
         # 代理与证书
-        "ALL_PROXY", "CURL_CA_BUNDLE", "FTP_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NODE_EXTRA_CA_CERTS", "NO_PROXY",
-        "REQUESTS_CA_BUNDLE", "SSL_CERT_DIR", "SSL_CERT_FILE",
+        "ALL_PROXY",
+        "CURL_CA_BUNDLE",
+        "FTP_PROXY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NODE_EXTRA_CA_CERTS",
+        "NO_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
         # 图形界面与浏览器
-        "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
         # Android（Termux）
-        "ANDROID_DATA", "ANDROID_ROOT", "PREFIX",
+        "ANDROID_DATA",
+        "ANDROID_ROOT",
+        "PREFIX",
         # 显卡与本地模型目录
-        "CUDA_VISIBLE_DEVICES", "HF_ENDPOINT", "HF_HOME",
+        "CUDA_VISIBLE_DEVICES",
+        "HF_ENDPOINT",
+        "HF_HOME",
     }
 )
 _INHERITED_PREFIXES: Tuple[str, ...] = ("LC_", "MAIBOT_", "PLAYWRIGHT_", "PYTHON", "XDG_")
@@ -50,9 +100,7 @@ def select_runner_environment(environ: Mapping[str, str]) -> Tuple[Dict[str, str
     Returns:
         Tuple[Dict[str, str], List[str]]: 放行的变量，以及未放行的变量名（只有名称，不含值）。
     """
-    extra_names = {
-        name.strip().upper() for name in environ.get(ENV_RUNNER_EXTRA_ENV, "").split(",") if name.strip()
-    }
+    extra_names = {name.strip().upper() for name in environ.get(ENV_RUNNER_EXTRA_ENV, "").split(",") if name.strip()}
     inherited: Dict[str, str] = {}
     withheld: List[str] = []
     for name, value in environ.items():
