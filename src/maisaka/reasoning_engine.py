@@ -836,6 +836,7 @@ class MaisakaReasoningEngine:
                 (
                     message.original_message for message in reversed(self._runtime._chat_history)
                     if isinstance(message, SessionBackedMessage)
+                    and message.source_kind != "guided_reply"
                     and message.original_message.session_id == self._runtime.session_id
                     and not message.original_message.is_notify
                 ),
@@ -1252,9 +1253,13 @@ class MaisakaReasoningEngine:
                     self._turn_has_visible_reply = False
                     while round_index < self._runtime._max_internal_rounds:
                         # 工具执行或整理上下文期间收到的消息，在下一次模型请求前补齐。
-                        pending_round_messages = await self._ingest_pending_messages() if round_index > 0 else []
+                        pending_round_messages = await self._ingest_pending_messages()
                         if pending_round_messages:
-                            cached_messages = pending_round_messages
+                            cached_messages = (
+                                [*cached_messages, *pending_round_messages]
+                                if round_index == 0 and cached_messages
+                                else pending_round_messages
+                            )
                             trigger_message = pending_round_messages[-1]
                         if (
                             round_index == self._runtime._max_internal_rounds - 1
@@ -1533,9 +1538,17 @@ class MaisakaReasoningEngine:
         )
 
     def _insert_chat_history_message(self, message: LLMContextMessage) -> int:
-        """将消息按处理顺序追加到聊天历史末尾。"""
-        self._runtime._chat_history.append(message)
-        return len(self._runtime._chat_history) - 1
+        """在末尾连续的真实 IM 消息中按时间稳定插入，不跨越内部上下文边界。"""
+        history = self._runtime._chat_history
+        index = len(history)
+        if isinstance(message, SessionBackedMessage):
+            while index > 0:
+                previous = history[index - 1]
+                if not isinstance(previous, SessionBackedMessage) or previous.timestamp <= message.timestamp:
+                    break
+                index -= 1
+        history.insert(index, message)
+        return index
 
     def _start_cycle(self) -> CycleDetail:
         """开始一轮 Maisaka 思考循环。"""
