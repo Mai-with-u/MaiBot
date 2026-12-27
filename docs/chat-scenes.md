@@ -71,7 +71,7 @@ uv run --no-sync python -m pytest pytests/maisaka pytests/plugin_runtime/test_re
 
 `test_chat_scenes.py` 覆盖配置独立性、热重载、三种语言提示词、模板选择、未知会话、引用公式、方向性记忆权限、画像候选以及群聊/私聊提及差异。
 
-## 聊天单次日程
+## 聊天日程
 
 普通群聊、私聊和 Focus 使用同一个 `schedule` 工具。`wait` 仍只用于当前思考的结束或短暂等待。
 
@@ -81,9 +81,21 @@ uv run --no-sync python -m pytest pytests/maisaka pytests/plugin_runtime/test_re
 
 也可指定未来的 `due_at`（ISO 8601，建议带时区），与 `delay_seconds` 不能同时填写。支持 `list`、`update`、`cancel`、`complete`，修改前先查询真实 `todo_id`。Focus 工具另外填写本组真实 `session_id`，其他模式自动绑定当前聊天。取消保留记录，完成归档；`list(include_completed=true)` 包含已完成、已取消历史。
 
-日程由主程序持久化并每秒检查，不依赖桌宠是否启动。到期向原聊天投递内部任务并唤醒 Planner，包括正在定时等待的 Focus 组；Planner 结合最新上下文执行任务，完成后再归档。不会把任务投给其他群，也不会把跨群事项注入主人聊天的常驻待办上下文。创建日程不暂停当前轮次，也不代表已发送到期消息。
+重复日程在触发时间之外加上 `repeat`：
 
-桌宠面板、主人 `desktop_pet_todo` 和 `schedule` 共用原来的事项文件与附件。桌宠是管理入口，主程序是唯一写入方。重启后补投递尚未确认的到期任务；`triggered` 只表示已投递，`failed` 保存错误，重新安排未来时间后才再次尝试。进程在投递成功与保存回执之间退出时可能重复投递，因此不提供严格一次执行保证。
+```json
+{"action": "add", "text": "提醒大家写周报", "due_at": "2030-01-04T17:00:00+08:00", "repeat": "weekly", "repeat_weekdays": [5]}
+```
+
+- `repeat` 可以是 `none`（默认，只提醒一次）、`daily`、`weekly`、`monthly`、`yearly`。`repeat_weekdays` 只用于 `weekly`，1 是周一，7 是周日，可以填多个，例如工作日填 1 到 5；新建时省略则沿用首次时间所在的星期，修改时省略则保留原来的星期。
+- 从首次时间起按本机时区的同一钟点重复，星期和每月几号也按本机时区判断；主程序所在机器的时区与使用者不同时，提醒可能落在前一天或后一天，部署时要设对 `TZ`。首次时间不在指定的星期里时，顺延到下一个符合的日子。每月 29 至 31 日遇到没有这一天的月份时取月底，下个月仍回到原来的日子。
+- 到点投递后，状态回到 `pending`，`due_at` 换成下一次的时间，`last_triggered_at` 记录这一次。某一次投递失败只记下 `error`，下一次照常触发。停机期间错过多次，恢复后只补一次。
+- 改触发时间会改变之后每一次。只改钟点时日子不变，每月 31 日的日程在 2 月改钟点，3 月仍是 31 日。每周只有一天的日程改到别的星期，就改成每周的那一天；指定了多个星期时，新时间必须在这些星期里，或同时给出新的 `repeat_weekdays`。`repeat: "none"` 改回只提醒一次。聊天里不能用 `complete` 结束重复日程，不再需要时用 `cancel`。桌宠面板勾选会停止重复并归档，点第二次才生效。
+- 重复日程只按时间触发，不能同时设置条件。
+
+日程由主程序持久化并每秒检查，不依赖桌宠是否启动。到期向原聊天投递内部任务并唤醒 Planner，包括正在定时等待的 Focus 组；Planner 结合最新上下文执行任务，单次日程完成后再归档。不会把任务投给其他群，也不会把跨群事项注入主人聊天的常驻待办上下文。创建日程不暂停当前轮次，也不代表已发送到期消息。
+
+桌宠面板、主人 `desktop_pet_todo` 和 `schedule` 共用原来的事项文件与附件。桌宠是管理入口，主程序是唯一写入方。重启后补投递尚未确认的到期任务；单次日程的 `triggered` 只表示已投递，`failed` 保存错误，重新安排未来时间后才再次尝试。进程在投递成功与保存回执之间退出时可能重复投递，因此不提供严格一次执行保证。
 
 ## Prompt 用途分类
 
@@ -98,7 +110,7 @@ Prompt 管理页可筛选「主要 Prompt」「指令 Prompt」或全部。内�
 | 每轮行动提醒 | `planner_turn_action`、`planner_turn_passive`、`planner_turn_focus` |
 | 记忆与委派策略 | `planner_memory_group`、`planner_memory_private`、`planner_subagent_policy` |
 | 等待结束、新消息重规划 | `planner_wait_completed`、`planner_replan` |
-| 日程到期 | `schedule_due` |
+| 日程到期 | `schedule_due`、`schedule_due_repeat`（重复日程） |
 | 子代理最后一轮、结果返回 | `subagent_final_round`、`subagent_finished` |
 
 模板名称、版本 ID 与旧 API 地址保持原样；文件目录按用途整理，分类不改变消息的 system/user/tool 角色，也不改变触发条件。群聊与私聊的记忆策略保持分离。三种语言的新增模板与变量同步维护。

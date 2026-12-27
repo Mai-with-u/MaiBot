@@ -1616,13 +1616,17 @@
     detail.dataset.status = item.status;
     const kindLabel = item.kind === "bot" ? "Bot 待办" : "用户提醒";
     const statusLabel = item.due_at || item.condition ? statuses[item.status] : "未定时";
-    detail.title = `${kindLabel} · ${statusLabel}${item.due_at ? " · " + new Date(item.due_at * 1000).toLocaleString() : ""}`;
+    // 独立客户端自带这个页面，可能连着还没有重复字段的旧主程序。
+    const repeating = Boolean(item.repeat) && item.repeat !== "none";
+    const repeatLabel = repeating ? {daily: "每天", weekly: "每周", monthly: "每月", yearly: "每年"}[item.repeat]
+      + item.repeat_weekdays.map(day => "一二三四五六日"[day - 1]).join("、") : "";
+    detail.title = `${kindLabel} · ${statusLabel}${item.due_at ? " · " + new Date(item.due_at * 1000).toLocaleString() : ""}${repeating ? ` · ${repeatLabel}重复` : ""}`;
     detail.append(controlIcon(item.kind === "bot" ? "bot" : "bell", kindLabel));
     if (item.due_at) {
       detail.append(controlIcon(item.status === "failed" ? "alert" : item.status === "triggered" ? "check" : "clock", statusLabel));
       detail.append(document.createTextNode(new Date(item.due_at * 1000).toLocaleString(undefined, {
         month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-      })));
+      }) + (repeating ? ` · ${repeatLabel}` : "")));
     }
     if (item.condition) {
       const conditionLabel = document.createElement("small");
@@ -1644,8 +1648,9 @@
       error.textContent = item.error;
       text.append(error);
     }
-    tick.title = "完成并归档";
-    tick.setAttribute("aria-label", `完成并归档：${item.text}`);
+    // 重复事项勾选后不再有下一次，提示要写明，避免当成只完成今天这一次。
+    tick.title = repeating ? "停止重复并归档" : "完成并归档";
+    tick.setAttribute("aria-label", `${tick.title}：${item.text}`);
     const edit = document.createElement("button");
     edit.type = "button";
     edit.className = "pet-button pet-icon-button";
@@ -1670,9 +1675,18 @@
       timeFields();
     });
     tick.addEventListener("click", async () => {
+      // 归档后不能恢复，习惯性勾掉“今天这一次”会停掉整个重复事项，因此先提示、再点一次才执行。
+      const hint = `「${item.text}」是重复事项，再点一次会停止重复并归档；只完成这一次不用勾选`;
+      if (repeating && (todoError.textContent !== hint || todoError.dataset.todoId !== item.id)) {
+        todoError.textContent = hint;
+        todoError.dataset.todoId = item.id;
+        updateRegion();
+        return;
+      }
       tick.disabled = true;
       try {
         await api.done_todo(item.id);
+        if (repeating) todoError.textContent = "";
         if (editingTodo?.id === item.id) resetTodo();
         await window.pet.refreshTodos();
       } catch (error) { todoError.textContent = String(error); }

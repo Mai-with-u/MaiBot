@@ -13,7 +13,8 @@ from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 from src.core.internal_chat import INTERNAL_CHAT_PLATFORM, INTERNAL_CHAT_USER_ID
 
-from .store import TodoStore
+from .recurrence import NO_REPEAT
+from .store import TodoStore, fill_defaults
 
 logger = get_logger("schedule")
 
@@ -52,7 +53,7 @@ def read_schedule_items(
         if any(item["session_id"] != path.stem for item in data):
             raise ValueError(f"日程会话归属与文件名不一致: {path}")
         for item in data:
-            item.setdefault("trigger_people", [])
+            fill_defaults(item)
         items.extend(item for item in data if include_completed or item["status"] not in {"completed", "cancelled"})
     return items
 
@@ -174,13 +175,17 @@ class ScheduleRepository:
         for sid, store in self._stores.items():
             if session_id is not None and session_id != sid:
                 continue
-            if store.get(todo_id) is None:
+            item = store.get(todo_id)
+            if item is None:
                 continue
             if options.get("session_id", sid) != sid:
                 raise ValueError("不能修改日程所属聊天")
             if action == "update":
                 return {"item": store.update(todo_id, command.get("text"), **options)}
             if action == "complete":
+                if session_id is not None and item["repeat"] != NO_REPEAT:
+                    # 麦麦做完一次就会习惯性标记完成，会让整个重复日程悄悄停掉；聊天里只能明确取消。
+                    raise ValueError("重复日程会自动排到下一次，不需要标记完成；不再需要时请用 cancel")
                 store.done(todo_id)
                 return {"completed": todo_id}
             if action == "cancel":
