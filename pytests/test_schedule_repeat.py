@@ -434,7 +434,8 @@ async def test_tool_creates_a_repeat_in_an_ordinary_chat(
     Clock(monkeypatch, "2030-01-01 00:00")
     monkeypatch.setattr(schedule, "schedule_service", service)
     monkeypatch.setattr(schedule, "is_owner_chat", lambda _: False)
-    assert {"repeat", "repeat_weekdays"} <= set(schedule.get_tool_spec().parameters_schema["properties"])
+    schema = schedule.get_tool_spec().parameters_schema
+    assert schema is not None and {"repeat", "repeat_weekdays"} <= set(schema["properties"])
     context = BuiltinToolRuntimeContext(Mock(), Mock(session_id="group"))
     arguments = {"action": "add", "text": "写周报", "due_at": "2030-01-04T17:00:00+08:00", "repeat": "weekly"}
     created = await schedule.handle_tool(context, ToolInvocation("schedule", {**arguments, "repeat_weekdays": [5]}))
