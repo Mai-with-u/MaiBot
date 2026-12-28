@@ -10,6 +10,8 @@ from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
 SECRET_FIELD_MARK = "x-secret"
+# 已有插件靠读取 MCP 服务的地址和凭据自行连接，主程序还没有提供代为调用 MCP 工具的能力，直接拒绝会让它们失效
+_DEPRECATED_PLUGIN_READ_SECTIONS = frozenset({"mcp"})
 
 
 class SecretConfigError(PermissionError):
@@ -32,6 +34,11 @@ def contains_secret_field(annotation: Any) -> bool:
     return any(contains_secret_field(item) for item in get_args(annotation))
 
 
+def is_deprecated_plugin_read(key: str) -> bool:
+    """判断读取路径是否属于仍向插件开放、以后会关闭的敏感配置。"""
+    return key.split(".", 1)[0] in _DEPRECATED_PLUGIN_READ_SECTIONS
+
+
 def read_public_config_value(config: BaseModel, key: str, default: Any = None) -> Any:
     """按点号路径读取配置，只能走到配置类声明的字段和字典的键。
 
@@ -44,8 +51,9 @@ def read_public_config_value(config: BaseModel, key: str, default: Any = None) -
         Any: 命中的值；路径不存在时返回默认值。
 
     Raises:
-        SecretConfigError: 命中敏感字段，或命中的上级配置包含敏感字段。
+        SecretConfigError: 命中敏感字段，或命中的上级配置包含敏感字段；暂时开放的配置节除外。
     """
+    allow_secret = is_deprecated_plugin_read(key)
     current: Any = config
     annotation: Any = type(config)
     for part in key.split("."):
@@ -53,7 +61,7 @@ def read_public_config_value(config: BaseModel, key: str, default: Any = None) -
             field_info = type(current).model_fields.get(part)
             if field_info is None:
                 return default
-            if is_secret_field(field_info):
+            if is_secret_field(field_info) and not allow_secret:
                 raise SecretConfigError(f"配置项 {key} 是敏感字段，不向插件提供")
             current = getattr(current, part)
             annotation = field_info.annotation
@@ -61,7 +69,7 @@ def read_public_config_value(config: BaseModel, key: str, default: Any = None) -
             current = current[part]
         else:
             return default
-    if contains_secret_field(annotation):
+    if contains_secret_field(annotation) and not allow_secret:
         raise SecretConfigError(f"配置项 {key} 包含敏感字段，请改为读取其中具体的非敏感字段")
     return current
 

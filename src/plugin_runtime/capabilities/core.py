@@ -6,7 +6,7 @@ import base64
 
 from src.common.logger import get_logger
 from src.config.config import config_manager
-from src.config.secret_fields import SecretConfigError, read_public_config_value
+from src.config.secret_fields import SecretConfigError, is_deprecated_plugin_read, read_public_config_value
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
@@ -862,7 +862,7 @@ class RuntimeCoreCapabilityMixin:
             return {"success": False, "error": str(exc)}
 
     async def _cap_config_get(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
-        """读取宿主全局配置中的单个字段；令牌等敏感字段以及包含它们的上级配置不可读取。
+        """读取宿主全局配置中的单个字段；令牌等敏感字段以及包含它们的上级配置不可读取，``mcp`` 暂时例外。
 
         Args:
             plugin_id: 插件标识。
@@ -880,6 +880,8 @@ class RuntimeCoreCapabilityMixin:
 
         try:
             value = read_public_config_value(config_manager.get_global_config(), key, default)
+            if is_deprecated_plugin_read(key):
+                logger.warning(f"[cap.config.get] 插件 {plugin_id} 读取了 {key}，其中含有凭据，以后的版本将不再提供")
             return {"success": True, "value": value}
         except SecretConfigError as exc:
             logger.warning(f"[cap.config.get] 拒绝插件 {plugin_id} 读取敏感配置: {exc}")

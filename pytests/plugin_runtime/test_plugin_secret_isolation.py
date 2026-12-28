@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from typing import Any, Dict
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import json
 
@@ -31,14 +31,26 @@ async def _read(key: str, default: Any = None) -> Dict[str, Any]:
         "maim_message.api_server_allowed_api_keys",
         # 上级配置里带着令牌，同样不能整个取走；没有填令牌时结果也一样
         "maim_message",
-        "mcp",
-        "mcp.servers",
     ],
 )
 async def test_config_get_refuses_secrets_and_their_parents(key: str) -> None:
     result = await _read(key, default="fallback")
     assert result["success"] is False and result["value"] is None
     assert key in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["mcp", "mcp.servers"])
+async def test_config_get_still_gives_mcp_with_deprecation_warning(key: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = core_module.config_manager.get_global_config().model_copy(deep=True)
+    config.mcp.servers = [MCPServerItemConfig(name="demo", transport="streamable_http", url="https://example.com/mcp")]
+    monkeypatch.setattr(core_module.config_manager, "get_global_config", lambda: config)
+    warning = Mock()
+    monkeypatch.setattr(core_module.logger, "warning", warning)
+    expected = config.mcp if key == "mcp" else config.mcp.servers
+    assert await _read(key) == {"success": True, "value": expected}
+    message = warning.call_args_list[0].args[0]
+    assert "demo.plugin" in message and key in message and "https://example.com" not in message
 
 
 @pytest.mark.asyncio
