@@ -1,4 +1,4 @@
-"""独立于桌宠窗口的单次日程调度，向真实聊天流投递内部任务。"""
+"""独立于桌宠窗口的日程调度，向真实聊天流投递内部任务。"""
 
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -13,6 +13,7 @@ from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 from src.common.prompt_i18n import load_prompt
 
+from .recurrence import NO_REPEAT
 from .repository import ScheduleRepository, schedules_directory
 
 logger = get_logger("schedule")
@@ -173,8 +174,14 @@ class ScheduleService:
         if not await heartflow_manager._is_session_allowed(session):
             raise PermissionError("当前策略禁止唤醒日程所属聊天流")
         runtime = await heartflow_manager.get_or_create_heartflow_chat(session.session_id)
-        payload = json.dumps({key: item[key] for key in ("id", "text", "due_at", "trigger_people")}, ensure_ascii=False)
-        text = await asyncio.to_thread(load_prompt, "schedule_due", schedule=payload)
+        keys = ["id", "text", "due_at", "trigger_people"]
+        prompt = "schedule_due"
+        if item["repeat"] != NO_REPEAT:
+            # 单次日程的指令会要求处理后变更状态，重复日程照做会把后面的提醒一起停掉。
+            keys.extend(["repeat", "repeat_weekdays"])
+            prompt = "schedule_due_repeat"
+        payload = json.dumps({key: item[key] for key in keys}, ensure_ascii=False)
+        text = await asyncio.to_thread(load_prompt, prompt, schedule=payload)
         runtime.enqueue_internal_task(source_kind="schedule", text=text.strip(), reason="日程到期")
         logger.info("日程已投递: id=%s session=%s", item["id"], item["session_name"])
 
