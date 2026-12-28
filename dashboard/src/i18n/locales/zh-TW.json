@@ -199,9 +199,9 @@
     "send": "傳送"
   },
   "pluginConfigEnv": {
-    "inUse": "正在使用環境變數 {{name}} 的值。",
+    "available": "留空並儲存後使用環境變數 {{name}} 的值，目前已設定。",
     "notSet": "留空時讀取環境變數 {{name}}，目前沒有設定。",
-    "overridden": "已填寫，不讀取環境變數 {{name}}。"
+    "overridden": "已填寫，儲存後不讀取環境變數 {{name}}。"
   },
   "pluginWebUI": {
     "settingsTitle": "外掛頁面",

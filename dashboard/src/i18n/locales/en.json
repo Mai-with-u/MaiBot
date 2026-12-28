@@ -199,9 +199,9 @@
     "send": "Send"
   },
   "pluginConfigEnv": {
-    "inUse": "Using the value of environment variable {{name}}.",
+    "available": "When saved empty, the value of environment variable {{name}} is used. It is currently set.",
     "notSet": "When left empty, environment variable {{name}} is used. It is not set.",
-    "overridden": "A value is entered here, so environment variable {{name}} is not used."
+    "overridden": "A value is entered here. Once saved, environment variable {{name}} is not used."
   },
   "pluginWebUI": {
     "settingsTitle": "Plugin pages",

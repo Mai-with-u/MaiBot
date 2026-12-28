@@ -199,9 +199,9 @@
     "send": "送信"
   },
   "pluginConfigEnv": {
-    "inUse": "環境変数 {{name}} の値を使用しています。",
+    "available": "空欄のまま保存すると環境変数 {{name}} の値を使用します。現在は設定されています。",
     "notSet": "空欄の場合は環境変数 {{name}} を使用します。現在は設定されていません。",
-    "overridden": "値が入力されているため、環境変数 {{name}} は使用しません。"
+    "overridden": "値が入力されています。保存後は環境変数 {{name}} を使用しません。"
   },
   "pluginWebUI": {
     "settingsTitle": "プラグインページ",

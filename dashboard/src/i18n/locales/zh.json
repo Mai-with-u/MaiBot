@@ -199,9 +199,9 @@
     "send": "发送"
   },
   "pluginConfigEnv": {
-    "inUse": "正在使用环境变量 {{name}} 的值。",
+    "available": "留空并保存后使用环境变量 {{name}} 的值，当前已设置。",
     "notSet": "留空时读取环境变量 {{name}}，当前没有设置。",
-    "overridden": "已填写，不读取环境变量 {{name}}。"
+    "overridden": "已填写，保存后不读取环境变量 {{name}}。"
   },
   "pluginWebUI": {
     "settingsTitle": "插件页面",

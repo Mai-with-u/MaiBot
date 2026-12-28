@@ -11,10 +11,12 @@ vi.mock('react-i18next', () => ({
 
 describe('FieldEnvNote', () => {
   it.each([
-    ['', true, 'inUse'],
-    [undefined, true, 'inUse'],
+    ['', true, 'available'],
+    [undefined, true, 'available'],
+    ['', false, 'notSet'],
     ['  ', false, 'notSet'],
     ['filled', true, 'overridden'],
+    ['filled', false, 'overridden'],
   ])('值为 %j、变量已设置 %s 时显示 %s', (value, available, state) => {
     render(<FieldEnvNote field={{ env: 'DEMO_KEY', env_available: available }} value={value} />)
     expect(screen.getByText(`pluginConfigEnv.${state}:DEMO_KEY`)).toBeInTheDocument()
