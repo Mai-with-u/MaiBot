@@ -72,8 +72,8 @@ export function ZipInstallDialog({ open, onOpenChange, onInstalled }: ZipInstall
           <DialogTitle>从 ZIP 安装插件</DialogTitle>
           <DialogDescription>
             选择可信来源的插件 ZIP（最大 100 MB）。压缩包根目录或一层插件目录中需包含 _manifest.json
-            和 plugin.py，校验通过后安装到 plugins
-            文件夹。可选择勾选覆盖更新已有插件，内置插件不可覆盖。
+            和 plugin.py，校验通过后安装到 plugins 文件夹。勾选覆盖更新时将保留 config.toml、config_back
+            与 data，内置插件不可覆盖。
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-2">

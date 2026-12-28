@@ -322,3 +322,95 @@ def test_zip_overwrite_prepares_unlocked_then_stops_and_reloads_inside_file_upda
         "reload:example.demo:zip_update",
     ]
     assert json.loads((plugin_dir / "_manifest.json").read_text(encoding="utf-8"))["version"] == "2.1.0"
+
+
+def _archive_with_files(prefix: str = "", manifest_changes=None, extra_files=None) -> bytes:
+    manifest = {
+        "manifest_version": 2,
+        "id": "example.demo",
+        "version": "2.0.0",
+        "name": "ZIP 插件",
+        "description": "测试 ZIP 保留配置",
+        "author": {"name": "作者", "url": "https://github.com/example"},
+        "license": "MIT",
+        "urls": {"repository": "https://github.com/example/demo"},
+        "host_application": {"min_version": "1.0.0", "max_version": "9.99.99"},
+        "sdk": {"min_version": "2.0.0", "max_version": "2.99.99"},
+        "dependencies": [],
+        "capabilities": [],
+        "i18n": {"default_locale": "zh-CN", "supported_locales": ["zh-CN"]},
+    }
+    manifest.update(manifest_changes or {})
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as output:
+        output.writestr(prefix + "_manifest.json", json.dumps(manifest))
+        output.writestr(prefix + "plugin.py", "updated = True\n")
+        for rel_path, content in (extra_files or {}).items():
+            output.writestr(prefix + rel_path, content)
+    return buffer.getvalue()
+
+
+def test_overwrite_true_preserves_user_config_backup_and_data(client):
+    api, root = client
+    installed = api.post("/install-zip", files={"file": ("plugin.zip", archive())})
+    assert installed.status_code == 200, installed.text
+    plugin_dir = root / "example_demo"
+    (plugin_dir / "config.toml").write_text("custom = 1\n", encoding="utf-8")
+    (plugin_dir / "config_back").mkdir()
+    (plugin_dir / "config_back" / "old.toml").write_text("bak = 1\n", encoding="utf-8")
+    (plugin_dir / "data" / "sub").mkdir(parents=True)
+    (plugin_dir / "data" / "sub" / "state.json").write_text('{"ok": true}', encoding="utf-8")
+    (plugin_dir / "legacy.txt").write_text("old code", encoding="utf-8")
+
+    updated_zip = _archive_with_files(
+        prefix="demo-v2/",
+        manifest_changes={"version": "2.0.0"},
+        extra_files={"config.toml": "default = 0\n"},
+    )
+    response = api.post(
+        "/install-zip",
+        files={"file": ("plugin.zip", updated_zip)},
+        data={"overwrite": "true"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads((plugin_dir / "_manifest.json").read_text(encoding="utf-8"))["version"] == "2.0.0"
+    assert (plugin_dir / "config.toml").read_text(encoding="utf-8") == "custom = 1\n"
+    assert (plugin_dir / "config_back" / "old.toml").read_text(encoding="utf-8") == "bak = 1\n"
+    assert (plugin_dir / "data" / "sub" / "state.json").read_text(encoding="utf-8") == '{"ok": true}'
+    assert not (plugin_dir / "legacy.txt").exists()
+
+
+def test_overwrite_rejects_symlink_config_and_data_collision(client, tmp_path):
+    api, root = client
+    installed = api.post("/install-zip", files={"file": ("plugin.zip", archive())})
+    assert installed.status_code == 200, installed.text
+    plugin_dir = root / "example_demo"
+
+    outside = tmp_path / "secret.toml"
+    outside.write_text("secret = true\n", encoding="utf-8")
+    config_link = plugin_dir / "config.toml"
+    try:
+        config_link.symlink_to(outside)
+    except OSError:
+        pytest.skip("当前环境不允许创建符号链接")
+
+    symlink_resp = api.post(
+        "/install-zip",
+        files={"file": ("plugin.zip", archive(manifest_changes={"version": "2.0.0"}))},
+        data={"overwrite": "true"},
+    )
+    assert symlink_resp.status_code == 400
+    assert json.loads((plugin_dir / "_manifest.json").read_text(encoding="utf-8"))["version"] == "1.0.0"
+
+    config_link.unlink()
+    (plugin_dir / "data").mkdir()
+    (plugin_dir / "data" / "user.txt").write_text("keep", encoding="utf-8")
+    conflict_zip = _archive_with_files(extra_files={"data/default.txt": "repo data"})
+    conflict_resp = api.post(
+        "/install-zip",
+        files={"file": ("plugin.zip", conflict_zip)},
+        data={"overwrite": "true"},
+    )
+    assert conflict_resp.status_code == 409
+    assert (plugin_dir / "data" / "user.txt").read_text(encoding="utf-8") == "keep"

@@ -107,13 +107,56 @@ def _validate_git_repository(repository_path: Path) -> None:
         raise HTTPException(status_code=400, detail="插件目录不是 Git 仓库，无法通过 Git 更新")
 
 
+def validate_git_branch(branch: str) -> str:
+    """校验 Git 分支名称，防止选项注入与非法引用名。"""
+    normalized = branch.strip()
+    if (
+        not normalized
+        or normalized.startswith("-")
+        or normalized.startswith("/")
+        or normalized.endswith(("/", ".", ".lock"))
+        or ".." in normalized
+        or "@{" in normalized
+        or "//" in normalized
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() or ch in "\\~^:?*[" for ch in normalized)
+    ):
+        raise HTTPException(status_code=400, detail="无效的分支名称")
+    segments = normalized.split("/")
+    if any(not seg or seg.startswith(".") or seg.endswith((".lock", ".")) for seg in segments):
+        raise HTTPException(status_code=400, detail="无效的分支名称")
+    return normalized
+
+
+def validate_direct_git_url(raw_url: str) -> str:
+    """校验自定义 Git 仓库地址：必须显式使用 http/https，且禁止 query/fragment/内嵌认证信息。"""
+    normalized = raw_url.strip()
+    if not normalized:
+        raise HTTPException(status_code=400, detail="仓库 URL 不能为空")
+    if "://" not in normalized:
+        raise HTTPException(status_code=400, detail="仓库 URL 仅支持 http:// 或 https:// 协议，不支持本地路径或 SSH")
+    parsed = urlparse(normalized)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise HTTPException(status_code=400, detail="仓库 URL 仅支持 http:// 或 https:// 协议，不支持本地路径或 SSH")
+    if parsed.query or parsed.fragment:
+        raise HTTPException(status_code=400, detail="仓库 URL 不允许包含查询参数或片段")
+    try:
+        return validate_public_url(normalized, allowed_schemes=("http", "https"), require_public_network=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 async def fetch_repository_updates(
     repository_path: Path,
     branch: Optional[str] = None,
     remote_url: Optional[str] = None,
+    direct: bool = False,
 ) -> str:
     """在插件保持在线且未持文件更新锁时执行远端 Git fetch，并返回待应用的本地引用。"""
     await asyncio.to_thread(_validate_git_repository, repository_path)
+    normalized_branch = branch.strip() or None if isinstance(branch, str) else None
+
+    if direct:
+        return await _fetch_direct_repository(repository_path, normalized_branch, remote_url)
 
     if not remote_url:
         try:
@@ -132,14 +175,11 @@ async def fetch_repository_updates(
             raise HTTPException(status_code=400, detail="仓库 URL 不允许包含查询参数或片段")
         parts = parsed.path.strip("/").removesuffix(".git").split("/")
         if parsed.scheme == "https" and parsed.netloc.lower() == "github.com" and len(parts) == 2:
-            return await _fetch_github_repository(repository_path, branch, parts[0], parts[1])
+            return await _fetch_github_repository(repository_path, normalized_branch, parts[0], parts[1])
 
     commands: List[List[str]] = []
     if remote_url:
-        try:
-            remote_url = validate_public_url(remote_url, require_public_network=False)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        remote_url = validate_direct_git_url(remote_url)
         commands.append(["git", "remote", "set-url", "origin", remote_url])
 
     commands.append(["git", "fetch", "origin", "--prune"])
@@ -156,7 +196,52 @@ async def fetch_repository_updates(
             error_output = process.stderr.strip() or process.stdout.strip()
             raise HTTPException(status_code=500, detail=f"Git 更新失败: {error_output}")
 
-    return f"origin/{branch}" if branch else "@{upstream}"
+    return f"origin/{normalized_branch}" if normalized_branch else "@{upstream}"
+
+
+async def _resolve_branch_for_fetch(repository_path: Path, branch: Optional[str]) -> str:
+    """解析并校验待拉取分支名称。"""
+    if branch is None:
+        current = await _run_git_process(["git", "symbolic-ref", "--short", "HEAD"], cwd=repository_path)
+        if current.returncode:
+            raise HTTPException(status_code=409, detail="当前处于 detached HEAD，请明确选择更新分支")
+        resolved_branch = current.stdout.strip()
+    else:
+        resolved_branch = branch
+    resolved_branch = validate_git_branch(resolved_branch)
+    checked = await _run_git_process(
+        ["git", "check-ref-format", f"refs/heads/{resolved_branch}"], cwd=repository_path
+    )
+    if checked.returncode:
+        raise HTTPException(status_code=400, detail="无效的更新分支")
+    return resolved_branch
+
+
+async def _fetch_direct_repository(
+    repository_path: Path,
+    branch: Optional[str],
+    remote_url: Optional[str],
+) -> str:
+    """直接从指定（或 origin）HTTP/HTTPS 仓库拉取分支，不经过插件市场镜像改写。"""
+    try:
+        candidate_url = remote_url.strip() if isinstance(remote_url, str) else ""
+        if not candidate_url:
+            origin = await _run_git_process(["git", "remote", "get-url", "origin"], cwd=repository_path)
+            if origin.returncode != 0 or not origin.stdout.strip():
+                raise HTTPException(status_code=400, detail="未能读取仓库 origin 地址，请提供仓库 URL")
+            candidate_url = origin.stdout.strip()
+        validated_url = validate_direct_git_url(candidate_url)
+        resolved_branch = await _resolve_branch_for_fetch(repository_path, branch)
+        cmd = ["git", "fetch", "--no-tags", "--", validated_url, f"refs/heads/{resolved_branch}"]
+        fetched = await _run_git_process(cmd, cwd=repository_path)
+        if fetched.returncode:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Git fetch 失败: {fetched.stderr.strip() or fetched.stdout.strip()}",
+            )
+        return "FETCH_HEAD"
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 async def apply_fetched_plugin_update(
@@ -219,24 +304,12 @@ async def _fetch_github_repository(
     repo: str,
 ) -> str:
     try:
-        if branch is None:
-            current = await _run_git_process(["git", "symbolic-ref", "--short", "HEAD"], cwd=repository_path)
-            if current.returncode:
-                raise HTTPException(status_code=409, detail="当前处于 detached HEAD，请明确选择更新分支")
-            resolved_branch = current.stdout.strip()
-        else:
-            resolved_branch = branch
-        # 不允许以选项或 refspec 注入 Git 参数。
-        checked = await _run_git_process(
-            ["git", "check-ref-format", f"refs/heads/{resolved_branch}"], cwd=repository_path
-        )
-        if checked.returncode or resolved_branch.startswith("-"):
-            raise HTTPException(status_code=400, detail="无效的更新分支")
+        resolved_branch = await _resolve_branch_for_fetch(repository_path, branch)
         from src.plugin_market.sources import download_source
 
         source = await asyncio.to_thread(download_source)
         url = source.clone_url(owner, repo)
-        cmd = ["git", "fetch", "--no-tags", url, f"refs/heads/{resolved_branch}"]
+        cmd = ["git", "fetch", "--no-tags", "--", url, f"refs/heads/{resolved_branch}"]
         fetched = await _run_git_process(cmd, cwd=repository_path)
         if fetched.returncode:
             raise HTTPException(
@@ -276,10 +349,7 @@ async def clone_repository(
 
     if custom_url:
         mirror_type, mirror_name = "custom", "自定义源"
-        try:
-            url = validate_public_url(custom_url, require_public_network=False)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        url = validate_direct_git_url(custom_url)
     else:
         from src.plugin_market.sources import download_source
 
@@ -295,11 +365,12 @@ async def clone_repository(
             )
 
     cmd = ["git", "clone"]
-    if branch:
-        cmd.extend(["-b", branch])
+    normalized_branch = branch.strip() or None if isinstance(branch, str) else None
+    if normalized_branch:
+        cmd.extend(["-b", validate_git_branch(normalized_branch)])
     if depth:
         cmd.extend(["--depth", str(depth)])
-    cmd.extend([url, str(target_path)])
+    cmd.extend(["--", url, str(target_path)])
 
     # Git 可克隆到空目录，用排他创建确定本次操作的清理范围。
     create = asyncio.create_task(asyncio.to_thread(target_path.mkdir, parents=True))

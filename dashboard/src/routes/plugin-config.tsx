@@ -68,6 +68,7 @@ import {
   Loader2,
   MoreHorizontal,
   FileArchive,
+  GitBranch,
   Search,
   ArrowLeft,
   Info,
@@ -106,6 +107,7 @@ import type {
   PluginRuntimeComponentType,
 } from '@/lib/plugin-api'
 import { PluginIcon } from './plugins/PluginIcon'
+import { GitInstallDialog } from './plugins/GitInstallDialog'
 import { ZipInstallDialog } from './plugins/ZipInstallDialog'
 import { getPluginType, getPluginTypeLabel } from './plugins/types'
 import { ConfigWidgetsPanel } from './plugin-config/ConfigWidgetsPanel'
@@ -1994,6 +1996,7 @@ export function PluginConfigPage() {
   const adapterManagement = isAdapterManagementPath()
   const [editingMCP, setEditingMCP] = useState(false)
   const [zipInstallOpen, setZipInstallOpen] = useState(false)
+  const [gitInstallOpen, setGitInstallOpen] = useState(false)
 
   const {
     plugins,
@@ -2016,6 +2019,7 @@ export function PluginConfigPage() {
     checkPluginUpdates,
     marketPluginsById,
     getPluginUpdateState,
+    getPluginUpdateOptions,
     getPluginRepositoryUrl,
     isPluginDisabled,
     isPluginLoadFailed,
@@ -2064,6 +2068,7 @@ export function PluginConfigPage() {
     handleConfirmUpdatePlugin,
   } = usePluginLifecycle({
     getPluginRepositoryUrl,
+    getPluginUpdateOptions,
     onChanged: loadPlugins,
     setActingPluginId,
   })
@@ -2183,6 +2188,12 @@ export function PluginConfigPage() {
                   >
                     <FileArchive className="mr-2 h-4 w-4" />从 ZIP 安装插件
                   </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => setGitInstallOpen(true)}
+                    disabled={isRestarting}
+                  >
+                    <GitBranch className="mr-2 h-4 w-4" />从 Git 仓库安装插件
+                  </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onSelect={() => triggerRestart()} disabled={isRestarting}>
                     <RotateCw className={`mr-2 h-4 w-4 ${isRestarting ? 'animate-spin' : ''}`} />
@@ -2193,6 +2204,11 @@ export function PluginConfigPage() {
               <ZipInstallDialog
                 open={zipInstallOpen}
                 onOpenChange={setZipInstallOpen}
+                onInstalled={loadPlugins}
+              />
+              <GitInstallDialog
+                open={gitInstallOpen}
+                onOpenChange={setGitInstallOpen}
                 onInstalled={loadPlugins}
               />
             </div>

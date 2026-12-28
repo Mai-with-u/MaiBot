@@ -866,6 +866,58 @@ describe('usePluginList', () => {
     expect(result.current.isPluginLoadFailed(noMarket)).toBe(false)
   })
 
+  it('未上架市场的自定义 Git 插件允许直接拉取更新并透传直连参数', async () => {
+    const customGit = makePlugin('custom.git', {
+      git: { remote_url: 'https://github.com/example/custom.git', branch: 'dev' },
+    })
+    const releasePlugin = makePlugin('released.git', {
+      release: { version: '1.0.0', commit: 'abc' },
+      git: { remote_url: 'https://github.com/example/released.git', branch: 'main' },
+    })
+    vi.mocked(getInstalledPlugins).mockResolvedValue([customGit, releasePlugin])
+    vi.mocked(fetchPluginList).mockResolvedValue([])
+    const { result } = await renderPluginList()
+    await waitFor(() => expect(result.current.checkingUpdates).toBe(false))
+
+    expect(result.current.getPluginRepositoryUrl(customGit)).toBe(
+      'https://github.com/example/custom.git'
+    )
+    expect(result.current.getPluginUpdateState(customGit)).toEqual({
+      canUpdate: true,
+      hasUpdate: false,
+      title: '从 Git 仓库拉取更新（分支 dev）',
+    })
+    expect(result.current.getPluginUpdateOptions(customGit)).toEqual({
+      branch: 'dev',
+      release: null,
+      direct: true,
+    })
+    expect(result.current.getPluginUpdateState(releasePlugin).canUpdate).toBe(false)
+    expect(result.current.getPluginUpdateOptions(releasePlugin)).toBeUndefined()
+
+    const { result: lifecycle } = renderHook(() =>
+      usePluginLifecycle({
+        getPluginRepositoryUrl: result.current.getPluginRepositoryUrl,
+        getPluginUpdateOptions: result.current.getPluginUpdateOptions,
+        onChanged: vi.fn(),
+        setActingPluginId: vi.fn(),
+      })
+    )
+    vi.mocked(updatePlugin).mockResolvedValueOnce({ success: true } as never)
+    act(() => lifecycle.current.openUpdatePluginDialog(customGit, makeClickEvent()))
+    await act(async () => {
+      await lifecycle.current.handleConfirmUpdatePlugin()
+    })
+    expect(updatePlugin).toHaveBeenCalledWith(
+      'custom.git',
+      'https://github.com/example/custom.git',
+      'dev',
+      null,
+      expect.any(AbortSignal),
+      true
+    )
+  })
+
   it('订阅尚未完成即卸载时只发送一次带同一令牌的 unsubscribe', async () => {
     const deferredSubscribe = createDeferred<Record<string, unknown>>()
     vi.mocked(unifiedWsClient.subscribe).mockImplementationOnce(() => deferredSubscribe.promise)

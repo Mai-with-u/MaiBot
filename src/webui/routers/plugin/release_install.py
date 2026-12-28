@@ -92,6 +92,34 @@ def _check_tree(path: Path) -> None:
             raise HTTPException(status_code=400, detail=f"插件目录不能包含链接：{child.relative_to(path)}")
 
 
+def preserve_plugin_user_files(source: Path, candidate: Path) -> None:
+    """覆盖安装前从旧插件目录保留 config.toml、config_back 与 data，不复制旧代码文件。"""
+    source_root = source.resolve()
+    candidate_root = candidate.resolve()
+    for name in ("config.toml", "config_back", "data"):
+        raw_source = source / name
+        if raw_source.is_symlink() or raw_source.is_junction():
+            raise HTTPException(status_code=400, detail=f"插件目录不能包含链接：{name}")
+        if not raw_source.exists():
+            continue
+        original = resolve_plugin_file_path(source_root, name)
+        destination = resolve_plugin_file_path(candidate_root, name)
+        if name == "config.toml":
+            if not original.is_file():
+                raise HTTPException(status_code=400, detail="原插件 config.toml 不是文件")
+            if destination.exists() and not destination.is_file():
+                raise HTTPException(status_code=409, detail="新版本 config.toml 不是文件")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, destination)
+            continue
+        if not original.is_dir():
+            raise HTTPException(status_code=400, detail=f"原插件 {name} 不是目录")
+        _check_tree(original)
+        if destination.exists():
+            raise HTTPException(status_code=409, detail=f"新版本代码与本地数据路径冲突：{name}")
+        shutil.copytree(original, destination)
+
+
 def _preserve_user_files(source: Path, target: Path) -> None:
     _check_tree(source)
     names = {"config.toml", "config_back", "data"}
