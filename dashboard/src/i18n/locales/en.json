@@ -198,6 +198,11 @@
     "ask": "Ask",
     "send": "Send"
   },
+  "pluginConfigEnv": {
+    "inUse": "Using the value of environment variable {{name}}.",
+    "notSet": "When left empty, environment variable {{name}} is used. It is not set.",
+    "overridden": "A value is entered here, so environment variable {{name}} is not used."
+  },
   "pluginWebUI": {
     "settingsTitle": "Plugin pages",
     "settingsHint": "Choose which plugin pages appear in the sidebar and in what order. Settings are saved in this browser.",

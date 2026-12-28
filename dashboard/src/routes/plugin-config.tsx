@@ -118,6 +118,7 @@ import {
   getPluginMarketplaceRoutePath,
   isAdapterManagementPath,
 } from './plugin-config/utils'
+import { FieldEnvNote } from './plugin-config/FieldEnvNote'
 import { usePluginList } from './plugin-config/hooks/usePluginList'
 import { usePluginLifecycle } from './plugin-config/hooks/usePluginLifecycle'
 import { usePluginConfigEditor } from './plugin-config/hooks/usePluginConfigEditor'
@@ -435,6 +436,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             rows={field.rows ?? 3}
             disabled={field.disabled}
           />
+          <FieldEnvNote field={field} value={value} />
           <FieldHint {...hintMeta} />
         </div>
       )
@@ -462,6 +464,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
               {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             </Button>
           </div>
+          <FieldEnvNote field={field} value={value} />
           <FieldHint {...hintMeta} />
         </div>
       )
@@ -510,6 +513,7 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
             maxLength={field.max_length}
             disabled={field.disabled}
           />
+          <FieldEnvNote field={field} value={value} />
           <FieldHint {...hintMeta} />
         </div>
       )

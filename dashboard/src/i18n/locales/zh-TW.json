@@ -198,6 +198,11 @@
     "ask": "提問",
     "send": "傳送"
   },
+  "pluginConfigEnv": {
+    "inUse": "正在使用環境變數 {{name}} 的值。",
+    "notSet": "留空時讀取環境變數 {{name}}，目前沒有設定。",
+    "overridden": "已填寫，不讀取環境變數 {{name}}。"
+  },
   "pluginWebUI": {
     "settingsTitle": "外掛頁面",
     "settingsHint": "選擇側欄中顯示的外掛頁面及其順序。設定儲存在當前瀏覽器。",

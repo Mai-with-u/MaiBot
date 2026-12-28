@@ -196,6 +196,11 @@
     "ask": "질문",
     "send": "보내기"
   },
+  "pluginConfigEnv": {
+    "inUse": "환경 변수 {{name}}의 값을 사용하고 있습니다.",
+    "notSet": "비워 두면 환경 변수 {{name}}을(를) 사용합니다. 현재 설정되어 있지 않습니다.",
+    "overridden": "값이 입력되어 있어 환경 변수 {{name}}을(를) 사용하지 않습니다."
+  },
   "pluginWebUI": {
     "customReload": "페이지 새로고침",
     "customStop": "페이지 중지",

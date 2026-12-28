@@ -167,6 +167,9 @@ export interface ConfigFieldSchema {
   disabled: boolean
   order: number
   input_type?: string
+  // 留空时读取的环境变量名，以及该变量当前是否有值；值本身不会下发
+  env?: string
+  env_available?: boolean
   ui_type: string
   rows?: number
   group?: string
