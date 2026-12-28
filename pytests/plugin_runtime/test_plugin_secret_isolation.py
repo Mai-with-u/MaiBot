@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from src.config.model_configs import APIProvider
+from src.config.model_configs import APIProvider, ModelInfo
 from src.config.official_configs import MCPAuthorizationConfig, MCPServerItemConfig
 from src.config.secret_fields import dump_public_config
 from src.plugin_runtime.capabilities import core as core_module
@@ -82,6 +82,15 @@ def test_dump_public_config_drops_secrets_at_every_level() -> None:
 
     provider = dump_public_config(APIProvider(name="demo", base_url="https://example.com", api_key=_SECRET))
     assert provider["name"] == "demo" and "api_key" not in provider
+
+    # 模型的额外参数里，请求头和查询参数可以带凭据，其余参数照常提供
+    extra_params = {"headers": {"X-Key": _SECRET}, "query": {"key": _SECRET}, "enable_thinking": False}
+    model = dump_public_config(
+        ModelInfo(
+            name="demo", model_type="llm", model_identifier="demo", api_provider="demo", extra_params=extra_params
+        )
+    )
+    assert model["extra_params"] == {"enable_thinking": False}
 
 
 @pytest.mark.asyncio

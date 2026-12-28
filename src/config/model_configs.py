@@ -395,6 +395,7 @@ class ModelInfo(ConfigBase):
         default_factory=dict,
         json_schema_extra={
             "x-widget": "custom",
+            "x-secret-keys": ["headers", "query"],
         },
     )
     """额外参数 (用于API调用时的额外配置)。
