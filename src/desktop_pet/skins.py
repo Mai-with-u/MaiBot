@@ -12,6 +12,8 @@ import shutil
 import tempfile
 import zipfile
 
+from src.common.utils.safe_image import open_safe_image
+
 MAX_BYTES = 32 * 1024 * 1024
 SkinAssets = Dict[str, Tuple[str, bytes]]
 BUNDLED_SKIN_ROOT = Path(__file__).with_name("presets")
@@ -100,7 +102,7 @@ def load_skin(path: Path, *, assets: bool = True, asset_blobs: SkinAssets | None
         if size > MAX_BYTES or total > MAX_BYTES:
             raise ValueError("皮肤图片总大小不能超过 32 MiB")
         raw = file.read_bytes()
-        with Image.open(BytesIO(raw)) as image:
+        with open_safe_image(raw) as image:
             if image.width * image.height > 16_000_000 or image.format not in {"PNG", "WEBP"}:
                 raise ValueError("图片格式或尺寸不支持")
             if cast(_AnimatedImage, image).is_animated:

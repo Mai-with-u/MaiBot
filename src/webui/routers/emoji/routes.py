@@ -27,7 +27,6 @@ from sqlmodel import Session, col, select
 
 import asyncio
 import hashlib
-import io
 import os
 import re
 
@@ -35,6 +34,7 @@ from src.common.data_models.image_data_model import MaiEmoji
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Images, ImageType
 from src.common.utils.image_path import StoredImagePathError, resolve_stored_image_path, serialize_stored_image_path
+from src.common.utils.safe_image import open_safe_image
 from src.config.config import config_manager, global_config
 
 from .schemas import (
@@ -889,7 +889,7 @@ _BATCH_UPLOAD_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 def _validate_upload_image_bytes(data: bytes) -> str:
     """校验上传图片字节流完整性及支持格式，返回小写格式名。"""
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        with open_safe_image(data) as image:
             image_format = image.format
             image.verify()
     except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:

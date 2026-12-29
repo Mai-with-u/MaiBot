@@ -9,6 +9,7 @@ from PIL import Image as PILImage, ImageOps as PILImageOps, ImageSequence
 import numpy as np
 
 from src.common.logger import get_logger
+from src.common.utils.safe_image import open_safe_image
 
 logger = get_logger("image_utils")
 
@@ -30,7 +31,7 @@ class ImageUtils:
             raise ValueError("模型图片最小边长必须大于0")
 
         image_bytes = base64.b64decode(image_base64, validate=True)
-        with PILImage.open(io.BytesIO(image_bytes)) as image:
+        with open_safe_image(image_bytes) as image:
             normalized_image = PILImageOps.exif_transpose(image)
             width, height = normalized_image.size
             if width <= 0 or height <= 0:
@@ -94,7 +95,7 @@ class ImageUtils:
         resized_frames: list[PILImage.Image] = []
         combined_image: Optional[PILImage.Image] = None
         try:
-            with PILImage.open(io.BytesIO(gif_bytes)) as gif_image:
+            with open_safe_image(gif_bytes) as gif_image:
                 if not gif_image.format or gif_image.format.lower() != "gif":
                     logger.error("输入的图片不是有效的GIF格式")
                     raise ValueError("输入的图片不是有效的GIF格式")
@@ -174,7 +175,7 @@ class ImageUtils:
             return image_bytes
 
         try:
-            with PILImage.open(io.BytesIO(image_bytes)) as image:
+            with open_safe_image(image_bytes) as image:
                 image.seek(0)
                 working_image = ImageUtils._prepare_image_for_receive_compression(image)
         except Exception as exc:

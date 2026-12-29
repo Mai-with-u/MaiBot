@@ -52,9 +52,9 @@ class ImageAssetStore:
         from PIL import UnidentifiedImageError
 
         try:
-            with PILImage.open(io.BytesIO(payload)) as image:
+            with PILImage.open(io.BytesIO(payload), formats=list(_FORMAT_TO_MIME)) as image:
                 image.verify()
-            with PILImage.open(io.BytesIO(payload)) as image:
+            with PILImage.open(io.BytesIO(payload), formats=list(_FORMAT_TO_MIME)) as image:
                 image_format = str(image.format or "").upper()
                 if image_format not in _FORMAT_TO_MIME:
                     raise ValueError(f"不支持的图片格式: {image_format or 'unknown'}")

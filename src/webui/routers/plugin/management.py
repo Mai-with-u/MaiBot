@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pathlib import Path
 from threading import Lock
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import asyncio
 import shutil
@@ -315,7 +316,7 @@ async def _clone_branch(
         repo=repo,
         target_path=candidate,
         branch=request.branch,
-        custom_url=None if "github.com" in repo_url else repo_url,
+        custom_url=None if (urlsplit(repo_url).hostname or "").lower() == "github.com" else repo_url,
         depth=1,
         operation=operation,
         plugin_id=request.plugin_id,

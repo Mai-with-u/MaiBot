@@ -63,13 +63,15 @@ services:
     image: mlikiowa/napcat-docker:latest
     networks:
       - maim_bot
+  # sqlite-web 无登录鉴权，默认禁用；仅限本地调试时通过 `docker compose --profile debug up -d sqlite-web` 手动启用。
   sqlite-web:
     # 注意：coleifer/sqlite-web 镜像不支持arm64
     image: coleifer/sqlite-web
     container_name: sqlite-web
+    profiles: ["debug"]
     restart: always
     ports:
-      - "8120:8080"
+      - "127.0.0.1:8120:8080"
     volumes:
       - ./data/MaiMBot:/data/MaiMBot
     environment:

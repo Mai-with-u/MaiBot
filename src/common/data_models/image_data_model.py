@@ -4,13 +4,11 @@ from typing import List, Optional
 
 import asyncio
 import hashlib
-import io
-
-from PIL import Image as PILImage
 
 from src.common.database.database_model import Images, ImageType
 from src.common.logger import get_logger
 from src.common.utils.image_path import resolve_stored_image_path, serialize_stored_image_path
+from src.common.utils.safe_image import open_safe_image
 
 from . import BaseDatabaseDataModel
 
@@ -113,7 +111,7 @@ class BaseImageDataModel(BaseDatabaseDataModel[Images]):
             小写格式名，例如 `png`、`jpeg`。
         """
         try:
-            with PILImage.open(io.BytesIO(image_bytes)) as img:
+            with open_safe_image(image_bytes) as img:
                 if not img.format:
                     raise ValueError("无法识别图片格式")
                 return img.format.lower()

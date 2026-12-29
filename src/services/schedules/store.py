@@ -1,7 +1,6 @@
 """主程序持有的聊天日程与桌宠事项存储，完成后归档留存。"""
 
 from datetime import datetime
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 import base64
@@ -14,6 +13,7 @@ import uuid
 
 from src.common.atomic_file import quarantine_file, write_private
 from src.common.logger import get_logger
+from src.common.utils.safe_image import open_safe_image
 
 from .recurrence import MONTHS_PER_REPEAT, NO_REPEAT, REPEAT_CHOICES, next_occurrence
 
@@ -310,7 +310,7 @@ class TodoStore:
             raw = base64.b64decode(encoded, validate=True)
             if len(raw) > 8 * 1024 * 1024:
                 raise ValueError("每张图片不能超过 8 MiB")
-            with Image.open(BytesIO(raw)) as image:
+            with open_safe_image(raw) as image:
                 if image.format not in {"PNG", "JPEG", "WEBP", "GIF"} or image.width * image.height > 20_000_000:
                     raise ValueError("图片格式不支持或尺寸超过 2000 万像素")
                 image.verify()
@@ -334,7 +334,7 @@ class TodoStore:
         if len(image_id) != 64 or any(char not in "0123456789abcdef" for char in image_id):
             raise ValueError("图片标识无效")
         raw = (directory / image_id).read_bytes()
-        with Image.open(BytesIO(raw)) as image:
+        with open_safe_image(raw) as image:
             image_format = image.format
             if image_format is None:
                 raise ValueError("无法识别图片格式")

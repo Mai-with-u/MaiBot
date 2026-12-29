@@ -15,6 +15,7 @@ import math
 import struct
 
 from src.common.logger import get_logger
+from src.common.utils.safe_image import open_safe_image
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
     ContextContentPart,
@@ -214,7 +215,7 @@ def normalize_image_part(
 
     try:
         image_bytes = base64.b64decode(part.image_base64, validate=True)
-        image = Image.open(BytesIO(image_bytes))
+        image = open_safe_image(image_bytes)
     except (binascii.Error, ValueError, UnidentifiedImageError, OSError):
         # 无效图片仍交给原有客户端校验逻辑处理，尺寸处理不改变其既有行为。
         return _cache_put(cache_key, [part])

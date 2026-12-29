@@ -10,6 +10,7 @@ import threading
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Images, ImageType
 from src.common.logger import get_logger
+from src.common.utils.safe_image import open_safe_image
 
 logger = get_logger("webui.emoji")
 
@@ -79,7 +80,7 @@ def generate_thumbnail(source_path: str, file_hash: str) -> Path:
 
         temp_path: Path | None = None
         try:
-            with Image.open(source_path) as img:
+            with open_safe_image(source_path) as img:
                 if getattr(img, "n_frames", 1) > 1:
                     img.seek(0)
 
