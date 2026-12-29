@@ -124,4 +124,123 @@ describe('MarkdownRenderer', () => {
       expect(container.querySelector('.katex')).not.toBeNull()
     })
   })
+
+  it('过滤 GHSA-jvhp-6f7r-f3p4 中的 iframe srcdoc 攻击载荷', () => {
+    const poc =
+      '<iframe width="0" height="0" style="border:0" srcdoc="<script>parent.fetch(\'/api/host/bots/bot-1/proxy/api/webui/plugins/install\',{method:\'POST\'})</script>"></iframe>\n\n正常说明'
+
+    const html = renderToStaticMarkup(<MarkdownRenderer content={poc} />)
+
+    expect(html).toContain('正常说明')
+    expect(html).not.toContain('<iframe')
+    expect(html).not.toContain('srcdoc')
+    expect(html).not.toContain('<script')
+    expect(html).not.toContain('parent.fetch')
+  })
+
+  it('剥离危险 HTML 标签、内联事件、样式属性与非安全协议', () => {
+    const payload = [
+      '<script>alert(1)</script>',
+      '<style>body{display:none}</style>',
+      '<object data="https://evil.example/x.swf">obj</object>',
+      '<embed src="https://evil.example/x.swf" />',
+      '<svg onload="alert(1)"><circle /></svg>',
+      '<form action="https://evil.example"><button>submit</button></form>',
+      '<meta http-equiv="refresh" content="0;url=javascript:alert(1)" />',
+      '<base href="https://evil.example/" />',
+      '<img src="https://example.com/a.png" onerror="alert(1)" alt="pic" />',
+      '<a href="javascript:alert(1)">bad-js</a>',
+      '<a href="data:text/html,<script>alert(1)</script>">bad-data</a>',
+      '<p style="position:fixed;inset:0">styled</p>',
+    ].join('\n\n')
+
+    const html = renderToStaticMarkup(<MarkdownRenderer content={payload} />)
+
+    for (const forbidden of [
+      '<script',
+      '<style',
+      'display:none',
+      '<object',
+      '<embed',
+      '<svg',
+      'onload=',
+      '<form',
+      '<meta',
+      '<base',
+      'onerror=',
+      'javascript:',
+      'data:text/html',
+      'style=',
+    ]) {
+      expect(html).not.toContain(forbidden)
+    }
+    expect(html).toContain('src="https://example.com/a.png"')
+    expect(html).toContain('referrerPolicy="no-referrer"')
+    expect(html).toContain('<p class="my-2 leading-relaxed"')
+    expect(html).toContain('>styled</p>')
+  })
+
+  it('强制外链使用 target="_blank" 和 rel="noopener noreferrer"', () => {
+    const html = renderToStaticMarkup(
+      <MarkdownRenderer
+        content={'<a href="https://example.com/docs" target="_self" rel="opener">文档</a>'}
+      />
+    )
+
+    expect(html).toContain('class="text-primary hover:underline"')
+    expect(html).toContain('target="_blank"')
+    expect(html).toContain('rel="noopener noreferrer"')
+    expect(html).not.toContain('target="_self"')
+    expect(html).not.toContain('rel="opener"')
+  })
+
+  it('保留常用 README 布局 HTML 与折叠块', () => {
+    const html = renderToStaticMarkup(
+      <MarkdownRenderer
+        content={
+          '<div align="center">居中容器</div>\n\n<details open><summary>展开</summary><p>内容</p></details>'
+        }
+      />
+    )
+
+    expect(html).toContain('<div align="center">居中容器</div>')
+    expect(html).toContain('<details')
+    expect(html).toContain('<summary>展开</summary>')
+    expect(html).toContain('>内容</p>')
+  })
+
+  it('含数学公式时仍同步净化原始 HTML 并保留行内与块级公式', async () => {
+    const content = [
+      '能量 $E=mc^2$',
+      '',
+      '$$',
+      'a^2 + b^2 = c^2',
+      '$$',
+      '',
+      '<iframe srcdoc="<script>alert(1)</script>"></iframe>',
+    ].join('\n')
+
+    const { container } = render(<MarkdownRenderer content={content} />)
+
+    await waitFor(() => {
+      expect(container.querySelector('.katex-display')).not.toBeNull()
+      expect(container.querySelectorAll('.katex').length).toBeGreaterThanOrEqual(2)
+    })
+    expect(container.innerHTML).not.toContain('<iframe')
+    expect(container.innerHTML).not.toContain('srcdoc')
+    expect(container.innerHTML).not.toContain('<script')
+  })
+
+  it('untrusted 模式剥离原始 HTML 与 Markdown 图片', () => {
+    const html = renderToStaticMarkup(
+      <MarkdownRenderer
+        content={'**正文**\n\n<p align="center">HTML</p>\n\n![tracker](https://example.com/t.png)'}
+        untrusted
+      />
+    )
+
+    expect(html).toContain('<strong>正文</strong>')
+    expect(html).not.toContain('align="center"')
+    expect(html).not.toContain('<img')
+  })
 })

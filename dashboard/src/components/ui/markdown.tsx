@@ -3,6 +3,7 @@ import { MarkdownRenderer } from '@/components/markdown-renderer'
 interface MarkdownProps {
   children: string
   className?: string
+  untrusted?: boolean
 }
 
 /**
@@ -23,6 +24,6 @@ interface MarkdownProps {
  * </Markdown>
  * ```
  */
-export function Markdown({ children, className }: MarkdownProps) {
-  return <MarkdownRenderer content={children} className={className} />
+export function Markdown({ children, className, untrusted }: MarkdownProps) {
+  return <MarkdownRenderer content={children} className={className} untrusted={untrusted} />
 }

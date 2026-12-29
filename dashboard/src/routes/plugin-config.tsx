@@ -87,6 +87,7 @@ import {
   X,
 } from 'lucide-react'
 import { useRestart } from '@/lib/restart-context'
+import { toSafeExternalUrl } from '@/lib/safe-url'
 import { cn } from '@/lib/utils'
 import { getLanguageCandidates } from '@/lib/config-label'
 import { MOBILE_GLASS_CLASS } from '@/components/layout/mobile-glass'
@@ -923,6 +924,10 @@ function PluginDetailsPanel({
     : ''
 
   const statsPluginId = plugin.manifest.id || plugin.id
+  const safeHomepageUrl = toSafeExternalUrl(homepageUrl)
+  const safeRepositoryUrl = toSafeExternalUrl(repositoryUrl)
+  const safeDocumentationUrl = toSafeExternalUrl(documentationUrl)
+  const safeIssuesUrl = toSafeExternalUrl(issuesUrl)
   const [marketMatch, setMarketMatch] = useState<{ pluginId: string; exists: boolean } | null>(null)
 
   useEffect(() => {
@@ -998,32 +1003,32 @@ function PluginDetailsPanel({
                   </div>
                 ))}
               </dl>
-              {(homepageUrl || repositoryUrl || documentationUrl || issuesUrl) && (
+              {(safeHomepageUrl || safeRepositoryUrl || safeDocumentationUrl || safeIssuesUrl) && (
                 <div className="flex flex-wrap gap-2">
-                  {homepageUrl && (
+                  {safeHomepageUrl && (
                     <Button variant="outline" size="sm" asChild>
-                      <a href={homepageUrl} target="_blank" rel="noreferrer">
+                      <a href={safeHomepageUrl} target="_blank" rel="noopener noreferrer">
                         主页
                       </a>
                     </Button>
                   )}
-                  {repositoryUrl && (
+                  {safeRepositoryUrl && (
                     <Button variant="outline" size="sm" asChild>
-                      <a href={repositoryUrl} target="_blank" rel="noreferrer">
+                      <a href={safeRepositoryUrl} target="_blank" rel="noopener noreferrer">
                         仓库
                       </a>
                     </Button>
                   )}
-                  {documentationUrl && (
+                  {safeDocumentationUrl && (
                     <Button variant="outline" size="sm" asChild>
-                      <a href={documentationUrl} target="_blank" rel="noreferrer">
+                      <a href={safeDocumentationUrl} target="_blank" rel="noopener noreferrer">
                         文档
                       </a>
                     </Button>
                   )}
-                  {issuesUrl && (
+                  {safeIssuesUrl && (
                     <Button variant="outline" size="sm" asChild>
-                      <a href={issuesUrl} target="_blank" rel="noreferrer">
+                      <a href={safeIssuesUrl} target="_blank" rel="noopener noreferrer">
                         问题反馈
                       </a>
                     </Button>

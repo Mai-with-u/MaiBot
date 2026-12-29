@@ -32,7 +32,11 @@ vi.mock('@/lib/emoji-api', () => ({
 }))
 // Markdown 内部依赖 react-markdown，桩成透传 div
 vi.mock('@/components/ui/markdown', () => ({
-  Markdown: ({ children }: { children: string }) => <div data-testid="markdown">{children}</div>,
+  Markdown: ({ children, untrusted }: { children: string; untrusted?: boolean }) => (
+    <div data-testid="markdown" data-untrusted={untrusted ? 'true' : undefined}>
+      {children}
+    </div>
+  ),
 }))
 afterEach(() => {
   cleanup()
@@ -75,6 +79,7 @@ describe('EmojiDetailDialog', () => {
     expect(screen.getByText('hash-abc')).toBeInTheDocument()
     expect(screen.getByText('/data/emoji/cat.png')).toBeInTheDocument()
     expect(screen.getByTestId('markdown')).toHaveTextContent('一只开心的猫')
+    expect(screen.getByTestId('markdown')).toHaveAttribute('data-untrusted', 'true')
     expect(screen.getByText('据为己用')).toBeInTheDocument()
     expect(screen.getByText('42')).toBeInTheDocument()
     expect(screen.getByText('开心')).toBeInTheDocument()

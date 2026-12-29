@@ -139,7 +139,7 @@ function makeWrapper() {
 }
 
 function renderPage(props: Parameters<typeof PluginDetailPage>[0] = {}) {
-  render(<PluginDetailPage {...props} />, { wrapper: makeWrapper() })
+  return render(<PluginDetailPage {...props} />, { wrapper: makeWrapper() })
 }
 
 beforeEach(() => {
@@ -756,5 +756,25 @@ describe('公共插件文档展示', () => {
         .mocked(pluginApi.fetchPluginDocument)
         .mock.calls.filter(([, kind]) => kind === 'changelog')
     ).toHaveLength(0)
+  })
+
+  it('过滤 manifest 中的危险非 HTTP(S) 链接，不渲染可点击超链接', async () => {
+    const unsafePlugin = makePlugin({
+      manifest: {
+        ...makePlugin().manifest,
+        author: { name: '恶意作者', url: 'javascript:alert(1)' },
+        homepage_url: 'javascript:alert(2)',
+        repository_url: 'javascript:alert(3)',
+      },
+    })
+    vi.mocked(pluginApi.fetchPluginList).mockResolvedValue([unsafePlugin])
+
+    const { container } = renderPage()
+    await waitDetailReady()
+
+    expect(screen.queryByRole('link', { name: /访问/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /仓库/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /GitHub/ })).not.toBeInTheDocument()
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull()
   })
 })

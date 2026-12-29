@@ -121,4 +121,8 @@ async def static_response(request: Request, static_path: Optional[Path], path: s
         response.headers["Cache-Control"] = cache_control
     if file_path.suffix == ".html":
         response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        )
     return response
