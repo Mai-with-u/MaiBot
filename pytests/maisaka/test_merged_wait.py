@@ -10,6 +10,7 @@ import pytest
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation
+from src.llm_models.payload_content.context_item import ContextItemMeta, ContextToolCall, FunctionCallItem
 from src.llm_models.payload_content.tool_option import ToolCall
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.reply import get_tool_spec as reply_spec
@@ -17,6 +18,9 @@ from src.maisaka.builtin_tool.reply import handle_tool as handle_reply
 from src.maisaka.builtin_tool.wait import get_tool_spec as wait_spec
 from src.maisaka.builtin_tool.wait import handle_tool as handle_wait
 from src.maisaka.builtin_tool.wait import resolve_wait_seconds
+from src.maisaka.chat_loop_service import ChatResponse
+from src.maisaka.context.messages import ToolResultMessage
+from src.maisaka.focus.context import FocusContextEntry
 from src.maisaka.focus.group_runtime import FocusGroupRuntime
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
 from src.maisaka.runtime import MaisakaHeartFlowChatting
@@ -153,6 +157,65 @@ def test_focus_reply_uses_same_pause_policy(seconds: Optional[int]) -> None:
     group._apply_reply_control(result, "session")
     assert result.metadata["pause_execution"]
     assert (group._wait_until is None) == (seconds is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_focus_failed_reply_only_pauses_on_explicit_signal(
+    monkeypatch: pytest.MonkeyPatch, blocked: bool
+) -> None:
+    group = FocusGroupRuntime("test")
+    monkeypatch.setattr(group, "_set_stage", Mock())
+    monkeypatch.setattr(group, "_schedule_checkpoint", Mock())
+    monkeypatch.setattr(group, "_emit_response", AsyncMock())
+    response = ChatResponse(
+        output_items=tuple(
+            FunctionCallItem(
+                meta=ContextItemMeta.create(logical_turn_id="turn"),
+                tool_call=ContextToolCall(call_id=cid, func_name="reply", args_json=b"{}"),
+            )
+            for cid in ("first", "second")
+        ),
+        request_messages=[],
+        selected_history_count=0,
+        tool_count=2,
+        prompt_tokens=0,
+        built_message_count=0,
+        completion_tokens=0,
+        total_tokens=0,
+    )
+    # 失败时忽略 after_reply 和 stop_after_execution，只有明确的暂停信号阻止下一次调用。
+    first = ToolExecutionResult(
+        tool_name="reply",
+        success=False,
+        error_message="发送失败",
+        metadata={"pause_execution": blocked, "after_reply": "wait", "wait_seconds": 60},
+        stop_after_execution=not blocked,
+    )
+    member = SimpleNamespace(session_id="session", session_name="群聊", _chat_history=[])
+    engine = MaisakaReasoningEngine(cast(MaisakaHeartFlowChatting, member))
+    member._reasoning_engine = engine
+    monkeypatch.setattr(engine, "_record_tool_execution_effects", AsyncMock())
+    monkeypatch.setattr(engine, "_build_tool_monitor_result", Mock(return_value={}))
+    spec = SimpleNamespace(name="reply", provider_name="maisaka_builtin")
+    invoke = AsyncMock(
+        side_effect=[
+            (ToolInvocation("reply", call_id="first"), first, member, spec),
+            (None, ToolExecutionResult(tool_name="reply", success=True), None, None),
+        ]
+    )
+    monkeypatch.setattr(group.tools, "invoke", invoke)
+    batch = FocusContextEntry([], {"session"})
+    _, paused = await group._execute_tools(response, response.tool_calls, batch, group._generation)
+
+    assert invoke.await_count == (1 if blocked else 2)
+    assert paused is blocked
+    assert group._wait_until is None
+    receipts = [entry for entry in batch.messages if isinstance(entry, ToolResultMessage)]
+    assert [entry.tool_call_id for entry in receipts] == ["first", "second"]
+    assert receipts[1].success is not blocked
+    if blocked:
+        assert "未执行" in receipts[1].content
 
 
 @pytest.mark.asyncio

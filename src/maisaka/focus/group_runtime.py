@@ -972,7 +972,7 @@ class FocusGroupRuntime:
             # 监控仍展示模型实际填写的路由参数，底层 Provider 使用的是剥离后的业务参数。
             item["tool_args"] = call_args
             monitor.append(item)
-            if result.success and (result.metadata.get("pause_execution") or result.stop_after_execution):
+            if result.metadata.get("pause_execution") or (result.success and result.stop_after_execution):
                 paused = True
             next_call = tool_calls[index + 1].call_id if not paused and index + 1 < len(tool_calls) else ""
             await self._emit_response(
