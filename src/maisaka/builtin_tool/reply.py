@@ -33,6 +33,7 @@ from src.maisaka.context.messages import InternalContextMessage, LLMContextMessa
 from src.maisaka.context.planner_messages import extract_quote_ids_from_message_sequence
 from src.maisaka.quote import decide_quote
 from src.maisaka.scenes.factory import get_scene
+from src.platform_io import DeliveryBatch
 from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, build_hook_abort_tool_result
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.reply_extensions import (
@@ -49,6 +50,16 @@ if TYPE_CHECKING:
     from src.maisaka.reply_supplement import ReplySupplement
 
 logger = get_logger("maisaka_builtin_reply")
+_BLOCKED_DELIVERY_REASONS = {
+    "bot_muted": (
+        "本次发送时机器人被禁言，平台拒绝了这条消息。",
+        "本轮不再重试。此回执不代表禁言仍在生效，收到新消息时请重新判断。",
+    ),
+    "proactive_send_not_allowed": (
+        "本次主动发言被群权限设置拒绝。",
+        "本轮不再重试。收到用户新消息后，仍可针对新消息进行被动回复。",
+    ),
+}
 _REPLY_TOOL_INTERNAL_ARGUMENTS = {"msg_id", "_reply_id", "_plugin_reply_prompt", "after_reply", "wait_seconds"}
 _DUPLICATE_TARGET_REPLY_REMINDER_ARG = "_duplicate_target_reply_reminder"
 _DUPLICATE_TARGET_REPLY_REMINDER_TEMPLATE = (
@@ -950,6 +961,21 @@ async def _execute_reply(
         reply_metadata["quote_probability"] = quote_probability
     sent_message_ids: list[str] = []
     send_results: list[dict[str, Any]] = []
+    blocked_reason = ""
+    partial_delivery = False
+
+    def record_delivery_failure(batch: DeliveryBatch) -> None:
+        nonlocal blocked_reason, partial_delivery
+        # 广播投递可能有多条路由，只有一致的明确拒绝才能结束回合。
+        if not batch.receipts:
+            return
+        reason = batch.receipts[0].metadata.get("failure_reason")
+        if isinstance(reason, str) and reason in _BLOCKED_DELIVERY_REASONS and all(
+            receipt.metadata.get("failure_reason") == reason for receipt in batch.receipts
+        ):
+            blocked_reason = reason
+            partial_delivery = any(receipt.metadata.get("partial_delivery") is True for receipt in batch.receipts)
+
     index = 0
     segment = ""
     segment_set_quote = False
@@ -1004,6 +1030,7 @@ async def _execute_reply(
                     sync_to_maisaka_history=True,
                     maisaka_source_kind="guided_reply",
                     raise_on_hook_abort=not attachment_only,
+                    on_delivery_failure=None if attachment_only else record_delivery_failure,
                 )
                 if sent_message is None:
                     send_results.append(
@@ -1054,21 +1081,34 @@ async def _execute_reply(
             metadata=reply_metadata,
         )
 
-    if not primary_sent:
+    # 前段正文已送达时，后续分段的明确拒绝仍需结束当前回合。
+    if blocked_reason or not primary_sent:
         if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
             # 正文剥离为空且全部附件送达成功：不计为发送失败，落入成功回执；
             # 存在任何投递失败的分段时仍如实返回失败
             pass
         else:
+            error_message = "可见回复生成成功，但发送失败。"
+            content: Dict[str, Any] = {
+                "msg_id": target_message_id,
+                "set_quote": set_quote,
+                "reply_segments": reply_segments,
+                "send_results": send_results,
+            }
+            if blocked_reason:
+                error_message, guidance = _BLOCKED_DELIVERY_REASONS[blocked_reason]
+                reply_metadata["pause_execution"] = True
+                if partial_delivery or any(receipt["success"] for receipt in send_results):
+                    content["partial_delivery"] = True
+                    guidance = "已有部分内容送达，不要重复发送整条回复。"
+                elif target_message_id:
+                    reply_metadata["blocked_reply_target_id"] = target_message_id
+                content.update(error_code=blocked_reason, guidance=guidance)
+            content["message"] = error_message
             return tool_ctx.build_failure_result(
                 "reply",
-                "可见回复生成成功，但发送失败。",
-                structured_content={
-                    "msg_id": target_message_id,
-                    "set_quote": set_quote,
-                    "reply_segments": reply_segments,
-                    "send_results": send_results,
-                },
+                error_message,
+                structured_content=content,
                 metadata=reply_metadata,
             )
 

@@ -58,6 +58,10 @@ class MessageTurnScheduler(ABC):
         """消费已通过概率门控的静默查看信号。"""
         return False
 
+    def suppress_current_silence_check(self) -> None:
+        """跳过当前已处理消息的静默查看，不影响后续消息。"""
+        return None
+
     def close(self) -> None:
         """停止场景定时任务。"""
         return None

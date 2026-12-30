@@ -192,6 +192,11 @@ class GroupTurnScheduler(MessageTurnScheduler):
         self._silence_triggered = False
         return triggered
 
+    def suppress_current_silence_check(self) -> None:
+        # 发送期间新到的消息仍需要独立判定，不能把它标记为已查看。
+        if not self._runtime._has_pending_messages():
+            self._silence_handled_at = self._runtime._last_message_received_at
+
     def close(self) -> None:
         if self._silence_task is not None:
             self._silence_task.cancel()

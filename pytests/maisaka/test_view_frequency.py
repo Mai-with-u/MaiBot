@@ -218,6 +218,35 @@ async def test_silence_samples_once_until_next_message(
 
 
 @pytest.mark.asyncio
+async def test_blocked_reply_skips_silence_only_for_consumed_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = make_scheduler()
+    runtime = scheduler._runtime
+    runtime._running = True
+    runtime._last_message_received_at = 100.0
+    runtime._focus_group = None
+    runtime._agent_state = "stop"
+    runtime._STATE_RUNNING = "running"
+    runtime._message_turn_scheduled = False
+    runtime._is_reply_frequency_silent = lambda: False
+    runtime._schedule_message_turn = Mock()
+    runtime._has_pending_messages = Mock(return_value=False)
+    monkeypatch.setattr(scheduler, "_context_interval", lambda: 10.0)
+
+    scheduler.suppress_current_silence_check()
+    scheduler.finish_planner_turn()
+    assert scheduler._silence_task is None
+
+    runtime._schedule_message_turn.reset_mock()
+    runtime._last_message_received_at = 110.0
+    runtime._has_pending_messages.return_value = True
+    scheduler.suppress_current_silence_check()
+    scheduler.finish_planner_turn()
+    runtime._schedule_message_turn.assert_called_once_with()
+    assert scheduler._silence_task is not None
+    scheduler.close()
+
+
+@pytest.mark.asyncio
 async def test_silence_task_is_cancelled_on_close() -> None:
     scheduler = make_scheduler()
     task = asyncio.create_task(asyncio.sleep(3600))

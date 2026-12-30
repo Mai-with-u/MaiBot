@@ -965,6 +965,8 @@ class MaisakaReasoningEngine:
             return CycleEnd("planner_no_tool_end", "暂时不行动，等待新消息")
         if pause_tool_name == "wait":
             return CycleEnd("tool_pause:wait", "Planner 调用 wait，本轮暂停并在等待结束后继续判断。")
+        if pause_tool_name == "reply":
+            return CycleEnd("reply_delivery_blocked", "平台拒绝发送回复，结束当前回合，等待新消息。")
         if pause_tool_name == "reply:wait:end":
             return CycleEnd("planner_no_tool_end", "回复已发送，after_reply=wait 未指定时间，结束本轮思考。")
         if pause_tool_name == "reply:wait":
@@ -2498,13 +2500,17 @@ class MaisakaReasoningEngine:
             )
             await self._emit_planner_progress(cycle_detail, state, tool_monitor_results, next_call_id)
 
-            if not result.success and tool_call.func_name == "reply":
+            if is_failed_reply and not paused_batch and not pause_tool_name:
                 logger.warning(f"{self._runtime.log_prefix} 回复工具未生成可见消息，将继续下一轮循环")
 
             if result.success and result.stop_after_execution:
                 should_stop_after_execution = True
 
         self._append_tool_post_history_messages(deferred_post_history_messages)
+        if pause_tool_name == "reply":
+            self._runtime._end_planner_continuation()
+            self._runtime._message_turn_scheduler.suppress_current_silence_check()
+            self._runtime._enter_stop_state()
         if pause_tool_name:
             return True, pause_tool_name, tool_result_summaries, tool_monitor_results
         if reply_pause:

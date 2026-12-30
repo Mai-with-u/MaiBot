@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from inspect import isawaitable
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional
 from uuid import uuid4
 
 import asyncio
@@ -858,6 +858,7 @@ async def _send_via_platform_io(
     storage_message: bool,
     show_log: bool,
     raise_on_hook_abort: bool = False,
+    on_delivery_failure: Optional[Callable[[DeliveryBatch], None]] = None,
 ) -> Optional[SessionMessage]:
     """通过 Platform IO 发送消息。
 
@@ -868,6 +869,7 @@ async def _send_via_platform_io(
         reply_message_id: 被引用消息的 ID。
         storage_message: 发送成功后是否写入数据库。
         show_log: 是否输出发送成功日志。
+        on_delivery_failure: 没有路由确认送达时接收本次批量回执。
 
     Returns:
         Optional[SessionMessage]: 平台确认送达后返回带回执的消息，未送达时返回 None。
@@ -930,8 +932,13 @@ async def _send_via_platform_io(
         show_log=show_log,
     )
     if not sent:
-        await after_send
-        _log_platform_io_failures(delivery_batch)
+        try:
+            await after_send
+        finally:
+            # after_send 观察器异常也不能丢失平台已经返回的拒绝原因。
+            _log_platform_io_failures(delivery_batch)
+            if on_delivery_failure is not None:
+                on_delivery_failure(delivery_batch)
         return None
 
     with _post_delivery_step(message, "after_send"):
@@ -992,8 +999,12 @@ async def send_session_message_with_message(
     sync_to_maisaka_history: bool = False,
     maisaka_source_kind: str = "outbound_send",
     raise_on_hook_abort: bool = False,
+    on_delivery_failure: Optional[Callable[[DeliveryBatch], None]] = None,
 ) -> Optional[SessionMessage]:
-    """统一发送消息；raise_on_hook_abort 允许调用方接收带原因的 HookAbortedError。"""
+    """统一发送消息；raise_on_hook_abort 允许调用方接收带原因的 HookAbortedError。
+
+    on_delivery_failure 仅在没有任何路由确认送达时接收批量回执，不改变返回值。
+    """
     if not message.message_id:
         logger.error("[SendService] 消息缺少 message_id，无法发送")
         raise ValueError("消息缺少 message_id，无法发送")
@@ -1007,6 +1018,7 @@ async def send_session_message_with_message(
         storage_message=storage_message,
         show_log=show_log,
         raise_on_hook_abort=raise_on_hook_abort,
+        on_delivery_failure=on_delivery_failure,
     )
     if sent_message is not None and sync_to_maisaka_history:
         with _post_delivery_step(sent_message, "history"):
@@ -1029,6 +1041,7 @@ async def _send_to_target_with_message(
     raise_on_hook_abort: bool = False,
     *,
     quote_message: Optional[MaiMessage] = None,
+    on_delivery_failure: Optional[Callable[[DeliveryBatch], None]] = None,
 ) -> Optional[SessionMessage]:
     """向指定目标构建并发送消息。
 
@@ -1044,6 +1057,7 @@ async def _send_to_target_with_message(
         selected_expressions: 可选的表情候选索引列表。
         raise_on_hook_abort: 为 True 时向调用方传递带原因的 Hook 中止。
         quote_message: 独立的显示引用目标；未指定时引用 reply_message，不改变被动回复锚点。
+        on_delivery_failure: 本次投递未成功时接收平台回执。
 
     Returns:
         Optional[SessionMessage]: 已送达的消息包含平台回执及后续失败步骤，未送达时返回 None。
@@ -1112,6 +1126,7 @@ async def _send_to_target_with_message(
             sync_to_maisaka_history=sync_to_maisaka_history,
             maisaka_source_kind=maisaka_source_kind,
             raise_on_hook_abort=raise_on_hook_abort,
+            on_delivery_failure=on_delivery_failure,
         )
         if sent_message is not None:
             logger.debug(f"[SendService] 成功发送消息到 {stream_id}")
