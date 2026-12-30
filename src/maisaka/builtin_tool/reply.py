@@ -51,14 +51,8 @@ if TYPE_CHECKING:
 
 logger = get_logger("maisaka_builtin_reply")
 _BLOCKED_DELIVERY_REASONS = {
-    "bot_muted": (
-        "本次发送时机器人被禁言，平台拒绝了这条消息。",
-        "本轮不再重试。此回执不代表禁言仍在生效，收到新消息时请重新判断。",
-    ),
-    "proactive_send_not_allowed": (
-        "本次主动发言被群权限设置拒绝。",
-        "本轮不再重试。收到用户新消息后，仍可针对新消息进行被动回复。",
-    ),
+    "bot_muted": "本次发送时机器人被禁言",
+    "proactive_send_not_allowed": "本次主动发言被群权限拒绝",
 }
 _REPLY_TOOL_INTERNAL_ARGUMENTS = {"msg_id", "_reply_id", "_plugin_reply_prompt", "after_reply", "wait_seconds"}
 _DUPLICATE_TARGET_REPLY_REMINDER_ARG = "_duplicate_target_reply_reminder"
@@ -1090,37 +1084,38 @@ async def _execute_reply(
         reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
         reply_metadata.update(_build_monitor_metadata(reply_result, extension_execution.reply_id))
 
-    # 前段正文已送达时，后续分段的明确拒绝仍需结束当前回合。
+    # 正文剥离为空时，只有全部附件送达才算成功。
+    if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
+        primary_sent = True
+
+    # 前段已送达时，后续分段的明确拒绝仍需结束当前回合。
     if blocked_reason or not primary_sent:
-        if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
-            # 正文剥离为空且全部附件送达成功：不计为发送失败，落入成功回执；
-            # 存在任何投递失败的分段时仍如实返回失败
-            pass
+        content: Dict[str, Any] = {
+            "msg_id": target_message_id,
+            "set_quote": set_quote,
+            "reply_segments": reply_segments,
+            "send_results": send_results,
+        }
+        partial_delivery = partial_delivery or bool(delivered_segments)
+        if partial_delivery:
+            content["partial_delivery"] = True
+            reply_metadata["partial_delivery"] = True
+        if blocked_reason:
+            reply_metadata["pause_execution"] = True
+            content["error_code"] = blocked_reason
+            outcome = "仅部分内容送达" if partial_delivery else "消息未送达"
+            error_message = f"{_BLOCKED_DELIVERY_REASONS[blocked_reason]}，{outcome}。"
+        elif partial_delivery:
+            error_message = "可见回复生成成功，仅部分内容送达。"
         else:
             error_message = "可见回复生成成功，但发送失败。"
-            content: Dict[str, Any] = {
-                "msg_id": target_message_id,
-                "set_quote": set_quote,
-                "reply_segments": reply_segments,
-                "send_results": send_results,
-            }
-            if blocked_reason:
-                error_message, guidance = _BLOCKED_DELIVERY_REASONS[blocked_reason]
-                reply_metadata["pause_execution"] = True
-                content.update(error_code=blocked_reason, guidance=guidance)
-            if partial_delivery or delivered_segments:
-                content["partial_delivery"] = True
-                reply_metadata["partial_delivery"] = True
-                content["guidance"] = "已有部分内容送达，不要重复发送整条回复。"
-            elif blocked_reason and target_message_id:
-                reply_metadata["blocked_reply_target_id"] = target_message_id
-            content["message"] = error_message
-            return tool_ctx.build_failure_result(
-                "reply",
-                error_message,
-                structured_content=content,
-                metadata=reply_metadata,
-            )
+        content["message"] = error_message
+        return tool_ctx.build_failure_result(
+            "reply",
+            error_message,
+            structured_content=content,
+            metadata=reply_metadata,
+        )
 
     bot_name = config_module.global_config.bot.nickname.strip() or "MaiSaka"
     if target_message is None or is_bot_self(

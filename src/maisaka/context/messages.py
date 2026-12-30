@@ -810,13 +810,6 @@ class ReferenceMessage(LLMContextMessage):
 
 
 @dataclass(slots=True)
-class ReplyDeliveryFailureMessage(ReferenceMessage):
-    """被动回复的投递失败回执，仅在完全未送达且明确被拒时保留重发目标。"""
-
-    blocked_reply_target_id: Optional[str] = field(kw_only=True)
-
-
-@dataclass(slots=True)
 class WaitCompletedMessage(ReferenceMessage):
     """回复后的等待完成提醒，延续原思考轮但不重复生成 reply 工具回执。"""
 

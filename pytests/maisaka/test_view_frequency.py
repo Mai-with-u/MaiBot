@@ -290,6 +290,8 @@ async def test_passive_reply_failure_only_suppresses_silence_for_handled_rejecti
     )
     try:
         assert ended and runtime._consecutive_wait_count == 3
+        assert state.reply_delivery_notice == (failure.error_message if blocked else "")
+        assert not any(isinstance(message, ToolResultMessage) for message in runtime._chat_history)
         scheduler.finish_planner_turn()
         runtime._schedule_message_turn.assert_called_once_with()
         assert (scheduler._silence_task is None) == (blocked and not pending)

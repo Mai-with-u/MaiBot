@@ -61,7 +61,7 @@ from src.maisaka.builtin_tool import (
     is_builtin_tool_in_action_stage,
 )
 from .chat_loop_service import ChatResponse
-from .mode_policy import build_consecutive_wait_reminders, is_repeated_blocked_request
+from .mode_policy import build_consecutive_wait_reminders
 from .reply_supplement import ReplySupplement, generate_reply_supplement
 from .tool_result_condenser import condense_tool_result, should_condense_tool_result
 from src.maisaka.visual.chat_history_refresher import (
@@ -78,7 +78,6 @@ from src.maisaka.context.messages import (
     InternalContextMessage,
     LLMContextMessage,
     ReferenceMessage,
-    ReplyDeliveryFailureMessage,
     SessionBackedMessage,
     ToolResultMediaMessage,
     ToolResultMessage,
@@ -103,7 +102,6 @@ from src.maisaka.monitor.events import (
     emit_planner_snapshot,
 )
 from src.maisaka.memory.person_profile import build_person_profile_injection_messages
-from src.maisaka.context.message_id_alias import to_display_message_id
 from src.maisaka.context.planner_messages import build_planner_user_prefix_from_session_message
 from src.maisaka.visual.mode_utils import resolve_enable_visual_planner
 
@@ -661,8 +659,6 @@ class MaisakaReasoningEngine:
         if isinstance(monitor_detail, dict) and state.response is not None and state.response.prompt_html_uri:
             monitor_detail["source_planner_uri"] = state.response.prompt_html_uri
         summary = result.get_history_content()
-        if not result.success and any(receipt["success"] for receipt in result.metadata.get("send_results", [])):
-            summary = f"部分消息已发送，本轮不再重试。{summary}"
         # 沿用现有回复详情展示与持久化字段，但标明它由正文触发，不进入模型的工具协议。
         state.tool_result_summaries = [summary]
         state.tool_monitor_results = [
@@ -695,19 +691,7 @@ class MaisakaReasoningEngine:
 
         pause_execution = result.metadata.get("pause_execution")
         if pause_execution or result.metadata.get("partial_delivery"):
-            # 正文触发没有工具调用。让投递结果随历史保留，避免被中途的定时唤醒消耗。
-            notice = result.error_message
-            if isinstance(result.structured_content, dict):
-                notice += result.structured_content.get("guidance", "")
-            self._runtime._chat_history.append(
-                ReplyDeliveryFailureMessage(
-                    content=notice,
-                    timestamp=datetime.now(),
-                    display_prefix="[回复发送回执]",
-                    remaining_uses_value=None,
-                    blocked_reply_target_id=result.metadata.get("blocked_reply_target_id"),
-                )
-            )
+            state.reply_delivery_notice = result.error_message
         if pause_execution:
             self._runtime._message_turn_scheduler.suppress_current_silence_check()
             state.cycle_end = self._cycle_end_for_pause_tool("reply")
@@ -835,20 +819,10 @@ class MaisakaReasoningEngine:
             selected_history = [*selected_history, jargon_reference_message]
         injected_user_messages = await self._build_planner_injected_user_messages(
             profile_message=trigger_message,
-            source_messages=source_messages or [trigger_message],
+            source_messages=source_messages,
             round_text=round_text,
             context_timings=context_timings,
         )
-        reminders = build_consecutive_wait_reminders(self._runtime._consecutive_wait_count)
-        # 定时唤醒也会带上上一条 trigger_message，只有本批新入站的消息才可能是用户重发。
-        if (
-            round_index == 0
-            and source_messages
-            and self._runtime.chat_stream.is_group_session
-            and is_repeated_blocked_request(selected_history, trigger_message)
-        ):
-            msg_id = to_display_message_id(trigger_message.message_id)
-            reminders.append(load_prompt("planner_repeated_request", msg_id=msg_id).strip())
         if not resolve_enable_visual_planner():
             await asyncio.to_thread(
                 log_pending_image_recognition_before_text_planner,
@@ -897,7 +871,7 @@ class MaisakaReasoningEngine:
                 on_private_screen=mark_private_screen,
                 deferred_tools_reminder=deferred_tools_reminder,
                 injected_user_messages=injected_user_messages or None,
-                tail_user_messages=reminders,
+                tail_user_messages=build_consecutive_wait_reminders(self._runtime._consecutive_wait_count),
                 tool_definitions=action_tool_definitions,
                 tool_provider_types=action_tool_provider_types,
                 preselected_history=(selected_history, selection_reason),
@@ -1321,7 +1295,7 @@ class MaisakaReasoningEngine:
                             self._runtime._start_planner_continuation()
                             await self._run_planner_request(
                                 trigger_message=trigger_message,
-                                source_messages=cached_messages,
+                                source_messages=cached_messages or [trigger_message],
                                 round_index=round_index,
                                 round_text=round_text,
                                 state=state,

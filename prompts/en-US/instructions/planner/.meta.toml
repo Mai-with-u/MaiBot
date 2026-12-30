@@ -1,8 +1,3 @@
-[planner_repeated_request]
-display_name = "Repeated request after failed delivery"
-advanced = true
-description = "Treat a repeated mention from the same user as a new request when the previous reply was not delivered."
-
 [planner_reply_capabilities]
 display_name = "Planner reply capabilities"
 advanced = true

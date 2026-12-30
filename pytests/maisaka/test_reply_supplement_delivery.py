@@ -407,12 +407,11 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         assert delivery.generation.text_fragments == payload["reply_segments"] == ["第一段"]
     else:
         assert payload["send_results"][0]["success"] is False
-    expected_target = args.get("msg_id") if reason and not partial_delivery else None
-    assert runtime._chat_history[0].metadata.get("blocked_reply_target_id") == expected_target
+    assert "guidance" not in payload
     if partial_delivery:
         assert payload["partial_delivery"] is True
         assert runtime._chat_history[0].metadata["partial_delivery"] is True
-        assert "部分内容送达" in payload["guidance"]
+        assert "部分内容送达" in payload["message"]
     else:
         assert "partial_delivery" not in payload
         assert "partial_delivery" not in runtime._chat_history[0].metadata
@@ -421,9 +420,9 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         assert paused and engine._cycle_end_for_pause_tool(pause).reason == "reply_delivery_blocked"
         runtime._message_turn_scheduler.suppress_current_silence_check.assert_called_once()
         runtime._end_planner_continuation.assert_called_once()
-        assert ("禁言" if reason == "bot_muted" else "主动发言") in payload["message"]
-        if not partial_delivery:
-            assert "本轮不再重试" in payload["guidance"] and "新消息" in payload["guidance"]
+        cause = "本次发送时机器人被禁言" if reason == "bot_muted" else "本次主动发言被群权限拒绝"
+        outcome = "仅部分内容送达" if partial_delivery else "消息未送达"
+        assert payload["message"] == f"{cause}，{outcome}。"
         assert [entry.tool_call_id for entry in runtime._chat_history] == ["first", "second"]
         assert "未执行" in runtime._chat_history[1].content
         assert runtime._agent_state == runtime._STATE_STOP

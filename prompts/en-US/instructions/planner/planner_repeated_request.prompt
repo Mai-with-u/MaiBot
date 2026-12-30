@@ -1,1 +1,0 @@
-The same user mentioned you again and repeated their request. Your previous reply was not delivered. The instruction to stop retrying applied only to the previous turn. Evaluate msg_id={msg_id} as a new request. Do not wait solely because the text is repeated or the previous send failed. If you decide to reply, respond to this new message.
