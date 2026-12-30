@@ -966,9 +966,10 @@ async def _execute_reply(
 
     def record_delivery_failure(batch: DeliveryBatch) -> None:
         nonlocal blocked_reason, partial_delivery
-        # 广播投递可能有多条路由，只有一致的明确拒绝才能结束回合。
         if not batch.receipts:
             return
+        # 任一路由部分送达都要保留，只有所有路由一致明确拒绝才能结束回合。
+        partial_delivery = any(receipt.metadata.get("partial_delivery") is True for receipt in batch.receipts)
         reason = batch.receipts[0].metadata.get("failure_reason")
         if (
             isinstance(reason, str)
@@ -976,7 +977,6 @@ async def _execute_reply(
             and all(receipt.metadata.get("failure_reason") == reason for receipt in batch.receipts)
         ):
             blocked_reason = reason
-            partial_delivery = any(receipt.metadata.get("partial_delivery") is True for receipt in batch.receipts)
 
     index = 0
     segment = ""
@@ -1100,13 +1100,13 @@ async def _execute_reply(
             if blocked_reason:
                 error_message, guidance = _BLOCKED_DELIVERY_REASONS[blocked_reason]
                 reply_metadata["pause_execution"] = True
-                if partial_delivery or any(receipt["success"] for receipt in send_results):
-                    content["partial_delivery"] = True
-                    reply_metadata["partial_delivery"] = True
-                    guidance = "已有部分内容送达，不要重复发送整条回复。"
-                elif target_message_id:
-                    reply_metadata["blocked_reply_target_id"] = target_message_id
                 content.update(error_code=blocked_reason, guidance=guidance)
+            if partial_delivery or any(receipt["success"] for receipt in send_results):
+                content["partial_delivery"] = True
+                reply_metadata["partial_delivery"] = True
+                content["guidance"] = "已有部分内容送达，不要重复发送整条回复。"
+            elif blocked_reason and target_message_id:
+                reply_metadata["blocked_reply_target_id"] = target_message_id
             content["message"] = error_message
             return tool_ctx.build_failure_result(
                 "reply",

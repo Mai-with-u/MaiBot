@@ -4,7 +4,12 @@ from typing import List, Sequence
 
 from src.chat.message_receive.message import SessionMessage
 from src.common.prompt_i18n import load_prompt
-from src.maisaka.context.messages import BlockedReplyMessage, LLMContextMessage, SessionBackedMessage, ToolResultMessage
+from src.maisaka.context.messages import (
+    LLMContextMessage,
+    ReplyDeliveryFailureMessage,
+    SessionBackedMessage,
+    ToolResultMessage,
+)
 
 
 def build_consecutive_wait_reminders(consecutive_wait_count: int) -> List[str]:
@@ -26,7 +31,7 @@ def is_repeated_blocked_request(history: Sequence[LLMContextMessage], current: S
         return False
     blocked_id = None
     for entry in reversed(history):
-        if isinstance(entry, BlockedReplyMessage):
+        if isinstance(entry, ReplyDeliveryFailureMessage):
             if not entry.blocked_reply_target_id:
                 return False
             blocked_id = blocked_id or entry.blocked_reply_target_id

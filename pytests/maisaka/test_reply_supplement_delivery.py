@@ -256,6 +256,8 @@ async def test_failed_reply_preserves_error_and_receipts_in_planner_history(deli
         (40054002, "conflicting_rejections", None),
         (40054002, "after_send_error", "bot_muted"),
         (40054002, "partial", "bot_muted"),
+        (40054002, "partial_mixed_routes", None),
+        (40054002, "partial_conflicting_rejections", None),
         (40054002, "later_segment", "bot_muted"),
         (40034105, "later_segment", "proactive_send_not_allowed"),
     ],
@@ -274,10 +276,11 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
     adapter._ready = True
     api = AsyncMock(return_value=(400, {"code": code, "message": "raw platform detail"}, ""))
     monkeypatch.setattr(adapter, "_api_request", api)
-    partial_delivery = scenario in {"partial", "later_segment"}
+    adapter_partial = scenario in {"partial", "partial_mixed_routes", "partial_conflicting_rejections"}
+    partial_delivery = adapter_partial or scenario == "later_segment"
     if partial_delivery:
         api.side_effect = [(200, {"id": "sent"}, ""), api.return_value]
-    if scenario == "partial":
+    if adapter_partial:
         # 单个工具分段在 QQ 内部还会按文字、图片拆为多次投递。
         monkeypatch.setattr(adapter, "_upload_media", AsyncMock(return_value="uploaded"))
     elif scenario == "later_segment":
@@ -294,7 +297,7 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         monkeypatch.setattr(send_service, "_sync_sent_message_to_maisaka_history", Mock())
 
     async def invoke_gateway(*, args: Dict[str, Any], **kwargs: object) -> SimpleNamespace:
-        if scenario == "partial":
+        if adapter_partial:
             args["message"]["raw_message"].append({"type": "image", "binary_data_base64": "iVBORw0KGgo="})
         response = await adapter.handle_qq_official_gateway(**args)
         return SimpleNamespace(error=None, payload={"success": True, "result": response})
@@ -307,9 +310,10 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         if scenario == "no_routes":
             return DeliveryBatch(message.message_id, route_key)
         receipts = [await driver.send_message(message, route_key)]
-        if scenario == "mixed_routes":
-            receipts.append(DeliveryReceipt(message.message_id, route_key, DeliveryStatus.FAILED, error="timeout"))
-        elif scenario == "conflicting_rejections":
+        if scenario in {"mixed_routes", "partial_mixed_routes"}:
+            # 超时路由排在前面时，也要识别后一条路由的部分送达。
+            receipts.insert(0, DeliveryReceipt(message.message_id, route_key, DeliveryStatus.FAILED, error="timeout"))
+        elif scenario in {"conflicting_rejections", "partial_conflicting_rejections"}:
             receipts.append(
                 DeliveryReceipt(
                     message.message_id,
@@ -386,21 +390,25 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
     if partial_delivery:
         assert payload["partial_delivery"] is True
         assert runtime._chat_history[0].metadata["partial_delivery"] is True
+        assert "部分内容送达" in payload["guidance"]
+    else:
+        assert "partial_delivery" not in payload
+        assert "partial_delivery" not in runtime._chat_history[0].metadata
     runtime._reset_consecutive_wait_count.assert_not_called()
     if reason:
         assert paused and engine._cycle_end_for_pause_tool(pause).reason == "reply_delivery_blocked"
         runtime._message_turn_scheduler.suppress_current_silence_check.assert_called_once()
         runtime._end_planner_continuation.assert_called_once()
         assert ("禁言" if code == 40054002 else "主动发言") in payload["message"]
-        if partial_delivery:
-            assert "部分内容送达" in payload["guidance"]
-        else:
+        if not partial_delivery:
             assert "本轮不再重试" in payload["guidance"] and "新消息" in payload["guidance"]
         assert [entry.tool_call_id for entry in runtime._chat_history] == ["first", "second"]
         assert "未执行" in runtime._chat_history[1].content
         runtime._enter_stop_state.assert_called_once()
     else:
         assert not paused
+        assert "pause_execution" not in runtime._chat_history[0].metadata
+        assert "error_code" not in payload
         runtime._message_turn_scheduler.suppress_current_silence_check.assert_not_called()
         runtime._enter_stop_state.assert_not_called()
 

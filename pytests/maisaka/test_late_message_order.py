@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import List, cast
+from typing import Dict, List, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
 
@@ -300,9 +300,12 @@ async def test_repeated_at_after_rejection_only_hints_the_new_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("outcomes", "expect_hint"), [(["blocked"], True), (["blocked", "partial"], False)])
+@pytest.mark.parametrize(
+    ("outcomes", "expect_hint", "expected_suppressions"),
+    [(["blocked"], True, 1), (["blocked", "partial"], False, 2), (["blocked", "mixed_partial"], False, 1)],
+)
 async def test_passive_reply_keeps_delivery_outcome_until_new_mention(
-    monkeypatch: pytest.MonkeyPatch, outcomes: List[str], expect_hint: bool
+    monkeypatch: pytest.MonkeyPatch, outcomes: List[str], expect_hint: bool, expected_suppressions: int
 ) -> None:
     now = datetime(2026, 1, 1)
     old = _make_backed_message("original", now)
@@ -324,22 +327,32 @@ async def test_passive_reply_keeps_delivery_outcome_until_new_mention(
     monkeypatch.setattr(reasoning_engine, "execute_reply", execute)
     # 同一条用户消息可以在后台任务唤醒时再次成为回复目标。
     for cycle_id, outcome in enumerate(outcomes, start=1):
-        guidance = "部分内容已送达。" if outcome == "partial" else "本轮不再重试。"
-        delivery = {"partial_delivery": True} if outcome == "partial" else {"blocked_reply_target_id": old.message_id}
+        guidance = "本轮不再重试。" if outcome == "blocked" else "部分内容已送达。"
+        delivery: Dict[str, object] = {}
+        if outcome == "blocked":
+            delivery["blocked_reply_target_id"] = old.message_id
+        else:
+            delivery["partial_delivery"] = True
+        error = "可见回复生成成功，但发送失败。"
+        if outcome != "mixed_partial":
+            delivery["pause_execution"] = True
+            error = "本次发送时机器人被禁言。"
         execute.return_value = ToolExecutionResult(
             tool_name="reply",
             success=False,
-            error_message="本次发送时机器人被禁言。",
+            error_message=error,
             structured_content={"guidance": guidance},
-            metadata={"pause_execution": True, **delivery},
+            metadata=delivery,
         )
         await engine._reply_from_planner_content(
             "发言指导", CycleDetail(cycle_id=cycle_id), CycleRuntimeState(reply_target_message=old.original_message)
         )
         assert isinstance(history[-1], ReferenceMessage)
-        assert history[-1].content == f"本次发送时机器人被禁言。{guidance}"
+        assert history[-1].content == f"{error}{guidance}"
         history[:] = process_chat_history_after_cycle(history, max_context_size=100).history
 
+    suppress = cast(Mock, engine._runtime._message_turn_scheduler.suppress_current_silence_check)
+    assert suppress.call_count == expected_suppressions
     assert not any(isinstance(message, ToolResultMessage) for message in history)
     history.append(current)
     await engine._run_planner_request(

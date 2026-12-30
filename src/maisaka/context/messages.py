@@ -810,8 +810,8 @@ class ReferenceMessage(LLMContextMessage):
 
 
 @dataclass(slots=True)
-class BlockedReplyMessage(ReferenceMessage):
-    """被动回复的拒绝回执，只有完全未送达时才保留重发目标。"""
+class ReplyDeliveryFailureMessage(ReferenceMessage):
+    """被动回复的投递失败回执，仅在完全未送达且明确被拒时保留重发目标。"""
 
     blocked_reply_target_id: Optional[str] = field(kw_only=True)
 

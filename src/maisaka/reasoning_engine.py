@@ -73,12 +73,12 @@ from src.maisaka.visual.chat_history_refresher import (
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.reply import execute_reply
 from src.maisaka.context.messages import (
-    BlockedReplyMessage,
     ComplexSessionMessage,
     ContentContextMessage,
     InternalContextMessage,
     LLMContextMessage,
     ReferenceMessage,
+    ReplyDeliveryFailureMessage,
     SessionBackedMessage,
     ToolResultMediaMessage,
     ToolResultMessage,
@@ -692,14 +692,16 @@ class MaisakaReasoningEngine:
                     else f"上一轮回复正文已发送，未发送的补充内容：{failed_content}。"
                 )
             state.cycle_end = CycleEnd("planner_reply_end", "回复完成，已结束本轮思考。")
-        elif result.metadata.get("pause_execution"):
-            self._runtime._message_turn_scheduler.suppress_current_silence_check()
+            return
+
+        pause_execution = result.metadata.get("pause_execution")
+        if pause_execution or result.metadata.get("partial_delivery"):
             # 正文触发没有工具调用。让投递结果随历史保留，避免被中途的定时唤醒消耗。
             notice = result.error_message
             if isinstance(result.structured_content, dict):
                 notice += result.structured_content.get("guidance", "")
             self._runtime._chat_history.append(
-                BlockedReplyMessage(
+                ReplyDeliveryFailureMessage(
                     content=notice,
                     timestamp=datetime.now(),
                     display_prefix="[回复发送回执]",
@@ -707,6 +709,8 @@ class MaisakaReasoningEngine:
                     blocked_reply_target_id=result.metadata.get("blocked_reply_target_id"),
                 )
             )
+        if pause_execution:
+            self._runtime._message_turn_scheduler.suppress_current_silence_check()
             state.cycle_end = self._cycle_end_for_pause_tool("reply")
         else:
             logger.error(f"{self._runtime.log_prefix} Planner 正文触发回复失败：{summary}")
