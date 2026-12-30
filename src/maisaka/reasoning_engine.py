@@ -691,6 +691,9 @@ class MaisakaReasoningEngine:
                     else f"上一轮回复正文已发送，未发送的补充内容：{failed_content}。"
                 )
             state.cycle_end = CycleEnd("planner_reply_end", "回复完成，已结束本轮思考。")
+        elif result.metadata.get("pause_execution"):
+            self._runtime._message_turn_scheduler.suppress_current_silence_check()
+            state.cycle_end = self._cycle_end_for_pause_tool("reply")
         else:
             logger.error(f"{self._runtime.log_prefix} Planner 正文触发回复失败：{summary}")
             state.cycle_end = CycleEnd("planner_reply_failed", f"回复失败，已结束本轮思考：{summary}")

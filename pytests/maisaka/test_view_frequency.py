@@ -13,6 +13,7 @@ import pytest
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
+from src.core.tooling import ToolExecutionResult
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import ToolResultMessage
 from src.maisaka.reasoning_engine import CycleEnd, CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
@@ -217,8 +218,7 @@ async def test_silence_samples_once_until_next_message(
     assert runtime._cancel_wait_timeout_task.call_count == int(agent_state == "wait")
 
 
-@pytest.mark.asyncio
-async def test_blocked_reply_skips_silence_only_for_consumed_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+def _silence_scheduler(monkeypatch: pytest.MonkeyPatch) -> GroupTurnScheduler:
     scheduler = make_scheduler()
     runtime = scheduler._runtime
     runtime._running = True
@@ -231,19 +231,57 @@ async def test_blocked_reply_skips_silence_only_for_consumed_messages(monkeypatc
     runtime._schedule_message_turn = Mock()
     runtime._has_pending_messages = Mock(return_value=False)
     monkeypatch.setattr(scheduler, "_context_interval", lambda: 10.0)
+    return scheduler
+
+
+@pytest.mark.asyncio
+async def test_blocked_reply_skips_silence_only_for_consumed_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = _silence_scheduler(monkeypatch)
+    runtime = scheduler._runtime
 
     scheduler.suppress_current_silence_check()
     scheduler.finish_planner_turn()
     assert scheduler._silence_task is None
 
-    runtime._schedule_message_turn.reset_mock()
+    runtime._schedule_message_turn = Mock()
     runtime._last_message_received_at = 110.0
-    runtime._has_pending_messages.return_value = True
+    runtime._has_pending_messages = Mock(return_value=True)
     scheduler.suppress_current_silence_check()
     scheduler.finish_planner_turn()
     runtime._schedule_message_turn.assert_called_once_with()
     assert scheduler._silence_task is not None
     scheduler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("blocked", "pending"), [(True, False), (True, True), (False, False)])
+async def test_passive_reply_failure_only_suppresses_silence_for_handled_rejection(
+    monkeypatch: pytest.MonkeyPatch, blocked: bool, pending: bool
+) -> None:
+    scheduler = _silence_scheduler(monkeypatch)
+    runtime = scheduler._runtime
+    runtime._has_pending_messages = Mock(return_value=pending)
+    runtime._schedule_message_turn = Mock()
+    runtime._message_turn_scheduler = scheduler
+    runtime.session_id = "session"
+    runtime._chat_loop_service = Mock(planner_request_snapshot=None)
+    runtime._update_stage_status = Mock()
+    engine = MaisakaReasoningEngine(runtime)
+    engine._turn_passive_replyer = True
+    engine._record_tool_execution_effects = AsyncMock()
+    failure = ToolExecutionResult(
+        tool_name="reply", success=False, error_message="发送失败", metadata={"pause_execution": blocked}
+    )
+    monkeypatch.setattr("src.maisaka.reasoning_engine.execute_reply", AsyncMock(return_value=failure))
+    state = CycleRuntimeState(reply_target_message=_session_message("original"))
+    await engine._reply_from_planner_content("发言指导", CycleDetail(cycle_id=1), state)
+    try:
+        scheduler.finish_planner_turn()
+        runtime._schedule_message_turn.assert_called_once_with()
+        assert (scheduler._silence_task is None) == (blocked and not pending)
+        assert state.cycle_end.reason == ("reply_delivery_blocked" if blocked else "planner_reply_failed")
+    finally:
+        scheduler.close()
 
 
 @pytest.mark.asyncio
