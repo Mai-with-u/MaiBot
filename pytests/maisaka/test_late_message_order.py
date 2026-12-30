@@ -8,19 +8,23 @@ import asyncio
 
 import pytest
 
+from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
 from src.common.data_models.message_component_data_model import MessageSequence
 from src.common.prompt_i18n import load_prompt
+from src.core.tooling import ToolExecutionResult
 from src.maisaka import reasoning_engine
-from src.maisaka.chat_loop_service import ChatResponse
+from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.message_id_alias import to_display_message_id
 from src.maisaka.context.messages import (
     ContentContextMessage,
     LLMContextMessage,
+    ReferenceMessage,
     SessionBackedMessage,
     ToolResultMessage,
 )
+from src.maisaka.context.post_processor import process_chat_history_after_cycle
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
 from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
 
@@ -293,3 +297,59 @@ async def test_repeated_at_after_rejection_only_hints_the_new_request(
     else:
         assert reminders == []
     assert history == original_history
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("outcomes", "expect_hint"), [(["blocked"], True), (["blocked", "partial"], False)])
+async def test_passive_reply_keeps_delivery_outcome_until_new_mention(
+    monkeypatch: pytest.MonkeyPatch, outcomes: List[str], expect_hint: bool
+) -> None:
+    now = datetime(2026, 1, 1)
+    old = _make_backed_message("original", now)
+    current = _make_backed_message("new-message", now + timedelta(seconds=20))
+    for entry in (old, current):
+        entry.original_message.message_info = MessageInfo(user_info=UserInfo(user_id="sender", user_nickname="群友"))
+        entry.original_message.processed_plain_text = "收到请回复"
+        entry.original_message.is_at = True
+
+    history: List[LLMContextMessage] = [old]
+    engine = _planner_with_history(monkeypatch, history, group=True)
+    engine._turn_passive_replyer = True
+    engine._runtime._chat_loop_service = Mock(
+        planner_request_snapshot=None, select_llm_context_messages=MaisakaChatLoopService.select_llm_context_messages
+    )
+    engine._runtime._message_turn_scheduler = Mock()
+    engine._record_tool_execution_effects = AsyncMock()
+    execute = AsyncMock()
+    monkeypatch.setattr(reasoning_engine, "execute_reply", execute)
+    # 同一条用户消息可以在后台任务唤醒时再次成为回复目标。
+    for cycle_id, outcome in enumerate(outcomes, start=1):
+        guidance = "部分内容已送达。" if outcome == "partial" else "本轮不再重试。"
+        delivery = {"partial_delivery": True} if outcome == "partial" else {"blocked_reply_target_id": old.message_id}
+        execute.return_value = ToolExecutionResult(
+            tool_name="reply",
+            success=False,
+            error_message="本次发送时机器人被禁言。",
+            structured_content={"guidance": guidance},
+            metadata={"pause_execution": True, **delivery},
+        )
+        await engine._reply_from_planner_content(
+            "发言指导", CycleDetail(cycle_id=cycle_id), CycleRuntimeState(reply_target_message=old.original_message)
+        )
+        assert isinstance(history[-1], ReferenceMessage)
+        assert history[-1].content == f"本次发送时机器人被禁言。{guidance}"
+        history[:] = process_chat_history_after_cycle(history, max_context_size=100).history
+
+    assert not any(isinstance(message, ToolResultMessage) for message in history)
+    history.append(current)
+    await engine._run_planner_request(
+        trigger_message=current.original_message,
+        source_messages=[current.original_message],
+        round_index=0,
+        round_text="测试",
+        state=CycleRuntimeState(),
+    )
+    call = cast(AsyncMock, engine._run_interruptible_planner).await_args
+    assert call is not None
+    hint = load_prompt("planner_repeated_request", msg_id=to_display_message_id(current.message_id)).strip()
+    assert call.kwargs["tail_user_messages"] == ([hint] if expect_hint else [])

@@ -4,7 +4,7 @@ from typing import List, Sequence
 
 from src.chat.message_receive.message import SessionMessage
 from src.common.prompt_i18n import load_prompt
-from src.maisaka.context.messages import LLMContextMessage, SessionBackedMessage, ToolResultMessage
+from src.maisaka.context.messages import BlockedReplyMessage, LLMContextMessage, SessionBackedMessage, ToolResultMessage
 
 
 def build_consecutive_wait_reminders(consecutive_wait_count: int) -> List[str]:
@@ -26,7 +26,11 @@ def is_repeated_blocked_request(history: Sequence[LLMContextMessage], current: S
         return False
     blocked_id = None
     for entry in reversed(history):
-        if isinstance(entry, ToolResultMessage) and entry.tool_name == "reply":
+        if isinstance(entry, BlockedReplyMessage):
+            if not entry.blocked_reply_target_id:
+                return False
+            blocked_id = blocked_id or entry.blocked_reply_target_id
+        elif isinstance(entry, ToolResultMessage) and entry.tool_name == "reply":
             # 部分送达也会返回失败。只有未执行等没有投递结果的回执可以跳过。
             if entry.success or entry.metadata.get("partial_delivery"):
                 return False

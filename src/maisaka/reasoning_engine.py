@@ -73,6 +73,7 @@ from src.maisaka.visual.chat_history_refresher import (
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.reply import execute_reply
 from src.maisaka.context.messages import (
+    BlockedReplyMessage,
     ComplexSessionMessage,
     ContentContextMessage,
     InternalContextMessage,
@@ -693,6 +694,19 @@ class MaisakaReasoningEngine:
             state.cycle_end = CycleEnd("planner_reply_end", "回复完成，已结束本轮思考。")
         elif result.metadata.get("pause_execution"):
             self._runtime._message_turn_scheduler.suppress_current_silence_check()
+            # 正文触发没有工具调用。让投递结果随历史保留，避免被中途的定时唤醒消耗。
+            notice = result.error_message
+            if isinstance(result.structured_content, dict):
+                notice += result.structured_content.get("guidance", "")
+            self._runtime._chat_history.append(
+                BlockedReplyMessage(
+                    content=notice,
+                    timestamp=datetime.now(),
+                    display_prefix="[回复发送回执]",
+                    remaining_uses_value=None,
+                    blocked_reply_target_id=result.metadata.get("blocked_reply_target_id"),
+                )
+            )
             state.cycle_end = self._cycle_end_for_pause_tool("reply")
         else:
             logger.error(f"{self._runtime.log_prefix} Planner 正文触发回复失败：{summary}")
