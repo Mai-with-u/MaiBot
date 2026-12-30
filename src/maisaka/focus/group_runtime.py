@@ -800,6 +800,8 @@ class FocusGroupRuntime:
                 active_tool_call_id=tool_calls[0].call_id if tool_calls else "",
             )
             if not tool_calls:
+                if self._wait_until is None:
+                    self._consecutive_waits = 0
                 content_preview = " ".join((response.content or "").split())
                 if len(content_preview) > 120:
                     content_preview = f"{content_preview[:119]}…"
@@ -813,8 +815,6 @@ class FocusGroupRuntime:
             await self._emit_response(response, tool_calls, monitor_tools, started, paused)
             await self.checkpoint()
             if paused or not tool_calls:
-                if self._wait_until is None:
-                    self._consecutive_waits = 0
                 return
         logger.info("Focus 达到本轮内部思考上限: scope=%s", self.scope_id)
 
@@ -884,18 +884,18 @@ class FocusGroupRuntime:
                     response.content or "",
                 )
                 if runtime is not None:
+                    builtin_name = spec.name if spec is not None and spec.provider_name == "maisaka_builtin" else None
                     is_timed_wait = (
-                        spec is not None
-                        and spec.provider_name == "maisaka_builtin"
-                        and spec.name in {"reply", "wait"}
+                        builtin_name in {"reply", "wait"}
                         and result.success
                         and result.metadata.get("wait_seconds") is not None
                     )
-                    if not is_timed_wait:
+                    is_failed_reply = builtin_name == "reply" and not result.success
+                    if not is_timed_wait and not is_failed_reply:
                         self._consecutive_waits = 0
-                    if spec is not None and spec.provider_name == "maisaka_builtin" and spec.name == "reply":
+                    if builtin_name == "reply":
                         self._apply_reply_control(result, runtime.session_id)
-                    elif spec is not None and spec.provider_name == "maisaka_builtin" and spec.name == "wait":
+                    elif builtin_name == "wait":
                         self._apply_wait_control(result, runtime.session_id)
                     await runtime._reasoning_engine._record_tool_execution_effects(invocation, result, spec)
                     raw_content = result.get_history_content()

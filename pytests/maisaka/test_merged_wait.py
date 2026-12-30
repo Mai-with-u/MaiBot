@@ -1,7 +1,7 @@
 """统一等待工具的终止、定时续接和回复后控制。"""
 
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, List, Optional, cast
 from unittest.mock import AsyncMock, Mock
 
 from jsonschema import ValidationError, validate
@@ -165,6 +165,7 @@ async def test_focus_failed_reply_only_pauses_on_explicit_signal(
     monkeypatch: pytest.MonkeyPatch, blocked: bool
 ) -> None:
     group = FocusGroupRuntime("test")
+    group._consecutive_waits = 3
     monkeypatch.setattr(group, "_set_stage", Mock())
     monkeypatch.setattr(group, "_schedule_checkpoint", Mock())
     monkeypatch.setattr(group, "_emit_response", AsyncMock())
@@ -195,21 +196,36 @@ async def test_focus_failed_reply_only_pauses_on_explicit_signal(
     member = SimpleNamespace(session_id="session", session_name="群聊", _chat_history=[])
     engine = MaisakaReasoningEngine(cast(MaisakaHeartFlowChatting, member))
     member._reasoning_engine = engine
-    monkeypatch.setattr(engine, "_record_tool_execution_effects", AsyncMock())
+    waits_after_execution: List[int] = []
+    record = AsyncMock(side_effect=lambda *_: waits_after_execution.append(group._consecutive_waits))
+    monkeypatch.setattr(engine, "_record_tool_execution_effects", record)
     monkeypatch.setattr(engine, "_build_tool_monitor_result", Mock(return_value={}))
     spec = SimpleNamespace(name="reply", provider_name="maisaka_builtin")
     invoke = AsyncMock(
         side_effect=[
             (ToolInvocation("reply", call_id="first"), first, member, spec),
-            (None, ToolExecutionResult(tool_name="reply", success=True), None, None),
+            (ToolInvocation("reply", call_id="second"), ToolExecutionResult("reply", True), member, spec),
         ]
     )
     monkeypatch.setattr(group.tools, "invoke", invoke)
-    batch = FocusContextEntry([], {"session"})
-    _, paused = await group._execute_tools(response, response.tool_calls, batch, group._generation)
+    if blocked:
+        # 拒绝暂停会退出整个 Focus 回合，收尾时也不能清空连续等待计数。
+        planner = AsyncMock(return_value=response)
+        monkeypatch.setattr(group._service, "chat_loop_step", planner)
+        monkeypatch.setattr(group, "_compact", AsyncMock())
+        monkeypatch.setattr(group, "checkpoint", AsyncMock())
+        monkeypatch.setattr(group.tools, "refresh", AsyncMock())
+        await group._run_turn()
+        planner.assert_awaited_once()
+        batch = group.entries[-1]
+        assert group._consecutive_waits == 3
+    else:
+        batch = FocusContextEntry([], {"session"})
+        _, paused = await group._execute_tools(response, response.tool_calls, batch, group._generation)
+        assert not paused
 
     assert invoke.await_count == (1 if blocked else 2)
-    assert paused is blocked
+    assert waits_after_execution == ([3] if blocked else [3, 0])
     assert group._wait_until is None
     receipts = [entry for entry in batch.messages if isinstance(entry, ToolResultMessage)]
     assert [entry.tool_call_id for entry in receipts] == ["first", "second"]
