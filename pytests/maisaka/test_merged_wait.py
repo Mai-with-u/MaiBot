@@ -217,7 +217,7 @@ async def test_ordinary_reply_pause_cancels_later_tools_and_keeps_failures_runni
         (60, True, []),
         (0, True, []),
         (None, True, ["tool:reply"]),
-        (None, False, ["tool:reply", "tool:ping"]),
+        (None, False, ["tool:ping"]),
     ],
 )
 @pytest.mark.asyncio

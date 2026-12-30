@@ -2429,7 +2429,8 @@ class MaisakaReasoningEngine:
                 and result.metadata.get("after_reply", "continue") == "wait"
                 and result.metadata.get("wait_seconds") is not None
             )
-            if not paused_batch and invocation.tool_name != "wait" and not is_timed_reply_wait:
+            is_failed_reply = invocation.tool_name == "reply" and not result.success
+            if not paused_batch and invocation.tool_name != "wait" and not (is_failed_reply or is_timed_reply_wait):
                 self._runtime._reset_consecutive_wait_count(f"tool:{invocation.tool_name}")
             if result.success and invocation.tool_name == "reply" and not self.passive_replyer_enabled:
                 self._turn_has_visible_reply = True
