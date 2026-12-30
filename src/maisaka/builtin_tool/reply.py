@@ -970,8 +970,10 @@ async def _execute_reply(
         if not batch.receipts:
             return
         reason = batch.receipts[0].metadata.get("failure_reason")
-        if isinstance(reason, str) and reason in _BLOCKED_DELIVERY_REASONS and all(
-            receipt.metadata.get("failure_reason") == reason for receipt in batch.receipts
+        if (
+            isinstance(reason, str)
+            and reason in _BLOCKED_DELIVERY_REASONS
+            and all(receipt.metadata.get("failure_reason") == reason for receipt in batch.receipts)
         ):
             blocked_reason = reason
             partial_delivery = any(receipt.metadata.get("partial_delivery") is True for receipt in batch.receipts)

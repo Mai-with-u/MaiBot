@@ -261,7 +261,11 @@ async def test_failed_reply_preserves_error_and_receipts_in_planner_history(deli
     ],
 )
 async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
-    monkeypatch: pytest.MonkeyPatch, delivery: SimpleNamespace, code: int, scenario: str, reason: Optional[str],
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: SimpleNamespace,
+    code: int,
+    scenario: str,
+    reason: Optional[str],
 ) -> None:
     # 模拟 QQ HTTP 响应和跨进程调用，保留从适配器到工具历史的实际回执转换。
     adapter = QQOfficialAdapterPlugin()
@@ -308,7 +312,9 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         elif scenario == "conflicting_rejections":
             receipts.append(
                 DeliveryReceipt(
-                    message.message_id, route_key, DeliveryStatus.FAILED,
+                    message.message_id,
+                    route_key,
+                    DeliveryStatus.FAILED,
                     metadata={"failure_reason": "proactive_send_not_allowed"},
                 )
             )
@@ -343,7 +349,9 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
     engine._active_logical_turn_id = "turn"
     engine._record_tool_execution_effects = AsyncMock()
     engine._emit_planner_progress = AsyncMock()
-    runtime._tool_registry = SimpleNamespace(invoke=partial(reply.handle_tool, BuiltinToolRuntimeContext(engine, runtime)))
+    runtime._tool_registry = SimpleNamespace(
+        invoke=partial(reply.handle_tool, BuiltinToolRuntimeContext(engine, runtime))
+    )
     args = {"chat_anlyze": "发言指导"}
     if scenario == "later_segment":
         args["after_reply"] = "continue"

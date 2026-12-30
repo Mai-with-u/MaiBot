@@ -2230,8 +2230,11 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
             )
             error = f"QQ 接口 {path.rsplit('/', 1)[-1]} 失败: HTTP {status} {detail}"
             if (
-                status == 400 and result is not None and method == "POST"
-                and path.startswith("/v2/groups/") and path.endswith("/messages")
+                status == 400
+                and result is not None
+                and method == "POST"
+                and path.startswith("/v2/groups/")
+                and path.endswith("/messages")
             ):
                 code = str(result.get("code"))
                 if reason := _GROUP_SEND_REJECTIONS.get(code):
