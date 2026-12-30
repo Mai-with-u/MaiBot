@@ -855,6 +855,8 @@ class FocusGroupRuntime:
     ) -> Tuple[List[Dict[str, Any]], bool]:
         monitor = []
         paused = False
+        # 同一内置工具在 Focus 中可能使用路由别名，按会话和本批的工具名识别重复回复。
+        blocked_replies: Set[Tuple[str, str]] = set()
         self._active_batch = batch
         self._post_messages = []
         call_turns = {
@@ -868,15 +870,24 @@ class FocusGroupRuntime:
             spec = None
             condensed = None
             invocation = None
+            is_failed_reply = False
             call_args: Dict[str, Any] = call.args if call.args is not None else {}
+            session_id = call_args.get("session_id", "")
             if paused or generation != self._generation or self._closed:
                 result = ToolExecutionResult(
                     tool_name=call.func_name,
                     success=False,
                     error_message="本批次已暂停或会话归属已失效，此工具未执行。",
                 )
+            elif isinstance(session_id, str) and (session_id, call.func_name) in blocked_replies:
+                result = ToolExecutionResult(
+                    tool_name=call.func_name,
+                    success=False,
+                    error_message="本批次中该会话的回复已被平台拒绝，此工具未执行。",
+                    metadata={"session_id": session_id},
+                )
             else:
-                self._set_stage("工具执行", f"{call.func_name} → {call_args.get('session_id', '')}")
+                self._set_stage("工具执行", f"{call.func_name} → {session_id}")
                 invocation, result, runtime, spec = await self.tools.invoke(
                     call.func_name,
                     deepcopy(call_args),
@@ -949,7 +960,7 @@ class FocusGroupRuntime:
                     spec,
                     condensed,
                 )
-                item["session_id"] = call_args.get("session_id", "")
+                item["session_id"] = session_id
                 item["session_name"] = runtime.session_name
                 item["started_at"] = tool_started
                 item["ended_at"] = tool_ended
@@ -957,7 +968,7 @@ class FocusGroupRuntime:
                 item = {
                     "tool_call_id": call.call_id,
                     "tool_name": call.func_name,
-                    "session_id": call_args.get("session_id", ""),
+                    "session_id": session_id,
                     "session_name": "",
                     "success": result.success,
                     "error_message": result.error_message,
@@ -972,7 +983,10 @@ class FocusGroupRuntime:
             # 监控仍展示模型实际填写的路由参数，底层 Provider 使用的是剥离后的业务参数。
             item["tool_args"] = call_args
             monitor.append(item)
-            if result.metadata.get("pause_execution") or (result.success and result.stop_after_execution):
+            pause_requested = result.metadata.get("pause_execution")
+            if pause_requested and is_failed_reply and runtime is not None:
+                blocked_replies.add((runtime.session_id, call.func_name))
+            elif pause_requested or (result.success and result.stop_after_execution):
                 paused = True
             next_call = tool_calls[index + 1].call_id if not paused and index + 1 < len(tool_calls) else ""
             await self._emit_response(
@@ -988,7 +1002,8 @@ class FocusGroupRuntime:
         batch.messages.extend(self._post_messages)
         self._active_batch = None
         self._post_messages = []
-        return monitor, paused
+        # 投递受限时先完成其他会话已安排的调用，再结束回合，避免 Planner 立即重试。
+        return monitor, paused or bool(blocked_replies)
 
     async def _emit_response(
         self,
