@@ -116,13 +116,17 @@ class FocusModeManager:
             try:
                 # 新版检查点里的其他真实会话按需恢复服务，工具可以继续指向它们，
                 # 无须等这些聊天再次发消息；此处不持有组锁，避免递归注册死锁。
-                from src.chat.heart_flow.heartflow_manager import heartflow_manager
+                from src.chat.heart_flow.heartflow_manager import ChatPausedError, heartflow_manager
 
                 for sid in restored_session_ids:
                     if sid not in group.members:
                         session = chat_manager.get_session_by_session_id(sid)
                         if session is not None and await heartflow_manager._is_session_allowed(session):
-                            await heartflow_manager.get_or_create_heartflow_chat(sid)
+                            try:
+                                await heartflow_manager.get_or_create_heartflow_chat(sid)
+                            except ChatPausedError:
+                                # 暂停或禁言静默的会话暂不恢复实例，恢复后再按需重新加入共享组。
+                                group.entries = [entry for entry in group.entries if sid not in entry.session_ids]
                         else:
                             group.entries = [entry for entry in group.entries if sid not in entry.session_ids]
             finally:

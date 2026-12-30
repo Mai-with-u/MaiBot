@@ -17,6 +17,7 @@ from src.common.logger import get_logger
 from src.common.runtime_loop import run_on_main_loop
 from src.common.utils.utils_message import MessageUtils
 from src.config.config import global_config
+from src.core.bot_mute import bot_mute_manager
 from src.core.chat_pause import chat_pause_state
 from src.core.commands.plugin_management import PluginManagementCommand, match_pm_command
 from src.core.commands.pm_aliases import PM_COMMAND_ID
@@ -739,22 +740,28 @@ class ChatBot:
         await self._store_intercepted_command_message(message)
 
         if parts == ["/list", "chat"]:
-            # 活跃以当前心流实例为准；暂停会移除实例，因此同时保留本次运行的暂停群聊。
+            # 活跃以当前心流实例为准；暂停或禁言静默会移除实例，因此同时保留这些群聊。
             sessions = sorted(
                 (
                     session for session in list(chat_manager.sessions.values())
                     if session.is_group_session and (
                         session.session_id in heartflow_manager.heartflow_chat_list
                         or chat_pause_state.is_paused(session.session_id, True)
+                        or bot_mute_manager.is_muted(session.session_id)
                     )
                 ),
                 key=lambda session: (session.platform, session.session_id),
             )
-            lines = [f"活跃及本次运行已暂停的群聊共 {len(sessions)} 个："]
+            lines = [f"活跃及已暂停/禁言静默的群聊共 {len(sessions)} 个："]
             for session in sessions:
                 name = chat_manager.get_session_name(session.session_id) or session.group_id or session.user_id
                 kind = "群聊" if session.is_group_session else "私聊"
-                status = "已暂停" if chat_pause_state.is_paused(session.session_id, session.is_group_session) else "未暂停"
+                if chat_pause_state.is_paused(session.session_id, session.is_group_session):
+                    status = "已暂停"
+                elif bot_mute_manager.is_muted(session.session_id):
+                    status = "禁言静默"
+                else:
+                    status = "未暂停"
                 lines.append(f"{name} [{session.platform} / {kind} / {status}]\nID: {session.session_id}")
             # 分批发送，避免聊天流较多时超出平台单条消息限制。
             for start in range(0, len(lines), 10):
@@ -783,7 +790,10 @@ class ChatBot:
                         await heartflow_manager.stop_paused_chats()
                     response = f"已{'暂停' if paused else '解除暂停'} {name} 的聊天回复。管理命令仍可用；重启后暂停状态解除。"
                     if not paused:
-                        response += "实际回复仍遵循原有配置。"
+                        if session is not None and bot_mute_manager.is_muted(session.session_id):
+                            response += "当前仍处于禁言静默，禁言解除后恢复回复。"
+                        else:
+                            response += "实际回复仍遵循原有配置。"
             await text_to_stream(response, message.session_id, storage_message=False)
             return True
 
@@ -978,6 +988,10 @@ class ChatBot:
         from src.person_info.identity import normalize_message_identity
         from src.services.chat_migration_gate import chat_migration_gate
 
+        try:
+            await bot_mute_manager.start()
+        except Exception as exc:
+            logger.warning(f"启动机器人禁言静默状态失败: {exc}")
         await to_thread(normalize_message_identity, message)
         session_id = chat_manager.resolve_inbound_session_id(message)
         message.session_id = session_id
@@ -1042,6 +1056,13 @@ class ChatBot:
             if after_process_result.aborted:
                 logger.info(f"消息 {message.message_id} 在预处理后中止：{HookAbortedError(after_process_result)}")
                 return
+
+            # 机器人自身被禁言或群全体禁言时，记录该会话的禁言静默状态；
+            # 消息仍走后续入库链路，禁言解除或到期后自动恢复。
+            try:
+                await bot_mute_manager.on_message(message)
+            except Exception as exc:
+                logger.warning(f"处理机器人禁言状态事件失败: {exc}")
 
             group_info = message.message_info.group_info
             user_info = message.message_info.user_info

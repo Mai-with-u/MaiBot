@@ -41,6 +41,7 @@ from src.config.official_configs import (
     TalkRulesItem,
     get_active_talk_rule_group,
 )
+from src.core.bot_mute import bot_mute_manager
 from src.core.chat_pause import chat_pause_state
 from src.maisaka.scenes.group_scheduling import GroupTurnScheduler
 from src.platform_io import (
@@ -1408,7 +1409,7 @@ async def _read_chat_scheduling_status(session_id: str) -> Dict[str, object]:
         "configured_frequency": configured,
         "effective_frequency": effective,
         "adjustment": adjustment,
-        "paused": chat_pause_state.is_paused(session_id, is_group),
+        "paused": chat_pause_state.is_paused(session_id, is_group) or bot_mute_manager.is_muted(session_id),
         "group_status": group_status,
     }
 

@@ -8,6 +8,7 @@ import time
 from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
 from src.chat.replyer.replyer_manager import replyer_manager
 from src.common.logger import get_logger
+from src.core.bot_mute import bot_mute_manager
 from src.core.chat_pause import chat_pause_state
 from src.core.local_operator import LOCAL_PLATFORM_BOT_IDS
 from src.maisaka.focus import focus_mode_manager
@@ -138,7 +139,9 @@ class HeartflowManager:
         if session_id in chat_migration_gate.blocked:
             raise ChatPausedError("聊天数据迁移中")
         session = chat_manager.get_session_by_session_id(session_id)
-        if session is not None and chat_pause_state.is_paused(session_id, session.is_group_session):
+        if session is not None and (
+            chat_pause_state.is_paused(session_id, session.is_group_session) or bot_mute_manager.is_muted(session_id)
+        ):
             raise ChatPausedError(f"聊天回复已暂停: {session_id}")
 
     async def _stop_detached_chat(self, session_id: str, chat: Optional[MaisakaHeartFlowChatting]) -> None:
@@ -162,12 +165,15 @@ class HeartflowManager:
                 await self._stop_detached_chat(session_id, chat)
 
     async def stop_paused_chats(self) -> None:
-        """等待在途创建结束，再停止暂停会话的思考、回复和唤醒任务。"""
+        """等待在途创建结束，再停止暂停或禁言静默会话的思考、回复和唤醒任务。"""
         candidate_ids = set(self._chat_create_locks.keys()) | set(self.heartflow_chat_list.keys())
         for session_id in candidate_ids:
             async with self._session_lock(session_id):
                 chat = self.heartflow_chat_list.get(session_id)
-                if chat is None or not chat_pause_state.is_paused(session_id, chat.chat_stream.is_group_session):
+                if chat is None or not (
+                    chat_pause_state.is_paused(session_id, chat.chat_stream.is_group_session)
+                    or bot_mute_manager.is_muted(session_id)
+                ):
                     continue
                 # 先摘除再停止，防止无锁快路径拿到正在停止的实例。
                 self.heartflow_chat_list.pop(session_id, None)

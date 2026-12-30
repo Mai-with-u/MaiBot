@@ -937,6 +937,20 @@ class ChatConfig(ConfigBase):
     )
     """私聊输入达到此 Token 数后裁切旧历史；范围 16K–1M（1K=1000）。用量由模型响应返回，单次请求可能超过阈值。"""
 
+    bot_mute_pause: bool = Field(
+        default=True,
+        json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 31},
+            "label": {
+                "zh_CN": "被禁言时暂停回复",
+                "en_US": "Pause replies while muted",
+                "ja_JP": "ミュート中の返信を停止",
+            },
+            "x-widget": "switch",
+        },
+    )
+    """机器人在群内被禁言或群开启全体禁言时，暂停该群会话的思考与回复；消息仍正常入库，解除或到期后自动恢复。"""
+
     reply_timing: ChatReplyTimingConfig = Field(default_factory=ChatReplyTimingConfig)
     """什么时候查看、查看频率与消息防抖配置。"""
 

@@ -8,6 +8,7 @@ from src.chat.message_receive.chat_manager import chat_manager
 # from src.chat.utils.chat_message_builder import replace_user_references
 from src.common.utils.utils_message import MessageUtils
 from src.common.logger import get_logger
+from src.core.bot_mute import bot_mute_manager
 from src.core.chat_pause import chat_pause_state
 from src.person_info.person_info import Person
 from src.platform_io.dedupe import mark_inbound_consumed
@@ -84,8 +85,9 @@ class HeartFCMessageReceiver:
             await store_inbound_message(message)  # 存储消息到数据库
             if chat is not None and _is_runtime_stopped(chat):
                 chat = await self._acquire_chat_runtime(message.session_id)
-            if chat is not None and not chat_pause_state.is_paused(
-                message.session_id, chat.chat_stream.is_group_session
+            if chat is not None and not (
+                chat_pause_state.is_paused(message.session_id, chat.chat_stream.is_group_session)
+                or bot_mute_manager.is_muted(message.session_id)
             ):
                 try:
                     await chat.register_message(message)
@@ -93,8 +95,9 @@ class HeartFCMessageReceiver:
                     if not _is_runtime_stopped(chat):
                         raise
                     chat = await self._acquire_chat_runtime(message.session_id)
-                    if chat is not None and not chat_pause_state.is_paused(
-                        message.session_id, chat.chat_stream.is_group_session
+                    if chat is not None and not (
+                        chat_pause_state.is_paused(message.session_id, chat.chat_stream.is_group_session)
+                        or bot_mute_manager.is_muted(message.session_id)
                     ):
                         await chat.register_message(message)
             from src.services.memory_flow_service import memory_automation_service
