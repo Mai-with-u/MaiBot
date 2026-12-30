@@ -1614,10 +1614,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 f"待处理={self._get_pending_message_count() + 1} 条，消息编号={message.message_id}"
             )
 
-    def _enter_stop_state(self) -> None:
-        """切换到停止状态。"""
+    def _enter_stop_state(self, *, reset_wait_count: bool = True) -> None:
+        """切换到停止状态。回复失败时保留连续等待计数。"""
         self._agent_state = self._STATE_STOP
-        self._reset_consecutive_wait_count("stop_state")
+        if reset_wait_count:
+            self._reset_consecutive_wait_count("stop_state")
         self._end_logical_turn()
 
     def _enter_running_state(self) -> None:

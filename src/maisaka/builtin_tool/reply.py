@@ -33,6 +33,7 @@ from src.maisaka.context.messages import InternalContextMessage, LLMContextMessa
 from src.maisaka.context.planner_messages import extract_quote_ids_from_message_sequence
 from src.maisaka.quote import decide_quote
 from src.maisaka.scenes.factory import get_scene
+from src.platform_io import DeliveryBatch
 from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, build_hook_abort_tool_result
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.reply_extensions import (
@@ -49,6 +50,10 @@ if TYPE_CHECKING:
     from src.maisaka.reply_supplement import ReplySupplement
 
 logger = get_logger("maisaka_builtin_reply")
+_BLOCKED_DELIVERY_REASONS = {
+    "bot_muted": "本次发送时机器人被禁言",
+    "proactive_send_not_allowed": "本次主动发言被群权限拒绝",
+}
 _REPLY_TOOL_INTERNAL_ARGUMENTS = {"msg_id", "_reply_id", "_plugin_reply_prompt", "after_reply", "wait_seconds"}
 _DUPLICATE_TARGET_REPLY_REMINDER_ARG = "_duplicate_target_reply_reminder"
 _DUPLICATE_TARGET_REPLY_REMINDER_TEMPLATE = (
@@ -950,6 +955,19 @@ async def _execute_reply(
         reply_metadata["quote_probability"] = quote_probability
     sent_message_ids: list[str] = []
     send_results: list[dict[str, Any]] = []
+    blocked_reason = ""
+    partial_delivery = False
+
+    def record_delivery_failure(batch: DeliveryBatch) -> None:
+        nonlocal blocked_reason, partial_delivery
+        # 发送服务仅在没有路由成功时回调。取首个已知拒绝原因，同时保留任一路由的部分送达。
+        for receipt in batch.receipts:
+            if receipt.metadata.get("partial_delivery") is True:
+                partial_delivery = True
+            reason = receipt.metadata.get("failure_reason")
+            if not blocked_reason and isinstance(reason, str) and reason in _BLOCKED_DELIVERY_REASONS:
+                blocked_reason = reason
+
     index = 0
     segment = ""
     segment_set_quote = False
@@ -1004,6 +1022,7 @@ async def _execute_reply(
                     sync_to_maisaka_history=True,
                     maisaka_source_kind="guided_reply",
                     raise_on_hook_abort=not attachment_only,
+                    on_delivery_failure=record_delivery_failure,
                 )
                 if sent_message is None:
                     send_results.append(
@@ -1021,7 +1040,8 @@ async def _execute_reply(
                             attachment_types[part.format_name] for part in reply_sequence.components
                             if part.format_name in attachment_types
                         ] or ["附件"])
-                        continue
+                        if not blocked_reason:
+                            continue
                     break
                 if not attachment_only:
                     primary_sent = True
@@ -1054,32 +1074,48 @@ async def _execute_reply(
             metadata=reply_metadata,
         )
 
-    if not primary_sent:
-        if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
-            # 正文剥离为空且全部附件送达成功：不计为发送失败，落入成功回执；
-            # 存在任何投递失败的分段时仍如实返回失败
-            pass
-        else:
-            return tool_ctx.build_failure_result(
-                "reply",
-                "可见回复生成成功，但发送失败。",
-                structured_content={
-                    "msg_id": target_message_id,
-                    "set_quote": set_quote,
-                    "reply_segments": reply_segments,
-                    "send_results": send_results,
-                },
-                metadata=reply_metadata,
-            )
-
+    # 部分送达时，监控只展示已发出的分段，send_results 仍保留每次投递的结果。
     delivered_segments = [receipt["segment"] for receipt in send_results if receipt["success"]]
-    if delivered_segments != reply_segments:
+    if delivered_segments and delivered_segments != reply_segments:
         reply_segments = delivered_segments
         combined_reply_text = "".join(reply_segments)
         reply_result.completion.response_text = combined_reply_text
         reply_result.text_fragments = reply_segments
         reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
         reply_metadata.update(_build_monitor_metadata(reply_result, extension_execution.reply_id))
+
+    # 正文剥离为空时，只有全部附件送达才算成功。
+    if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
+        primary_sent = True
+
+    # 前段已送达时，后续分段的明确拒绝仍需结束当前回合。
+    if blocked_reason or not primary_sent:
+        content: Dict[str, Any] = {
+            "msg_id": target_message_id,
+            "set_quote": set_quote,
+            "reply_segments": reply_segments,
+            "send_results": send_results,
+        }
+        partial_delivery = partial_delivery or bool(delivered_segments)
+        if partial_delivery:
+            content["partial_delivery"] = True
+            reply_metadata["partial_delivery"] = True
+        if blocked_reason:
+            reply_metadata["pause_execution"] = True
+            content["error_code"] = blocked_reason
+            outcome = "仅部分内容送达" if partial_delivery else "消息未送达"
+            error_message = f"{_BLOCKED_DELIVERY_REASONS[blocked_reason]}，{outcome}。"
+        elif partial_delivery:
+            error_message = "可见回复生成成功，仅部分内容送达。"
+        else:
+            error_message = "可见回复生成成功，但发送失败。"
+        content["message"] = error_message
+        return tool_ctx.build_failure_result(
+            "reply",
+            error_message,
+            structured_content=content,
+            metadata=reply_metadata,
+        )
 
     bot_name = config_module.global_config.bot.nickname.strip() or "MaiSaka"
     if target_message is None or is_bot_self(

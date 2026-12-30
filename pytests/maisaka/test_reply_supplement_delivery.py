@@ -1,10 +1,16 @@
 from datetime import datetime
+from functools import partial
+from maibot_sdk.context import PluginContext
 from types import SimpleNamespace
+from typing import Any, Callable, Dict, Optional, cast
 from unittest.mock import AsyncMock, Mock
+
+import json
 
 import pytest
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
+from src.chat.message_receive.chat_manager import BotChatSession
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
 from src.common.data_models.message_component_data_model import (
@@ -14,10 +20,24 @@ from src.common.data_models.message_component_data_model import (
     TextComponent,
 )
 from src.common.data_models.reply_generation_data_models import LLMCompletionResult, ReplyGenerationResult
+from src.llm_models.payload_content.context_item import FunctionCallOutputItem
+from src.llm_models.payload_content.tool_option import ToolCall
 from src.maisaka import reasoning_engine, reply_supplement
 from src.maisaka.builtin_tool import reply
-from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext, ResolvedReplyAttachments
+from src.maisaka.builtin_tool.context import (
+    BuiltinToolRuntimeContext,
+    PostProcessedReplyMessage,
+    ResolvedReplyAttachments,
+)
 from src.maisaka.context.messages import ReferenceMessage, SessionBackedMessage
+from src.maisaka.runtime import MaisakaHeartFlowChatting
+from src.platform_io import DeliveryBatch, DeliveryReceipt, DeliveryStatus, RouteKey
+from src.platform_io.drivers.plugin_driver import PluginPlatformDriver
+from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
+from src.plugins.built_in.qq_official_adapter.plugin import QQOfficialAdapterPlugin
+from src.plugins.built_in.qq_official_adapter.settings import AdapterSettings
+from src.services import send_service
+from src.services.send_service import _send_to_target_with_message
 
 
 def _sent_message(message_id: str) -> SessionMessage:
@@ -198,6 +218,221 @@ async def test_supplemental_image_failure_is_independent_of_body_delivery(monkey
         return
     assert result.success and result.structured_content["reply_text"] == "正文"
     assert result.metadata["reply_supplement"] == {"status": "partial", "failed_items": ["图片"]}
+
+
+@pytest.mark.asyncio
+async def test_failed_reply_preserves_error_and_receipts_in_planner_history(delivery: SimpleNamespace) -> None:
+    delivery.send.return_value = None
+    engine = reasoning_engine.MaisakaReasoningEngine(delivery.runtime)
+    engine._active_logical_turn_id = "turn"
+    arguments = {"chat_anlyze": "发言指导", "msg_id": "incoming"}
+    call = ToolCall(call_id="reply-1", func_name="reply", args=arguments)
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(engine, delivery.runtime),
+        arguments,
+        call_id=call.call_id,
+        target_message=delivery.target,
+    )
+    engine._append_tool_execution_result(call, result)
+
+    (entry,) = delivery.runtime._chat_history
+    item = entry.to_context_item()
+    assert isinstance(item, FunctionCallOutputItem) and not item.success
+    payload = json.loads(item.output)
+    assert payload["message"] == result.error_message == "可见回复生成成功，但发送失败。"
+    assert payload["msg_id"] == "incoming"
+    assert payload["reply_segments"] == ["正文"]
+    assert payload["send_results"][0]["success"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "scenario", "reason"),
+    [
+        (40054002, "rejected", "bot_muted"),
+        (40034105, "rejected", "proactive_send_not_allowed"),
+        (40000000, "unknown", None),
+        (40054002, "no_routes", None),
+        (40054002, "mixed_routes", "bot_muted"),
+        (40054002, "conflicting_rejections", "bot_muted"),
+        (40054002, "another_route_sent", None),
+        (40054002, "after_send_error", "bot_muted"),
+        (40054002, "partial", "bot_muted"),
+        (40054002, "partial_mixed_routes", "bot_muted"),
+        (40054002, "partial_conflicting_rejections", "proactive_send_not_allowed"),
+        (40054002, "later_segment", "bot_muted"),
+        (40034105, "later_segment", "proactive_send_not_allowed"),
+    ],
+)
+async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: SimpleNamespace,
+    code: int,
+    scenario: str,
+    reason: Optional[str],
+) -> None:
+    # 模拟 QQ HTTP 响应和跨进程调用，保留从适配器到工具历史的实际回执转换。
+    adapter = QQOfficialAdapterPlugin()
+    adapter._plugin_config_instance = AdapterSettings()
+    adapter._set_context(cast(PluginContext, SimpleNamespace(logger=Mock())))
+    adapter._ready = True
+    api = AsyncMock(return_value=(400, {"code": code, "message": "raw platform detail"}, ""))
+    monkeypatch.setattr(adapter, "_api_request", api)
+    adapter_partial = scenario in {"partial", "partial_mixed_routes", "partial_conflicting_rejections"}
+    partial_delivery = adapter_partial or scenario == "later_segment"
+    if partial_delivery:
+        api.side_effect = [(200, {"id": "sent"}, ""), api.return_value]
+    if adapter_partial:
+        # 单个工具分段在 QQ 内部还会按文字、图片拆为多次投递。
+        monkeypatch.setattr(adapter, "_upload_media", AsyncMock(return_value="uploaded"))
+    elif scenario == "later_segment":
+        # 第一段正文已送达，第二段被拒绝，第三段和同批下一个 reply 都不应发送。
+        segments = [
+            PostProcessedReplyMessage(sequence=MessageSequence([TextComponent(text)]))
+            for text in ("第一段", "第二段", "第三段")
+        ]
+        monkeypatch.setattr(
+            BuiltinToolRuntimeContext, "post_process_reply_message_items_async", AsyncMock(return_value=segments)
+        )
+    if scenario in {"later_segment", "another_route_sent"}:
+        monkeypatch.setattr(send_service, "_store_sent_message", AsyncMock())
+        monkeypatch.setattr(send_service, "_notify_memory_automation_on_message_sent", AsyncMock())
+        monkeypatch.setattr(send_service, "_sync_sent_message_to_maisaka_history", Mock())
+
+    async def invoke_gateway(*, args: Dict[str, Any], **kwargs: object) -> SimpleNamespace:
+        if adapter_partial:
+            args["message"]["raw_message"].append({"type": "image", "binary_data_base64": "iVBORw0KGgo="})
+        response = await adapter.handle_qq_official_gateway(**args)
+        return SimpleNamespace(error=None, payload={"success": True, "result": response})
+
+    supervisor = Mock(invoke_message_gateway=invoke_gateway)
+    driver = PluginPlatformDriver("qq-test", "qq", supervisor, "qq", supports_send=True, plugin_id="test")
+    route = RouteKey(platform="qq", account_id="bot")
+
+    async def send(message: SessionMessage, route_key: RouteKey, **kwargs: object) -> DeliveryBatch:
+        if scenario == "no_routes":
+            return DeliveryBatch(message.message_id, route_key)
+        receipts = [await driver.send_message(message, route_key)]
+        if scenario in {"mixed_routes", "partial_mixed_routes"}:
+            # 超时路由排在前面时，也要识别后一条路由的部分送达。
+            receipts.insert(0, DeliveryReceipt(message.message_id, route_key, DeliveryStatus.FAILED, error="timeout"))
+        elif scenario == "another_route_sent":
+            receipts.append(
+                DeliveryReceipt(message.message_id, route_key, DeliveryStatus.SENT, external_message_id="other")
+            )
+        elif scenario in {"conflicting_rejections", "partial_conflicting_rejections"}:
+            receipts.append(
+                DeliveryReceipt(
+                    message.message_id,
+                    route_key,
+                    DeliveryStatus.FAILED,
+                    metadata={"failure_reason": "proactive_send_not_allowed"},
+                )
+            )
+            if adapter_partial:
+                # 第一条已经明确拒绝，后一条仍要检查是否部分送达。
+                receipts.reverse()
+        return DeliveryBatch(message.message_id, route_key, receipts)
+
+    runtime = delivery.runtime
+    runtime.chat_stream = BotChatSession(session_id="session", platform="qq", group_id="group", account_id="bot")
+    monkeypatch.setitem(send_service._chat_manager.sessions, "session", runtime.chat_stream)
+    monkeypatch.setattr(send_service, "get_bot_account", lambda *_: "bot")
+    transport = Mock(ensure_send_pipeline_ready=AsyncMock(), send_message=send)
+    transport.resolve_outbound_route_key.return_value = route
+    monkeypatch.setattr(send_service, "get_platform_io_manager", lambda: transport)
+
+    async def hook(name: str, msg: SessionMessage, **kw: Any):
+        if name == "send_service.after_send" and scenario == "after_send_error":
+            raise RuntimeError("hook failed")
+        if name == "send_service.before_send":
+            kw["typing"] = False
+        return HookDispatchResult(hook_name=name, kwargs=kw), msg
+
+    monkeypatch.setattr(send_service, "_invoke_send_hook", hook)
+    delivery.send.side_effect = _send_to_target_with_message
+    runtime.expand_message_id_aliases = dict
+    runtime.find_source_message_by_id = Mock(return_value=delivery.target)
+    runtime.is_action_tool_currently_available = lambda _: True
+    runtime._consecutive_wait_count = 3
+    runtime._STATE_STOP = "stop"
+    runtime._reset_consecutive_wait_count = partial(MaisakaHeartFlowChatting._reset_consecutive_wait_count, runtime)
+    runtime._enter_stop_state = partial(MaisakaHeartFlowChatting._enter_stop_state, runtime)
+    runtime._end_logical_turn = Mock()
+    runtime._end_planner_continuation = Mock()
+    runtime._message_turn_scheduler = Mock()
+    engine = reasoning_engine.MaisakaReasoningEngine(runtime)
+    engine._turn_passive_replyer = False
+    engine._active_logical_turn_id = "turn"
+    engine._record_tool_execution_effects = AsyncMock()
+    engine._emit_planner_progress = AsyncMock()
+    runtime._tool_registry = SimpleNamespace(
+        invoke=partial(reply.handle_tool, BuiltinToolRuntimeContext(engine, runtime))
+    )
+    args = {"chat_anlyze": "发言指导"}
+    if scenario in {"later_segment", "another_route_sent"}:
+        args["after_reply"] = "continue"
+    if code == 40054002:
+        args["msg_id"] = delivery.target.message_id
+    calls = [ToolCall(call_id="first", func_name="reply", args=args)]
+    if reason:
+        calls.append(ToolCall(call_id="second", func_name="reply", args={"chat_anlyze": "再次发言"}))
+    paused, pause, _, _ = await engine._handle_tool_calls(
+        calls, "", CycleDetail(cycle_id=1), reasoning_engine.CycleRuntimeState()
+    )
+    if scenario == "no_routes":
+        api.assert_not_awaited()
+    else:
+        assert api.await_count == (2 if partial_delivery else 1)
+    first = runtime._chat_history[0].to_context_item()
+    assert isinstance(first, FunctionCallOutputItem)
+    if scenario == "another_route_sent":
+        assert first.success and not paused
+        assert runtime._consecutive_wait_count == 0
+        assert runtime._chat_history[0].metadata["sent_message_ids"] == ["other"]
+        runtime._message_turn_scheduler.suppress_current_silence_check.assert_not_called()
+        return
+    assert not first.success
+    assert "raw platform detail" not in first.output
+    payload = json.loads(first.output)
+    assert payload.get("error_code") == reason
+    if scenario == "later_segment":
+        delivery.generate.assert_awaited_once()
+        assert [(r["segment"], r["success"]) for r in payload["send_results"]] == [
+            ("第一段", True),
+            ("第二段", False),
+        ]
+        assert runtime._chat_history[0].metadata["sent_message_ids"] == ["sent"]
+        assert runtime._chat_history[0].metadata["monitor_detail"]["output_text"] == "第一段"
+        assert delivery.generation.text_fragments == payload["reply_segments"] == ["第一段"]
+    else:
+        assert payload["send_results"][0]["success"] is False
+    assert "guidance" not in payload
+    if partial_delivery:
+        assert payload["partial_delivery"] is True
+        assert runtime._chat_history[0].metadata["partial_delivery"] is True
+        assert "部分内容送达" in payload["message"]
+    else:
+        assert "partial_delivery" not in payload
+        assert "partial_delivery" not in runtime._chat_history[0].metadata
+    assert runtime._consecutive_wait_count == 3
+    if reason:
+        assert paused and engine._cycle_end_for_pause_tool(pause).reason == "reply_delivery_blocked"
+        runtime._message_turn_scheduler.suppress_current_silence_check.assert_called_once()
+        runtime._end_planner_continuation.assert_called_once()
+        cause = "本次发送时机器人被禁言" if reason == "bot_muted" else "本次主动发言被群权限拒绝"
+        outcome = "仅部分内容送达" if partial_delivery else "消息未送达"
+        assert payload["message"] == f"{cause}，{outcome}。"
+        assert [entry.tool_call_id for entry in runtime._chat_history] == ["first", "second"]
+        assert "未执行" in runtime._chat_history[1].content
+        assert runtime._agent_state == runtime._STATE_STOP
+        runtime._end_logical_turn.assert_called_once()
+    else:
+        assert not paused
+        assert "pause_execution" not in runtime._chat_history[0].metadata
+        assert "error_code" not in payload
+        runtime._message_turn_scheduler.suppress_current_silence_check.assert_not_called()
+        runtime._end_logical_turn.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -433,8 +668,11 @@ async def test_label_only_mentions_without_media_returns_strip_receipt(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_label_only_partial_attachment_delivery_failure_is_reported(monkeypatch, delivery):
-    """纯标签回复的附件存在投递失败时如实返回失败，不因部分送达而豁免。"""
+@pytest.mark.parametrize("blocked_at", [None, 1, 2])
+async def test_label_only_attachment_delivery_failure_is_reported(
+    monkeypatch: pytest.MonkeyPatch, delivery: SimpleNamespace, blocked_at: Optional[int]
+) -> None:
+    """纯附件被明确拒绝时停止后续发送，普通附件失败只报告投递结果。"""
     monkeypatch.setattr(
         reply, "_invoke_before_post_process_hook",
         AsyncMock(return_value=("[表情包: 开心]", {
@@ -460,15 +698,30 @@ async def test_label_only_partial_attachment_delivery_failure_is_reported(monkey
         )
         return reply_supplement.resolve_supplement(plan, resources, {})
 
-    delivery.send.side_effect = [_sent_message("first"), None]
+    async def send_attachment(
+        *, on_delivery_failure: Optional[Callable[[DeliveryBatch], None]], **kwargs: object
+    ) -> Optional[SessionMessage]:
+        if delivery.send.await_count == blocked_at:
+            route = RouteKey(platform="qq", account_id="bot")
+            receipt = DeliveryReceipt("image", route, DeliveryStatus.FAILED, metadata={"failure_reason": "bot_muted"})
+            if on_delivery_failure is not None:
+                on_delivery_failure(DeliveryBatch("image", route, [receipt]))
+            return None
+        return _sent_message("first") if delivery.send.await_count == 1 else None
+
+    delivery.send.side_effect = send_attachment
 
     result = await reply.execute_reply(
         BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "incoming"},
         call_id="reply", target_message=delivery.target, supplement_runner=supplement_runner,
     )
 
-    assert delivery.send.await_count == 2
+    assert delivery.send.await_count == (blocked_at or 2)
     assert not result.success
+    assert result.metadata.get("partial_delivery", False) is (blocked_at != 1)
+    assert result.metadata.get("pause_execution", False) is (blocked_at is not None)
+    if blocked_at is not None:
+        assert result.structured_content["error_code"] == "bot_muted"
 
 
 @pytest.mark.asyncio

@@ -556,11 +556,10 @@ class MaisakaReasoningEngine:
             return False
 
         if self.passive_replyer_enabled and planner_content:
-            await self._reply_from_planner_content(planner_content, cycle_detail, state)
-            self._end_planner_no_tool_cycle(
-                planner_extra_lines,
-                status_line=f"状态：{state.cycle_end.detail}",
-            )
+            sent = await self._reply_from_planner_content(planner_content, cycle_detail, state)
+            self._runtime._end_planner_continuation()
+            self._runtime._enter_stop_state(reset_wait_count=sent)
+            planner_extra_lines.append(f"状态：{state.cycle_end.detail}")
             return True
 
         if self.passive_replyer_enabled:
@@ -588,8 +587,8 @@ class MaisakaReasoningEngine:
         content: str,
         cycle_detail: CycleDetail,
         state: CycleRuntimeState,
-    ) -> None:
-        """把最终正文作为指导执行一次回复，不追加虚构的工具调用或工具结果。"""
+    ) -> bool:
+        """把最终正文作为指导执行一次回复并返回是否成功，不追加虚构的工具调用或工具结果。"""
 
         started_at = time.time()
         execution_id = uuid.uuid4().hex
@@ -660,8 +659,6 @@ class MaisakaReasoningEngine:
         if isinstance(monitor_detail, dict) and state.response is not None and state.response.prompt_html_uri:
             monitor_detail["source_planner_uri"] = state.response.prompt_html_uri
         summary = result.get_history_content()
-        if not result.success and any(receipt["success"] for receipt in result.metadata.get("send_results", [])):
-            summary = f"部分消息已发送，本轮不再重试。{summary}"
         # 沿用现有回复详情展示与持久化字段，但标明它由正文触发，不进入模型的工具协议。
         state.tool_result_summaries = [summary]
         state.tool_monitor_results = [
@@ -690,9 +687,18 @@ class MaisakaReasoningEngine:
                     else f"上一轮回复正文已发送，未发送的补充内容：{failed_content}。"
                 )
             state.cycle_end = CycleEnd("planner_reply_end", "回复完成，已结束本轮思考。")
+            return True
+
+        pause_execution = result.metadata.get("pause_execution")
+        if pause_execution or result.metadata.get("partial_delivery"):
+            state.reply_delivery_notice = result.error_message
+        if pause_execution:
+            self._runtime._message_turn_scheduler.suppress_current_silence_check()
+            state.cycle_end = self._cycle_end_for_pause_tool("reply")
         else:
             logger.error(f"{self._runtime.log_prefix} Planner 正文触发回复失败：{summary}")
             state.cycle_end = CycleEnd("planner_reply_failed", f"回复失败，已结束本轮思考：{summary}")
+        return False
 
     async def _emit_planner_progress(
         self,
@@ -965,6 +971,8 @@ class MaisakaReasoningEngine:
             return CycleEnd("planner_no_tool_end", "暂时不行动，等待新消息")
         if pause_tool_name == "wait":
             return CycleEnd("tool_pause:wait", "Planner 调用 wait，本轮暂停并在等待结束后继续判断。")
+        if pause_tool_name == "reply":
+            return CycleEnd("reply_delivery_blocked", "平台拒绝发送回复，结束当前回合，等待新消息。")
         if pause_tool_name == "reply:wait:end":
             return CycleEnd("planner_no_tool_end", "回复已发送，after_reply=wait 未指定时间，结束本轮思考。")
         if pause_tool_name == "reply:wait":
@@ -2429,7 +2437,8 @@ class MaisakaReasoningEngine:
                 and result.metadata.get("after_reply", "continue") == "wait"
                 and result.metadata.get("wait_seconds") is not None
             )
-            if not paused_batch and invocation.tool_name != "wait" and not is_timed_reply_wait:
+            is_failed_reply = invocation.tool_name == "reply" and not result.success
+            if not paused_batch and invocation.tool_name != "wait" and not (is_failed_reply or is_timed_reply_wait):
                 self._runtime._reset_consecutive_wait_count(f"tool:{invocation.tool_name}")
             if result.success and invocation.tool_name == "reply" and not self.passive_replyer_enabled:
                 self._turn_has_visible_reply = True
@@ -2497,13 +2506,17 @@ class MaisakaReasoningEngine:
             )
             await self._emit_planner_progress(cycle_detail, state, tool_monitor_results, next_call_id)
 
-            if not result.success and tool_call.func_name == "reply":
+            if is_failed_reply and not paused_batch and not pause_tool_name:
                 logger.warning(f"{self._runtime.log_prefix} 回复工具未生成可见消息，将继续下一轮循环")
 
             if result.success and result.stop_after_execution:
                 should_stop_after_execution = True
 
         self._append_tool_post_history_messages(deferred_post_history_messages)
+        if pause_tool_name == "reply":
+            self._runtime._end_planner_continuation()
+            self._runtime._message_turn_scheduler.suppress_current_silence_check()
+            self._runtime._enter_stop_state(reset_wait_count=False)
         if pause_tool_name:
             return True, pause_tool_name, tool_result_summaries, tool_monitor_results
         if reply_pause:

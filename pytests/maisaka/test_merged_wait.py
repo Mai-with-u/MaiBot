@@ -1,7 +1,7 @@
 """统一等待工具的终止、定时续接和回复后控制。"""
 
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 from unittest.mock import AsyncMock, Mock
 
 from jsonschema import ValidationError, validate
@@ -10,6 +10,7 @@ import pytest
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation
+from src.llm_models.payload_content.context_item import ContextItemMeta, ContextToolCall, FunctionCallItem
 from src.llm_models.payload_content.tool_option import ToolCall
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool.reply import get_tool_spec as reply_spec
@@ -17,6 +18,9 @@ from src.maisaka.builtin_tool.reply import handle_tool as handle_reply
 from src.maisaka.builtin_tool.wait import get_tool_spec as wait_spec
 from src.maisaka.builtin_tool.wait import handle_tool as handle_wait
 from src.maisaka.builtin_tool.wait import resolve_wait_seconds
+from src.maisaka.chat_loop_service import ChatResponse
+from src.maisaka.context.messages import ToolResultMessage
+from src.maisaka.focus.context import FocusContextEntry
 from src.maisaka.focus.group_runtime import FocusGroupRuntime
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine
 from src.maisaka.runtime import MaisakaHeartFlowChatting
@@ -155,6 +159,153 @@ def test_focus_reply_uses_same_pause_policy(seconds: Optional[int]) -> None:
     assert (group._wait_until is None) == (seconds is None)
 
 
+def _focus_group(monkeypatch: pytest.MonkeyPatch) -> FocusGroupRuntime:
+    group = FocusGroupRuntime("test")
+    monkeypatch.setattr(group, "_set_stage", Mock())
+    monkeypatch.setattr(group, "_schedule_checkpoint", Mock())
+    monkeypatch.setattr(group, "_emit_response", AsyncMock())
+    return group
+
+
+def _focus_response(*calls: ContextToolCall) -> ChatResponse:
+    return ChatResponse(
+        output_items=tuple(
+            FunctionCallItem(meta=ContextItemMeta.create(logical_turn_id="turn"), tool_call=call) for call in calls
+        ),
+        request_messages=[],
+        selected_history_count=0,
+        tool_count=len(calls),
+        prompt_tokens=0,
+        built_message_count=0,
+        completion_tokens=0,
+        total_tokens=0,
+    )
+
+
+def _focus_member(sid: str) -> SimpleNamespace:
+    member = SimpleNamespace(session_id=sid, session_name=sid, _chat_history=[])
+    engine = MaisakaReasoningEngine(cast(MaisakaHeartFlowChatting, member))
+    engine._record_tool_execution_effects = AsyncMock()
+    engine._build_tool_monitor_result = Mock(side_effect=lambda *_: {})
+    member._reasoning_engine = engine
+    return member
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_focus_failed_reply_only_pauses_on_explicit_signal(
+    monkeypatch: pytest.MonkeyPatch, blocked: bool
+) -> None:
+    group = _focus_group(monkeypatch)
+    group._consecutive_waits = 3
+    response = _focus_response(
+        ContextToolCall.create(call_id="first", func_name="reply", args={"session_id": "session"}),
+        ContextToolCall.create(call_id="second", func_name="reply", args={"session_id": "session"}),
+    )
+    # 失败时忽略 after_reply 和 stop_after_execution，只有明确的暂停信号阻止同会话再次回复。
+    first = ToolExecutionResult(
+        tool_name="reply",
+        success=False,
+        error_message="发送失败",
+        metadata={"pause_execution": blocked, "after_reply": "wait", "wait_seconds": 60},
+        stop_after_execution=not blocked,
+    )
+    member = _focus_member("session")
+    waits_after_execution: List[int] = []
+    record = AsyncMock(side_effect=lambda *_: waits_after_execution.append(group._consecutive_waits))
+    monkeypatch.setattr(member._reasoning_engine, "_record_tool_execution_effects", record)
+    spec = SimpleNamespace(name="reply", provider_name="maisaka_builtin")
+    invoke = AsyncMock(
+        side_effect=[
+            (ToolInvocation("reply", call_id="first"), first, member, spec),
+            (ToolInvocation("reply", call_id="second"), ToolExecutionResult("reply", True), member, spec),
+        ]
+    )
+    monkeypatch.setattr(group.tools, "invoke", invoke)
+    if blocked:
+        # 拒绝暂停会退出整个 Focus 回合，收尾时也不能清空连续等待计数。
+        planner = AsyncMock(return_value=response)
+        monkeypatch.setattr(group._service, "chat_loop_step", planner)
+        monkeypatch.setattr(group, "_compact", AsyncMock())
+        monkeypatch.setattr(group, "checkpoint", AsyncMock())
+        monkeypatch.setattr(group.tools, "refresh", AsyncMock())
+        await group._run_turn()
+        planner.assert_awaited_once()
+        batch = group.entries[-1]
+        assert group._consecutive_waits == 3
+    else:
+        batch = FocusContextEntry([], {"session"})
+        _, paused = await group._execute_tools(response, response.tool_calls, batch, group._generation)
+        assert not paused
+
+    assert invoke.await_count == (1 if blocked else 2)
+    assert waits_after_execution == ([3] if blocked else [3, 0])
+    assert group._wait_until is None
+    receipts = [entry for entry in batch.messages if isinstance(entry, ToolResultMessage)]
+    assert [entry.tool_call_id for entry in receipts] == ["first", "second"]
+    assert receipts[1].success is not blocked
+    if blocked:
+        assert "未执行" in receipts[1].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["continue", "wait", "after_reply"])
+async def test_focus_rejection_only_blocks_replies_to_the_same_chat(
+    monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    group = _focus_group(monkeypatch)
+    members = {sid: _focus_member(sid) for sid in ("A", "B", "C")}
+
+    def call(cid: str, sid: str, name: str = "reply") -> ContextToolCall:
+        return ContextToolCall.create(call_id=cid, func_name=name, args={"session_id": sid})
+
+    def invoke(
+        name: str, args: Dict[str, Any], cid: str, _reasoning: str
+    ) -> Tuple[ToolInvocation, ToolExecutionResult, SimpleNamespace, SimpleNamespace]:
+        sid = args["session_id"]
+        result = ToolExecutionResult(name, success=cid != "blocked", metadata={"session_id": sid})
+        if cid == "blocked":
+            result.metadata["pause_execution"] = True
+        elif name == "wait":
+            result.metadata.update(pause_execution=True, wait_seconds=60)
+        elif cid == "other" and control == "after_reply":
+            result.metadata.update(after_reply="wait", wait_seconds=60)
+        else:
+            result.metadata["after_reply"] = "continue"
+        spec = SimpleNamespace(name=name, provider_name="maisaka_builtin")
+        return ToolInvocation(name, call_id=cid, session_id=sid), result, members[sid], spec
+
+    dispatch = AsyncMock(side_effect=invoke)
+    monkeypatch.setattr(group.tools, "invoke", dispatch)
+    response = _focus_response(
+        call("blocked", "A"),
+        call("other", "A", "wait") if control == "wait" else call("other", "B"),
+        call("retry", "A"),
+        call("private", "C"),
+    )
+    batch = FocusContextEntry([], set(members))
+    monitor, paused = await group._execute_tools(response, response.tool_calls, batch, group._generation)
+    # 本批结束后不再请求 Planner。显式 wait 与成功后的 after_reply=wait 仍会暂停整组。
+    assert paused
+    assert (group._wait_until is not None) == (control != "continue")
+    expected = ["blocked", "other", "private"] if control == "continue" else ["blocked", "other"]
+    assert [item.args[2] for item in dispatch.await_args_list] == expected
+    receipts = [entry for entry in batch.messages if isinstance(entry, ToolResultMessage)]
+    assert [entry.tool_call_id for entry in receipts] == ["blocked", "other", "retry", "private"]
+    assert [entry.success for entry in receipts] == [False, True, False, control == "continue"]
+    assert "未执行" in receipts[2].content
+    if control == "continue":
+        assert receipts[2].metadata["session_id"] == "A"
+        assert [item["session_id"] for item in monitor] == ["A", "B", "A", "C"]
+        # 新一批允许再次向 A 发起回复。
+        following = _focus_response(call("new", "A"))
+        _, paused = await group._execute_tools(
+            following, following.tool_calls, FocusContextEntry([], {"A"}), group._generation
+        )
+        assert not paused
+        assert dispatch.await_args_list[-1].args[2] == "new"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("seconds,success", [(None, True), (0, True), (60, True), (None, False)])
 async def test_ordinary_reply_pause_cancels_later_tools_and_keeps_failures_running(
@@ -217,7 +368,7 @@ async def test_ordinary_reply_pause_cancels_later_tools_and_keeps_failures_runni
         (60, True, []),
         (0, True, []),
         (None, True, ["tool:reply"]),
-        (None, False, ["tool:reply", "tool:ping"]),
+        (None, False, ["tool:ping"]),
     ],
 )
 @pytest.mark.asyncio
