@@ -966,17 +966,13 @@ async def _execute_reply(
 
     def record_delivery_failure(batch: DeliveryBatch) -> None:
         nonlocal blocked_reason, partial_delivery
-        if not batch.receipts:
-            return
-        # 任一路由部分送达都要保留，只有所有路由一致明确拒绝才能结束回合。
-        partial_delivery = any(receipt.metadata.get("partial_delivery") is True for receipt in batch.receipts)
-        reason = batch.receipts[0].metadata.get("failure_reason")
-        if (
-            isinstance(reason, str)
-            and reason in _BLOCKED_DELIVERY_REASONS
-            and all(receipt.metadata.get("failure_reason") == reason for receipt in batch.receipts)
-        ):
-            blocked_reason = reason
+        # 发送服务仅在没有路由成功时回调。取首个已知拒绝原因，同时保留任一路由的部分送达。
+        for receipt in batch.receipts:
+            if receipt.metadata.get("partial_delivery") is True:
+                partial_delivery = True
+            reason = receipt.metadata.get("failure_reason")
+            if not blocked_reason and isinstance(reason, str) and reason in _BLOCKED_DELIVERY_REASONS:
+                blocked_reason = reason
 
     index = 0
     segment = ""

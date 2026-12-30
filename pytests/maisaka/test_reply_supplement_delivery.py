@@ -252,12 +252,13 @@ async def test_failed_reply_preserves_error_and_receipts_in_planner_history(deli
         (40034105, "rejected", "proactive_send_not_allowed"),
         (40000000, "unknown", None),
         (40054002, "no_routes", None),
-        (40054002, "mixed_routes", None),
-        (40054002, "conflicting_rejections", None),
+        (40054002, "mixed_routes", "bot_muted"),
+        (40054002, "conflicting_rejections", "bot_muted"),
+        (40054002, "another_route_sent", None),
         (40054002, "after_send_error", "bot_muted"),
         (40054002, "partial", "bot_muted"),
-        (40054002, "partial_mixed_routes", None),
-        (40054002, "partial_conflicting_rejections", None),
+        (40054002, "partial_mixed_routes", "bot_muted"),
+        (40054002, "partial_conflicting_rejections", "proactive_send_not_allowed"),
         (40054002, "later_segment", "bot_muted"),
         (40034105, "later_segment", "proactive_send_not_allowed"),
     ],
@@ -292,6 +293,7 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         monkeypatch.setattr(
             BuiltinToolRuntimeContext, "post_process_reply_message_items_async", AsyncMock(return_value=segments)
         )
+    if scenario in {"later_segment", "another_route_sent"}:
         monkeypatch.setattr(send_service, "_store_sent_message", AsyncMock())
         monkeypatch.setattr(send_service, "_notify_memory_automation_on_message_sent", AsyncMock())
         monkeypatch.setattr(send_service, "_sync_sent_message_to_maisaka_history", Mock())
@@ -313,6 +315,10 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         if scenario in {"mixed_routes", "partial_mixed_routes"}:
             # 超时路由排在前面时，也要识别后一条路由的部分送达。
             receipts.insert(0, DeliveryReceipt(message.message_id, route_key, DeliveryStatus.FAILED, error="timeout"))
+        elif scenario == "another_route_sent":
+            receipts.append(
+                DeliveryReceipt(message.message_id, route_key, DeliveryStatus.SENT, external_message_id="other")
+            )
         elif scenario in {"conflicting_rejections", "partial_conflicting_rejections"}:
             receipts.append(
                 DeliveryReceipt(
@@ -322,6 +328,9 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
                     metadata={"failure_reason": "proactive_send_not_allowed"},
                 )
             )
+            if adapter_partial:
+                # 第一条已经明确拒绝，后一条仍要检查是否部分送达。
+                receipts.reverse()
         return DeliveryBatch(message.message_id, route_key, receipts)
 
     runtime = delivery.runtime
@@ -357,7 +366,7 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         invoke=partial(reply.handle_tool, BuiltinToolRuntimeContext(engine, runtime))
     )
     args = {"chat_anlyze": "发言指导"}
-    if scenario == "later_segment":
+    if scenario in {"later_segment", "another_route_sent"}:
         args["after_reply"] = "continue"
     if code == 40054002:
         args["msg_id"] = delivery.target.message_id
@@ -372,7 +381,13 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
     else:
         assert api.await_count == (2 if partial_delivery else 1)
     first = runtime._chat_history[0].to_context_item()
-    assert isinstance(first, FunctionCallOutputItem) and not first.success
+    assert isinstance(first, FunctionCallOutputItem)
+    if scenario == "another_route_sent":
+        assert first.success and not paused
+        assert runtime._chat_history[0].metadata["sent_message_ids"] == ["other"]
+        runtime._message_turn_scheduler.suppress_current_silence_check.assert_not_called()
+        return
+    assert not first.success
     assert "raw platform detail" not in first.output
     payload = json.loads(first.output)
     assert payload.get("error_code") == reason
@@ -401,7 +416,7 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         assert paused and engine._cycle_end_for_pause_tool(pause).reason == "reply_delivery_blocked"
         runtime._message_turn_scheduler.suppress_current_silence_check.assert_called_once()
         runtime._end_planner_continuation.assert_called_once()
-        assert ("禁言" if code == 40054002 else "主动发言") in payload["message"]
+        assert ("禁言" if reason == "bot_muted" else "主动发言") in payload["message"]
         if not partial_delivery:
             assert "本轮不再重试" in payload["guidance"] and "新消息" in payload["guidance"]
         assert [entry.tool_call_id for entry in runtime._chat_history] == ["first", "second"]
