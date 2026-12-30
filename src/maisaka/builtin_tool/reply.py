@@ -1102,6 +1102,7 @@ async def _execute_reply(
                 reply_metadata["pause_execution"] = True
                 if partial_delivery or any(receipt["success"] for receipt in send_results):
                     content["partial_delivery"] = True
+                    reply_metadata["partial_delivery"] = True
                     guidance = "已有部分内容送达，不要重复发送整条回复。"
                 elif target_message_id:
                     reply_metadata["blocked_reply_target_id"] = target_message_id

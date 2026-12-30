@@ -385,6 +385,7 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
     assert runtime._chat_history[0].metadata.get("blocked_reply_target_id") == expected_target
     if partial_delivery:
         assert payload["partial_delivery"] is True
+        assert runtime._chat_history[0].metadata["partial_delivery"] is True
     runtime._reset_consecutive_wait_count.assert_not_called()
     if reason:
         assert paused and engine._cycle_end_for_pause_tool(pause).reason == "reply_delivery_blocked"

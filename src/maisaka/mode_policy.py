@@ -27,10 +27,10 @@ def is_repeated_blocked_request(history: Sequence[LLMContextMessage], current: S
     blocked_id = None
     for entry in reversed(history):
         if isinstance(entry, ToolResultMessage) and entry.tool_name == "reply":
-            if entry.success:
+            # 部分送达也会返回失败。只有未执行等没有投递结果的回执可以跳过。
+            if entry.success or entry.metadata.get("partial_delivery"):
                 return False
-            if not blocked_id:
-                blocked_id = entry.metadata.get("blocked_reply_target_id")
+            blocked_id = blocked_id or entry.metadata.get("blocked_reply_target_id")
         if not isinstance(entry, SessionBackedMessage):
             continue
         previous = entry.original_message

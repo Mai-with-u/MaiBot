@@ -213,6 +213,8 @@ async def test_reply_target_skips_guided_reply_after_late_user_message_insertion
     "case",
     [
         "repeat",
+        "skipped_after_blocked",
+        "partial_after_blocked",
         "redelivery",
         "other_user",
         "other_text",
@@ -256,7 +258,22 @@ async def test_repeated_at_after_rejection_only_hints_the_new_request(
         success=case == "sent",
         metadata={"blocked_reply_target_id": "unrelated" if case == "other_target" else old.message_id},
     )
-    history: List[LLMContextMessage] = [old, result, current]
+    history: List[LLMContextMessage] = [old, result]
+    if case in {"skipped_after_blocked", "partial_after_blocked"}:
+        skipped = case == "skipped_after_blocked"
+        history.append(
+            ToolResultMessage(
+                content="未执行" if skipped else "部分送达",
+                timestamp=now + timedelta(seconds=3),
+                tool_call_id="later",
+                logical_turn_id="previous" if skipped else "background",
+                tool_name="reply",
+                success=False,
+                metadata={} if skipped else {"pause_execution": True, "partial_delivery": True},
+            )
+        )
+    history.append(current)
+    original_history = list(history)
     engine = _planner_with_history(monkeypatch, history, group=case != "private")
     await engine._run_planner_request(
         trigger_message=current.original_message,
@@ -268,11 +285,11 @@ async def test_repeated_at_after_rejection_only_hints_the_new_request(
     call = cast(AsyncMock, engine._run_interruptible_planner).await_args
     assert call is not None
     reminders = call.kwargs["tail_user_messages"]
-    if case == "repeat":
+    if case in {"repeat", "skipped_after_blocked"}:
         assert len(reminders) == 1
         alias = to_display_message_id(current.message_id)
         assert reminders == [load_prompt("planner_repeated_request", msg_id=alias).strip()]
         assert alias in reminders[0] and current.original_message.message_id not in reminders[0]
     else:
         assert reminders == []
-    assert history == [old, result, current]
+    assert history == original_history
