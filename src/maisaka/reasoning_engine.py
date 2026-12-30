@@ -61,7 +61,7 @@ from src.maisaka.builtin_tool import (
     is_builtin_tool_in_action_stage,
 )
 from .chat_loop_service import ChatResponse
-from .mode_policy import build_consecutive_wait_reminders
+from .mode_policy import build_consecutive_wait_reminders, is_repeated_blocked_request
 from .reply_supplement import ReplySupplement, generate_reply_supplement
 from .tool_result_condenser import condense_tool_result, should_condense_tool_result
 from src.maisaka.visual.chat_history_refresher import (
@@ -102,6 +102,7 @@ from src.maisaka.monitor.events import (
     emit_planner_snapshot,
 )
 from src.maisaka.memory.person_profile import build_person_profile_injection_messages
+from src.maisaka.context.message_id_alias import to_display_message_id
 from src.maisaka.context.planner_messages import build_planner_user_prefix_from_session_message
 from src.maisaka.visual.mode_utils import resolve_enable_visual_planner
 
@@ -813,10 +814,20 @@ class MaisakaReasoningEngine:
             selected_history = [*selected_history, jargon_reference_message]
         injected_user_messages = await self._build_planner_injected_user_messages(
             profile_message=trigger_message,
-            source_messages=source_messages,
+            source_messages=source_messages or [trigger_message],
             round_text=round_text,
             context_timings=context_timings,
         )
+        reminders = build_consecutive_wait_reminders(self._runtime._consecutive_wait_count)
+        # 定时唤醒也会带上上一条 trigger_message，只有本批新入站的消息才可能是用户重发。
+        if (
+            round_index == 0
+            and source_messages
+            and self._runtime.chat_stream.is_group_session
+            and is_repeated_blocked_request(selected_history, trigger_message)
+        ):
+            msg_id = to_display_message_id(trigger_message.message_id)
+            reminders.append(load_prompt("planner_repeated_request", msg_id=msg_id).strip())
         if not resolve_enable_visual_planner():
             await asyncio.to_thread(
                 log_pending_image_recognition_before_text_planner,
@@ -865,7 +876,7 @@ class MaisakaReasoningEngine:
                 on_private_screen=mark_private_screen,
                 deferred_tools_reminder=deferred_tools_reminder,
                 injected_user_messages=injected_user_messages or None,
-                tail_user_messages=build_consecutive_wait_reminders(self._runtime._consecutive_wait_count),
+                tail_user_messages=reminders,
                 tool_definitions=action_tool_definitions,
                 tool_provider_types=action_tool_provider_types,
                 preselected_history=(selected_history, selection_reason),
@@ -1289,7 +1300,7 @@ class MaisakaReasoningEngine:
                             self._runtime._start_planner_continuation()
                             await self._run_planner_request(
                                 trigger_message=trigger_message,
-                                source_messages=cached_messages or [trigger_message],
+                                source_messages=cached_messages,
                                 round_index=round_index,
                                 round_text=round_text,
                                 state=state,

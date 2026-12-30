@@ -2,17 +2,25 @@
 
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import cast
+from typing import List, cast
 from unittest.mock import AsyncMock, Mock
 import asyncio
 
 import pytest
 
 from src.chat.message_receive.message import SessionMessage
+from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
 from src.common.data_models.message_component_data_model import MessageSequence
+from src.common.prompt_i18n import load_prompt
 from src.maisaka import reasoning_engine
 from src.maisaka.chat_loop_service import ChatResponse
-from src.maisaka.context.messages import ContentContextMessage, LLMContextMessage, SessionBackedMessage
+from src.maisaka.context.message_id_alias import to_display_message_id
+from src.maisaka.context.messages import (
+    ContentContextMessage,
+    LLMContextMessage,
+    SessionBackedMessage,
+    ToolResultMessage,
+)
 from src.maisaka.reasoning_engine import CycleRuntimeState, MaisakaReasoningEngine, TurnStartContext
 from src.maisaka.runtime import MaisakaHeartFlowChatting, PlannerInterruptController
 
@@ -143,17 +151,14 @@ async def test_first_round_merges_pending_messages_into_cached_messages(monkeypa
     assert call.kwargs["trigger_message"] is late
 
 
-@pytest.mark.asyncio
-async def test_reply_target_skips_guided_reply_after_late_user_message_insertion(
+def _planner_with_history(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime(2026, 1, 1)
-    late = _make_backed_message("late", now + timedelta(seconds=1), source_kind="user")
-    sent = _make_backed_message("sent", now + timedelta(seconds=2), source_kind="guided_reply")
-
+    history: List[LLMContextMessage],
+    *,
+    group: bool,
+) -> MaisakaReasoningEngine:
     engine = object.__new__(MaisakaReasoningEngine)
     engine._force_reply_without_tools = False
-    history: list[LLMContextMessage] = []
     engine._runtime = cast(
         MaisakaHeartFlowChatting,
         SimpleNamespace(
@@ -161,7 +166,7 @@ async def test_reply_target_skips_guided_reply_after_late_user_message_insertion
             log_prefix="[测试]",
             _chat_history=history,
             _max_context_size=100,
-            chat_stream=SimpleNamespace(is_group_session=False),
+            chat_stream=SimpleNamespace(is_group_session=group),
             _chat_loop_service=SimpleNamespace(select_llm_context_messages=lambda h, **kw: (list(h), "test")),
             _cycle_counter=1,
             _consecutive_wait_count=0,
@@ -174,6 +179,18 @@ async def test_reply_target_skips_guided_reply_after_late_user_message_insertion
     engine._emit_flow_step = AsyncMock()
     engine._run_interruptible_planner = AsyncMock(return_value=_make_empty_chat_response())
     monkeypatch.setattr(reasoning_engine, "resolve_enable_visual_planner", lambda: True)
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_reply_target_skips_guided_reply_after_late_user_message_insertion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 1, 1)
+    late = _make_backed_message("late", now + timedelta(seconds=1), source_kind="user")
+    sent = _make_backed_message("sent", now + timedelta(seconds=2), source_kind="guided_reply")
+    history: List[LLMContextMessage] = []
+    engine = _planner_with_history(monkeypatch, history, group=False)
 
     engine._insert_chat_history_message(sent)
     assert engine._insert_chat_history_message(late) == 0
@@ -189,3 +206,73 @@ async def test_reply_target_skips_guided_reply_after_late_user_message_insertion
     )
 
     assert state.reply_target_message is late.original_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "repeat",
+        "redelivery",
+        "other_user",
+        "other_text",
+        "no_at",
+        "timer",
+        "next_round",
+        "sent",
+        "other_target",
+        "notify",
+        "other_chat",
+        "private",
+        "empty",
+    ],
+)
+async def test_repeated_at_after_rejection_only_hints_the_new_request(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    now = datetime(2026, 1, 1)
+    old = _make_backed_message("original", now)
+    current = _make_backed_message(
+        "original" if case == "redelivery" else "new-platform-message-id", now + timedelta(seconds=20)
+    )
+    for entry in (old, current):
+        user = "other" if entry is current and case == "other_user" else "sender"
+        entry.original_message.message_info = MessageInfo(user_info=UserInfo(user_id=user, user_nickname="群友"))
+        entry.original_message.processed_plain_text = (
+            "新话题" if entry is current and case == "other_text" else "收到请回复"
+        )
+        entry.original_message.is_at = entry is old or case != "no_at"
+    current.original_message.is_notify = case == "notify"
+    if case == "other_chat":
+        current.original_message.session_id = "other"
+    if case == "empty":
+        old.original_message.processed_plain_text = current.original_message.processed_plain_text = " "
+    result = ToolResultMessage(
+        content="{}",
+        timestamp=now + timedelta(seconds=2),
+        tool_call_id="call",
+        logical_turn_id="previous",
+        tool_name="reply",
+        success=case == "sent",
+        metadata={"blocked_reply_target_id": "unrelated" if case == "other_target" else old.message_id},
+    )
+    history: List[LLMContextMessage] = [old, result, current]
+    engine = _planner_with_history(monkeypatch, history, group=case != "private")
+    await engine._run_planner_request(
+        trigger_message=current.original_message,
+        source_messages=[] if case == "timer" else [current.original_message],
+        round_index=1 if case == "next_round" else 0,
+        round_text="测试",
+        state=CycleRuntimeState(),
+    )
+    call = cast(AsyncMock, engine._run_interruptible_planner).await_args
+    assert call is not None
+    reminders = call.kwargs["tail_user_messages"]
+    if case == "repeat":
+        assert len(reminders) == 1
+        alias = to_display_message_id(current.message_id)
+        assert reminders == [load_prompt("planner_repeated_request", msg_id=alias).strip()]
+        assert alias in reminders[0] and current.original_message.message_id not in reminders[0]
+    else:
+        assert reminders == []
+    assert history == [old, result, current]

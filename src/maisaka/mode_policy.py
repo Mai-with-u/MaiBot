@@ -1,8 +1,10 @@
 """Maisaka Planner-only 模式策略。"""
 
-from typing import List
+from typing import List, Sequence
 
+from src.chat.message_receive.message import SessionMessage
 from src.common.prompt_i18n import load_prompt
+from src.maisaka.context.messages import LLMContextMessage, SessionBackedMessage, ToolResultMessage
 
 
 def build_consecutive_wait_reminders(consecutive_wait_count: int) -> List[str]:
@@ -11,3 +13,36 @@ def build_consecutive_wait_reminders(consecutive_wait_count: int) -> List[str]:
     if consecutive_wait_count < 3:
         return []
     return [load_prompt("maisaka_wait_reminder").strip()]
+
+
+def is_repeated_blocked_request(history: Sequence[LLMContextMessage], current: SessionMessage) -> bool:
+    """判断同一用户是否用新的 @ 消息重发了上次未能回复的请求。"""
+    if (
+        not current.is_at
+        or current.is_notify
+        or not current.message_id
+        or not (current.processed_plain_text or "").strip()
+    ):
+        return False
+    blocked_id = None
+    for entry in reversed(history):
+        if isinstance(entry, ToolResultMessage) and entry.tool_name == "reply":
+            if entry.success:
+                return False
+            if not blocked_id:
+                blocked_id = entry.metadata.get("blocked_reply_target_id")
+        if not isinstance(entry, SessionBackedMessage):
+            continue
+        previous = entry.original_message
+        if previous is current or previous.is_notify:
+            continue
+        return (
+            entry.source_kind == "user"
+            and previous.is_at
+            and previous.message_id == blocked_id
+            and previous.message_id != current.message_id
+            and previous.session_id == current.session_id
+            and previous.message_info.user_info.user_id == current.message_info.user_info.user_id
+            and previous.processed_plain_text == current.processed_plain_text
+        )
+    return False

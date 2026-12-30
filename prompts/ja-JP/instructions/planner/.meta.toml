@@ -1,3 +1,8 @@
+[planner_repeated_request]
+display_name = "返信が届かなかった依頼の再送通知"
+advanced = true
+description = "同じユーザーが再度メンションして依頼を再送した場合に、新しいメッセージとして判断するよう促します。"
+
 [planner_reply_capabilities]
 display_name = "Planner の返信機能"
 advanced = true
