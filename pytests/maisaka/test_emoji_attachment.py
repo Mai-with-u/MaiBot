@@ -293,7 +293,7 @@ async def test_backfill_trims_extra_model_tags_and_rejects_invalid_tags(monkeypa
     monkeypatch.setattr(semantic_match, "_index_path", tmp_path / "emoji.sqlite3")
     monkeypatch.setattr(semantic_match, "_config_key", lambda: None)
     monkeypatch.setattr(semantic_match, "_backfill_cursor", 0)
-    monkeypatch.setattr(semantic_match, "_is_vlm_task_configured", lambda: True)
+    monkeypatch.setattr(semantic_match.config_manager, "is_vlm_task_configured", lambda: True)
     monkeypatch.setattr(
         semantic_match,
         "emoji_manager",
