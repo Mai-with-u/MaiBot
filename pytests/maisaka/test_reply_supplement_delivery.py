@@ -383,6 +383,8 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
             ("第二段", False),
         ]
         assert runtime._chat_history[0].metadata["sent_message_ids"] == ["sent"]
+        assert runtime._chat_history[0].metadata["monitor_detail"]["output_text"] == "第一段"
+        assert delivery.generation.text_fragments == payload["reply_segments"] == ["第一段"]
     else:
         assert payload["send_results"][0]["success"] is False
     expected_target = args.get("msg_id") if reason and not partial_delivery else None

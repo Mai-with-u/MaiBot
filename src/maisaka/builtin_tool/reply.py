@@ -1083,6 +1083,16 @@ async def _execute_reply(
             metadata=reply_metadata,
         )
 
+    # 部分送达时，监控只展示已发出的分段，send_results 仍保留每次投递的结果。
+    delivered_segments = [receipt["segment"] for receipt in send_results if receipt["success"]]
+    if delivered_segments and delivered_segments != reply_segments:
+        reply_segments = delivered_segments
+        combined_reply_text = "".join(reply_segments)
+        reply_result.completion.response_text = combined_reply_text
+        reply_result.text_fragments = reply_segments
+        reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
+        reply_metadata.update(_build_monitor_metadata(reply_result, extension_execution.reply_id))
+
     # 前段正文已送达时，后续分段的明确拒绝仍需结束当前回合。
     if blocked_reason or not primary_sent:
         if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
@@ -1101,7 +1111,7 @@ async def _execute_reply(
                 error_message, guidance = _BLOCKED_DELIVERY_REASONS[blocked_reason]
                 reply_metadata["pause_execution"] = True
                 content.update(error_code=blocked_reason, guidance=guidance)
-            if partial_delivery or any(receipt["success"] for receipt in send_results):
+            if partial_delivery or delivered_segments:
                 content["partial_delivery"] = True
                 reply_metadata["partial_delivery"] = True
                 content["guidance"] = "已有部分内容送达，不要重复发送整条回复。"
@@ -1114,15 +1124,6 @@ async def _execute_reply(
                 structured_content=content,
                 metadata=reply_metadata,
             )
-
-    delivered_segments = [receipt["segment"] for receipt in send_results if receipt["success"]]
-    if delivered_segments != reply_segments:
-        reply_segments = delivered_segments
-        combined_reply_text = "".join(reply_segments)
-        reply_result.completion.response_text = combined_reply_text
-        reply_result.text_fragments = reply_segments
-        reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
-        reply_metadata.update(_build_monitor_metadata(reply_result, extension_execution.reply_id))
 
     bot_name = config_module.global_config.bot.nickname.strip() or "MaiSaka"
     if target_message is None or is_bot_self(
