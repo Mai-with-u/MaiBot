@@ -30,6 +30,7 @@ from src.maisaka.builtin_tool.context import (
     ResolvedReplyAttachments,
 )
 from src.maisaka.context.messages import ReferenceMessage, SessionBackedMessage
+from src.maisaka.runtime import MaisakaHeartFlowChatting
 from src.platform_io import DeliveryBatch, DeliveryReceipt, DeliveryStatus, RouteKey
 from src.platform_io.drivers.plugin_driver import PluginPlatformDriver
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
@@ -353,8 +354,11 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
     runtime.expand_message_id_aliases = dict
     runtime.find_source_message_by_id = Mock(return_value=delivery.target)
     runtime.is_action_tool_currently_available = lambda _: True
-    runtime._reset_consecutive_wait_count = Mock()
-    runtime._enter_stop_state = Mock()
+    runtime._consecutive_wait_count = 3
+    runtime._STATE_STOP = "stop"
+    runtime._reset_consecutive_wait_count = partial(MaisakaHeartFlowChatting._reset_consecutive_wait_count, runtime)
+    runtime._enter_stop_state = partial(MaisakaHeartFlowChatting._enter_stop_state, runtime)
+    runtime._end_logical_turn = Mock()
     runtime._end_planner_continuation = Mock()
     runtime._message_turn_scheduler = Mock()
     engine = reasoning_engine.MaisakaReasoningEngine(runtime)
@@ -384,6 +388,7 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
     assert isinstance(first, FunctionCallOutputItem)
     if scenario == "another_route_sent":
         assert first.success and not paused
+        assert runtime._consecutive_wait_count == 0
         assert runtime._chat_history[0].metadata["sent_message_ids"] == ["other"]
         runtime._message_turn_scheduler.suppress_current_silence_check.assert_not_called()
         return
@@ -411,7 +416,7 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
     else:
         assert "partial_delivery" not in payload
         assert "partial_delivery" not in runtime._chat_history[0].metadata
-    runtime._reset_consecutive_wait_count.assert_not_called()
+    assert runtime._consecutive_wait_count == 3
     if reason:
         assert paused and engine._cycle_end_for_pause_tool(pause).reason == "reply_delivery_blocked"
         runtime._message_turn_scheduler.suppress_current_silence_check.assert_called_once()
@@ -421,13 +426,14 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
             assert "本轮不再重试" in payload["guidance"] and "新消息" in payload["guidance"]
         assert [entry.tool_call_id for entry in runtime._chat_history] == ["first", "second"]
         assert "未执行" in runtime._chat_history[1].content
-        runtime._enter_stop_state.assert_called_once()
+        assert runtime._agent_state == runtime._STATE_STOP
+        runtime._end_logical_turn.assert_called_once()
     else:
         assert not paused
         assert "pause_execution" not in runtime._chat_history[0].metadata
         assert "error_code" not in payload
         runtime._message_turn_scheduler.suppress_current_silence_check.assert_not_called()
-        runtime._enter_stop_state.assert_not_called()
+        runtime._end_logical_turn.assert_not_called()
 
 
 @pytest.mark.asyncio

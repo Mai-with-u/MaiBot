@@ -558,11 +558,10 @@ class MaisakaReasoningEngine:
             return False
 
         if self.passive_replyer_enabled and planner_content:
-            await self._reply_from_planner_content(planner_content, cycle_detail, state)
-            self._end_planner_no_tool_cycle(
-                planner_extra_lines,
-                status_line=f"状态：{state.cycle_end.detail}",
-            )
+            sent = await self._reply_from_planner_content(planner_content, cycle_detail, state)
+            self._runtime._end_planner_continuation()
+            self._runtime._enter_stop_state(reset_wait_count=sent)
+            planner_extra_lines.append(f"状态：{state.cycle_end.detail}")
             return True
 
         if self.passive_replyer_enabled:
@@ -590,8 +589,8 @@ class MaisakaReasoningEngine:
         content: str,
         cycle_detail: CycleDetail,
         state: CycleRuntimeState,
-    ) -> None:
-        """把最终正文作为指导执行一次回复，不追加虚构的工具调用或工具结果。"""
+    ) -> bool:
+        """把最终正文作为指导执行一次回复并返回是否成功，不追加虚构的工具调用或工具结果。"""
 
         started_at = time.time()
         execution_id = uuid.uuid4().hex
@@ -692,7 +691,7 @@ class MaisakaReasoningEngine:
                     else f"上一轮回复正文已发送，未发送的补充内容：{failed_content}。"
                 )
             state.cycle_end = CycleEnd("planner_reply_end", "回复完成，已结束本轮思考。")
-            return
+            return True
 
         pause_execution = result.metadata.get("pause_execution")
         if pause_execution or result.metadata.get("partial_delivery"):
@@ -715,6 +714,7 @@ class MaisakaReasoningEngine:
         else:
             logger.error(f"{self._runtime.log_prefix} Planner 正文触发回复失败：{summary}")
             state.cycle_end = CycleEnd("planner_reply_failed", f"回复失败，已结束本轮思考：{summary}")
+        return False
 
     async def _emit_planner_progress(
         self,
@@ -2542,7 +2542,7 @@ class MaisakaReasoningEngine:
         if pause_tool_name == "reply":
             self._runtime._end_planner_continuation()
             self._runtime._message_turn_scheduler.suppress_current_silence_check()
-            self._runtime._enter_stop_state()
+            self._runtime._enter_stop_state(reset_wait_count=False)
         if pause_tool_name:
             return True, pause_tool_name, tool_result_summaries, tool_monitor_results
         if reply_pause:
