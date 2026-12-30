@@ -1032,7 +1032,7 @@ async def _execute_reply(
                     sync_to_maisaka_history=True,
                     maisaka_source_kind="guided_reply",
                     raise_on_hook_abort=not attachment_only,
-                    on_delivery_failure=None if attachment_only else record_delivery_failure,
+                    on_delivery_failure=record_delivery_failure,
                 )
                 if sent_message is None:
                     send_results.append(
@@ -1050,7 +1050,8 @@ async def _execute_reply(
                             attachment_types[part.format_name] for part in reply_sequence.components
                             if part.format_name in attachment_types
                         ] or ["附件"])
-                        continue
+                        if not blocked_reason:
+                            continue
                     break
                 if not attachment_only:
                     primary_sent = True

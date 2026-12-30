@@ -2,7 +2,7 @@ from datetime import datetime
 from functools import partial
 from maibot_sdk.context import PluginContext
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, cast
+from typing import Any, Callable, Dict, Optional, cast
 from unittest.mock import AsyncMock, Mock
 
 import json
@@ -648,8 +648,11 @@ async def test_label_only_mentions_without_media_returns_strip_receipt(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_label_only_partial_attachment_delivery_failure_is_reported(monkeypatch, delivery):
-    """纯标签回复的附件存在投递失败时如实返回失败，不因部分送达而豁免。"""
+@pytest.mark.parametrize("blocked_at", [None, 1, 2])
+async def test_label_only_attachment_delivery_failure_is_reported(
+    monkeypatch: pytest.MonkeyPatch, delivery: SimpleNamespace, blocked_at: Optional[int]
+) -> None:
+    """纯附件被明确拒绝时停止后续发送，普通附件失败只报告投递结果。"""
     monkeypatch.setattr(
         reply, "_invoke_before_post_process_hook",
         AsyncMock(return_value=("[表情包: 开心]", {
@@ -675,15 +678,30 @@ async def test_label_only_partial_attachment_delivery_failure_is_reported(monkey
         )
         return reply_supplement.resolve_supplement(plan, resources, {})
 
-    delivery.send.side_effect = [_sent_message("first"), None]
+    async def send_attachment(
+        *, on_delivery_failure: Optional[Callable[[DeliveryBatch], None]], **kwargs: object
+    ) -> Optional[SessionMessage]:
+        if delivery.send.await_count == blocked_at:
+            route = RouteKey(platform="qq", account_id="bot")
+            receipt = DeliveryReceipt("image", route, DeliveryStatus.FAILED, metadata={"failure_reason": "bot_muted"})
+            if on_delivery_failure is not None:
+                on_delivery_failure(DeliveryBatch("image", route, [receipt]))
+            return None
+        return _sent_message("first") if delivery.send.await_count == 1 else None
+
+    delivery.send.side_effect = send_attachment
 
     result = await reply.execute_reply(
         BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "发言指导", "msg_id": "incoming"},
         call_id="reply", target_message=delivery.target, supplement_runner=supplement_runner,
     )
 
-    assert delivery.send.await_count == 2
+    assert delivery.send.await_count == (blocked_at or 2)
     assert not result.success
+    assert result.metadata.get("partial_delivery", False) is (blocked_at != 1)
+    assert result.metadata.get("pause_execution", False) is (blocked_at is not None)
+    if blocked_at is not None:
+        assert result.structured_content["error_code"] == "bot_muted"
 
 
 @pytest.mark.asyncio
