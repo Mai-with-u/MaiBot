@@ -70,7 +70,7 @@ def _normalize_xml_tag(match: re.Match[str]) -> str:
 def _parse_argument(node: ElementTree.Element, schema: Dict[str, Any]) -> Any:
     """按 Schema 解析 XML 参数；对象支持子标签，数组支持 item 子标签。"""
 
-    text = node.text or ""
+    text = (node.text or "").strip()
     if len(node):
         if text.strip() or any((child.tail or "").strip() for child in node):
             raise TextToolCallError(f"参数 {node.tag} 的子标签间不能混入正文")
