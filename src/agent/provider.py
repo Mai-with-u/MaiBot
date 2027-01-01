@@ -21,21 +21,44 @@ from .service import AgentService, agent_service
 CHAT_TOOLS = {"agent_talk", "agent_status", "agent_cancel"}
 
 
-def tool_specs() -> List[ToolSpec]:
+def tool_specs(*, include_inbound_files: bool = True) -> List[ToolSpec]:
+    talk_description = (
+        "与独立 Agent 双向图文传话，并支持 Agent 向聊天回传文件。普通聊天 target 留空；"
+        "Agent 回信填写 agent_chats 返回的真实 session_id。回执表示入队并触发 Planner，不代表已经向 IM 发言。"
+        if include_inbound_files
+        else "与独立 Agent 双向图文传话。普通聊天 target 留空；"
+        "Agent 回信填写 agent_chats 返回的真实 session_id。回执表示入队并触发 Planner，不代表已经向 IM 发言。"
+    )
+    talk_properties: Dict[str, Any] = {
+        "text": {
+            "type": "string",
+            "description": "传话正文；与 images/files 至少填写一项。"
+            if include_inbound_files
+            else "传话正文；与 images 至少填写一项。",
+        },
+        "target": {"type": "string"},
+        "images": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "普通聊天填写当前带图消息 ID 或图片 hash；Agent 填工作目录图片路径。",
+        },
+    }
+    if include_inbound_files:
+        talk_properties["files"] = {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "仅 Agent 回传文件时填写：Agent 工作目录内的文件路径、data:<mime>;name=<文件名>;base64,..."
+                "（单条及单次调用合计不超过 2 MiB）或公开 HTTP(S) 文件链接。"
+                "附件仅登记到目标聊天，不会自动发送，需由聊天 Planner 调用 files_send 交付。"
+            ),
+        }
     definitions = [
         (
             "agent_talk",
-            "与独立 Agent 双向图文传话。普通聊天 target 留空；Agent 回信填写 agent_chats 返回的真实 session_id。回执表示入队并触发 Planner，不代表已经向 IM 发言。",
-            {
-                "text": {"type": "string"},
-                "target": {"type": "string"},
-                "images": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "普通聊天填写当前带图消息 ID 或图片 hash；Agent 填工作目录图片路径。",
-                },
-            },
-            ["text"],
+            talk_description,
+            talk_properties,
+            [],
         ),
         (
             "agent_status",
@@ -133,7 +156,7 @@ class AgentToolProvider:
         trusted = context is not None and context.session_id == self.service.agent_id
         can_reset = self._can_reset_session(context)
         tools = []
-        for spec in tool_specs():
+        for spec in tool_specs(include_inbound_files=trusted):
             if not trusted:
                 if spec.name == "agent_reset_session":
                     if not can_reset:
@@ -165,12 +188,23 @@ class AgentToolProvider:
                 self.service.require_owner(context.session_id)
             result: Dict[str, Any]
             if name == "agent_talk":
+                raw_text = args.get("text", "")
+                if raw_text is None:
+                    raw_text = ""
+                if not isinstance(raw_text, str):
+                    raise ValueError("text 必须为字符串。")
+                raw_target = args.get("target", "")
+                if raw_target is None:
+                    raw_target = ""
+                if not isinstance(raw_target, str):
+                    raise ValueError("target 必须为字符串。")
                 result = await messaging.tell(
                     self.service,
                     context.session_id,
-                    args["text"],
-                    args.get("target", ""),
-                    args.get("images", []),
+                    raw_text,
+                    raw_target,
+                    args.get("images"),
+                    args.get("files"),
                 )
             elif name == "agent_status":
                 result = self.service.status(chat_id=None if trusted else context.session_id)

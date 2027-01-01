@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pathlib import Path
 from threading import Lock
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import asyncio
 import shutil
@@ -12,11 +13,14 @@ from src.common.runtime_loop import run_on_main_loop
 from src.plugin_market import service as market_service
 from src.plugin_market.errors import MarketError
 from src.plugin_market.releases import PluginRelease, PluginReleaseEntry
+from src.plugin_runtime.runner.manifest_validator import ManifestValidator
 from src.webui.services.git_mirror_service import (
     apply_fetched_plugin_update,
     clone_repository,
     fetch_repository_updates,
     finish_plugin_update,
+    validate_direct_git_url,
+    validate_git_branch,
 )
 from src.webui.services.plugin_config_service import collect_installed_plugins, get_installed_plugins_payload
 
@@ -26,14 +30,16 @@ from .release_install import (
     build_plugin_work_path,
     commit_plugin_candidate,
     install_release,
+    preserve_plugin_user_files,
     read_release_receipt,
     replace_plugin_directory,
     run_stopped_plugin_update,
     stop_plugin_runtime,
 )
-from .schemas import InstallPluginRequest, UninstallPluginRequest, UpdatePluginRequest
+from .schemas import InstallGitPluginRequest, InstallPluginRequest, UninstallPluginRequest, UpdatePluginRequest
 from .support import (
     get_plugin_candidate_paths,
+    get_plugins_dir,
     is_plugin_install_residue,
     load_manifest_json,
     parse_repository_url,
@@ -310,7 +316,7 @@ async def _clone_branch(
         repo=repo,
         target_path=candidate,
         branch=request.branch,
-        custom_url=None if "github.com" in repo_url else repo_url,
+        custom_url=None if (urlsplit(repo_url).hostname or "").lower() == "github.com" else repo_url,
         depth=1,
         operation=operation,
         plugin_id=request.plugin_id,
@@ -397,6 +403,125 @@ async def _update_non_git_plugin(
 @router.post("/install")
 async def install_plugin(request: InstallPluginRequest) -> Dict[str, Any]:
     return await _install_or_update_plugin(request)
+
+
+@router.post("/install-git")
+async def install_plugin_git(request: InstallGitPluginRequest) -> Dict[str, Any]:
+    """从自定义 HTTP/HTTPS Git 仓库克隆并安装或覆盖更新插件（覆盖时保留配置与数据）。"""
+    from src.plugin_runtime.integration import get_plugin_runtime_manager
+
+    validated_url = validate_direct_git_url(request.repository_url)
+    _, owner, repo = parse_repository_url(validated_url)
+    normalized_branch = request.branch.strip() or None if isinstance(request.branch, str) else None
+    if normalized_branch is not None:
+        normalized_branch = validate_git_branch(normalized_branch)
+
+    plugins_root = await asyncio.to_thread(get_plugins_dir)
+    candidate = await asyncio.to_thread(build_plugin_work_path, plugins_root / "git_install", ".update_tmp")
+
+    await update_progress(
+        stage="loading",
+        progress=15,
+        message=f"准备克隆 Git 仓库: {owner}/{repo}",
+        operation="install",
+    )
+    clone_result = await clone_repository(
+        owner=owner,
+        repo=repo,
+        target_path=candidate,
+        branch=normalized_branch,
+        custom_url=validated_url,
+        depth=1,
+        operation="install",
+    )
+
+    try:
+        await asyncio.to_thread(_check_tree, candidate)
+        validator = ManifestValidator(log_errors=False)
+        parsed_manifest = await asyncio.to_thread(validator.load_from_plugin_path, candidate)
+        if parsed_manifest is None:
+            raise HTTPException(status_code=400, detail=f"插件校验失败：{'；'.join(validator.errors)}")
+        plugin_id = validate_plugin_id(parsed_manifest.id)
+        raw_manifest = await asyncio.to_thread(_read_required_manifest, candidate)
+        await asyncio.to_thread(_get_plugin_operation_paths, plugin_id)
+    except Exception:
+        if await asyncio.to_thread(candidate.exists):
+            await asyncio.to_thread(remove_tree, candidate)
+        raise
+
+    async def finalize_git_install() -> Dict[str, Any]:
+        reserve_operation = "update" if request.overwrite else "install"
+        async with _exclusive_plugin_operation(plugin_id, reserve_operation) as (resolved_paths, installed):
+            target = resolved_paths[0]
+            if installed is not None and not request.overwrite:
+                raise HTTPException(status_code=409, detail=f"插件 {plugin_id} 已安装，请勾选覆盖更新或直接更新")
+
+            updating = installed is not None
+            operation = "update" if updating else "install"
+            previous = installed if updating else await asyncio.to_thread(_install_residue, resolved_paths)
+            manager = get_plugin_runtime_manager()
+
+            async def replace_and_reload() -> None:
+                def swap_directories() -> Path:
+                    if updating and previous is not None:
+                        _check_tree(previous)
+                        preserve_plugin_user_files(previous, candidate)
+                    elif previous is not None:
+                        if not is_plugin_install_residue(previous):
+                            raise HTTPException(status_code=409, detail="下载期间插件目标目录已改变")
+                        _restore_known_user_files(previous, candidate)
+                    backup = build_plugin_work_path(target, ".update_backups")
+                    replace_plugin_directory(candidate, target, previous, backup)
+                    return backup
+
+                if updating and previous is not None:
+                    async def swap_existing() -> None:
+                        await asyncio.to_thread(swap_directories)
+
+                    await run_stopped_plugin_update(
+                        plugin_id,
+                        reason="git_install_update",
+                        operation=swap_existing,
+                        manager=manager,
+                    )
+                    return
+
+                await asyncio.to_thread(swap_directories)
+                try:
+                    await manager.activate_installed_plugin(plugin_id)
+                except RuntimeError as exc:
+                    raise HTTPException(status_code=409, detail=f"插件文件已安装，但运行时加载失败：{exc}") from exc
+
+            refresh_warning = await _run_catalog_safe_file_update(
+                manager, plugin_id, resolved_paths, replace_and_reload,
+            )
+            action_label = "更新" if updating else "安装"
+            message = f"成功从 Git 仓库{action_label}插件: {parsed_manifest.name} v{parsed_manifest.version}"
+            if refresh_warning is not None:
+                message = f"{message}；{refresh_warning}"
+            await update_progress(
+                stage="success",
+                progress=100,
+                message=message,
+                operation=operation,
+                plugin_id=plugin_id,
+            )
+            payload: Dict[str, Any] = {
+                "success": True,
+                "message": message,
+                "plugin_id": plugin_id,
+                "plugin_name": str(raw_manifest.get("name", parsed_manifest.name)),
+                "version": parsed_manifest.version,
+                "path": str(target),
+                "updated": updating,
+                "branch": clone_result["branch"],
+                "repository_url": validated_url,
+            }
+            if refresh_warning is not None:
+                payload["warnings"] = [refresh_warning]
+            return payload
+
+    return await commit_plugin_candidate(candidate, finalize_git_install())
 
 
 async def _install_from_branch(request: InstallPluginRequest, paths: List[Path]) -> Dict[str, Any]:
@@ -533,10 +658,12 @@ async def _update_from_branch(
 
     # 网络 git fetch 在插件保持在线且无文件锁的情况下执行，保留断连取消能力；
     # 本地对象就绪后，再进入文件更新锁停运插件并执行短暂的工作树切换与重载。
+    branch = request.branch.strip() or None if isinstance(request.branch, str) else None
     target_ref = await fetch_repository_updates(
         repository_path=plugin_path,
-        branch=request.branch,
+        branch=branch,
         remote_url=source_url,
+        direct=request.direct,
     )
 
     runtime_plugin_id = _require_manifest_plugin_id(manifest)

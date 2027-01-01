@@ -11,4 +11,4 @@
 
 确认条件满足后，调用 schedule，设置 action="trigger"，填写当前待办的真实 todo_id、`revision`，并在 evidence 中写清具体依据。不要只口头说已触发，也不要通过修改或重建待办来重复执行。
 
-pending 表示等待触发；`dispatching` 表示程序正在处理；`triggered` 表示已经提醒或任务已入队，事情还不一定做完。做完后调用 complete 归档，状态变成 completed。正在处理、已经触发或失败的事项都不要重复触发；失败时先查原因，再按主人的要求重新安排。
+pending 表示等待触发；`dispatching` 表示程序正在处理；`triggered` 表示已经提醒或任务已入队，事情还不一定做完。做完后调用 complete 归档，状态变成 completed。repeat 不是 none 的事项会自动排好下一次，不要归档，不再需要时用 cancel。正在处理、已经触发或失败的事项都不要重复触发；失败时先查原因，再按主人的要求重新安排。

@@ -16,7 +16,7 @@ from src.plugin_runtime.integration import get_plugin_runtime_manager
 from src.plugin_runtime.runner.manifest_validator import ManifestValidator, PluginManifest
 
 from .management import _reserve_plugin_operation
-from .release_install import run_stopped_plugin_update
+from .release_install import preserve_plugin_user_files, run_stopped_plugin_update
 from .support import (
     get_plugin_candidate_paths,
     get_plugins_dir,
@@ -133,8 +133,9 @@ def _swap_zip_directory(
     existing_paths: List[Path],
     plugins_root: Path,
 ) -> None:
-    """原子替换插件目录，失败时回滚已有目录。"""
+    """原子替换插件目录，覆盖更新时保留配置与数据并在失败时回滚。"""
     if existing_paths:
+        preserve_plugin_user_files(existing_paths[0], candidate)
         backup_dir = Path(tempfile.mkdtemp(prefix=".zip-backup-", dir=plugins_root))
         moved: List[Tuple[Path, Path]] = []
         try:

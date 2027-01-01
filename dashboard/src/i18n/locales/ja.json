@@ -2567,5 +2567,17 @@
     "applied": "現在適用中のバージョン",
     "chooseFromDirectory": "左の一覧から2つ目の Prompt を選択してください",
     "exit": "左右表示を終了"
+  },
+  "emojiMaintenance": {
+    "checkIntervalLabel": "確認間隔（分）",
+    "checkIntervalTitle": "絵文字ライブラリを何分ごとに確認するか。0 で自動確認を無効化",
+    "checkIntervalHint": "0 で自動確認を無効化",
+    "refreshButton": "絵文字ライブラリを更新",
+    "refreshing": "更新中…",
+    "refreshSuccessTitle": "絵文字ライブラリを更新しました",
+    "refreshPartialTitle": "絵文字ライブラリを更新しました（インデックス要再試行）",
+    "refreshSuccessDescription": "更新完了：新規登録 {{registered}} 件、無効な記録を削除 {{removed}} 件、利用可能 {{available}} 件",
+    "refreshBackfillWarning": "。ベクトルインデックスの補完に失敗しました。後ほど再試行してください",
+    "refreshFailed": "絵文字ライブラリの更新に失敗しました"
   }
 }

@@ -27,6 +27,7 @@ from src.common.data_models.message_component_data_model import (
     TextComponent,
     VoiceComponent,
 )
+from src.common.utils.safe_image import open_safe_image
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
     ContextItem,
@@ -62,7 +63,7 @@ def _guess_image_format(image_bytes: bytes) -> Optional[str]:
         return None
 
     try:
-        with PILImage.open(BytesIO(image_bytes)) as image:
+        with open_safe_image(image_bytes) as image:
             return image.format.lower() if image.format else None
     except Exception:
         return None
@@ -75,7 +76,7 @@ def _transcode_first_frame_for_context(image_bytes: bytes, max_side: Optional[in
     照片若转码为 PNG 会耗时数秒阻塞事件循环且体积膨胀数倍；仅含透明信息的首帧编码为 PNG 以保留透明度。
     结果由调用方按图片摘要缓存；无法解码的图片会直接抛出异常，不做静默跳过。
     """
-    with PILImage.open(BytesIO(image_bytes)) as image:
+    with open_safe_image(image_bytes) as image:
         # 多帧图片（如手机相机拍摄的 MPO）只取首帧主图。
         image.seek(0)
         # 转码结果不携带 EXIF 方向信息，先按 EXIF 方向摆正，避免照片转码后发生旋转。
@@ -110,7 +111,7 @@ def _encode_image_for_context(
     if image_format in SUPPORTED_IMAGE_FORMATS:
         if max_side is None:
             return image_format, base64.b64encode(image_bytes).decode("utf-8")
-        with PILImage.open(BytesIO(image_bytes)) as image:
+        with open_safe_image(image_bytes) as image:
             if max(image.size) <= max_side:
                 return image_format, base64.b64encode(image_bytes).decode("utf-8")
 

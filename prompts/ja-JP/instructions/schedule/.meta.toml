@@ -3,3 +3,7 @@ display_name = "予定時刻到来の指示"
 advanced = false
 description = "場面に応じて読み込む指示テンプレート。主要な Prompt とは別に編集します。"
 
+[schedule_due_repeat]
+display_name = "繰り返し予定の時刻到来の指示"
+advanced = false
+description = "場面に応じて読み込む指示テンプレート。主要な Prompt とは別に編集します。"

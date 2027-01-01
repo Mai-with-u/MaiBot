@@ -17,6 +17,12 @@ class InstallPluginRequest(BaseModel):
     version: Optional[str] = Field(None, description="发布版本；latest 表示最新兼容稳定版本")
 
 
+class InstallGitPluginRequest(BaseModel):
+    repository_url: str = Field(..., min_length=1, description="Git 仓库地址（仅支持 http/https）")
+    branch: Optional[str] = Field(None, description="可选分支名称；留空使用仓库默认分支")
+    overwrite: bool = Field(False, description="若插件已安装是否覆盖更新，保留配置与数据")
+
+
 class VersionResponse(BaseModel):
     version: str = Field(..., description="麦麦版本号")
     version_major: int = Field(..., description="主版本号")
@@ -35,6 +41,7 @@ class UpdatePluginRequest(BaseModel):
     repository_url: str = Field("", description="分支安装的仓库 URL；发布版本由索引解析")
     branch: Optional[str] = Field("main", description="分支名称")
     version: Optional[str] = Field(None, description="发布版本；latest 表示最新兼容稳定版本")
+    direct: bool = Field(False, description="是否直接从指定仓库地址拉取，跳过镜像源改写")
 
 
 class UpdatePluginConfigRequest(BaseModel):

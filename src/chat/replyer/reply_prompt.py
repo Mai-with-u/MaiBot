@@ -32,6 +32,7 @@ from src.common.data_models.message_component_data_model import (
 )
 from src.common.i18n import get_locale
 from src.common.utils.math_utils import translate_timestamp_to_human_readable
+from src.common.utils.safe_image import open_safe_image
 from src.config.config import global_config
 from src.llm_models.payload_content.context_item import (
     ContextImagePart,
@@ -74,7 +75,7 @@ MAI_REPLIER_ATTACHMENT_HINTS = {
 
 def _resize_reply_image(part: ContextImagePart, max_side: int) -> ContextImagePart:
     """等比例缩小本次请求的图片，小图保持原样；缩放时取首帧并保留透明度。"""
-    with Image.open(BytesIO(base64.b64decode(part.image_base64, validate=True))) as image:
+    with open_safe_image(base64.b64decode(part.image_base64, validate=True)) as image:
         if max(image.size) <= max_side:
             return part
         # 编码后不携带 EXIF，先摆正照片，再约束长边，极窄图片至少保留一个像素。

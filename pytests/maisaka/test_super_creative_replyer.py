@@ -16,7 +16,13 @@ from src.chat.replyer.document_generator import DocumentReplyGenerator
 from src.chat.replyer.maisaka_generator import MaisakaReplyGenerator, MaisakaReplyContext
 from src.common.data_models.llm_service_data_models import LLMResponseResult
 from src.common.i18n import get_locale, use_locale
-from src.common.prompt_i18n import clear_prompt_cache, extract_prompt_placeholders, load_prompt, load_prompt_template
+from src.common.prompt_i18n import (
+    clear_prompt_cache,
+    extract_prompt_placeholders,
+    get_prompt_template_info,
+    load_prompt,
+    load_prompt_template,
+)
 from src.config.config import global_config
 from src.config.model_configs import ModelInfo
 from src.desktop_pet.service import desktop_pet_service
@@ -164,6 +170,83 @@ def test_reply_intent_is_separate_from_conversation_analysis(replyer):
     assert "本轮回复意图与核心方向" in intent_reasoning
     assert intent in intent_reasoning
     assert "对话局面与关键事实" not in intent_reasoning
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected_header", "expected_footer", "left_quote", "right_quote", "guidance_prefix"),
+    [
+        (
+            "zh-CN",
+            "以下仅代表你自己本轮要表达的意图或草稿，不是对方说过的话，切勿将其当作他人发言来回应",
+            "以上为你本轮自身的回复意图参考，并非对话记录。",
+            "“",
+            "”",
+            "你正在和对方私聊",
+        ),
+        (
+            "en-US",
+            "this is your own planned intent or draft for this turn, NOT something the other party said",
+            "End of your own reply intent reference (not part of the chat log).",
+            '"',
+            '"',
+            "You are chatting privately with someone.",
+        ),
+        (
+            "ja-JP",
+            "以下はあなた自身がこのターンで伝えたい意図または下書きであり、相手の発言ではありません",
+            "以上はあなた自身の返信意図の参考であり、会話履歴ではありません。",
+            "「",
+            "」",
+            "あなたは相手と個別チャットしています。",
+        ),
+    ],
+)
+def test_reply_intent_guidance_declares_self_attribution_without_outer_quotes(
+    replyer: Any,
+    locale: str,
+    expected_header: str,
+    expected_footer: str,
+    left_quote: str,
+    right_quote: str,
+    guidance_prefix: str,
+) -> None:
+    clear_prompt_cache()
+    intent = "（愣了一下，脸慢慢热起来……）\n那回之后……嗯，是有点。\n\n那……你问这个，是嫌我这样不好吗？"
+    with use_locale(locale):
+        assert extract_prompt_placeholders(load_prompt_template("reply_intent_guidance").template) == {"reply_intent"}
+        rendered_block = replyer.generator._build_reply_intent_message(intent)
+        assert expected_header in rendered_block
+        assert expected_footer in rendered_block
+        assert intent in rendered_block
+        assert f"{left_quote}{intent}{right_quote}" not in rendered_block
+
+        replyer.generator.chat_stream = cast(
+            BotChatSession,
+            SimpleNamespace(session_id="private-session", is_group_session=False),
+        )
+        items = replyer.generator._build_reply_request_messages(
+            chat_history=[],
+            reply_message=None,
+            reply_reason="",
+            reply_tool_args={"reply_intent": intent},
+        )
+        user_text = get_item_text(items[1])
+        assert expected_header in user_text
+        assert intent in user_text
+        assert expected_footer in user_text
+        assert guidance_prefix in user_text
+        assert user_text.index(intent) < user_text.index(expected_footer) < user_text.index(guidance_prefix)
+        assert f"{left_quote}{intent}{right_quote}" not in user_text
+
+
+def test_reply_intent_guidance_metadata_registered_for_all_locales() -> None:
+    for locale in ("zh-CN", "en-US", "ja-JP"):
+        clear_prompt_cache()
+        info = get_prompt_template_info("reply_intent_guidance", locale=locale)
+        assert info is not None
+        assert info.metadata.advanced is True
+        assert bool(info.metadata.display_name)
+        assert bool(info.metadata.description)
 
 
 @pytest.mark.parametrize("locale, expected", [

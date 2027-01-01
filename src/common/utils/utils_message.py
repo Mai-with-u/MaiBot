@@ -417,11 +417,9 @@ class MessageUtils:
     def _detect_image_format(image_bytes: bytes) -> str:
         """识别图片格式，失败时使用 png 作为兼容后缀。"""
         try:
-            from PIL import Image as PILImage
+            from src.common.utils.safe_image import open_safe_image
 
-            import io
-
-            with PILImage.open(io.BytesIO(image_bytes)) as image:
+            with open_safe_image(image_bytes) as image:
                 image_format = (image.format or "").lower()
                 if image_format == "jpeg":
                     return "jpg"

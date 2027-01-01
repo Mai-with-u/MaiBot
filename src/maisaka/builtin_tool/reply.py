@@ -1,15 +1,22 @@
 """reply 工具适配与共用回复执行服务。"""
 
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Any, Awaitable, Callable, Dict, List, Optional, Tuple, cast
 
 import asyncio
+import re
 
 from src.chat.message_receive.message import SessionMessage
 from src.chat.replyer.replyer_manager import replyer_manager
 from src.chat.utils.utils import get_bot_account, is_bot_self
 from src.cli.maisaka_cli_sender import CLI_PLATFORM_NAME, render_cli_message
-from src.common.data_models.message_component_data_model import TextComponent, VoiceComponent
+from src.common.data_models.message_component_data_model import (
+    AtComponent,
+    MessageSequence,
+    StandardMessageComponents,
+    TextComponent,
+    VoiceComponent,
+)
 from src.common.data_models.reply_generation_data_models import ReplyGenerationResult, build_reply_monitor_detail
 from src.common.logger import get_logger
 from src.config import config as config_module
@@ -26,6 +33,7 @@ from src.maisaka.context.messages import InternalContextMessage, LLMContextMessa
 from src.maisaka.context.planner_messages import extract_quote_ids_from_message_sequence
 from src.maisaka.quote import decide_quote
 from src.maisaka.scenes.factory import get_scene
+from src.platform_io import DeliveryBatch
 from src.plugin_runtime.host.hook_dispatcher import HookAbortedError, build_hook_abort_tool_result
 from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.host.reply_extensions import (
@@ -42,12 +50,42 @@ if TYPE_CHECKING:
     from src.maisaka.reply_supplement import ReplySupplement
 
 logger = get_logger("maisaka_builtin_reply")
+_BLOCKED_DELIVERY_REASONS = {
+    "bot_muted": "本次发送时机器人被禁言",
+    "proactive_send_not_allowed": "本次主动发言被群权限拒绝",
+}
 _REPLY_TOOL_INTERNAL_ARGUMENTS = {"msg_id", "_reply_id", "_plugin_reply_prompt", "after_reply", "wait_seconds"}
 _DUPLICATE_TARGET_REPLY_REMINDER_ARG = "_duplicate_target_reply_reminder"
 _DUPLICATE_TARGET_REPLY_REMINDER_TEMPLATE = (
     "你刚刚已经回复过这条消息，你刚刚的发言是：“{previous_reply}”\n"
     "你现在想再次回复这条消息，进行补充，注意请不要和之前你的发言重复。"
 )
+
+# 入站表情（message.py 的 _process_emoji_component）与出站表情组件
+# （builtin_tool/context.py 的 load_emoji_attachment）都渲染为「[表情包: 描述]」，
+# 模型会模仿这一形状在回复正文里自编同款标签文字（#2186，提示词层禁令拦不住）。
+# 只做整行匹配剥离；部分包含标签的行（如「好呀[表情包: 开心]」）是正常正文，原样保留。
+_EMOJI_LABEL_TEXT_PATTERN = re.compile(r"\[表情包(?::[^\]]*)?\]")
+
+
+def _strip_model_emoji_label_lines(reply_text: str) -> Tuple[str, int]:
+    """剥离整行都是模型自编表情包标签的回复文本行。
+
+    Returns:
+        Tuple[str, int]: 剥离后的文本与剥离的行数；未剥离时原文原样返回。
+    """
+
+    kept_lines: List[str] = []
+    stripped_line_count = 0
+    for line in reply_text.splitlines():
+        line_text = line.strip()
+        if line_text and _EMOJI_LABEL_TEXT_PATTERN.fullmatch(line_text):
+            stripped_line_count += 1
+            continue
+        kept_lines.append(line)
+    if not stripped_line_count:
+        return reply_text, 0
+    return "\n".join(kept_lines), stripped_line_count
 
 
 def _use_expression_intent() -> bool:
@@ -451,6 +489,7 @@ async def execute_reply(
     call_id: str,
     target_message: Optional[SessionMessage] = None,
     supplement_runner: Optional[Callable[[], Awaitable["ReplySupplement"]]] = None,
+    supplement_target_ids: Optional[AbstractSet[str]] = None,
 ) -> ToolExecutionResult:
     """持有本轮附件任务，失败或取消时回收，禁止任务越过本轮回复。"""
     stream = tool_ctx.runtime.chat_stream
@@ -482,6 +521,7 @@ async def execute_reply(
         return await _execute_reply(
             tool_ctx, arguments, call_id=call_id, bot_user_id=bot_user_id, target_message=target_message,
             supplement_runner=resolve_supplement if task is not None else None,
+            supplement_target_ids=supplement_target_ids,
             start_attachment_resolution=start_attachment_resolution,
         )
     finally:
@@ -507,6 +547,7 @@ async def _execute_reply(
     start_attachment_resolution: Callable[[Dict[str, Any]], asyncio.Task[ResolvedReplyAttachments]],
     target_message: Optional[SessionMessage] = None,
     supplement_runner: Optional[Callable[[], Awaitable["ReplySupplement"]]] = None,
+    supplement_target_ids: Optional[AbstractSet[str]] = None,
 ) -> ToolExecutionResult:
     """共用回复执行入口，保留附件、插件扩展、Hook 和发送统计。
 
@@ -625,6 +666,14 @@ async def _execute_reply(
         schedule["mode"] = "serial"
         return await collect_supplement()
 
+    async def build_reply_history() -> List[LLMContextMessage]:
+        # 并行生成正文时补充器还可能改选目标，同时保护初始目标和快照中的候选消息。
+        if supplement_runner is not None and "reply_supplement" not in preparation_metadata:
+            target_ids = None if supplement_target_ids is None else supplement_target_ids | {target_message_id}
+        else:
+            target_ids = {target_message_id}
+        return await tool_ctx.runtime.build_reply_history(target_message_ids=target_ids)
+
     async def prepare_extensions() -> None:
         await extension_execution.prepare(invocation_arguments.get("plugin_options", {}))
         if extension_execution.targets:
@@ -678,7 +727,7 @@ async def _execute_reply(
             reply_message=target_message if supplement_runner is None else None,
             resolve_reply_target=resolve_reply_target if supplement_runner is not None else None,
             chat_history=replyer_chat_history,
-            reply_history_builder=tool_ctx.runtime.build_reply_history,
+            reply_history_builder=build_reply_history,
             image_recognition_refresher=lambda history: (
                 tool_ctx.runtime._reasoning_engine._refresh_chat_history_visual_placeholders(
                     chat_history=history,
@@ -750,18 +799,84 @@ async def _execute_reply(
             _build_monitor_metadata(reply_result, extension_execution.reply_id),
         )
 
-    try:
-        reply_items = await tool_ctx.post_process_reply_message_items_async(
-            reply_text,
-            resolved_attachments=resolved_attachments,
-            skip_post_process=post_process_options["skip_post_process"],
-            enable_splitter=post_process_options["enable_splitter"],
-            enable_chinese_typo=post_process_options["enable_chinese_typo"],
+    # 在正文进入断句 / 括号清理 / TTS 之前剥离整行匹配的表情包标签文本：
+    # 下沉到发送层会因括号清理与断句改写而拦截不到，且标签会被语音朗读
+    stripped_reply_text, stripped_label_lines = _strip_model_emoji_label_lines(reply_text)
+    if stripped_label_lines:
+        logger.info(
+            f"{tool_ctx.runtime.log_prefix} 剥离模型自编的表情包标签文本 {stripped_label_lines} 行: "
+            f"目标消息编号={target_message_id}"
         )
-        if supplement is not None:
-            reply_items = await supplement.compose(reply_items)
-            if supplement.attachment_failures:
-                record_attachment_failures(supplement.attachment_failures)
+        reply_text = stripped_reply_text
+    label_only_reply = not reply_text.strip()
+
+    try:
+        if label_only_reply:
+            # 正文全部为模型自编的表情包标签：后处理与补充器的交错合并都
+            # 要求非空正文，此处改为仅发送附件；@ 前缀并入首个附件消息
+            resolved = (
+                await resolved_attachments
+                if resolved_attachments is not None
+                else ResolvedReplyAttachments(mentions=[], images=[], emoji=None)
+            )
+            at_components: List[StandardMessageComponents] = list(resolved.mentions)
+            media_components: List[StandardMessageComponents] = list(resolved.images)
+            if resolved.emoji is not None:
+                media_components.append(resolved.emoji)
+            if supplement is not None:
+                for component in await supplement.attachments:
+                    if component is None:
+                        continue
+                    if isinstance(component, AtComponent):
+                        at_components.append(component)
+                    else:
+                        media_components.append(cast(StandardMessageComponents, component))
+                if supplement.attachment_failures:
+                    record_attachment_failures(supplement.attachment_failures)
+            if not media_components and not (
+                supplement is not None and supplement.attachment_failures
+            ):
+                # 剥离后无正文也无可发送的媒体附件：直接返回剥离说明的成功回执
+                reply_result.completion.response_text = ""
+                reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
+                bot_name = config_module.global_config.bot.nickname.strip() or "MaiSaka"
+                reply_metadata = _build_monitor_metadata(reply_result, extension_execution.reply_id)
+                reply_metadata["sent_message_ids"] = []
+                reply_metadata["send_results"] = []
+                return tool_ctx.build_success_result(
+                    "reply",
+                    f'"{bot_name}"生成的回复正文均为模型自编的表情包标签，已剥离，未发送文本',
+                    structured_content={
+                        "msg_id": target_message_id,
+                        "set_quote": False,
+                        "reply_text": "",
+                        "reply_segments": [],
+                        "send_results": [],
+                        "target_user_name": "",
+                    },
+                    metadata=reply_metadata,
+                )
+            reply_items = [
+                PostProcessedReplyMessage(sequence=MessageSequence([component]))
+                for component in media_components
+            ]
+            if at_components and reply_items:
+                at_prefix: List[StandardMessageComponents] = []
+                for at_component in at_components:
+                    at_prefix.extend([at_component, TextComponent(" ")])
+                reply_items[0].sequence.components = at_prefix + reply_items[0].sequence.components
+        else:
+            reply_items = await tool_ctx.post_process_reply_message_items_async(
+                reply_text,
+                resolved_attachments=resolved_attachments,
+                skip_post_process=post_process_options["skip_post_process"],
+                enable_splitter=post_process_options["enable_splitter"],
+                enable_chinese_typo=post_process_options["enable_chinese_typo"],
+            )
+            if supplement is not None:
+                reply_items = await supplement.compose(reply_items)
+                if supplement.attachment_failures:
+                    record_attachment_failures(supplement.attachment_failures)
     except Exception as exc:
         reply_result.completion.response_text = reply_text
         reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
@@ -840,6 +955,19 @@ async def _execute_reply(
         reply_metadata["quote_probability"] = quote_probability
     sent_message_ids: list[str] = []
     send_results: list[dict[str, Any]] = []
+    blocked_reason = ""
+    partial_delivery = False
+
+    def record_delivery_failure(batch: DeliveryBatch) -> None:
+        nonlocal blocked_reason, partial_delivery
+        # 发送服务仅在没有路由成功时回调。取首个已知拒绝原因，同时保留任一路由的部分送达。
+        for receipt in batch.receipts:
+            if receipt.metadata.get("partial_delivery") is True:
+                partial_delivery = True
+            reason = receipt.metadata.get("failure_reason")
+            if not blocked_reason and isinstance(reason, str) and reason in _BLOCKED_DELIVERY_REASONS:
+                blocked_reason = reason
+
     index = 0
     segment = ""
     segment_set_quote = False
@@ -894,6 +1022,7 @@ async def _execute_reply(
                     sync_to_maisaka_history=True,
                     maisaka_source_kind="guided_reply",
                     raise_on_hook_abort=not attachment_only,
+                    on_delivery_failure=record_delivery_failure,
                 )
                 if sent_message is None:
                     send_results.append(
@@ -911,7 +1040,8 @@ async def _execute_reply(
                             attachment_types[part.format_name] for part in reply_sequence.components
                             if part.format_name in attachment_types
                         ] or ["附件"])
-                        continue
+                        if not blocked_reason:
+                            continue
                     break
                 if not attachment_only:
                     primary_sent = True
@@ -944,27 +1074,48 @@ async def _execute_reply(
             metadata=reply_metadata,
         )
 
-    if not primary_sent:
-        return tool_ctx.build_failure_result(
-            "reply",
-            "可见回复生成成功，但发送失败。",
-            structured_content={
-                "msg_id": target_message_id,
-                "set_quote": set_quote,
-                "reply_segments": reply_segments,
-                "send_results": send_results,
-            },
-            metadata=reply_metadata,
-        )
-
+    # 部分送达时，监控只展示已发出的分段，send_results 仍保留每次投递的结果。
     delivered_segments = [receipt["segment"] for receipt in send_results if receipt["success"]]
-    if delivered_segments != reply_segments:
+    if delivered_segments and delivered_segments != reply_segments:
         reply_segments = delivered_segments
         combined_reply_text = "".join(reply_segments)
         reply_result.completion.response_text = combined_reply_text
         reply_result.text_fragments = reply_segments
         reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
         reply_metadata.update(_build_monitor_metadata(reply_result, extension_execution.reply_id))
+
+    # 正文剥离为空时，只有全部附件送达才算成功。
+    if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
+        primary_sent = True
+
+    # 前段已送达时，后续分段的明确拒绝仍需结束当前回合。
+    if blocked_reason or not primary_sent:
+        content: Dict[str, Any] = {
+            "msg_id": target_message_id,
+            "set_quote": set_quote,
+            "reply_segments": reply_segments,
+            "send_results": send_results,
+        }
+        partial_delivery = partial_delivery or bool(delivered_segments)
+        if partial_delivery:
+            content["partial_delivery"] = True
+            reply_metadata["partial_delivery"] = True
+        if blocked_reason:
+            reply_metadata["pause_execution"] = True
+            content["error_code"] = blocked_reason
+            outcome = "仅部分内容送达" if partial_delivery else "消息未送达"
+            error_message = f"{_BLOCKED_DELIVERY_REASONS[blocked_reason]}，{outcome}。"
+        elif partial_delivery:
+            error_message = "可见回复生成成功，仅部分内容送达。"
+        else:
+            error_message = "可见回复生成成功，但发送失败。"
+        content["message"] = error_message
+        return tool_ctx.build_failure_result(
+            "reply",
+            error_message,
+            structured_content=content,
+            metadata=reply_metadata,
+        )
 
     bot_name = config_module.global_config.bot.nickname.strip() or "MaiSaka"
     if target_message is None or is_bot_self(

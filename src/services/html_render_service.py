@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
@@ -21,6 +20,7 @@ import sys
 import time
 
 from src.common.logger import PROJECT_ROOT, get_logger
+from src.common.utils.safe_image import open_safe_image
 from src.config.config import config_manager
 from src.config.official_configs import PluginRuntimeRenderConfig
 
@@ -701,9 +701,7 @@ class HTMLRenderService:
             Tuple[int, int]: 图片宽高像素值。
         """
 
-        from PIL import Image
-
-        with Image.open(BytesIO(image_bytes)) as image:
+        with open_safe_image(image_bytes, formats=("PNG",), max_pixels=None) as image:
             return int(image.width), int(image.height)
 
     def _should_restart_browser(self, config: PluginRuntimeRenderConfig) -> bool:

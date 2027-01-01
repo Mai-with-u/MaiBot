@@ -8,7 +8,15 @@ import { backendApi } from '@/lib/http'
 import { toast } from '@/hooks/use-toast'
 import { confirmCodeUpdate, getUpdateConflict } from '@/lib/update-confirmation'
 
-type InstallPluginResult = { success: boolean; message: string; warnings?: string[] }
+type InstallPluginResult = {
+  success: boolean
+  message: string
+  plugin_id?: string
+  plugin_name?: string
+  version?: string
+  updated?: boolean
+  warnings?: string[]
+}
 
 type UpdatePluginResult = {
   success: boolean
@@ -52,6 +60,26 @@ export async function installPlugin(
 }
 
 /**
+ * 从自定义 HTTP/HTTPS Git 仓库安装或覆盖更新插件
+ */
+export async function installPluginFromGit(
+  repositoryUrl: string,
+  options: { branch?: string; overwrite?: boolean } = {}
+): Promise<InstallPluginResult> {
+  const branch = options.branch?.trim()
+  const result = await backendApi.post<InstallPluginResult>('/api/webui/plugins/install-git', {
+    body: {
+      repository_url: repositoryUrl.trim(),
+      ...(branch ? { branch } : {}),
+      overwrite: options.overwrite === true,
+    },
+    errorMessage: '从 Git 仓库安装插件失败',
+  })
+  showPluginWarnings(result)
+  return result
+}
+
+/**
  * 卸载插件
  */
 export async function uninstallPlugin(
@@ -73,7 +101,8 @@ export async function updatePlugin(
   repositoryUrl: string,
   branch: string = 'main',
   release?: { version: string } | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  direct: boolean = false
 ): Promise<UpdatePluginResult> {
   const send = (force: boolean, expectedCommit?: string) =>
     backendApi.post<UpdatePluginResult>('/api/webui/plugins/update', {
@@ -81,6 +110,7 @@ export async function updatePlugin(
         plugin_id: pluginId,
         repository_url: repositoryUrl,
         branch: branch,
+        ...(direct ? { direct: true } : {}),
         ...(force ? { force: true, expected_commit: expectedCommit } : {}),
         ...(release === null ? {} : release || (branch === 'main' ? { version: 'latest' } : {})),
       },

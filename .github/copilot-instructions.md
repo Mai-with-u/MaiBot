@@ -6,6 +6,6 @@
 - Resolve existing chat sessions through `chat_manager` using the platform, target and chat type. Reserve `SessionUtils.calculate_session_id` for stream creation and registration.
 - Treat `src/A_memorix/core/` as read-only here. Consult the subtree modification policy before editing memory integration. Keep `src/config/legacy_migration.py` frozen. Change configuration templates and their version for configuration updates.
 - For Dashboard changes, use Bun in `dashboard/`. Run `bun install --frozen-lockfile`, then the relevant `bun run typecheck`, `bun run lint` and `bun run test:run` checks. Build substantial changes with `bun run build`.
-- Maintain Chinese source strings and align English and Japanese prompt templates. Route ongoing translations through Crowdin and review the returned `l10n_*` PRs.
+- Maintain Chinese source strings and align English and Japanese prompt templates. Update prompt translations in the same change; route ongoing UI translations (`locales/` and dashboard) through Crowdin and review the returned `l10n_dev` PRs.
 
 See [AGENTS.md](../AGENTS.md), [CONTRIBUTING.md](../CONTRIBUTING.md) and the [i18n guide](../docs/i18n.md).

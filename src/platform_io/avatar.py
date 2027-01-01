@@ -3,7 +3,6 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlsplit
@@ -15,11 +14,11 @@ import threading
 import time
 
 from httpx import AsyncClient
-from PIL import Image
 
 from src.common.http_client import get_shared_ssl_context_async
 from src.common.logger import get_logger
 from src.common.paths import get_instance_root
+from src.common.utils.safe_image import open_safe_image
 
 logger = get_logger("platform_io.avatar")
 
@@ -292,7 +291,7 @@ class AvatarService:
 
     @staticmethod
     def _image_suffix(image_bytes: bytes) -> str:
-        with Image.open(BytesIO(image_bytes)) as image:
+        with open_safe_image(image_bytes) as image:
             image_format = image.format
             suffix = SUPPORTED_FORMATS.get(image_format) if isinstance(image_format, str) else None
             if suffix is None:

@@ -1,2 +1,3 @@
-Reply intent and core direction for this turn (stay strictly aligned with this intent):
-"{reply_intent}"
+Reply intent and core direction for this turn (this is your own planned intent or draft for this turn, NOT something the other party said—do not respond to it as someone else's message; stay strictly aligned with this direction and speak naturally as yourself):
+{reply_intent}
+End of your own reply intent reference (not part of the chat log).

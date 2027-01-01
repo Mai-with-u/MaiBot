@@ -34,6 +34,11 @@ def is_english_letter(char: str) -> bool:
     return "a" <= char.lower() <= "z"
 
 
+def is_chinese_char(char: str) -> bool:
+    """检查单个字符是否为常用汉字（CJK 统一表意文字基本区）"""
+    return "\u4e00" <= char <= "\u9fff"
+
+
 def parse_platform_accounts(platforms: list[str]) -> dict[str, str]:
     """解析 platforms 列表，返回平台到账号的映射
 
@@ -139,7 +144,7 @@ def _has_at_component_targeting_bot(message: SessionMessage, platform: str) -> b
 
 def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
     """将文本分割成 (句子, 尾随分隔符) 元组，并根据概率合并
-    1. 识别分割点（, ， 。 ; 空格），但如果分割点左右都是英文字母则不分割。
+    1. 识别分割点（, ， 。 ; 空格），但字母数字之间、汉字与字母数字之间的空格不分割。
     2. 将文本分割成 (内容, 分隔符) 的元组。
     3. 根据原始文本长度计算合并概率，概率性地合并相邻段落。
     注意：此函数假定颜文字已在上层被保护。
@@ -168,36 +173,47 @@ def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
 
     # 先标记哪些位置位于成对引号内部，避免在引号内部进行句子分割
     # 支持的引号包括：中英文单/双引号和常见中文书名号/引号
-    quote_chars = {
-        '"',
-        "'",
-        "“",
-        "”",
-        "‘",
-        "’",
-        "「",
-        "」",
-        "『",
-        "』",
+    quote_pairs = {
+        '"': '"',
+        "'": "'",
+        "“": "”",
+        "‘": "’",
+        "「": "」",
+        "『": "』",
+        "《": "》",
     }
     inside_quote = [False] * len_text
-    in_quote = False
-    current_quote_char = ""
+    opening_quote_char = ""
+    closing_quote_char = ""
+    quote_depth = 0
     for idx, ch in enumerate(text):
-        if ch in quote_chars:
-            # 遇到引号时切换状态（英文引号本身开闭相同，用同一个字符表示）
-            if not in_quote:
-                in_quote = True
-                current_quote_char = ch
-                inside_quote[idx] = False
+        is_word_apostrophe = (
+            ch in {"'", "’"}
+            and 0 < idx < len_text - 1
+            and is_english_letter(text[idx - 1])
+            and is_english_letter(text[idx + 1])
+        )
+        if closing_quote_char:
+            if opening_quote_char != closing_quote_char and ch == opening_quote_char:
+                quote_depth += 1
+                inside_quote[idx] = True
+            elif ch == closing_quote_char and not is_word_apostrophe:
+                quote_depth -= 1
+                if quote_depth == 0:
+                    opening_quote_char = ""
+                    closing_quote_char = ""
+                    inside_quote[idx] = False
+                else:
+                    inside_quote[idx] = True
             else:
-                # 只有遇到同一类引号才视为关闭
-                if ch == current_quote_char or ch in {'"', "'"} and current_quote_char in {'"', "'"}:
-                    in_quote = False
-                    current_quote_char = ""
-                inside_quote[idx] = False
+                inside_quote[idx] = True
+        elif ch in quote_pairs and not is_word_apostrophe:
+            opening_quote_char = ch
+            closing_quote_char = quote_pairs[ch]
+            quote_depth = 1
+            inside_quote[idx] = False
         else:
-            inside_quote[idx] = in_quote
+            inside_quote[idx] = False
 
     # 定义分隔符（包含换行符）
     separators = {"，", ",", " ", "。", ";", "\n"}
@@ -241,6 +257,12 @@ def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
                             prev_is_alnum = prev_char.isdigit() or is_english_letter(prev_char)
                             next_is_alnum = next_char.isdigit() or is_english_letter(next_char)
                             if prev_is_alnum and next_is_alnum:
+                                can_split = False
+                            # 不分割中文和字母数字之间的空格，避免切开数量短语（“4 个”、“12 位”、“3 次”）、代号与说明（“AE2 终端”）。
+                            # 这类混排中，LLM通常会加上空格，如果误切，会很明显地看出不对劲，而保留空格代价更小，故采用保守规则
+                            elif (is_chinese_char(prev_char) and next_is_alnum) or (
+                                is_chinese_char(next_char) and prev_is_alnum
+                            ):
                                 can_split = False
 
             if can_split:
@@ -399,9 +421,7 @@ class _PreparedResponse:
     kaomoji_mapping: Optional[Dict[str, str]] = None
 
 
-_CHINESE_BRACKET_CONTENT_PATTERN = re.compile(
-    r"[(\[（][^()\[\]（）\r\n]*[\u4e00-\u9fff][^()\[\]（）\r\n]*[)\]）]"
-)
+_CHINESE_BRACKET_CONTENT_PATTERN = re.compile(r"[(\[（][^()\[\]（）\r\n]*[\u4e00-\u9fff][^()\[\]（）\r\n]*[)\]）]")
 
 
 def _remove_chinese_bracket_content(text: str) -> str:

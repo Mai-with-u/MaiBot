@@ -421,11 +421,10 @@ class AcpAgent:
     ) -> str:
         builder = ContextItemBuilder().add_text_content(text)
         for image in images:
-            from io import BytesIO
-            from PIL import Image
+            from src.common.utils.safe_image import open_safe_image
 
             def image_format(data: bytes) -> str:
-                with Image.open(BytesIO(data)) as decoded:
+                with open_safe_image(data) as decoded:
                     fmt = decoded.format
                     if not isinstance(fmt, str) or not fmt:
                         raise ValueError("无法识别图片格式")

@@ -127,7 +127,9 @@ export function EmojiDetailDialog({
               <Label className="text-muted-foreground">描述</Label>
               {emoji.description ? (
                 <div className="bg-muted/50 mt-1 rounded-lg border p-3">
-                  <Markdown className="prose-sm">{emoji.description}</Markdown>
+                  <Markdown className="prose-sm" untrusted>
+                    {emoji.description}
+                  </Markdown>
                 </div>
               ) : (
                 <div className="text-muted-foreground mt-1 text-sm">-</div>

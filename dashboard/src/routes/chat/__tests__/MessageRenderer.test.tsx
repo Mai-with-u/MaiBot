@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { backendApi } from '@/lib/http'
 import { ChatScrollContext } from '../ChatScrollContext'
 import { RenderMessageContent, RenderMessageSegment } from '../MessageRenderer'
 import type { ChatMessage, MessageSegment } from '../types'
@@ -93,6 +94,35 @@ describe('RenderMessageSegment', () => {
       <RenderMessageSegment segment={{ type: 'video', data: '/video/1.mp4' }} />
     )
     expect(videoContainer.querySelector('video')).toHaveAttribute('src', '/video/1.mp4')
+  })
+
+  it('SILK 首次播放才读取 WAV，重播复用，卸载时释放', async () => {
+    const playbackUrl = '/api/webui/system/maisaka-monitor/media/voice/test?playback=true'
+    const get = vi
+      .spyOn(backendApi, 'get')
+      .mockResolvedValue(new Blob(['wav'], { type: 'audio/wav' }))
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:voice')
+    const revoke = vi.spyOn(URL, 'revokeObjectURL')
+    const user = userEvent.setup()
+    const { container, unmount } = render(
+      <RenderMessageSegment
+        segment={{ type: 'voice', data: 'data:audio/silk;base64,Ag==', playback_url: playbackUrl }}
+      />
+    )
+    const audio = container.querySelector('audio')
+    expect(audio).not.toHaveAttribute('src')
+    expect(get).not.toHaveBeenCalled()
+
+    const button = screen.getByRole('button', { name: 'chat.media.playVoice' })
+    await user.click(button)
+    expect(get).toHaveBeenCalledWith(playbackUrl, { parse: 'blob' })
+    expect(audio).toHaveAttribute('src', 'blob:voice')
+    await user.click(button)
+    expect(play).toHaveBeenCalledTimes(2)
+    expect(get).toHaveBeenCalledTimes(1)
+    unmount()
+    expect(revoke).toHaveBeenCalledWith('blob:voice')
   })
 
   it.each<[MessageSegment, string]>([

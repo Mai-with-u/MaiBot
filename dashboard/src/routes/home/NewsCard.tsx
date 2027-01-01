@@ -17,6 +17,7 @@ import { MarkdownRenderer } from '@/components/markdown-renderer'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { NewsItem } from '@/lib/news-api'
+import { toSafeExternalUrl } from '@/lib/safe-url'
 import { cn } from '@/lib/utils'
 
 import type { useNews } from './hooks/useNews'
@@ -70,8 +71,8 @@ function NewsRow({
   onRead: () => void
   onOpen: () => void
 }) {
-  const hasLink = item.url.trim().length > 0
   const pluginId = getNewsPluginId(item.url)
+  const safeExternalUrl = pluginId ? null : toSafeExternalUrl(item.url)
 
   return (
     <div
@@ -116,9 +117,9 @@ function NewsRow({
             <Package className="h-3.5 w-3.5" />
           </Link>
         ) : (
-          hasLink && (
+          safeExternalUrl && (
             <a
-              href={item.url}
+              href={safeExternalUrl}
               target="_blank"
               rel="noopener noreferrer"
               title={openLabel}
@@ -246,6 +247,8 @@ export function NewsDialog({
   const { t, i18n } = useTranslation()
   const locale = i18n.resolvedLanguage || i18n.language
   const selectedPluginId = selectedNews ? getNewsPluginId(selectedNews.url) : null
+  const safeSelectedExternalUrl =
+    selectedNews && !selectedPluginId ? toSafeExternalUrl(selectedNews.url) : null
 
   return (
     <Dialog open={selectedNews !== null} onOpenChange={(open) => !open && onClose()}>
@@ -267,7 +270,7 @@ export function NewsDialog({
             <DialogBody>
               <MarkdownRenderer content={selectedNews.content || selectedNews.summary} />
             </DialogBody>
-            {selectedNews.url && (
+            {(selectedPluginId || safeSelectedExternalUrl) && (
               <div className="flex justify-end">
                 <Button asChild variant="outline" size="sm">
                   {selectedPluginId ? (
@@ -276,7 +279,11 @@ export function NewsDialog({
                       {t('home.news.openPlugin')}
                     </Link>
                   ) : (
-                    <a href={selectedNews.url} target="_blank" rel="noopener noreferrer">
+                    <a
+                      href={safeSelectedExternalUrl ?? undefined}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
                       <ExternalLink className="mr-2 h-4 w-4" />
                       {t('home.news.openLink')}
                     </a>

@@ -3,3 +3,7 @@ display_name = "Scheduled task due instructions"
 advanced = false
 description = "Instruction template loaded for its triggering scenario; edited separately from main prompts."
 
+[schedule_due_repeat]
+display_name = "Recurring task due instructions"
+advanced = false
+description = "Instruction template loaded for its triggering scenario; edited separately from main prompts."

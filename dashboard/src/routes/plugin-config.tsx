@@ -68,6 +68,7 @@ import {
   Loader2,
   MoreHorizontal,
   FileArchive,
+  GitBranch,
   Search,
   ArrowLeft,
   Info,
@@ -86,6 +87,7 @@ import {
   X,
 } from 'lucide-react'
 import { useRestart } from '@/lib/restart-context'
+import { toSafeExternalUrl } from '@/lib/safe-url'
 import { cn } from '@/lib/utils'
 import { getLanguageCandidates } from '@/lib/config-label'
 import { MOBILE_GLASS_CLASS } from '@/components/layout/mobile-glass'
@@ -106,6 +108,7 @@ import type {
   PluginRuntimeComponentType,
 } from '@/lib/plugin-api'
 import { PluginIcon } from './plugins/PluginIcon'
+import { GitInstallDialog } from './plugins/GitInstallDialog'
 import { ZipInstallDialog } from './plugins/ZipInstallDialog'
 import { getPluginType, getPluginTypeLabel } from './plugins/types'
 import { ConfigWidgetsPanel } from './plugin-config/ConfigWidgetsPanel'
@@ -921,6 +924,10 @@ function PluginDetailsPanel({
     : ''
 
   const statsPluginId = plugin.manifest.id || plugin.id
+  const safeHomepageUrl = toSafeExternalUrl(homepageUrl)
+  const safeRepositoryUrl = toSafeExternalUrl(repositoryUrl)
+  const safeDocumentationUrl = toSafeExternalUrl(documentationUrl)
+  const safeIssuesUrl = toSafeExternalUrl(issuesUrl)
   const [marketMatch, setMarketMatch] = useState<{ pluginId: string; exists: boolean } | null>(null)
 
   useEffect(() => {
@@ -996,32 +1003,32 @@ function PluginDetailsPanel({
                   </div>
                 ))}
               </dl>
-              {(homepageUrl || repositoryUrl || documentationUrl || issuesUrl) && (
+              {(safeHomepageUrl || safeRepositoryUrl || safeDocumentationUrl || safeIssuesUrl) && (
                 <div className="flex flex-wrap gap-2">
-                  {homepageUrl && (
+                  {safeHomepageUrl && (
                     <Button variant="outline" size="sm" asChild>
-                      <a href={homepageUrl} target="_blank" rel="noreferrer">
+                      <a href={safeHomepageUrl} target="_blank" rel="noopener noreferrer">
                         主页
                       </a>
                     </Button>
                   )}
-                  {repositoryUrl && (
+                  {safeRepositoryUrl && (
                     <Button variant="outline" size="sm" asChild>
-                      <a href={repositoryUrl} target="_blank" rel="noreferrer">
+                      <a href={safeRepositoryUrl} target="_blank" rel="noopener noreferrer">
                         仓库
                       </a>
                     </Button>
                   )}
-                  {documentationUrl && (
+                  {safeDocumentationUrl && (
                     <Button variant="outline" size="sm" asChild>
-                      <a href={documentationUrl} target="_blank" rel="noreferrer">
+                      <a href={safeDocumentationUrl} target="_blank" rel="noopener noreferrer">
                         文档
                       </a>
                     </Button>
                   )}
-                  {issuesUrl && (
+                  {safeIssuesUrl && (
                     <Button variant="outline" size="sm" asChild>
-                      <a href={issuesUrl} target="_blank" rel="noreferrer">
+                      <a href={safeIssuesUrl} target="_blank" rel="noopener noreferrer">
                         问题反馈
                       </a>
                     </Button>
@@ -1994,6 +2001,7 @@ export function PluginConfigPage() {
   const adapterManagement = isAdapterManagementPath()
   const [editingMCP, setEditingMCP] = useState(false)
   const [zipInstallOpen, setZipInstallOpen] = useState(false)
+  const [gitInstallOpen, setGitInstallOpen] = useState(false)
 
   const {
     plugins,
@@ -2016,6 +2024,7 @@ export function PluginConfigPage() {
     checkPluginUpdates,
     marketPluginsById,
     getPluginUpdateState,
+    getPluginUpdateOptions,
     getPluginRepositoryUrl,
     isPluginDisabled,
     isPluginLoadFailed,
@@ -2064,6 +2073,7 @@ export function PluginConfigPage() {
     handleConfirmUpdatePlugin,
   } = usePluginLifecycle({
     getPluginRepositoryUrl,
+    getPluginUpdateOptions,
     onChanged: loadPlugins,
     setActingPluginId,
   })
@@ -2183,6 +2193,12 @@ export function PluginConfigPage() {
                   >
                     <FileArchive className="mr-2 h-4 w-4" />从 ZIP 安装插件
                   </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => setGitInstallOpen(true)}
+                    disabled={isRestarting}
+                  >
+                    <GitBranch className="mr-2 h-4 w-4" />从 Git 仓库安装插件
+                  </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onSelect={() => triggerRestart()} disabled={isRestarting}>
                     <RotateCw className={`mr-2 h-4 w-4 ${isRestarting ? 'animate-spin' : ''}`} />
@@ -2193,6 +2209,11 @@ export function PluginConfigPage() {
               <ZipInstallDialog
                 open={zipInstallOpen}
                 onOpenChange={setZipInstallOpen}
+                onInstalled={loadPlugins}
+              />
+              <GitInstallDialog
+                open={gitInstallOpen}
+                onOpenChange={setGitInstallOpen}
                 onInstalled={loadPlugins}
               />
             </div>

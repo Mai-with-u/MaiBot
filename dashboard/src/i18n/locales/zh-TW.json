@@ -2564,5 +2564,17 @@
     "applied": "當前已應用的版本",
     "chooseFromDirectory": "從左側目錄選擇第二個 Prompt",
     "exit": "退出雙欄"
+  },
+  "emojiMaintenance": {
+    "checkIntervalLabel": "檢查間隔（分鐘）",
+    "checkIntervalTitle": "每隔多少分鐘檢查一次表情庫狀態；0 表示關閉自動檢查",
+    "checkIntervalHint": "0 表示關閉自動檢查",
+    "refreshButton": "重新整理表情庫",
+    "refreshing": "重新整理中…",
+    "refreshSuccessTitle": "表情包庫已重新整理",
+    "refreshPartialTitle": "表情包庫已重新整理（索引待重試）",
+    "refreshSuccessDescription": "重新整理完成：新註冊 {{registered}} 個，清理失效記錄 {{removed}} 條，目前可用 {{available}} 個",
+    "refreshBackfillWarning": "；向量索引補算失敗，可稍後重試",
+    "refreshFailed": "重新整理表情包庫失敗"
   }
 }

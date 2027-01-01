@@ -1,8 +1,10 @@
 """插件磁盘信息索引：只在初始化和文件变更时读取，查询不访问文件系统。"""
 
+from configparser import ConfigParser, Error as ConfigParserError
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlparse
 
 import asyncio
 import json
@@ -36,6 +38,7 @@ class PluginCatalogEntry:
     metadata_error: str
     release: Optional[Dict[str, Any]]
     has_entrypoint: bool = True
+    git_info: Optional[Dict[str, str]] = None
 
     @property
     def group_name(self) -> str:
@@ -56,6 +59,52 @@ def _resource_path(plugin_path: Path, filename: str) -> Path:
     if not resolved.is_relative_to(plugin_path):
         raise ValueError(f"插件元数据文件超出插件目录: {path}")
     return resolved
+
+
+def _read_git_info(plugin_path: Path) -> Optional[Dict[str, str]]:
+    """纯文件读取第三方插件的 Git 信息；只暴露无凭据的 HTTP/HTTPS 源与当前分支。"""
+    git_dir = plugin_path / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        return None
+    try:
+        resolved_git_dir = git_dir.resolve()
+        if not resolved_git_dir.is_relative_to(plugin_path):
+            return None
+        config_path = git_dir / "config"
+        if (
+            config_path.is_symlink()
+            or not config_path.is_file()
+            or not config_path.resolve().is_relative_to(resolved_git_dir)
+        ):
+            return None
+        parser = ConfigParser(interpolation=None)
+        parser.read_string(config_path.read_text(encoding="utf-8"))
+        section = 'remote "origin"'
+        if not parser.has_option(section, "url"):
+            return None
+        raw_url = parser.get(section, "url").strip()
+        parsed = urlparse(raw_url)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        info: Dict[str, str] = {"remote_url": raw_url}
+        head_path = git_dir / "HEAD"
+        if not head_path.is_symlink() and head_path.is_file() and head_path.resolve().is_relative_to(resolved_git_dir):
+            head_text = head_path.read_text(encoding="utf-8").strip()
+            if head_text.startswith("ref: refs/heads/"):
+                branch = head_text.removeprefix("ref: refs/heads/").strip()
+                if branch:
+                    info["branch"] = branch
+        return info
+    except (OSError, UnicodeError, ConfigParserError):
+        return None
 
 
 def _read_entry(path: Path, root: Path, builtin: bool) -> Optional[PluginCatalogEntry]:
@@ -104,7 +153,18 @@ def _read_entry(path: Path, root: Path, builtin: bool) -> Optional[PluginCatalog
     except (OSError, ValueError) as exc:
         errors.append(f"读取插件 {plugin_id} 安装记录失败：{exc}")
     has_entrypoint = (path / "plugin.py").is_file()
-    return PluginCatalogEntry(plugin_id, path, manifest, builtin, enabled, "; ".join(errors), release, has_entrypoint)
+    git_info = None if builtin else _read_git_info(path)
+    return PluginCatalogEntry(
+        plugin_id,
+        path,
+        manifest,
+        builtin,
+        enabled,
+        "; ".join(errors),
+        release,
+        has_entrypoint,
+        git_info,
+    )
 
 
 class PluginCatalog:

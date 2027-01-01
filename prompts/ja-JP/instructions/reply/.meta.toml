@@ -14,3 +14,7 @@ display_name = "会話分析の参考"
 advanced = true
 description = "会話の状況と重要な事実を示す文面。内容は reply ツールの chat_anlyze から挿入する。"
 
+[reply_intent_guidance]
+display_name = "返信意図の案内"
+advanced = true
+description = "このターンの返信意図と方針が Bot 自身の意図であることを示す文面。内容は reply ツールの reply_intent から挿入する。"

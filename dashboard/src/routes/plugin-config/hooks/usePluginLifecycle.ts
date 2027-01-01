@@ -21,6 +21,14 @@ import { useToast } from '@/hooks/use-toast'
 export interface UsePluginLifecycleOptions {
   /** 解析插件仓库地址（依赖市场信息，由列表 hook 提供） */
   getPluginRepositoryUrl: (plugin: InstalledPlugin) => string | undefined
+  /** 解析非市场 Git 插件的更新参数 */
+  getPluginUpdateOptions?: (plugin: InstalledPlugin) =>
+    | {
+        branch?: string
+        release?: null
+        direct?: boolean
+      }
+    | undefined
   /** 更新/卸载成功后回调（刷新列表） */
   onChanged: () => Promise<void> | void
   /** 标记当前正在操作的插件 id（与列表的启停共享，禁用列表行按钮） */
@@ -28,7 +36,7 @@ export interface UsePluginLifecycleOptions {
 }
 
 export function usePluginLifecycle(options: UsePluginLifecycleOptions) {
-  const { getPluginRepositoryUrl, onChanged, setActingPluginId } = options
+  const { getPluginRepositoryUrl, getPluginUpdateOptions, onChanged, setActingPluginId } = options
   const { toast } = useToast()
 
   // ---- 卸载流程态 ----
@@ -139,7 +147,25 @@ export function usePluginLifecycle(options: UsePluginLifecycleOptions) {
       loaded_plugins: 0,
     })
     try {
-      await updatePlugin(updatingPlugin.id, repositoryUrl, 'main', undefined, controller.signal)
+      const updateOptions = getPluginUpdateOptions?.(updatingPlugin)
+      if (updateOptions?.direct) {
+        await updatePlugin(
+          updatingPlugin.id,
+          repositoryUrl,
+          updateOptions.branch ?? 'main',
+          updateOptions.release,
+          controller.signal,
+          true
+        )
+      } else {
+        await updatePlugin(
+          updatingPlugin.id,
+          repositoryUrl,
+          updateOptions?.branch ?? 'main',
+          updateOptions?.release,
+          controller.signal
+        )
+      }
       if (controller.signal.aborted) return
       toast({
         title: '更新插件成功',
@@ -177,7 +203,15 @@ export function usePluginLifecycle(options: UsePluginLifecycleOptions) {
       if (updateController.current === controller) updateController.current = null
       setActingPluginId(null)
     }
-  }, [getPluginRepositoryUrl, onChanged, setActingPluginId, toast, updateProgress, updatingPlugin])
+  }, [
+    getPluginRepositoryUrl,
+    getPluginUpdateOptions,
+    onChanged,
+    setActingPluginId,
+    toast,
+    updateProgress,
+    updatingPlugin,
+  ])
 
   // ---- 卸载 ----
   const openDeletePluginDialog = useCallback(

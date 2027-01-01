@@ -4,7 +4,7 @@ from collections import OrderedDict
 from dataclasses import replace
 from io import BytesIO
 from threading import Lock
-from typing import List, Tuple
+from typing import List, Sequence, Tuple
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -15,6 +15,7 @@ import math
 import struct
 
 from src.common.logger import get_logger
+from src.common.utils.safe_image import open_safe_image
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
     ContextContentPart,
@@ -31,10 +32,12 @@ MODEL_IMAGE_OVERLAP = 24
 MODEL_IMAGE_MAX_SEGMENTS = 16
 _IMAGE_HEADER_B64_CHARS = 512
 _IMAGE_PART_CACHE_MAX = 128
+_BYTES_PER_MIB = 1024 * 1024
 _IMAGE_OMITTED_TEXT = "[图片因模型数量限制已省略]"
 _PASSTHROUGH_FORMATS = {"jpeg", "png", "webp"}
 _ImageCacheKey = Tuple[str, str, int, int]
-_image_part_cache: "OrderedDict[_ImageCacheKey, Tuple[ContextImagePart, ...]]" = OrderedDict()
+_image_part_cache: "OrderedDict[_ImageCacheKey, Tuple[Tuple[ContextImagePart, ...], int]]" = OrderedDict()
+_image_part_cache_bytes = 0
 _image_part_cache_lock = Lock()
 logger = get_logger("model_image_normalizer")
 
@@ -51,21 +54,63 @@ def _fast_digest(image_base64: str) -> str:
     return hashlib.blake2b(image_base64.encode("utf-8"), digest_size=16).hexdigest()
 
 
+def _parts_base64_bytes(parts: Sequence[ContextImagePart]) -> int:
+    """按条目中全部切片实际保留的 Base64 字符长度累计字节占用。"""
+    return sum(len(part.image_base64) for part in parts)
+
+
+def _image_part_cache_max_bytes() -> int:
+    from src.config.config import global_config
+
+    return max(0, int(global_config.visual.image_normalizer_cache_max_mb)) * _BYTES_PER_MIB
+
+
+def _evict_cache_locked(max_bytes: int) -> None:
+    global _image_part_cache_bytes
+    if max_bytes <= 0:
+        _image_part_cache.clear()
+        _image_part_cache_bytes = 0
+        return
+    while _image_part_cache and (
+        len(_image_part_cache) > _IMAGE_PART_CACHE_MAX or _image_part_cache_bytes > max_bytes
+    ):
+        _, (_, evicted_bytes) = _image_part_cache.popitem(last=False)
+        _image_part_cache_bytes -= evicted_bytes
+
+
 def _cache_get(key: _ImageCacheKey) -> List[ContextImagePart] | None:
+    max_bytes = _image_part_cache_max_bytes()
     with _image_part_cache_lock:
+        if max_bytes <= 0:
+            _evict_cache_locked(0)
+            return None
+        if _image_part_cache_bytes > max_bytes:
+            _evict_cache_locked(max_bytes)
         cached = _image_part_cache.get(key)
         if cached is None:
             return None
         _image_part_cache.move_to_end(key)
-        return list(cached)
+        return list(cached[0])
 
 
 def _cache_put(key: _ImageCacheKey, parts: List[ContextImagePart]) -> List[ContextImagePart]:
+    global _image_part_cache_bytes
+    max_bytes = _image_part_cache_max_bytes()
+    entry_bytes = _parts_base64_bytes(parts)
     with _image_part_cache_lock:
-        _image_part_cache[key] = tuple(parts)
-        _image_part_cache.move_to_end(key)
-        while len(_image_part_cache) > _IMAGE_PART_CACHE_MAX:
-            _image_part_cache.popitem(last=False)
+        if max_bytes <= 0:
+            _evict_cache_locked(0)
+            return parts
+        existing = _image_part_cache.pop(key, None)
+        if existing is not None:
+            _image_part_cache_bytes -= existing[1]
+        if entry_bytes > max_bytes:
+            # 单项超出总预算时直接返回并跳过缓存，避免挤掉其他已缓存条目。
+            _evict_cache_locked(max_bytes)
+            return parts
+        _image_part_cache[key] = (tuple(parts), entry_bytes)
+        _image_part_cache_bytes += entry_bytes
+        _evict_cache_locked(max_bytes)
     return parts
 
 
@@ -203,21 +248,25 @@ def normalize_image_part(
 
     超限动图使用首帧，PNG 等图片保留透明通道。尺寸合规的图片保持原始数据。
     """
+    header = _peek_image_header(part.image_base64)
+    if (
+        header is not None
+        and header[0] in _PASSTHROUGH_FORMATS
+        and _within_limits(header[1], header[2], max_side, min_side)
+    ):
+        return [_passthrough_part(part, header[0])]
+
     cache_key = (_fast_digest(part.image_base64), part.normalized_image_format, max_side, min_side)
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
-    header = _peek_image_header(part.image_base64)
-    if header is not None and header[0] in _PASSTHROUGH_FORMATS and _within_limits(header[1], header[2], max_side, min_side):
-        return _cache_put(cache_key, [_passthrough_part(part, header[0])])
-
     try:
         image_bytes = base64.b64decode(part.image_base64, validate=True)
-        image = Image.open(BytesIO(image_bytes))
+        image = open_safe_image(image_bytes)
     except (binascii.Error, ValueError, UnidentifiedImageError, OSError):
         # 无效图片仍交给原有客户端校验逻辑处理，尺寸处理不改变其既有行为。
-        return _cache_put(cache_key, [part])
+        return [part]
 
     with image:
         detected = (image.format or "").upper()
@@ -229,7 +278,7 @@ def normalize_image_part(
                 return _cache_put(cache_key, [_png_part_from_frame(frame)])
 
         if detected in {"JPEG", "PNG", "WEBP"} and _within_limits(long_side, short_side, max_side, min_side):
-            return _cache_put(cache_key, [_passthrough_part(part, detected.lower())])
+            return [_passthrough_part(part, detected.lower())]
 
         image.seek(0)
         frame = image.copy()

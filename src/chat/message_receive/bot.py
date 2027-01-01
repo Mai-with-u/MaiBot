@@ -614,7 +614,11 @@ class ChatBot:
             marker_message.processed_plain_text = CLEAR_CONTEXT_COMMAND
             mark_clear_context_command(marker_message)
             await store_inbound_message(marker_message)
-            had_runtime = await heartflow_manager.clear_chat_history_context(target_session_id)
+            had_runtime = await self._clear_chat_history_with_failure_notice(
+                target_session_id=target_session_id,
+                notice_session_id=message.session_id,
+                failure_notice=f"清空“{target_name}”的 Maisaka 历史上下文失败，请查看日志。",
+            )
             sent = await text_to_stream(
                 f"已清空“{target_name}”的 Maisaka 历史上下文。",
                 message.session_id,
@@ -633,7 +637,11 @@ class ChatBot:
 
         mark_clear_context_command(message)
         await store_inbound_message(message)
-        had_runtime = await heartflow_manager.clear_chat_history_context(message.session_id)
+        had_runtime = await self._clear_chat_history_with_failure_notice(
+            target_session_id=message.session_id,
+            notice_session_id=message.session_id,
+            failure_notice="清空上下文失败，请查看日志。",
+        )
 
         sent = await text_to_stream(
             "我暂时失忆了",
@@ -647,6 +655,34 @@ class ChatBot:
             f"session_id={message.session_id} 运行时是否存在={had_runtime}"
         )
         return True
+
+    @staticmethod
+    async def _clear_chat_history_with_failure_notice(
+        *,
+        target_session_id: str,
+        notice_session_id: str,
+        failure_notice: str,
+    ) -> bool:
+        """执行会话上下文清理；若失败则尽力发送明确提示并继续向上抛出异常。"""
+
+        from src.services.send_service import text_to_stream
+
+        try:
+            return await heartflow_manager.clear_chat_history_context(target_session_id)
+        except Exception:
+            try:
+                sent = await text_to_stream(failure_notice, notice_session_id, storage_message=False)
+                if not sent:
+                    logger.warning(
+                        f"清空历史上下文失败，且失败提示发送未成功: "
+                        f"target_session_id={target_session_id} notice_session_id={notice_session_id}"
+                    )
+            except Exception as notify_exc:
+                logger.warning(
+                    f"清空历史上下文失败，发送失败提示时再次出错: "
+                    f"target_session_id={target_session_id} error={notify_exc}"
+                )
+            raise
 
     async def _process_adapter_lifecycle_command(self, message: SessionMessage) -> bool:
         """处理管理员的适配器上下线、聊天暂停与聊天流列表指令。"""

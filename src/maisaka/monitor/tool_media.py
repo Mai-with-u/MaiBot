@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from PIL import Image, ImageOps
 
 from src.common.logger import get_logger
+from src.common.utils.safe_image import open_safe_image
 from src.core.tooling import ToolContentItem
 
 logger = get_logger("maisaka_monitor")
@@ -45,7 +46,7 @@ def build_tool_result_images(items: List[ToolContentItem]) -> List[Dict[str, str
                     raise ValueError("工具图片 data URL 必须使用 Base64")
             raw_data = "".join(raw_data.split())
             binary_data = b64decode(raw_data + "=" * (-len(raw_data) % 4), validate=True)
-            with Image.open(BytesIO(binary_data)) as original:
+            with open_safe_image(binary_data) as original:
                 # 动图只取首帧，避免缩略图持续解码；统一格式也避免传递 SVG 等主动内容。
                 original.thumbnail(THUMBNAIL_SIZE)
                 thumbnail = ImageOps.exif_transpose(original).convert("RGBA")

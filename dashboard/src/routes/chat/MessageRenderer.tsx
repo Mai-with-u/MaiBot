@@ -99,7 +99,7 @@ export function RenderMessageSegment({ segment }: { segment: MessageSegment }) {
 
     case 'voice': {
       const src = scopeBotResourcePath(String(segment.data))
-      return <VoicePlayer key={src} src={src} />
+      return <VoicePlayer key={src} src={src} playbackUrl={segment.playback_url} />
     }
 
     case 'video':

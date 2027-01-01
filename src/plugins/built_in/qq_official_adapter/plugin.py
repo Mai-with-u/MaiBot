@@ -75,12 +75,22 @@ AVATAR_TTL_SEC = 86400
 # 机器人资料随用户修改而变，头像 URL 短时缓存，避免每条消息都请求 /users/@me。
 BOT_PROFILE_TTL_SEC = 3600
 GROUP_NAME_TTL_SEC = 3600.0
+_GROUP_SEND_REJECTIONS = {"40054002": "bot_muted", "40034105": "proactive_send_not_allowed"}
 # OpenID 头像路由（实测最多返回 100×100，其他尺寸回落到 40×40）。
 OPENID_AVATAR_URL_TEMPLATE = "https://q.qlogo.cn/qqapp/{app_id}/{openid}/100"
 
 
 MessageScope = Tuple[str, str, str]
 MessageKey = Tuple[MessageScope, str]
+
+
+class _GroupMessageRejected(RuntimeError):
+    """保留 QQ 发送接口的结构化拒绝原因，避免上层解析日志文本。"""
+
+    def __init__(self, detail: str, code: str, reason: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.reason = reason
 
 
 def _inbound_key(account_id: str, event: str, data: Mapping[str, Any]) -> MessageKey:
@@ -2064,10 +2074,16 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 sent_ids.append(str(result["id"]))
             return {"success": True, "external_message_id": sent_ids[0]}
         except Exception as exc:
-            if sent_ids:
-                exc = RuntimeError(f"已发送 {len(sent_ids)} 条后失败: {exc}")
-            self.ctx.logger.warning("QQ 官方消息发送失败: %s", exc)
-            return {"success": False, "error": str(exc)}
+            error = f"已发送 {len(sent_ids)} 条后失败: {exc}" if sent_ids else str(exc)
+            self.ctx.logger.warning("QQ 官方消息发送失败: %s", error)
+            failure: Dict[str, Any] = {"success": False, "error": error}
+            if isinstance(exc, _GroupMessageRejected):
+                failure["metadata"] = {
+                    "platform_error_code": exc.code,
+                    "failure_reason": exc.reason,
+                    "partial_delivery": bool(sent_ids),
+                }
+            return failure
 
     def _store_ref_idx(
         self,
@@ -2212,7 +2228,18 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 if result is not None
                 else text[:200]
             )
-            raise RuntimeError(f"QQ 接口 {path.rsplit('/', 1)[-1]} 失败: HTTP {status} {detail}")
+            error = f"QQ 接口 {path.rsplit('/', 1)[-1]} 失败: HTTP {status} {detail}"
+            if (
+                status == 400
+                and result is not None
+                and method == "POST"
+                and path.startswith("/v2/groups/")
+                and path.endswith("/messages")
+            ):
+                code = str(result.get("code"))
+                if reason := _GROUP_SEND_REJECTIONS.get(code):
+                    raise _GroupMessageRejected(error, code, reason)
+            raise RuntimeError(error)
         return result
 
     async def _api_get(self, path: str) -> Mapping[str, Any]:

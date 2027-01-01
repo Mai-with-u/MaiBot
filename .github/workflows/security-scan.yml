@@ -194,7 +194,12 @@ jobs:
             echo '~~~text'
           } >> "$GITHUB_STEP_SUMMARY"
           trap 'echo "~~~" >> "$GITHUB_STEP_SUMMARY"' EXIT
-          uvx pip-audit -r "$RUNNER_TEMP/runtime-reqs.txt" --no-deps --disable-pip --progress-spinner off 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          # Pillow 13.0.0 is the latest release on PyPI with no patched release yet.
+          # CVE-2026-137940 (moderate CWE-190 DoS) only affects PIL.ImageMath integer
+          # divide/modulo, which MaiBot does not use. Retire this exception once a
+          # patched Pillow release ships on PyPI.
+          uvx pip-audit -r "$RUNNER_TEMP/runtime-reqs.txt" --no-deps --disable-pip --progress-spinner off \
+            --ignore-vuln CVE-2026-137940 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: ${{ !cancelled() && needs.changes.outputs.dashboard == 'true' }}
