@@ -20,6 +20,6 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.0",
     "playwright-core": "1.65.2",
-    "ws": "8.23.1"
+    "ws": "8.23.4"
   }
 }
