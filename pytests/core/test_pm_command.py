@@ -65,3 +65,26 @@ async def test_pm_dispatch_checks_permission_without_registered_plugin(monkeypat
     config.plugin.command_permissions[pm_aliases.PM_COMMAND_ID] = {"allow_users": ["qq:123"]}
     assert await handler._process_commands(message, "/pm help") == (True, "帮助已发送", False)
     send.assert_awaited_once_with(plugin_management.HELP_ALL, "test-session")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ('["电影", "音乐"]', ["电影", "音乐"]),
+        ('{"title": "hello  world"}', {"title": "hello  world"}),
+        ('"true"', "true"),
+        ("'[\"电影\"]'", ["电影"]),
+        ("普通文本", "普通文本"),
+    ],
+)
+async def test_pm_config_set_preserves_json(monkeypatch, raw_value, expected):
+    update = AsyncMock(return_value={"success": True})
+    manager = SimpleNamespace(update_plugin_config_value=update)
+    monkeypatch.setattr(plugin_management, "get_plugin_runtime_manager", lambda: manager)
+    monkeypatch.setattr(plugin_management, "text_to_stream", AsyncMock())
+
+    command = plugin_management.PluginManagementCommand()
+    await command.execute(f"/pm config set demo tags {raw_value}", "test-session")
+
+    update.assert_awaited_once_with("demo", "tags", expected)

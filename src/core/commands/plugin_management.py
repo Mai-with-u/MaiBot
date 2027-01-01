@@ -209,7 +209,8 @@ class PluginManagementCommand:
                 await self._handle_component_toggle(parts[2], parts[3], parts[4], parts[5], stream_id)
                 return True, "命令执行完成", 1
             if parts[1] == "config" and parts[2] == "set" and n >= 6:
-                await self._handle_config_set(parts[3], parts[4], " ".join(parts[5:]), stream_id)
+                value = self._parse_config_value(raw_command, parts)
+                await self._handle_config_set(parts[3], parts[4], value, stream_id)
                 return True, "命令执行完成", 1
             await text_to_stream("插件管理命令不合法", stream_id)
             return False, "命令不合法", 1
@@ -375,11 +376,10 @@ class PluginManagementCommand:
         value_text = json.dumps(value, ensure_ascii=False)
         await text_to_stream(f"{plugin_name}{display_key} = {value_text}", stream_id)
 
-    async def _handle_config_set(self, plugin_name: str, key: str, raw_value: str, stream_id: str) -> None:
+    async def _handle_config_set(self, plugin_name: str, key: str, value: object, stream_id: str) -> None:
         if not key.strip():
             await text_to_stream("配置键不能为空", stream_id)
             return
-        value = self._parse_config_value(raw_value)
         result = await get_plugin_runtime_manager().update_plugin_config_value(plugin_name, key, value)
         if result["success"]:
             await text_to_stream(f"插件配置已更新: {plugin_name}.{key}", stream_id)
@@ -507,8 +507,17 @@ class PluginManagementCommand:
         return components
 
     @staticmethod
-    def _parse_config_value(raw_value: str) -> object:
-        value_text = raw_value.strip()
+    def _parse_config_value(raw_command: str, parts: List[str]) -> object:
+        # 分词会移除 JSON 双引号。前五项与命令分词一致时，优先解析未拆分的值。
+        raw_parts = raw_command.split(maxsplit=5)
+        if len(raw_parts) == 6 and raw_parts[:5] == parts[:5]:
+            try:
+                return json.loads(raw_parts[5])
+            except json.JSONDecodeError:
+                pass
+
+        # 保留原有的单引号包裹 JSON 和普通文本写法。
+        value_text = " ".join(parts[5:]).strip()
         try:
             return json.loads(value_text)
         except json.JSONDecodeError:
