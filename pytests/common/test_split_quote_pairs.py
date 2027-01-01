@@ -30,6 +30,11 @@ def test_curly_single_quotes_close_before_following_clause() -> None:
     ]
 
 
+def test_movie_title_keeps_its_comma() -> None:
+    segments = _split_into_sentence_segments("我推荐《你好，李焕英》。你看过吗？")
+    assert segments == [("我推荐《你好，李焕英》", "。"), ("你看过吗？", "")]
+
+
 def test_corner_brackets_close_before_following_sentence() -> None:
     segments = _split_into_sentence_segments("书名是「解题方法，进阶篇」。下一本叫『复习指南，第二版』，先记着。")
     assert segments == [
