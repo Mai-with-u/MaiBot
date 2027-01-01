@@ -26,6 +26,10 @@ if TYPE_CHECKING:
 
 logger = get_logger("mcp_service")
 
+# 建连失败后的自动重试退避间隔（秒）。uvx/npx 等首次启动包含联网安装，网络稍慢就会
+# 拖过建连超时；失败后按此间隔自动重试，序列耗尽即停止，等待配置变化或重启。
+_CONNECTION_RETRY_BACKOFF_SECONDS = (5.0, 15.0)
+
 
 def _load_manager_class() -> Type[MCPManager]:
     """只在线程中加载类定义，连接及其异步生命周期仍由 bot 循环创建。"""
@@ -53,6 +57,8 @@ class MCPService:
         self._retired_managers: dict[int, MCPManager] = {}
         self._background_reload_tasks: set[asyncio.Task[None]] = set()
         self._reload_callback_registered = False
+        self._connection_retry_attempts = 0
+        self._connection_retry_task: Optional[asyncio.Task[None]] = None
         self._closed = False
         self._status_lock = threading.Lock()
         self._status_snapshot: dict[str, Any] = {
@@ -164,55 +170,179 @@ class MCPService:
         """确保共享服务已按当前配置初始化。"""
 
         self.register_config_reload_callback()
-        await self.reload(mcp_config)
+        signature = self._build_config_signature(mcp_config)
+        if self._reuse_committed_signature(signature):
+            # 锁前无 await 的复用检查：后台重试或热重载持锁建连期间，新会话
+            # 的初始化无需等待，直接复用已提交状态；未命中再进锁内复查
+            return
+        async with self._reload_lock:
+            if self._reuse_committed_signature(signature):
+                # 等待期间并发初始化已提交同签名状态
+                return
+            await self._rebuild_locked(mcp_config, signature)
+
+    def _reuse_committed_signature(self, signature: str) -> bool:
+        """同签名且服务未关闭时，已提交状态可直接复用。
+
+        含存在建连失败的情形（由自动重试收敛）与无启用服务器的空管理器。
+        """
+
+        return not self._closed and signature == self._config_signature
 
     async def reload(self, mcp_config: "MCPConfig") -> None:
-        """构建新一代连接并原子替换旧管理器。"""
+        """构建新一代连接并原子替换旧管理器。
+
+        同签名已提交时：全部服务器健康则跳过；存在建连失败则视为新一轮
+        恢复——重置自动重试预算并立即重试失败的服务器，已连接的健康服务
+        器不受影响，仍失败则按退避继续。
+        """
 
         signature = self._build_config_signature(mcp_config)
         async with self._reload_lock:
-            if not self._closed and signature == self._config_signature:
+            if self._reuse_committed_signature(signature):
+                manager = self._manager
+                if manager is None or not manager.connection_errors:
+                    return
+                # 同签名存在建连失败：显式重载重置预算并立即重试失败服务器
+                self._connection_retry_attempts = 0
+                await self._retry_failed_connections_locked(manager)
                 return
+            await self._rebuild_locked(mcp_config, signature)
 
-            self._closed = False
-            new_manager: Optional[MCPManager] = None
-            if mcp_config.enable and any(server.enabled for server in mcp_config.servers):
-                # 阶段包含线程排队和模块加载；SDK 首次导入另在工作线程单独计时。
-                # 后续配置重载只命中模块缓存，不应当作首次导入的性能数据。
-                with diagnostic_stage("mcp.prepare_manager"):
-                    manager_class = await asyncio.to_thread(_load_manager_class)
-                host_callbacks = None
-                if mcp_config.client.sampling.enable:
-                    with diagnostic_stage("mcp.prepare_sampling_bridge"):
-                        bridge_class = await asyncio.to_thread(_load_sampling_bridge_class)
-                        host_callbacks = bridge_class(
-                            sampling_task_name=mcp_config.client.sampling.task_name,
-                        ).build_callbacks()
-                with diagnostic_stage("mcp.connect_servers"):
-                    new_manager = await manager_class.from_app_config(
-                        mcp_config,
-                        host_callbacks=host_callbacks,
-                        allow_empty=True,
-                    )
+    async def _rebuild_locked(self, mcp_config: "MCPConfig", signature: str) -> None:
+        """构建新一代连接并原子替换旧管理器（须持有 _reload_lock）。"""
 
-            async with self._state_lock:
-                old_manager = self._manager
-                self._manager = new_manager
-                self._config_signature = signature
-                close_immediately = self._retire_manager_locked(old_manager)
-
-            self._update_status_snapshot(new_manager)
-            if new_manager is not None:
-                new_manager.add_status_change_callback(lambda: self._refresh_manager_status(new_manager))
-            if close_immediately is not None:
-                await close_immediately.close()
-
-            if new_manager is None:
-                logger.info("MCP 共享服务当前没有启用的服务器")
-            else:
-                logger.info(
-                    f"MCP 共享服务已加载：服务器 {new_manager.server_count} 个，工具 {new_manager.tool_count} 个"
+        self._closed = False
+        # 新一代连接开启，自动重试预算重新计算
+        self._connection_retry_attempts = 0
+        new_manager: Optional[MCPManager] = None
+        if mcp_config.enable and any(server.enabled for server in mcp_config.servers):
+            # 阶段包含线程排队和模块加载；SDK 首次导入另在工作线程单独计时。
+            # 后续配置重载只命中模块缓存，不应当作首次导入的性能数据。
+            with diagnostic_stage("mcp.prepare_manager"):
+                manager_class = await asyncio.to_thread(_load_manager_class)
+            host_callbacks = None
+            if mcp_config.client.sampling.enable:
+                with diagnostic_stage("mcp.prepare_sampling_bridge"):
+                    bridge_class = await asyncio.to_thread(_load_sampling_bridge_class)
+                    host_callbacks = bridge_class(
+                        sampling_task_name=mcp_config.client.sampling.task_name,
+                    ).build_callbacks()
+            with diagnostic_stage("mcp.connect_servers"):
+                new_manager = await manager_class.from_app_config(
+                    mcp_config,
+                    host_callbacks=host_callbacks,
+                    allow_empty=True,
                 )
+
+        async with self._state_lock:
+            old_manager = self._manager
+            self._manager = new_manager
+            self._config_signature = signature
+            close_immediately = self._retire_manager_locked(old_manager)
+
+        self._update_status_snapshot(new_manager)
+        if new_manager is not None:
+            new_manager.add_status_change_callback(lambda: self._refresh_manager_status(new_manager))
+        if close_immediately is not None:
+            await close_immediately.close()
+
+        self._resolve_connection_retry(new_manager)
+
+        if new_manager is None:
+            logger.info("MCP 共享服务当前没有启用的服务器")
+        else:
+            logger.info(
+                f"MCP 共享服务已加载：服务器 {new_manager.server_count} 个，工具 {new_manager.tool_count} 个"
+            )
+
+    async def _retry_failed_connections_locked(self, manager: MCPManager) -> None:
+        """立即重试建连失败的服务器并按结果安排后续退避（须持有 _reload_lock）。"""
+
+        self._cancel_connection_retry_task()
+        await manager.retry_failed_servers()
+        self._update_status_snapshot(manager)
+        self._resolve_connection_retry(manager)
+
+    def _resolve_connection_retry(self, manager: Optional[MCPManager]) -> None:
+        """按当前建连结果安排或停止自动重试（须持有 _reload_lock）。"""
+
+        self._cancel_connection_retry_task()
+        if manager is None or not manager.connection_errors:
+            self._connection_retry_attempts = 0
+            return
+        failed_servers = manager.connection_errors
+
+        if self._connection_retry_attempts >= len(_CONNECTION_RETRY_BACKOFF_SECONDS):
+            logger.warning(
+                f"MCP 服务器建连失败且自动重试已达上限: servers={sorted(failed_servers)} "
+                f"attempts={self._connection_retry_attempts}"
+            )
+            return
+        backoff_seconds = _CONNECTION_RETRY_BACKOFF_SECONDS[self._connection_retry_attempts]
+        self._connection_retry_attempts += 1
+        retry_task = asyncio.create_task(
+            self._run_connection_retry(backoff_seconds, manager),
+            name="mcp_connection_retry",
+        )
+        self._connection_retry_task = retry_task
+        retry_task.add_done_callback(self._handle_connection_retry_done)
+        logger.warning(f"MCP 服务器建连失败: servers={sorted(failed_servers)}, 将在 {backoff_seconds:g} 秒后自动重试")
+
+    def _handle_connection_retry_done(self, task: asyncio.Task[None]) -> None:
+        """自动重试任务结束后清理引用并记录真实异常。"""
+
+        if self._connection_retry_task is task:
+            self._connection_retry_task = None
+        if task.cancelled():
+            return
+        try:
+            task.result()
+        except Exception as exc:
+            logger.exception(f"MCP 自动重试失败: {exc}")
+
+    def _cancel_connection_retry_task(self) -> None:
+        """取消尚未结束的自动重试任务（须持有 _reload_lock）。
+
+        重试任务只在取得该锁后才建连，此刻必然处于退避等待或等锁状态，
+        不会被在建连中途打断；关停路径在锁外取消时，建连中的清理由
+        管理器的取消保护完成。
+        """
+
+        task = self._connection_retry_task
+        self._connection_retry_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _run_connection_retry(self, delay_seconds: float, target_manager: MCPManager) -> None:
+        """退避等待后只重试目标管理器中建连失败的服务器，成功即恢复。
+
+        任务绑定派发时的管理器实例：关停、配置切换或新一轮重建后
+        self._manager 不再是该实例，本任务在锁内自动失效退出，无需额外
+        的轮次或配置代次校验。
+        """
+
+        await asyncio.sleep(delay_seconds)
+        while True:
+            async with self._reload_lock:
+                if self._closed or self._manager is not target_manager:
+                    return
+                await target_manager.retry_failed_servers()
+                self._update_status_snapshot(target_manager)
+                failed_servers = target_manager.connection_errors
+                if not failed_servers:
+                    self._connection_retry_attempts = 0
+                    logger.info("MCP 建连失败的服务器已全部恢复")
+                    return
+                if self._connection_retry_attempts >= len(_CONNECTION_RETRY_BACKOFF_SECONDS):
+                    logger.warning(
+                        f"MCP 服务器建连失败且自动重试已达上限: servers={sorted(failed_servers)} "
+                        f"attempts={self._connection_retry_attempts}"
+                    )
+                    return
+                next_backoff_seconds = _CONNECTION_RETRY_BACKOFF_SECONDS[self._connection_retry_attempts]
+                self._connection_retry_attempts += 1
+            await asyncio.sleep(next_backoff_seconds)
 
     def _retire_manager_locked(self, manager: Optional[MCPManager]) -> Optional[MCPManager]:
         """在持有状态锁时退休旧管理器，并决定是否可立即关闭。"""
@@ -313,6 +443,14 @@ class MCPService:
     async def close(self) -> None:
         """关闭当前及已退休的全部管理器。"""
 
+        # 自动重试任务先取消：退避等待不应拖住关停窗口；若重试正在建连，
+        # 取消会中断握手，在建连接的清理由管理器的取消保护完成后任务才结束
+        retry_task = self._connection_retry_task
+        self._connection_retry_task = None
+        if retry_task is not None and not retry_task.done():
+            retry_task.cancel()
+            await asyncio.gather(retry_task, return_exceptions=True)
+
         pending_reload_tasks = [
             task for task in self._background_reload_tasks if not task.done()
         ]
@@ -320,6 +458,13 @@ class MCPService:
             await asyncio.gather(*pending_reload_tasks, return_exceptions=True)
 
         async with self._reload_lock:
+            # 等待收敛的在途热重载可能又安排了新的自动重试任务，锁内再次取消
+            lingering_retry = self._connection_retry_task
+            self._connection_retry_task = None
+            if lingering_retry is not None and not lingering_retry.done():
+                lingering_retry.cancel()
+                await asyncio.gather(lingering_retry, return_exceptions=True)
+
             async with self._state_lock:
                 current_manager = self._manager
                 self._manager = None

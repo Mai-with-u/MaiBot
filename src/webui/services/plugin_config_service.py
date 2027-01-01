@@ -314,6 +314,7 @@ def collect_installed_plugins(snapshot: Dict[str, Any]) -> Dict[str, Any]:
             "load_error": load_error if load_status in {"failed", "timed_out"} else "",
             "circuit_status": snapshot["circuit_statuses"].get(plugin_id),
             "release": entry.release,
+            "git": entry.git_info,
         }
         if usage_seconds is not None:
             plugin["usage_seconds"] = usage_seconds.get(plugin_id, 0.0)

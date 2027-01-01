@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { ApiError, backendApi } from '@/lib/http'
 
-import { installPlugin, uninstallPlugin, updatePlugin } from './install-flow'
+import { installPlugin, installPluginFromGit, uninstallPlugin, updatePlugin } from './install-flow'
 
 vi.mock('@/lib/http', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/http')>()
@@ -130,6 +130,49 @@ describe('updatePlugin', () => {
 
     await expect(updatePlugin('demo', 'https://github.com/user/demo.git')).rejects.toMatchObject({
       status: 502,
+    })
+  })
+
+  it('直连更新模式携带 direct=true 且不补写 version=latest', async () => {
+    postMock.mockResolvedValue({
+      success: true,
+      message: '更新成功',
+      old_version: '1.0.0',
+      new_version: '1.1.0',
+      update_mode: 'git_pull',
+    })
+
+    await updatePlugin('demo', 'https://github.com/user/demo.git', 'dev', null, undefined, true)
+
+    expect(postMock).toHaveBeenCalledWith('/api/webui/plugins/update', {
+      body: {
+        plugin_id: 'demo',
+        repository_url: 'https://github.com/user/demo.git',
+        branch: 'dev',
+        direct: true,
+      },
+      errorMessage: '更新插件失败',
+      signal: undefined,
+    })
+  })
+})
+
+describe('installPluginFromGit', () => {
+  it('按自定义仓库接口提交分支与覆盖参数', async () => {
+    const response = { success: true, message: '安装成功', plugin_id: 'example.demo', updated: false }
+    postMock.mockResolvedValue(response)
+
+    await expect(
+      installPluginFromGit(' https://github.com/user/demo.git ', { branch: 'dev', overwrite: true })
+    ).resolves.toBe(response)
+
+    expect(postMock).toHaveBeenCalledWith('/api/webui/plugins/install-git', {
+      body: {
+        repository_url: 'https://github.com/user/demo.git',
+        branch: 'dev',
+        overwrite: true,
+      },
+      errorMessage: '从 Git 仓库安装插件失败',
     })
   })
 })

@@ -27,7 +27,6 @@ from sqlmodel import Session, col, select
 
 import asyncio
 import hashlib
-import io
 import os
 import re
 
@@ -35,6 +34,7 @@ from src.common.data_models.image_data_model import MaiEmoji
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Images, ImageType
 from src.common.utils.image_path import StoredImagePathError, resolve_stored_image_path, serialize_stored_image_path
+from src.common.utils.safe_image import open_safe_image
 from src.config.config import config_manager, global_config
 
 from .schemas import (
@@ -46,6 +46,7 @@ from .schemas import (
     EmojiFile,
     EmojiFiles,
     EmojiListResponse,
+    EmojiMaintenanceRefreshResponse,
     EmojiUpdateRequest,
     EmojiUpdateResponse,
     EmojiUploadResponse,
@@ -653,6 +654,7 @@ def get_emoji_stats() -> Dict[str, Any]:
             "collecting_enabled": global_config.emoji.steal_emoji,
             "max_reg_num": global_config.emoji.max_reg_num,
             "do_replace": global_config.emoji.do_replace,
+            "check_interval": global_config.emoji.check_interval,
             "registered": registered,
             "banned": banned,
             "unregistered": total - registered,
@@ -887,7 +889,7 @@ _BATCH_UPLOAD_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 def _validate_upload_image_bytes(data: bytes) -> str:
     """校验上传图片字节流完整性及支持格式，返回小写格式名。"""
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        with open_safe_image(data) as image:
             image_format = image.format
             image.verify()
     except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
@@ -1361,4 +1363,50 @@ def clear_all_thumbnail_cache() -> ThumbnailCleanupResponse:
         message=f"已清空所有缩略图缓存：删除 {cleaned} 个文件",
         cleaned_count=cleaned,
         kept_count=0,
+    )
+
+
+@router.post("/maintenance/refresh", response_model=EmojiMaintenanceRefreshResponse)
+async def refresh_emoji_library(
+    limit: int = Query(20, ge=0, le=50, description="单次最多扫描处理的新候选表情数量"),
+) -> EmojiMaintenanceRefreshResponse:
+    """手动刷新表情包库（按配置扫描候选目录、校验已注册文件一致性并补算语义索引）。"""
+    from src.common.runtime_loop import run_on_main_loop
+    from src.emoji_system.emoji_manager import EmojiMaintenanceBusyError, emoji_manager
+
+    try:
+        result = await run_on_main_loop(
+            emoji_manager.run_emoji_maintenance_once(
+                max_candidates=limit,
+                raise_on_error=True,
+                reject_if_running=True,
+            )
+        )
+    except EmojiMaintenanceBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(f"手动刷新表情包库失败: {exc}")
+        raise HTTPException(status_code=500, detail=f"刷新表情包库失败: {exc}") from exc
+
+    message = (
+        f"刷新完成：新注册 {result.registered_count} 个，"
+        f"清理失效记录 {result.removed_count} 条，"
+        f"当前可用 {result.available_count} 个"
+    )
+    if result.stopped_on_failures:
+        message += "（连续多次注册失败，已提前中止剩余候选扫描）"
+    if not result.index_backfill_ok:
+        message += "（向量索引补算失败，可稍后重试）"
+
+    return EmojiMaintenanceRefreshResponse(
+        success=True,
+        message=message,
+        scanned_candidates=result.scanned_candidates,
+        registered_count=result.registered_count,
+        skipped_count=result.skipped_count,
+        failed_count=result.failed_count,
+        removed_count=result.removed_count,
+        available_count=result.available_count,
+        index_backfill_ok=result.index_backfill_ok,
+        stopped_on_failures=result.stopped_on_failures,
     )

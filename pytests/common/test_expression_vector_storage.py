@@ -386,7 +386,7 @@ def test_retirement_keeps_successor_shared_base(tmp_path):
     (tmp_path / "index.json").write_text(json.dumps({"vectors_file": new.name}))
     storage.retire_generation(old)
     wait_reclaimed(old)
-    assert np.isfinite(old_array).all()
+    assert np.isfinite(np.asarray(old_array)).all()
     assert np.allclose(np.asarray(storage.load_array(new, "vectors")), changed)
 
 
@@ -431,7 +431,7 @@ def test_cancelled_query_worker_keeps_mapping_until_finished(tmp_path):
         array = storage.load_array(manifest, "vectors")
         ready.set()
         assert finish.wait(5)
-        assert np.isfinite(array).all()
+        assert np.isfinite(np.asarray(array)).all()
     async def run():
         task = asyncio.create_task(asyncio.to_thread(read))
         assert await asyncio.to_thread(ready.wait, 5)

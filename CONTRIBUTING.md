@@ -41,7 +41,7 @@ git config --global rebase.autoStash true
 1. **如实披露 AI 使用程度**：必须在 PR 模板中单选勾选 `未使用 AI`、`AI 辅助` 或 `AI 主导` 之一；勾选使用 AI 时，须填写所用工具与人工核验/实测方式。
 2. **人工完全理解与审查**：你必须能解释改动中每一行代码的意图，不得提交自己未读懂或未验证的 AI 输出。
 3. **本地真实验证**：必须运行对应的单元测试或在本地实际复现并验证修复效果，并在 PR 中提供验证命令或结果。
-4. **并发限制**：外部首次贡献者同时打开的 Open PR 上限为 **2** 个。
+4. **并发限制**：外部首次贡献者同时打开的 Open PR 上限为 **2** 个，其余外部贡献者上限为 **5** 个，维护者不限。
 
 不符合上述规则的 PR 将由 `PR Guard` 标红提示或自动关闭。
 
@@ -117,7 +117,7 @@ uvx pre-commit install
 
 - **`src/A_memorix/`**：该目录为上游 `A_memorix` 同步子树。修改前必须先阅读 [src/A_memorix/MODIFICATION_POLICY.md](src/A_memorix/MODIFICATION_POLICY.md)，核心逻辑优先向上游提交。
 - **`src/config/legacy_migration.py`**：历史迁移文件已固定，禁止修改。
-- **`prompts/` 与 `locales/`**：涉及 `zh-CN` 提示词模板改动请保持英文与日文对齐；常规翻译以 Crowdin -> `l10n_*` PR 回流为准，详见 [docs/i18n.md](docs/i18n.md)。
+- **`prompts/` 与 `locales/`**：涉及 `zh-CN` 提示词模板改动请在同一 PR 内同步英文与日文；`locales/` 等界面文案的常规翻译以 Crowdin -> `l10n_dev` PR 回流为准，详见 [docs/i18n.md](docs/i18n.md)。
 - **插件开发**：独立插件请在 `/plugins` 下以独立仓库形式开发，参考 [maibot-plugin-sdk 指南](https://github.com/Mai-with-u/maibot-plugin-sdk/blob/main/docs/guide.md)。
 
 ---

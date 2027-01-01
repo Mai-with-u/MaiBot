@@ -10,6 +10,7 @@ import base64
 import sys
 import threading
 
+from src.common.utils.safe_image import open_safe_image
 from src.llm_models.payload_content.context_item import ContextImagePart, SUPPORTED_IMAGE_FORMATS
 
 EMOJI_MAX_SIDE = 256
@@ -21,7 +22,7 @@ CacheKey = Tuple[str, int, int]
 
 def _prepare_emoji_image(image_bytes: bytes) -> ContextImagePart:
     """小图保持原样；大图取首帧、摆正方向并等比例缩小，保留透明度。"""
-    with Image.open(BytesIO(image_bytes)) as image:
+    with open_safe_image(image_bytes) as image:
         image_format = image.format.lower() if image.format else ""
         if max(image.size) <= EMOJI_MAX_SIDE and image_format in SUPPORTED_IMAGE_FORMATS:
             return ContextImagePart(image_format, base64.b64encode(image_bytes).decode("ascii"))

@@ -1,6 +1,5 @@
 """桌宠图文请求校验与本地请求文件读取：大附件不经过按行读取的进程管道。"""
 
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict
 
@@ -9,6 +8,8 @@ import base64
 import binascii
 import json
 import re
+
+from src.common.utils.safe_image import open_safe_image
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_REQUEST_BYTES = 48 * 1024 * 1024
@@ -34,7 +35,7 @@ def validate_chat_request(payload: Dict[str, Any]) -> Dict[str, Any]:
             raw = base64.b64decode(encoded, validate=True)
             if len(raw) > MAX_IMAGE_BYTES:
                 raise ValueError("每张图片不能超过 8 MiB")
-            with Image.open(BytesIO(raw)) as picture:
+            with open_safe_image(raw) as picture:
                 if picture.format not in {"PNG", "JPEG", "WEBP", "GIF"}:
                     raise ValueError("仅支持 PNG、JPEG、WebP 或 GIF 图片")
                 if picture.width * picture.height > 25_000_000:

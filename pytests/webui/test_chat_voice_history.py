@@ -1,13 +1,18 @@
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from datetime import datetime
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from io import BytesIO
 from pathlib import Path
-from typing import Any, cast
-
 from sqlalchemy import Table
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import Session, create_engine, select
+from typing import Any, cast
 
+import hashlib
+import pysilk
 import pytest
+import wave
 
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.mai_message_data_model import MessageInfo, UserInfo
@@ -22,8 +27,10 @@ from src.common.database.database_model import BinaryData, Messages
 from src.common.utils.utils_file import FileUtils
 from src.common.utils.utils_message import MessageUtils
 from src.maisaka.monitor.message_payload import build_monitor_message_media
-from src.maisaka.monitor.voice_media import restore_legacy_voice_media
+from src.maisaka.monitor.voice_media import monitor_voice_item, restore_legacy_voice_media
+from src.webui.routers import system
 from src.webui.routers.chat.serializers import serialize_message_sequence
+from src.webui.services import voice_playback
 
 
 def _table(model: type[Any]) -> Table:
@@ -86,6 +93,83 @@ def _setup_file_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(database, "SessionLocal", sessionmaker(engine, class_=Session, autoflush=False))
     monkeypatch.setenv("MAIBOT_INSTANCE_DIR", str(tmp_path))
     return engine
+
+
+@pytest.mark.parametrize("tencent", [True, False])
+def test_silk_playback_preserves_voice_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tencent: bool) -> None:
+    engine = _setup_file_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(system, "_DATA_DIR", tmp_path / "data")
+    encoded = BytesIO()
+    pysilk.encode(BytesIO(bytes(4800)), encoded, 24000, 24000, tencent=tencent)
+    data = encoded.getvalue()
+    if not tencent:
+        data += b"\xff\xff"
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        with Session(engine) as session:
+            if tencent:
+                # 旧版将未识别的 QQ 语音原样存为 .bin。
+                path = Path("data", "voices", f"{digest}.bin")
+                (tmp_path / path).parent.mkdir(parents=True)
+                (tmp_path / path).write_bytes(data)
+                session.add(BinaryData(data_hash=digest, full_path=path.as_posix()))
+            else:
+                assert FileUtils.store_voice(session, data) == digest
+            session.commit()
+
+        voice = VoiceComponent(binary_hash=digest, content="语音")
+        first, repeated = serialize_message_sequence(MessageSequence([voice, voice]))
+        original_url = monitor_voice_item(digest, "语音", 0)["url"]
+        assert first == repeated
+        assert first == {
+            "type": "voice",
+            "data": f"data:audio/silk;base64,{b64encode(data).decode()}",
+            "playback_url": f"{original_url}?playback=true",
+        }
+        app = FastAPI()
+        app.include_router(system.router, prefix="/api/webui")
+        with TestClient(app) as client:
+            playback = client.get(first["playback_url"])
+            original = client.get(original_url)
+        assert playback.status_code == 200
+        assert playback.headers["content-type"] == "audio/wav"
+        with wave.open(BytesIO(playback.content)) as wav:
+            assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) == (1, 2, 24000, 2400)
+        assert original.headers["content-type"] == "audio/silk"
+        assert original.content == FileUtils.read_voice(digest) == data
+        inline = serialize_message_sequence(MessageSequence([]).voice(data, "语音"))[0]
+        assert inline["data"] == first["data"]
+        assert b64decode(inline["playback_url"].split(",", 1)[1]) == playback.content
+    finally:
+        engine.dispose()
+
+
+def test_silk_playback_checks_decoded_size_before_decoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    encoded = BytesIO()
+    pysilk.encode(BytesIO(bytes(1920)), encoded, 24000, 24000)
+    monkeypatch.setattr(voice_playback, "_MAX_PACKETS", 1)
+    with pytest.raises(ValueError, match="超过 64 MiB"):
+        voice_playback.silk_to_wav(encoded.getvalue())
+
+
+@pytest.mark.parametrize("data", [b"\x02#!SILK_V3", b"#!SILK_V3\x08\x00trunc", b"#!SILK_V3\xfe\xff"])
+def test_invalid_silk_playback_reports_error_and_preserves_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    engine = _setup_file_db(tmp_path, monkeypatch)
+    monkeypatch.setattr(system, "_DATA_DIR", tmp_path / "data")
+    try:
+        with Session(engine) as session:
+            digest = FileUtils.store_voice(session, data)
+            session.commit()
+        app = FastAPI()
+        app.include_router(system.router)
+        url = f"/system/maisaka-monitor/media/voice/{digest}"
+        with TestClient(app) as client:
+            assert client.get(url, params={"playback": True}).status_code == 422
+            assert client.get(url).content == data
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio

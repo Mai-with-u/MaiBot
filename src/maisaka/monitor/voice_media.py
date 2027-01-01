@@ -15,13 +15,17 @@ VOICE_MEDIA_SCHEMA_VERSION = 2
 logger = get_logger("maisaka_monitor_voice")
 
 
+def monitor_voice_url(digest: str) -> str:
+    return f"/api/webui/system/maisaka-monitor/media/voice/{digest}"
+
+
 def monitor_voice_item(digest: str, transcript: str, index: int) -> Dict[str, Any]:
     """生成监控事件使用的语音引用，音频从媒体接口读取。"""
     return {
         "kind": "voice",
         "hash": digest,
         "text": transcript,
-        "url": f"/api/webui/system/maisaka-monitor/media/voice/{digest}",
+        "url": monitor_voice_url(digest),
         "index": index,
     }
 

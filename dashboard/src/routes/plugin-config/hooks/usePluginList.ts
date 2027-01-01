@@ -421,12 +421,29 @@ export function usePluginList() {
       marketPluginsById[plugin.id] ||
       (plugin.manifest.id ? marketPluginsById[plugin.manifest.id] : undefined)
     const urls = plugin.manifest.urls as { repository?: string } | undefined
+    if (!marketPlugin && plugin.git?.remote_url) {
+      return plugin.git.remote_url
+    }
     return (
       plugin.manifest.repository_url ||
       urls?.repository ||
       marketPlugin?.manifest.repository_url ||
-      marketPlugin?.manifest.urls?.repository
+      marketPlugin?.manifest.urls?.repository ||
+      plugin.git?.remote_url
     )
+  }
+  const getPluginUpdateOptions = (plugin: InstalledPlugin) => {
+    const marketPlugin =
+      marketPluginsById[plugin.id] ||
+      (plugin.manifest.id ? marketPluginsById[plugin.manifest.id] : undefined)
+    if (!marketPlugin && !plugin.release && plugin.git?.remote_url) {
+      return {
+        branch: plugin.git.branch || '',
+        release: null as null,
+        direct: true,
+      }
+    }
+    return undefined
   }
   const getPluginUpdateState = (plugin: InstalledPlugin): PluginUpdateState => {
     if (plugin.builtin) return { canUpdate: false, hasUpdate: false, title: '内置插件随本体更新' }
@@ -441,6 +458,15 @@ export function usePluginList() {
       marketPluginsById[plugin.id] ||
       (plugin.manifest.id ? marketPluginsById[plugin.manifest.id] : undefined)
     if (!marketPlugin) {
+      if (!plugin.release && plugin.git?.remote_url) {
+        return {
+          canUpdate: true,
+          hasUpdate: false,
+          title: plugin.git.branch
+            ? `从 Git 仓库拉取更新（分支 ${plugin.git.branch}）`
+            : '从 Git 仓库拉取更新',
+        }
+      }
       return {
         canUpdate: false,
         hasUpdate: false,
@@ -579,6 +605,7 @@ export function usePluginList() {
     checkPluginUpdates,
     marketPluginsById,
     getPluginUpdateState,
+    getPluginUpdateOptions,
     getPluginRepositoryUrl,
     // 状态派生
     isPluginDisabled,

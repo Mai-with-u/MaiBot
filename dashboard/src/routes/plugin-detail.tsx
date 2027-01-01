@@ -59,6 +59,7 @@ import {
 import { MarkdownRenderer } from '@/components/markdown-renderer'
 import { PluginStats } from '@/components/plugin-stats'
 import { recordPluginDownload } from '@/lib/plugin-stats'
+import { toSafeExternalUrl } from '@/lib/safe-url'
 import { PluginIcon } from './plugins/PluginIcon'
 import { PluginRuntimeErrors } from './plugins/PluginRuntimeErrors'
 import { usePluginRuntime } from './plugins/usePluginRuntime'
@@ -483,6 +484,9 @@ export function PluginDetailPage({
 
   const isCompatible = checkCompatibility()
   const displayManifest = selectedRelease?.manifest || plugin.manifest
+  const safeAuthorUrl = toSafeExternalUrl(plugin.manifest.author?.url)
+  const safeHomepageUrl = toSafeExternalUrl(plugin.manifest.homepage_url)
+  const safeRepositoryUrl = toSafeExternalUrl(plugin.manifest.repository_url)
   const isCompatibilityMode =
     !isBuiltin &&
     isCompatible &&
@@ -565,9 +569,9 @@ export function PluginDetailPage({
           )}
         </Button>
       )}
-      {plugin.manifest.repository_url && (
+      {safeRepositoryUrl && (
         <Button asChild variant="outline" className="h-10! shrink-0 px-3 text-sm">
-          <a href={plugin.manifest.repository_url} target="_blank" rel="noopener noreferrer">
+          <a href={safeRepositoryUrl} target="_blank" rel="noopener noreferrer">
             <GitBranch className="h-4 w-4" />
             仓库
           </a>
@@ -933,9 +937,9 @@ export function PluginDetailPage({
                       <span className="font-medium">
                         {plugin.manifest.author?.name || 'Unknown'}
                       </span>
-                      {plugin.manifest.author?.url && (
+                      {safeAuthorUrl && (
                         <a
-                          href={plugin.manifest.author.url}
+                          href={safeAuthorUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-primary hover:underline"
@@ -965,12 +969,12 @@ export function PluginDetailPage({
                       <span className="font-medium">{plugin.manifest.license}</span>
                     </div>
 
-                    {plugin.manifest.homepage_url && (
+                    {safeHomepageUrl && (
                       <div className="flex items-center gap-2 text-sm">
                         <Globe className="text-muted-foreground h-4 w-4" />
                         <span className="text-muted-foreground">主页:</span>
                         <a
-                          href={plugin.manifest.homepage_url}
+                          href={safeHomepageUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-primary flex items-center gap-1 hover:underline"
@@ -981,12 +985,12 @@ export function PluginDetailPage({
                       </div>
                     )}
 
-                    {plugin.manifest.repository_url && (
+                    {safeRepositoryUrl && (
                       <div className="flex items-center gap-2 text-sm">
                         <GitBranch className="text-muted-foreground h-4 w-4" />
                         <span className="text-muted-foreground">仓库:</span>
                         <a
-                          href={plugin.manifest.repository_url}
+                          href={safeRepositoryUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-primary flex items-center gap-1 hover:underline"

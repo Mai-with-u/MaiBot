@@ -8,6 +8,7 @@ from PIL import Image
 from src.common.database.database import get_db_session
 from src.common.database.database_model import ModelUsage
 from src.common.logger import get_logger
+from src.common.utils.safe_image import open_safe_image
 from src.config.model_configs import ModelInfo, ModelPricePeriod
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
@@ -41,7 +42,7 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
         :return: 转换后的图片数据，以及成功转成 JPEG 时的格式名
         """
         try:
-            with Image.open(io.BytesIO(image_data)) as image:
+            with open_safe_image(image_data) as image:
                 # 仅在非动图时进行格式转换
                 if (
                     not is_animated_image(image)
@@ -71,7 +72,7 @@ def compress_messages(items: list[ContextItem], img_target_size: int = 1 * 1024 
         :return: 缩放后的图片数据、原始尺寸、新尺寸和输出格式
         """
         try:
-            with Image.open(io.BytesIO(image_data)) as image:
+            with open_safe_image(image_data) as image:
                 # 原始尺寸
                 original_size = (image.width, image.height)
 

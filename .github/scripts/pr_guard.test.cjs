@@ -495,3 +495,36 @@ test('Layer 2: catches protected-path bypass via file rename (previous_filename)
   assert.equal(renamedLocale.action, 'fail');
   assert.ok(renamedLocale.reasons.some((r) => r.includes('Crowdin')));
 });
+
+test('limits external CONTRIBUTOR to 5 concurrent open PRs while maintainers stay unlimited', () => {
+  const atLimit = evaluatePullRequest(
+    makePr({
+      authorAssociation: 'CONTRIBUTOR',
+      openPrCountByAuthor: 5,
+    }),
+  );
+  assert.equal(atLimit.action, 'pass');
+  assert.equal(atLimit.status, 'success');
+
+  const overLimit = evaluatePullRequest(
+    makePr({
+      authorAssociation: 'CONTRIBUTOR',
+      openPrCountByAuthor: 6,
+    }),
+  );
+  assert.equal(overLimit.action, 'close');
+  assert.equal(overLimit.status, 'failure');
+  assert.ok(overLimit.reasons.some((r) => r.includes('5')));
+
+  for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+    const maintainer = evaluatePullRequest(
+      makePr({
+        headRepoFullName: 'Mai-with-u/MaiBot',
+        authorAssociation: association,
+        openPrCountByAuthor: 10,
+      }),
+    );
+    assert.equal(maintainer.action, 'pass');
+    assert.equal(maintainer.status, 'success');
+  }
+});

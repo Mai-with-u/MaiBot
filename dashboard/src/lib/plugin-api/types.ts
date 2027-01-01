@@ -27,6 +27,7 @@ export interface InstalledPlugin {
   builtin?: boolean
   status_badges?: Array<{ id: string; label: string; expires_at?: number | null }>
   release?: { version: string; commit: string } | null
+  git?: { remote_url: string; branch?: string } | null
   id: string
   manifest: {
     manifest_version: number

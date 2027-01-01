@@ -2567,5 +2567,17 @@
     "applied": "Currently applied version",
     "chooseFromDirectory": "Choose the second Prompt from the directory on the left",
     "exit": "Exit side-by-side"
+  },
+  "emojiMaintenance": {
+    "checkIntervalLabel": "Check interval (min)",
+    "checkIntervalTitle": "How often (in minutes) to check the emoji library; 0 disables automatic checks",
+    "checkIntervalHint": "0 disables automatic checks",
+    "refreshButton": "Refresh emoji library",
+    "refreshing": "Refreshing…",
+    "refreshSuccessTitle": "Emoji library refreshed",
+    "refreshPartialTitle": "Emoji library refreshed (index retry needed)",
+    "refreshSuccessDescription": "Refresh complete: {{registered}} registered, {{removed}} stale removed, {{available}} available",
+    "refreshBackfillWarning": "; vector index backfill failed, please try again later",
+    "refreshFailed": "Failed to refresh emoji library"
   }
 }

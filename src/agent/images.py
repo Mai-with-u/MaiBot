@@ -9,6 +9,7 @@ import asyncio
 import re
 
 from src.common.data_models.message_component_data_model import ImageComponent
+from src.common.utils.safe_image import open_safe_image
 
 if TYPE_CHECKING:
     from .service import AgentService
@@ -25,7 +26,7 @@ def _fit_outbound_image_bytes(data: bytes, *, max_bytes: int = OUTBOUND_ACP_MAX_
     if len(data) <= max_bytes:
         return data
 
-    with Image.open(BytesIO(data)) as decoded:
+    with open_safe_image(data) as decoded:
         transposed = ImageOps.exif_transpose(decoded)
         img = transposed if transposed is not None else decoded
         if img.has_transparency_data:
@@ -89,7 +90,7 @@ async def resolve_images(
 
     def save(data: bytes, *, outbound: bool = False) -> Tuple[ImageComponent, Dict[str, str]]:
         # 校验真实图片格式，常规图片原始字节保真保存；阻塞解码和文件操作在线程池进行。
-        with Image.open(BytesIO(data)) as decoded:
+        with open_safe_image(data) as decoded:
             image_format = decoded.format
             if not isinstance(image_format, str) or not image_format:
                 raise ValueError("无法识别图片格式")

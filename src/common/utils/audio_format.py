@@ -3,6 +3,8 @@ from typing import Tuple
 
 def detect_audio_format(data: bytes) -> Tuple[str, str]:
     """根据音频文件头返回扩展名和 MIME 类型。"""
+    if data.startswith((b"\x02#!SILK_V3", b"#!SILK_V3")):
+        return "silk", "audio/silk"
     if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
         return "wav", "audio/wav"
     if data.startswith(b"OggS"):

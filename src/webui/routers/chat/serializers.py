@@ -26,6 +26,8 @@ from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 from src.common.utils.audio_format import detect_audio_format
 from src.common.utils.image_path import StoredImagePathError, resolve_stored_image_path
+from src.maisaka.monitor.voice_media import monitor_voice_url
+from src.webui.services.voice_playback import silk_to_wav
 
 logger = get_logger("webui.chat")
 
@@ -268,6 +270,14 @@ def serialize_message_component(
     return {"type": "unknown", "data": str(component)}
 
 
+def _stored_voice_segment(data_url: Optional[str], digest: str, text: str) -> Dict[str, Any]:
+    segment = _segment_from_data_url("voice", data_url, text)
+    if data_url and data_url.startswith("data:audio/silk;"):
+        # 历史记录只携带压缩原件，点击播放时再请求 WAV。
+        segment["playback_url"] = f"{monitor_voice_url(digest)}?playback=true"
+    return segment
+
+
 def _serialize_voice_component(
     component: VoiceComponent,
     *,
@@ -275,8 +285,13 @@ def _serialize_voice_component(
 ) -> Dict[str, Any]:
     try:
         if component.binary_data:
-            _, mime_type = detect_audio_format(component.binary_data)
-            return _binary_segment("voice", mime_type, component.binary_data, component.content)
+            extension, mime_type = detect_audio_format(component.binary_data)
+            segment = _binary_segment("voice", mime_type, component.binary_data, component.content)
+            if extension == "silk":
+                # 实时广播可能先于落盘，尚无可供回放接口读取的原件。
+                wav = silk_to_wav(component.binary_data)
+                segment["playback_url"] = f"data:audio/wav;base64,{base64.b64encode(wav).decode()}"
+            return segment
 
         normalized_hash = str(component.binary_hash or "").strip()
         if not normalized_hash:
@@ -284,7 +299,7 @@ def _serialize_voice_component(
 
         cache_key = ("VOICE", normalized_hash)
         if media_cache is not None and cache_key in media_cache.encoded_data_urls:
-            return _segment_from_data_url("voice", media_cache.encoded_data_urls[cache_key], component.content)
+            return _stored_voice_segment(media_cache.encoded_data_urls[cache_key], normalized_hash, component.content)
 
         data = b""
         if media_cache is not None:
@@ -312,7 +327,7 @@ def _serialize_voice_component(
             data_url = f"data:{mime_type};base64,{base64.b64encode(data).decode()}"
         if media_cache is not None:
             media_cache.encoded_data_urls[cache_key] = data_url
-        return _segment_from_data_url("voice", data_url, component.content)
+        return _stored_voice_segment(data_url, normalized_hash, component.content)
     except (StoredImagePathError, ValueError, OSError) as exc:
         logger.warning(f"加载或编码语音组件失败，降级为文本占位: hash={component.binary_hash}, error={exc}")
         return _corrupt_media_placeholder("voice", component.content)

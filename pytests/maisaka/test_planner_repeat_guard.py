@@ -116,7 +116,11 @@ async def _run_turn(monkeypatch: pytest.MonkeyPatch, planner) -> tuple[MaisakaHe
         end_logical_turn=lambda: None,
         record_cycle_result=lambda reason: None,
     ))
-    chat._enter_stop_state = lambda: setattr(chat, "_agent_state", chat._STATE_STOP)
+    def enter_stop_state(*, reset_wait_count: bool = True) -> None:
+        del reset_wait_count
+        chat._agent_state = chat._STATE_STOP
+
+    chat._enter_stop_state = enter_stop_state
 
     engine = MaisakaReasoningEngine(chat)
     trigger_message = cast(SessionMessage, SimpleNamespace(message_id="m1"))

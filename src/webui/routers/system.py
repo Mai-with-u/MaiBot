@@ -11,13 +11,14 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple, TypeVar, cast
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, inspect, or_, text
 from sqlmodel import col, select
 
 import asyncio
 import errno
+import hashlib
 import mimetypes
 import os
 import sqlite3
@@ -39,6 +40,7 @@ from src.common.utils.image_path import StoredImagePathError, resolve_stored_ima
 from src.common.utils.utils_file import FileUtils
 from src.config.config import MMC_VERSION
 from src.plugin_runtime.update_compatibility_notice import collect_update_incompatible_plugins
+from src.webui.services.voice_playback import silk_to_wav
 
 router = APIRouter(prefix="/system", tags=["system"])
 logger = get_logger("webui_system")
@@ -1952,16 +1954,29 @@ def preview_local_cache_image(
 
 
 @router.get("/maisaka-monitor/media/{media_kind}/{media_hash}", response_model=None)
-def get_maisaka_monitor_media(media_kind: MonitorMediaKind, media_hash: str) -> FileResponse:
-    """返回 MaiSaka 观察面板消息中的原始媒体文件。"""
+def get_maisaka_monitor_media(media_kind: MonitorMediaKind, media_hash: str, playback: bool = False) -> Response:
+    """默认返回原件。播放器按需请求 SILK 的 WAV 副本，旧版 .bin 语音同样按文件头识别。"""
 
     file_path = _resolve_monitor_media_file(media_kind, media_hash)
-    if media_kind == "voice":
-        with file_path.open("rb") as audio:
-            _, media_type = detect_audio_format(audio.read(16))
-    else:
+    if media_kind != "voice":
         media_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-    return FileResponse(file_path, media_type=media_type, filename=file_path.name)
+        return FileResponse(file_path, media_type=media_type, filename=file_path.name)
+
+    with file_path.open("rb") as audio:
+        extension, media_type = detect_audio_format(audio.read(16))
+        if not playback or extension != "silk":
+            return FileResponse(file_path, media_type=media_type, filename=file_path.name)
+        audio.seek(0)
+        data = audio.read()
+    if hashlib.sha256(data).hexdigest() != media_hash.strip():
+        logger.error(f"回放语音与记录的哈希不一致: hash={media_hash}")
+        raise HTTPException(status_code=422, detail="语音文件与记录不一致")
+    try:
+        wav = silk_to_wav(data)
+    except ValueError as exc:
+        logger.warning(f"回放语音解码失败: hash={media_hash}, error={exc}")
+        raise HTTPException(status_code=422, detail="SILK 语音解码失败") from exc
+    return Response(wav, media_type="audio/wav")
 
 
 @router.delete("/local-cache/images", response_model=LocalCacheCleanupResponse)

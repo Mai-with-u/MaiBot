@@ -7,6 +7,7 @@ import {
 } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import rehypeRaw from 'rehype-raw'
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
 import remarkGfm from 'remark-gfm'
 
 interface MarkdownRendererProps {
@@ -27,8 +28,33 @@ interface MathPluginSet {
   rehypeUntrusted: MarkdownPlugin[]
 }
 
+const SANITIZE_SCHEMA: typeof defaultSchema = {
+  ...defaultSchema,
+  strip: Array.from(
+    new Set([
+      ...(defaultSchema.strip ?? ['script']),
+      'script',
+      'style',
+      'iframe',
+      'object',
+      'embed',
+      'noscript',
+      'template',
+    ])
+  ),
+  attributes: {
+    ...defaultSchema.attributes,
+    code: [['className', /^language-./, 'math-inline', 'math-display']],
+  },
+  protocols: {
+    ...defaultSchema.protocols,
+    href: ['http', 'https', 'mailto'],
+    src: ['http', 'https'],
+  },
+}
+
 const REMARK_PLUGINS: MarkdownPlugin[] = [remarkGfm]
-const REHYPE_PLUGINS: MarkdownPlugin[] = [rehypeRaw]
+const REHYPE_PLUGINS: MarkdownPlugin[] = [rehypeRaw, [rehypeSanitize, SANITIZE_SCHEMA]]
 const REHYPE_PLUGINS_UNTRUSTED: MarkdownPlugin[] = []
 
 const MARKDOWN_COMPONENTS: Components = {
@@ -82,17 +108,29 @@ const MARKDOWN_COMPONENTS: Components = {
     )
   },
   // 自定义链接样式
-  a({ children, ...props }) {
+  a({ children, node, className, target, rel, ...props }) {
+    void node
+    void className
+    void target
+    void rel
+
     return (
       <a
+        {...props}
         className="text-primary hover:underline"
         target="_blank"
         rel="noopener noreferrer"
-        {...props}
       >
         {children}
       </a>
     )
+  },
+  // 图片默认剥离 Referrer，避免第三方图床泄露 WebUI 来源地址。
+  img({ node, alt, referrerPolicy, ...props }) {
+    void node
+    void referrerPolicy
+
+    return <img {...props} alt={alt ?? ''} referrerPolicy="no-referrer" />
   },
   // 自定义引用块样式
   blockquote({ children, ...props }) {
@@ -180,7 +218,7 @@ function loadMathPluginSet(): Promise<MathPluginSet> {
     .then(([remarkMathModule, rehypeKatexModule]) => {
       mathPluginSet = {
         remark: [remarkGfm, remarkMathModule.default],
-        rehype: [rehypeRaw, rehypeKatexModule.default],
+        rehype: [rehypeRaw, [rehypeSanitize, SANITIZE_SCHEMA], rehypeKatexModule.default],
         rehypeUntrusted: [rehypeKatexModule.default],
       }
       return mathPluginSet

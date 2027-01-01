@@ -16,8 +16,20 @@ vi.mock('react-i18next', () => ({
 }))
 
 vi.mock('@/components/markdown-renderer', () => ({
-  MarkdownRenderer: ({ content, className }: { content: string; className?: string }) => (
-    <article data-testid="markdown-renderer" className={className}>
+  MarkdownRenderer: ({
+    content,
+    className,
+    untrusted,
+  }: {
+    content: string
+    className?: string
+    untrusted?: boolean
+  }) => (
+    <article
+      data-testid="markdown-renderer"
+      className={className}
+      data-untrusted={untrusted ? 'true' : undefined}
+    >
       {content}
     </article>
   ),
@@ -78,10 +90,18 @@ describe('小型 UI 模块', () => {
     )
   })
 
-  it('Markdown 把文本和样式完整交给 MarkdownRenderer', () => {
-    render(<Markdown className="prose-test"># 标题</Markdown>)
+  it('Markdown 把文本、样式与 untrusted 标记完整交给 MarkdownRenderer', () => {
+    const { rerender } = render(<Markdown className="prose-test"># 标题</Markdown>)
     expect(screen.getByTestId('markdown-renderer')).toHaveClass('prose-test')
     expect(screen.getByTestId('markdown-renderer')).toHaveTextContent('# 标题')
+    expect(screen.getByTestId('markdown-renderer')).not.toHaveAttribute('data-untrusted')
+
+    rerender(
+      <Markdown className="prose-test" untrusted>
+        # 标题
+      </Markdown>
+    )
+    expect(screen.getByTestId('markdown-renderer')).toHaveAttribute('data-untrusted', 'true')
   })
 })
 

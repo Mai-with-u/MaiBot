@@ -1,7 +1,6 @@
 """主程序持有的聊天日程与桌宠事项存储，完成后归档留存。"""
 
 from datetime import datetime
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 import base64
@@ -14,8 +13,19 @@ import uuid
 
 from src.common.atomic_file import quarantine_file, write_private
 from src.common.logger import get_logger
+from src.common.utils.safe_image import open_safe_image
+
+from .recurrence import MONTHS_PER_REPEAT, NO_REPEAT, REPEAT_CHOICES, next_occurrence
 
 logger = get_logger("schedule")
+
+
+def fill_defaults(item: Dict[str, Any]) -> None:
+    """旧文件没有重复字段；读取时补齐，之后的代码可以直接取用。"""
+    item.setdefault("trigger_people", [])
+    item.setdefault("repeat", NO_REPEAT)
+    item.setdefault("repeat_weekdays", [])
+    item.setdefault("repeat_start", None)
 
 
 class TodoStore:
@@ -30,7 +40,7 @@ class TodoStore:
             item.setdefault("session_id", "")
             item.setdefault("session_name", "主人私聊")
             item.setdefault("images", [])
-            item.setdefault("trigger_people", [])
+            fill_defaults(item)
             item.setdefault("condition_type", "natural")
             item.setdefault("condition", "")
             item.setdefault("kind", "user")
@@ -74,6 +84,9 @@ class TodoStore:
             "created_at": time.time(),
             "kind": "user",
             "due_at": None,
+            "repeat": NO_REPEAT,
+            "repeat_weekdays": [],
+            "repeat_start": None,
             "trigger_people": [],
             "session_id": "",
             "session_name": "主人私聊",
@@ -106,7 +119,17 @@ class TodoStore:
             updated = self._apply_options({**item, "text": item["text"] if text is None else text}, options)
             if any(
                 updated[key] != item[key]
-                for key in ("text", "kind", "due_at", "condition", "condition_type", "images", "trigger_people")
+                for key in (
+                    "text",
+                    "kind",
+                    "due_at",
+                    "repeat",
+                    "repeat_weekdays",
+                    "condition",
+                    "condition_type",
+                    "images",
+                    "trigger_people",
+                )
             ):
                 updated["updated_at"] = time.time()
             updated["revision"] = uuid.uuid4().hex
@@ -120,6 +143,8 @@ class TodoStore:
             "kind",
             "due_at",
             "delay_seconds",
+            "repeat",
+            "repeat_weekdays",
             "condition",
             "condition_type",
             "images",
@@ -128,6 +153,7 @@ class TodoStore:
             "trigger_people",
         }:
             raise ValueError("未知待办字段")
+        previous_due = item["due_at"]
         if "trigger_people" in options:
             people = options["trigger_people"]
             if not isinstance(people, list):
@@ -188,11 +214,79 @@ class TodoStore:
             if due is not None and (not math.isfinite(due) or due <= time.time()):
                 raise ValueError("请设定未来时间")
             item.update(due_at=due, status="pending", error="")
+            if due is None and "repeat" not in options:
+                # 取消定时后没有时间可供重复，一并停止重复。
+                item.update(repeat=NO_REPEAT, repeat_weekdays=[], repeat_start=None)
+        self._apply_repeat(item, options, previous_due)
         if "condition" in options and not item["condition"] and options.get("condition_type") != "app":
             item["condition_type"] = "natural"
         if item["condition_type"] == "app" and not item["condition"].strip().casefold().removesuffix(".exe"):
             raise ValueError("应用检测需要填写进程名或窗口标题关键字")
         return item
+
+    @staticmethod
+    def _apply_repeat(item: Dict[str, Any], options: Dict[str, Any], previous_due: Optional[float]) -> None:
+        """设置重复周期，并把触发时间落到符合周期的第一个时刻。previous_due 是修改前的下一次触发时间。"""
+        retimed = "due_at" in options or "delay_seconds" in options
+        previous_weekdays = item["repeat_weekdays"]
+        if "repeat" in options:
+            if options["repeat"] not in REPEAT_CHOICES:
+                raise ValueError("重复周期必须为 " + "、".join(REPEAT_CHOICES))
+            if options["repeat"] != item["repeat"]:
+                # 换周期后从当前触发时间重新算起；只是重发同样的周期时保留原来的星期。
+                item.update(repeat=options["repeat"], repeat_weekdays=[], repeat_start=None)
+        if "repeat_weekdays" in options:
+            weekdays = options["repeat_weekdays"]
+            if not isinstance(weekdays, list) or any(
+                isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 7 for day in weekdays
+            ):
+                raise ValueError("重复的星期必须为 1 至 7 的列表，1 是周一，7 是周日")
+            if weekdays and item["repeat"] != "weekly":
+                raise ValueError("只有每周重复可以指定星期")
+            if item["repeat_weekdays"] and not weekdays:
+                # 去掉指定的星期后，改为沿用当前触发时间所在的星期。
+                item["repeat_start"] = None
+            item["repeat_weekdays"] = sorted(set(weekdays))
+        if item["repeat"] == NO_REPEAT:
+            item["repeat_start"] = None
+            return
+        if item["due_at"] is None:
+            raise ValueError("重复日程需要填写首次时间")
+        if item["condition"]:
+            raise ValueError("重复日程只按时间触发，不能同时设置条件")
+        after = time.time()
+        if retimed:
+            due = datetime.fromtimestamp(item["due_at"])
+            allowed = item["repeat_weekdays"]
+            if allowed and "repeat_weekdays" not in options and due.isoweekday() not in allowed:
+                if len(allowed) > 1:
+                    raise ValueError("新时间不在重复的星期里；要改星期请同时设置 repeat_weekdays")
+                # 每周只有一天时，换到哪天就是改成每周的那一天。
+                item["repeat_weekdays"] = [due.isoweekday()]
+            start = due
+            if (
+                item["repeat"] in MONTHS_PER_REPEAT
+                and item["repeat_start"] is not None
+                and previous_due is not None
+                and datetime.fromtimestamp(previous_due).date() == due.date()
+            ):
+                first = datetime.fromtimestamp(item["repeat_start"])
+                if first.day != due.day:
+                    # 只改了钟点：每月 31 日在小月显示为月底，日子仍要按 31 日保留，不能被改成 28 日。
+                    # 每月重复借一月来记日子：一月有 31 天，也不会遇到夏令时拨快而缺掉新钟点。
+                    month = 1 if item["repeat"] == "monthly" else first.month
+                    start = due.replace(year=first.year, month=month, day=first.day)
+            item["repeat_start"] = start.timestamp()
+            # 从新设定的时间找起；从现在找起的话，今天已触发过的日程会在今天的新钟点再响一次。
+            after = max(after, item["due_at"] - 1)
+        elif item["repeat_start"] is None:
+            item["repeat_start"] = item["due_at"]
+        elif item["repeat_weekdays"] == previous_weekdays:
+            # 周期、时间和星期都没变，保留已到点但还没领取的这一次。
+            return
+        # 首次时间不在指定的星期里，或拿一条已过期的单次日程改成重复时，顺延到下一个符合的时刻。
+        due_at = next_occurrence(item["repeat_start"], item["repeat"], item["repeat_weekdays"], after)
+        item.update(due_at=due_at, status="pending", error="")
 
     def _store_image(self, source: str) -> str:
         from PIL import Image
@@ -216,7 +310,7 @@ class TodoStore:
             raw = base64.b64decode(encoded, validate=True)
             if len(raw) > 8 * 1024 * 1024:
                 raise ValueError("每张图片不能超过 8 MiB")
-            with Image.open(BytesIO(raw)) as image:
+            with open_safe_image(raw) as image:
                 if image.format not in {"PNG", "JPEG", "WEBP", "GIF"} or image.width * image.height > 20_000_000:
                     raise ValueError("图片格式不支持或尺寸超过 2000 万像素")
                 image.verify()
@@ -240,7 +334,7 @@ class TodoStore:
         if len(image_id) != 64 or any(char not in "0123456789abcdef" for char in image_id):
             raise ValueError("图片标识无效")
         raw = (directory / image_id).read_bytes()
-        with Image.open(BytesIO(raw)) as image:
+        with open_safe_image(raw) as image:
             image_format = image.format
             if image_format is None:
                 raise ValueError("无法识别图片格式")
@@ -288,12 +382,12 @@ class TodoStore:
             return dict(claimed)
 
     def finish(self, todo_id: str, revision: str, error: str) -> None:
-        """按实际投递结果确认事项。已经发生的投递无法随写盘失败一起回滚。"""
+        """按实际投递结果确认事项，重复日程随即排好下一次。已经发生的投递无法随写盘失败一起回滚。"""
         with self._lock:
             for index, item in enumerate(self._items):
                 if item["id"] == todo_id and item["revision"] == revision and item["status"] == "dispatching":
                     items = self._items.copy()
-                    items[index] = dict(item, status="failed" if error else "triggered", error=error)
+                    items[index] = self._finished(item, error)
                     try:
                         self._save(items)
                     except OSError:
@@ -303,6 +397,19 @@ class TodoStore:
                         raise
                     return
             raise ValueError(f"无法确认日程，投递版本已失效: {todo_id}")
+
+    @staticmethod
+    def _finished(item: Dict[str, Any], error: str) -> Dict[str, Any]:
+        if item["repeat"] == NO_REPEAT:
+            return dict(item, status="failed" if error else "triggered", error=error)
+        # 单次投递失败不终止整个重复日程，错误保留到下一次成功为止。停机期间错过的多次只补这一次。
+        now = time.time()
+        after = max(now, item["due_at"])
+        due = next_occurrence(item["repeat_start"], item["repeat"], item["repeat_weekdays"], after)
+        finished = dict(item, status="pending", error=error, due_at=due)
+        if not error:
+            finished["last_triggered_at"] = now
+        return finished
 
     def flush_receipts(self) -> None:
         """仅在回执写盘失败时补写当前会话快照。"""

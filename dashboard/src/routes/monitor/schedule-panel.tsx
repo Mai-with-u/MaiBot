@@ -17,6 +17,12 @@ interface ScheduleItem {
   kind: 'bot' | 'user'
   created_at: number
   due_at: number | null
+  /** 面板单独发版，旧版主程序不返回重复字段 */
+  repeat?: 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly'
+  /** 仅每周重复使用，1 是周一；为空时沿用首次时间所在的星期 */
+  repeat_weekdays?: number[]
+  /** 重复日程上一次成功触发的时间 */
+  last_triggered_at?: number
   condition: string
   status: 'pending' | 'dispatching' | 'triggered' | 'failed' | 'completed' | 'cancelled'
   error?: string
@@ -31,8 +37,22 @@ const STATUS_LABELS: Record<ScheduleItem['status'], string> = {
   cancelled: '已取消',
 }
 
+const REPEAT_LABELS = {
+  daily: '每天',
+  weekly: '每周',
+  monthly: '每月',
+  yearly: '每年',
+}
+
 function formatDate(timestamp: number): string {
   return new Date(timestamp * 1000).toLocaleString()
+}
+
+/** 不重复的事项返回空字符串。 */
+function formatRepeat({ repeat, repeat_weekdays: weekdays }: ScheduleItem): string {
+  if (!repeat || repeat === 'none') return ''
+  const days = (weekdays ?? []).map((day) => '一二三四五六日'[day - 1]).join('、')
+  return ` · ${REPEAT_LABELS[repeat]}${days}重复`
 }
 
 /** 所有聊天流的事项快照，仅在展开时读取并定时刷新。 */
@@ -155,7 +175,11 @@ function ScheduleSection({
           <p className="text-muted-foreground">
             {item.kind === 'bot' ? '麦麦日程' : '用户待办'} ·{' '}
             {item.due_at === null ? '未设置时间' : formatDate(item.due_at)}
+            {formatRepeat(item)}
           </p>
+          {item.last_triggered_at !== undefined && (
+            <p className="text-muted-foreground">上次触发：{formatDate(item.last_triggered_at)}</p>
+          )}
           {item.condition && (
             <p className="text-muted-foreground break-words whitespace-pre-wrap">
               触发条件：{item.condition}

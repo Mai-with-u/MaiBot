@@ -23,6 +23,7 @@ import time
 
 from src.common.atomic_file import quarantine_file
 from src.common.json_storage import read_json, write_json
+from src.common.utils.safe_image import open_safe_image
 
 from .chat_hotkey import ChatHotkey
 from .sounds import MESSAGE_SOUNDS, SOUND_DIRECTORY
@@ -543,7 +544,6 @@ class PetApi:
 
     def copy_panel_content(self, kind: str, content: str) -> None:
         """只供本地桌宠页面的用户复制操作使用；拒绝外部 URL 与超大图片。"""
-        from PIL import Image
         from .clipboard import copy_image, copy_text
 
         if not isinstance(content, str):
@@ -551,7 +551,7 @@ class PetApi:
         if kind == "text" and len(content) <= 16000:
             copy_text(content, self._hwnd)
         elif kind == "image" and len(content) <= 1000000:
-            with Image.open(io.BytesIO(base64.b64decode(content, validate=True))) as image:
+            with open_safe_image(base64.b64decode(content, validate=True)) as image:
                 if image.format != "PNG" or image.width * image.height > 4000000:
                     raise ValueError("面板仅支持不超过 400 万像素的 PNG")
                 copy_image(image, self._hwnd)

@@ -9,7 +9,6 @@ from typing import Any, Dict
 
 import asyncio
 import hashlib
-import io
 import secrets
 import shutil
 import sqlite3
@@ -17,6 +16,7 @@ import time
 import warnings
 
 from src.common.paths import get_instance_root
+from src.common.utils.safe_image import open_safe_image
 from src.plugin_runtime.runner.plugin_paths import build_plugin_paths
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -66,7 +66,7 @@ def validate_image(raw: bytes) -> str:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(raw)) as image:
+            with open_safe_image(raw, max_pixels=MAX_PIXELS) as image:
                 if image.format not in {"JPEG", "PNG", "WEBP"}:
                     raise ValueError("仅支持 JPEG、PNG、静态 WebP")
                 # PIL 的不同格式子类不共享 n_frames 属性，使用所有格式支持的 seek 检查动画。

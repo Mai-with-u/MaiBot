@@ -1,13 +1,13 @@
 """为 URL 型宿主头像协议提供本机临时图片资源，不传递 Telegram Token。"""
 
-from io import BytesIO
 from typing import Dict, Optional, Tuple
 
 from aiohttp import web
-from PIL import Image
 
 import secrets
 import time
+
+from src.common.utils.safe_image import open_safe_image
 
 AVATAR_TTL = 600
 MAX_AVATAR_BYTES = 5 * 1024 * 1024
@@ -17,7 +17,7 @@ MAX_RELAY_BYTES = 20 * 1024 * 1024
 def avatar_mime(binary: bytes) -> str:
     if not binary or len(binary) > MAX_AVATAR_BYTES:
         raise ValueError("头像必须非空且不能超过 5 MB")
-    with Image.open(BytesIO(binary)) as image:
+    with open_safe_image(binary) as image:
         mime = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}.get(image.format or "")
         if mime is None:
             raise ValueError("Telegram 头像必须为 JPEG、PNG 或 WEBP")

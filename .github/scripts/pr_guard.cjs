@@ -13,6 +13,7 @@ const TRUSTED_BOT_LOGINS = new Set([
 const AUTOMATED_FARM_BRANCH_RE =
   /^(?:contribot\/|auto\/issue-|octo\/|ai-auto\/|bot-pr\/|swe-agent\/|sweep\/)/i;
 const MAX_OPEN_PRS_FOR_NEW_EXTERNAL = 2;
+const MAX_OPEN_PRS_FOR_EXTERNAL = 5;
 const NEEDS_VERIFICATION_LABEL = 'needs-human-verification';
 const LARGE_UNTESTED_LINE_THRESHOLD = 250;
 const FIRST_TIME_MAX_SUBSYSTEMS = 5;
@@ -228,12 +229,16 @@ function evaluatePullRequest(pr) {
         `检测到疑似全自动刷单分支名 \`${headRef}\`；本仓库不接受无人值守的自动化 AI 扫单 PR，请由人工理解、审查并实测后按模板提交。`,
       );
     }
-    if (
-      NEW_EXTERNAL_ASSOCIATIONS.has(association) &&
-      Number(pr.openPrCountByAuthor || 0) > MAX_OPEN_PRS_FOR_NEW_EXTERNAL
-    ) {
+    const openPrCount = Number(pr.openPrCountByAuthor || 0);
+    if (NEW_EXTERNAL_ASSOCIATIONS.has(association)) {
+      if (openPrCount > MAX_OPEN_PRS_FOR_NEW_EXTERNAL) {
+        closeReasons.push(
+          `首次外部贡献者同时打开的 Open PR 数量上限为 **${MAX_OPEN_PRS_FOR_NEW_EXTERNAL}** 个（当前已有 ${openPrCount} 个），请先完成现有 PR 的评审与合并后再提交新 PR。`,
+        );
+      }
+    } else if (openPrCount > MAX_OPEN_PRS_FOR_EXTERNAL) {
       closeReasons.push(
-        `首次外部贡献者同时打开的 Open PR 数量上限为 **${MAX_OPEN_PRS_FOR_NEW_EXTERNAL}** 个（当前已有 ${pr.openPrCountByAuthor} 个），请先完成现有 PR 的评审与合并后再提交新 PR。`,
+        `外部贡献者同时打开的 Open PR 数量上限为 **${MAX_OPEN_PRS_FOR_EXTERNAL}** 个（当前已有 ${openPrCount} 个），请先完成现有 PR 的评审与合并后再提交新 PR。`,
       );
     }
 

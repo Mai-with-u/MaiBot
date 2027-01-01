@@ -9,6 +9,8 @@ import hashlib
 import sys
 import threading
 
+from src.common.utils.safe_image import open_safe_image
+
 
 @dataclass(frozen=True)
 class DesktopScreenshot:
@@ -95,7 +97,7 @@ def screen_change_ratio(previous: DesktopScreenshot, current: DesktopScreenshot)
         return 1.0
     if previous.digest == current.digest:
         return 0.0
-    with Image.open(BytesIO(previous.data)) as before, Image.open(BytesIO(current.data)) as after:
+    with open_safe_image(previous.data) as before, open_safe_image(current.data) as after:
         with before.convert("RGB") as rgb_before, after.convert("RGB") as rgb_after:
             with rgb_before.resize((320, 180)) as small_before, rgb_after.resize((320, 180)) as small_after:
                 with ImageChops.difference(small_before, small_after) as diff:
@@ -142,7 +144,7 @@ def compose_screen_timeline(frames: List[DesktopScreenshot]) -> DesktopScreensho
             top = index // columns * (tile_height + label_height)
             # 标签使用 UTC ISO 时间，跨日期和时区时也不会误解先后。
             draw.text((left + 10, top + 8), f"#{index + 1}  {frame.captured_at}", fill="#1d1d1b", font=font)
-            with Image.open(BytesIO(frame.data)) as source:
+            with open_safe_image(frame.data) as source:
                 source.thumbnail((tile_width - 8, tile_height - 8), Image.Resampling.LANCZOS)
                 canvas.paste(source, (left + (tile_width - source.width) // 2,
                                      top + label_height + (tile_height - source.height) // 2))

@@ -16,6 +16,8 @@ router = APIRouter()
 _LOCAL_ICON_SUFFIXES = {".jpg", ".jpeg", ".png", ".svg", ".webp"}
 _MAX_ICON_BYTES = 512 * 1024
 _ALLOWED_REMOTE_ICON_MEDIA_TYPES = {"image/png", "image/jpeg", "image/webp", "image/svg+xml"}
+_CNB_ICON_HOST = "cnb.cool"
+_CNB_ICON_PATH_PREFIX = "/Mai-with-u/plugin-repo/-/git/raw/"
 
 
 @router.get("/market-icon")
@@ -24,18 +26,25 @@ async def get_market_icon(
 ) -> Response:
     """CNB Raw 禁止浏览器跨站嵌图，经同源端点读取固定市场仓库的图标。"""
     parsed = urlsplit(url)
+    normalized_path = unquote(parsed.path).replace("\\", "/")
     if (
-        not url.startswith("https://cnb.cool/Mai-with-u/plugin-repo/-/git/raw/")
-        or ".." in unquote(parsed.path).replace("\\", "/").split("/")
+        parsed.scheme != "https"
+        or parsed.netloc != _CNB_ICON_HOST
+        or not parsed.path.startswith(_CNB_ICON_PATH_PREFIX)
+        or parsed.query
+        or parsed.fragment
+        or not normalized_path.startswith(_CNB_ICON_PATH_PREFIX)
+        or ".." in normalized_path.split("/")
     ):
         raise HTTPException(status_code=400, detail="只能读取 CNB 插件市场仓库图标")
+    canonical_url = f"https://{_CNB_ICON_HOST}{parsed.path}"
 
     try:
         ssl_context = await get_shared_ssl_context_async()
         async with httpx.AsyncClient(verify=ssl_context, follow_redirects=False, timeout=8.0) as client:
             async with client.stream(
                 "GET",
-                url,
+                canonical_url,
                 headers={"User-Agent": "MaiBot", "Accept": "image/*"},
             ) as response:
                 response.raise_for_status()

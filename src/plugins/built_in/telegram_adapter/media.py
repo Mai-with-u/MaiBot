@@ -14,6 +14,8 @@ import json
 import subprocess
 import sys
 
+from src.common.utils.safe_image import open_safe_image
+
 MAX_CONVERTED_BYTES = 50 * 1024 * 1024
 
 
@@ -105,7 +107,7 @@ def sticker_to_image(binary: bytes, animated: bool, video: bool, runtime: Path, 
             return _save_image(
                 frames[0], "GIF", save_all=True, append_images=frames[1:], duration=67, loop=0, disposal=2
             )
-    with Image.open(BytesIO(binary)) as image:
+    with open_safe_image(binary) as image:
         return _save_image(image.convert("RGBA"), "PNG")
 
 
@@ -130,7 +132,7 @@ def prepare_image(binary: bytes, sticker: bool) -> Tuple[str, str, bytes, str, s
         return "sendSticker", "sticker", binary, "sticker.tgs", "application/x-tgsticker"
     if sticker and binary.startswith(b"\x1aE\xdf\xa3"):
         return "sendSticker", "sticker", binary, "sticker.webm", "video/webm"
-    with Image.open(BytesIO(binary)) as source:
+    with open_safe_image(binary) as source:
         animated = cast(_AnimatedImage, source)
         if source.format in {"GIF", "PNG", "WEBP"} and animated.is_animated:
             if source.format == "GIF":

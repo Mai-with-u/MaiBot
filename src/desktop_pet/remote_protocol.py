@@ -1,11 +1,11 @@
 """远端桌面能力的数据边界；不导入主程序配置或窗口库。"""
 
 from datetime import datetime
-from io import BytesIO
 from typing import Any, Dict, Protocol
-from PIL import Image
 import base64
 import hashlib
+
+from src.common.utils.safe_image import open_safe_image
 
 from .screen import DesktopScreenshot
 from .skins import SkinAssets
@@ -35,7 +35,7 @@ def decode_screenshot(payload: Dict[str, Any]) -> DesktopScreenshot:
     captured = datetime.fromisoformat(captured_at)
     if captured.tzinfo is None:
         raise ValueError("远端截图时间必须包含时区")
-    with Image.open(BytesIO(data)) as picture:
+    with open_safe_image(data) as picture:
         if picture.format != "PNG" or max(picture.size) > 1920:
             raise ValueError("远端截图必须为最长边不超过 1920 像素的 PNG")
         width, height = picture.size

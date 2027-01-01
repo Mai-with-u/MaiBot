@@ -1,5 +1,5 @@
 import { Download, Ellipsis, Pause, Play } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -14,14 +14,17 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Slider } from '@/components/ui/slider'
+import { backendApi } from '@/lib/http'
 
 function formatTime(seconds: number) {
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`
 }
 
-export function VoicePlayer({ src }: { src: string }) {
+export function VoicePlayer({ src, playbackUrl }: { src: string; playbackUrl?: string }) {
   const { t } = useTranslation()
   const audioRef = useRef<HTMLAudioElement>(null)
+  const remotePlayback = playbackUrl?.startsWith('/api/') ? playbackUrl : undefined
+  const [loading, setLoading] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [duration, setDuration] = useState(0)
   const [position, setPosition] = useState(0)
@@ -29,6 +32,13 @@ export function VoicePlayer({ src }: { src: string }) {
   const [failed, setFailed] = useState(false)
   const playLabel = t(playing ? 'chat.media.pauseVoice' : 'chat.media.playVoice')
   const durationLabel = duration ? formatTime(Math.ceil(duration)) : '–:––'
+
+  useEffect(() => {
+    const audio = audioRef.current
+    return () => {
+      if (remotePlayback && audio?.src) URL.revokeObjectURL(audio.src)
+    }
+  }, [remotePlayback])
 
   async function togglePlayback() {
     const audio = audioRef.current
@@ -38,9 +48,18 @@ export function VoicePlayer({ src }: { src: string }) {
       return
     }
     try {
+      // 原件用于下载，SILK 的 WAV 副本只在首次播放时请求。
+      if (remotePlayback && !audio.src) {
+        setLoading(true)
+        const wav = await backendApi.get<Blob>(remotePlayback, { parse: 'blob' })
+        if (audioRef.current !== audio) return
+        audio.src = URL.createObjectURL(wav)
+      }
       await audio.play()
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'AbortError')) setFailed(true)
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -49,7 +68,7 @@ export function VoicePlayer({ src }: { src: string }) {
       {/* eslint-disable-next-line jsx-a11y/media-has-caption -- Chat voice segments carry audio only, without timed captions. */}
       <audio
         ref={audioRef}
-        src={src}
+        src={remotePlayback ? undefined : (playbackUrl ?? src)}
         preload="metadata"
         data-chat-voice
         onDurationChange={({ currentTarget }) => {
@@ -82,6 +101,7 @@ export function VoicePlayer({ src }: { src: string }) {
           className="shrink-0"
           aria-label={playLabel}
           title={playLabel}
+          disabled={loading}
           onClick={togglePlayback}
         >
           {playing ? <Pause /> : <Play />}
@@ -119,7 +139,7 @@ export function VoicePlayer({ src }: { src: string }) {
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem asChild>
-              <a href={src} download>
+              <a href={src} download={playbackUrl ? 'voice.silk' : true}>
                 <Download className="mr-2 size-4" />
                 {t('files.download')}
               </a>

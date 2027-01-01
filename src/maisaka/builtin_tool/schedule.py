@@ -10,6 +10,7 @@ from src.common.runtime_loop import run_on_main_loop
 from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
 from src.desktop_pet.chat_tools import is_owner_chat
 from src.desktop_pet.service import desktop_pet_service
+from src.services.schedules.recurrence import REPEAT_CHOICES
 from src.services.schedules.service import schedule_service
 
 from .context import BuiltinToolRuntimeContext
@@ -30,6 +31,12 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
         "delay_seconds": {"type": "number", "exclusiveMinimum": 0, "description": "多少秒后触发，与 due_at 二选一"},
         "due_at": {"type": ["string", "null"] if owner else "string",
                    "description": "未来 ISO 8601 时间，建议带时区" + ("；null 取消定时" if owner else "")},
+        "repeat": {"type": "string", "enum": list(REPEAT_CHOICES),
+                   "description": "重复周期。add 省略时只提醒一次；update 省略时保留原周期，填 none 停止重复。"
+                                  "从触发时间起按本机时区的同一钟点重复，修改触发时间会改变之后每一次"},
+        "repeat_weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7},
+                            "description": "仅 weekly 可填，按本机时区的星期，1 是周一，7 是周日；"
+                                           "add 省略时沿用触发时间所在的星期，update 省略时保留原来的星期"},
         "todo_id": {"type": "string", "minLength": 1, "description": "操作已有事项时填写查询返回的真实 id"},
         "include_completed": {"type": "boolean", "description": "list 时包含已完成或取消的事项，默认 false"},
     }
@@ -51,6 +58,7 @@ def get_tool_spec(context: Optional[ToolAvailabilityContext] = None) -> ToolSpec
     else:
         description += "新增必须填写未来时间。"
     description += "修改前先查询真实 todo_id；update 省略时间保留计划。创建日程只登记任务。"
+    description += "重复日程到点后自动排好下一次，不要 complete，不再需要时 cancel。"
     return ToolSpec(
         name="schedule", provider_name="maisaka_builtin", provider_type="builtin",
         description=description,
@@ -102,7 +110,11 @@ async def handle_tool(
                 if "due_at" in args and not isinstance(args["due_at"], str):
                     raise ValueError("due_at 必须为未来 ISO 8601 时间")
             command["options"] = {
-                key: args[key] for key in ("due_at", "delay_seconds", "kind", "condition", "condition_type") if key in args
+                key: args[key]
+                for key in (
+                    "due_at", "delay_seconds", "repeat", "repeat_weekdays", "kind", "condition", "condition_type",
+                )
+                if key in args
             }
             if "trigger_message_ids" in args:
                 message_ids = args["trigger_message_ids"]
