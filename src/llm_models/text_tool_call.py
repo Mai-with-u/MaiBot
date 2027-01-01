@@ -4,13 +4,14 @@ parse_text_tool_calls 只接收文本和 JSON Schema，不依赖客户端、配�
 recover_text_tool_calls 负责 Context Item 映射；normalize_text_tool_response 是 LLM 层入口。
 支持直接工具标签、tool_call/tool_use JSON、invoke/parameter、function= 及 DSML。
 只处理代码引用以外的调用块；未知工具、坏参数和不完整调用不会被静默修复。
+唯一例外：XML 文本取值仅因多行排版带入的首尾空白而无法通过校验时，改用去首尾空白后的值。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Sequence, Tuple
 from xml.etree import ElementTree
 
 import json
@@ -18,6 +19,7 @@ import re
 import uuid
 
 from jsonschema import ValidationError, validate
+from jsonschema.validators import validator_for
 
 if TYPE_CHECKING:
     from .model_client.base_client import APIResponse, ResponseRequest
@@ -67,12 +69,49 @@ def _normalize_xml_tag(match: re.Match[str]) -> str:
     return f'<{match.group("close") or ""}{name}{attrs}{match.group("empty") or ""}>'
 
 
+class _Text(str):
+    """带首尾排版空白的 XML 文本取值；原值能通过校验就逐字保留，不能时才尝试去空白。"""
+
+    __slots__ = ()
+
+
+def _text(raw: str) -> str:
+    """XML 文本取值带首尾排版空白时标记为 _Text，否则保持普通字符串。"""
+
+    return _Text(raw) if raw.strip() != raw else raw
+
+
+def _text_leaves(value: Any, path: Tuple[Any, ...] = ()) -> Iterator[Tuple[Tuple[Any, ...], str]]:
+    """列出全部 _Text 取值（转回普通字符串）及其所在路径。"""
+
+    if isinstance(value, _Text):
+        yield path, str(value)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _text_leaves(item, (*path, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _text_leaves(item, (*path, index))
+
+
+def _replace_at(value: Any, path: Sequence[Any], replacement: Any) -> Any:
+    """返回把 path 处取值换成 replacement 的新结构，原结构保持不变。"""
+
+    if not path:
+        return replacement
+    head, rest = path[0], path[1:]
+    if isinstance(value, dict):
+        return {**value, head: _replace_at(value[head], rest, replacement)}
+    return [item if index != head else _replace_at(item, rest, replacement) for index, item in enumerate(value)]
+
+
 def _parse_argument(node: ElementTree.Element, schema: Dict[str, Any]) -> Any:
     """按 Schema 解析 XML 参数；对象支持子标签，数组支持 item 子标签。"""
 
-    text = node.text or ""
+    raw = node.text or ""
+    text = raw.strip()
     if len(node):
-        if text.strip() or any((child.tail or "").strip() for child in node):
+        if text or any((child.tail or "").strip() for child in node):
             raise TextToolCallError(f"参数 {node.tag} 的子标签间不能混入正文")
         if schema.get("type") == "object":
             return _parse_parameters(node, schema, named_parameters=False)
@@ -82,12 +121,12 @@ def _parse_argument(node: ElementTree.Element, schema: Dict[str, Any]) -> Any:
             return [_parse_argument(child, schema.get("items", {})) for child in node]
         raise TextToolCallError(f"参数 {node.tag} 不允许嵌套标签")
     if schema.get("type") == "string" or node.attrib.get("string") == "true":
-        return text
+        return _text(raw)
     try:
-        return json.loads(text)
+        return json.loads(raw)
     except json.JSONDecodeError:
         # 未指定类型或允许字符串的 Schema 可以接收普通文本，最终统一校验。
-        return text
+        return _text(raw)
 
 
 def _parse_parameters(
@@ -134,7 +173,28 @@ def _checked_call(
         raise TextToolCallError(f"工具 {name} 的参数必须为对象")
     if call_id is not None and (not isinstance(call_id, str) or not call_id.strip()):
         raise TextToolCallError(f"工具 {name} 的调用 ID 必须为非空字符串")
-    validate(arguments, schemas[name])
+    padded = list(_text_leaves(arguments))
+    for path, text in padded:
+        arguments = _replace_at(arguments, path, text)
+    try:
+        validate(arguments, schemas[name])
+    except ValidationError:
+        # 取值因 XML 多行排版带入首尾空白而无法通过校验时，改用去空白后的值再校验；
+        # 仍不通过则抛出原值的校验错误，与不处理空白时一致。
+        if not padded:
+            raise
+        stripped = arguments
+        for path, text in padded:
+            stripped = _replace_at(stripped, path, text.strip())
+        validator = validator_for(schemas[name])(schemas[name])
+        if not validator.is_valid(stripped):
+            raise
+        # 原值不影响整批调用通过校验的取值恢复为原值，如附件正文的首尾空白。
+        for path, text in padded:
+            restored = _replace_at(stripped, path, text)
+            if validator.is_valid(restored):
+                stripped = restored
+        arguments = stripped
     return ParsedTextToolCall(name, arguments, call_id)
 
 
