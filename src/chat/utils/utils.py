@@ -180,6 +180,7 @@ def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
         "‘": "’",
         "「": "」",
         "『": "』",
+        "《": "》",
     }
     inside_quote = [False] * len_text
     closing_quote_char = ""
