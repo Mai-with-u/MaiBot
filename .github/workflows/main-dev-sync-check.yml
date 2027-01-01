@@ -34,14 +34,12 @@ jobs:
         with:
           script: |
             const { execFileSync } = require('child_process');
+            const {
+              RELEASE_META_FILES,
+              isCommitSyncedToDev,
+            } = require('./.github/scripts/main_dev_sync_check.cjs');
             const { owner, repo } = context.repo;
             const marker = '<!-- maibot-main-dev-sync -->';
-            const RELEASE_META_FILES = new Set([
-              'pyproject.toml',
-              'requirements.txt',
-              'dashboard/package.json',
-              'changelogs/changelog.md',
-            ]);
 
             function git(...args) {
               return execFileSync('git', args, { encoding: 'utf8' }).trim();
@@ -54,11 +52,6 @@ jobs:
               } catch {
                 return false;
               }
-            }
-
-            function isPatchAlreadyInDev(sha) {
-              const cherry = git('cherry', 'origin/dev', sha);
-              return cherry.startsWith('-');
             }
 
             // 收集 origin/dev 上所有提交 SHA，用于判定 release/* PR 内是否有未合入 dev 的热修提交
@@ -97,7 +90,7 @@ jobs:
               );
 
               if (!releasePr) {
-                if (isPatchAlreadyInDev(sha)) continue;
+                if (isCommitSyncedToDev(sha, 'origin/dev')) continue;
                 unsyncedItems.push(`- \`${sha.slice(0, 8)}\` ${subject}（直接合入 \`main\`，尚未同步至 \`dev\`）`);
                 continue;
               }
@@ -134,7 +127,10 @@ jobs:
                 ) {
                   continue;
                 }
-                if (hasCommitObject(prCommit.sha) && isPatchAlreadyInDev(prCommit.sha)) {
+                if (
+                  hasCommitObject(prCommit.sha) &&
+                  isCommitSyncedToDev(prCommit.sha, 'origin/dev', { ignoreFiles: RELEASE_META_FILES })
+                ) {
                   continue;
                 }
                 const { data: detail } = await github.rest.repos.getCommit({
