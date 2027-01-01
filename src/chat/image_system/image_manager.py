@@ -1,6 +1,6 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional, Set
+from typing import Any, Callable, Dict, Optional, Set
 
 import asyncio
 import base64
@@ -16,7 +16,7 @@ from src.common.database.database_model import Images, ImageType
 from src.common.logger import get_logger
 from src.common.paths import get_instance_root
 from src.common.utils.image_path import resolve_stored_image_path, serialize_stored_image_path
-from src.config.config import config_manager
+from src.config.config import config_manager, global_config
 from src.config.image_memory import is_image_memory_enabled
 from src.prompt.prompt_manager import prompt_manager
 from src.services.llm_service import LLMServiceClient
@@ -40,6 +40,39 @@ class ImageDescriptionNotConfiguredError(ValueError):
     """没有配置可生成图片描述的模型。"""
 
 
+class _DynamicConcurrencyGate:
+    """支持运行时读取最新并发上限的异步并发门控。"""
+
+    def __init__(self, limit_getter: Callable[[], int]) -> None:
+        self._limit_getter = limit_getter
+        self._active = 0
+        self._condition: Optional[asyncio.Condition] = None
+        self._condition_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_condition(self) -> asyncio.Condition:
+        loop = asyncio.get_running_loop()
+        if self._condition is None or self._condition_loop is not loop:
+            self._condition = asyncio.Condition()
+            self._condition_loop = loop
+        return self._condition
+
+    def _current_limit(self) -> int:
+        return max(1, int(self._limit_getter()))
+
+    async def __aenter__(self) -> None:
+        condition = self._get_condition()
+        async with condition:
+            while self._active >= self._current_limit():
+                await condition.wait()
+            self._active += 1
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        condition = self._get_condition()
+        async with condition:
+            self._active -= 1
+            condition.notify_all()
+
+
 class ImageManager:
     """图片描述管理器。"""
 
@@ -48,7 +81,7 @@ class ImageManager:
         _ensure_image_dir_exists()
         self._pending_description_tasks: Dict[str, asyncio.Task[str]] = {}
         self._description_sync_tasks: Set[asyncio.Task[None]] = set()
-        self._vlm_semaphore = asyncio.Semaphore(4)
+        self._vlm_semaphore = _DynamicConcurrencyGate(lambda: global_config.visual.vlm_max_concurrency)
         self._save_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
         logger.info("图片管理器初始化完成")

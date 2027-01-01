@@ -32,12 +32,16 @@ class ImageUtils:
 
         image_bytes = base64.b64decode(image_base64, validate=True)
         with open_safe_image(image_bytes) as image:
+            raw_width, raw_height = image.size
+            if raw_width <= 0 or raw_height <= 0:
+                raise ValueError("图片尺寸无效，无法发送给视觉模型")
+            # EXIF 方向变换最多交换宽高，不改变两条边是否都不小于 min_side；
+            # 提前返回可避免对大图触发整帧像素解码。
+            if raw_width >= min_side and raw_height >= min_side:
+                return image_base64, image_format, False
+
             normalized_image = PILImageOps.exif_transpose(image)
             width, height = normalized_image.size
-            if width <= 0 or height <= 0:
-                raise ValueError("图片尺寸无效，无法发送给视觉模型")
-            if width >= min_side and height >= min_side:
-                return image_base64, image_format, False
 
             if normalized_image.mode in ("RGBA", "LA") or (
                 normalized_image.mode == "P" and "transparency" in normalized_image.info

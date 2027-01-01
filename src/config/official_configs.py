@@ -373,6 +373,36 @@ class VisualConfig(ConfigBase):
     )
     """一次多模态请求最多带多少张图，太大可能更慢更贵。"""
 
+    vlm_max_concurrency: int = Field(
+        default=4,
+        ge=1,
+        json_schema_extra={
+            "advanced": True,
+            "x-widget": "input",
+            "label": {
+                "zh_CN": "识图最大并发数",
+                "en_US": "Max VLM concurrency",
+                "ja_JP": "画像認識の最大同時実行数",
+            },
+        },
+    )
+    """同时进行的图片识别（VLM）最大并发数；小内存环境可调低至 1 或 2。"""
+
+    image_normalizer_cache_max_mb: int = Field(
+        default=64,
+        ge=0,
+        json_schema_extra={
+            "advanced": True,
+            "x-widget": "input",
+            "label": {
+                "zh_CN": "图片归一化缓存上限(MiB)",
+                "en_US": "Image normalizer cache limit (MiB)",
+                "ja_JP": "画像正規化キャッシュ上限(MiB)",
+            },
+        },
+    )
+    """进程内图片归一化缓存（仅保存缩放/切分/转静态后的结果）的最大总容量（MiB）；0 表示关闭缓存。"""
+
     wait_image_recognize_max_time: float = Field(
         default=32,
         ge=0,

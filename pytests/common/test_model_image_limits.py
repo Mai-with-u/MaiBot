@@ -1,10 +1,13 @@
 from io import BytesIO
 from typing import List, Tuple
-from PIL import Image
 
+from PIL import Image, ImageOps
 import base64
 import pytest
 
+from src.common.utils.utils_image import ImageUtils
+from src.config.config import global_config
+from src.llm_models import image_normalizer
 from src.llm_models.image_normalizer import normalize_context_images, normalize_image_part
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
@@ -200,3 +203,113 @@ def test_compress_messages_handles_jpeg_and_bmp_without_is_animated_error(monkey
             assert image.format == "JPEG"
     assert len(parts[0].image_base64) < len(jpeg_part.image_base64)
     assert len(parts[1].image_base64) < len(bmp_part.image_base64)
+
+
+def _reset_normalizer_cache() -> None:
+    with image_normalizer._image_part_cache_lock:
+        image_normalizer._image_part_cache.clear()
+        image_normalizer._image_part_cache_bytes = 0
+
+
+def test_passthrough_images_bypass_normalizer_cache() -> None:
+    _reset_normalizer_cache()
+    try:
+        png_part = picture((60, 80))
+        jpeg_large_exif = _jpeg_with_exif((64, 48), exif_padding=1024)
+
+        assert normalize_image_part(png_part, max_side=100, min_side=32) == [png_part]
+        assert normalize_image_part(jpeg_large_exif, max_side=100, min_side=32) == [jpeg_large_exif]
+        assert len(image_normalizer._image_part_cache) == 0
+        assert image_normalizer._image_part_cache_bytes == 0
+    finally:
+        _reset_normalizer_cache()
+
+
+def test_normalizer_cache_enforces_byte_budget_and_skips_oversized(monkeypatch: pytest.MonkeyPatch) -> None:
+    _reset_normalizer_cache()
+    try:
+        monkeypatch.setattr(image_normalizer, "_BYTES_PER_MIB", 1024)
+        monkeypatch.setattr(global_config.visual, "image_normalizer_cache_max_mb", 6)
+        budget = 6 * 1024
+
+        tall_parts = normalize_image_part(picture((20, 2000)), max_side=100, min_side=32)
+        expected_tall_bytes = sum(len(part.image_base64) for part in tall_parts)
+        assert expected_tall_bytes <= budget
+        assert len(image_normalizer._image_part_cache) == 1
+        assert image_normalizer._image_part_cache_bytes == expected_tall_bytes
+
+        # 覆盖同键条目时总字节数保持严格一致，不出现计数漂移。
+        only_key = next(iter(image_normalizer._image_part_cache))
+        smaller_parts = [ContextImagePart("png", "AAAA" * 10)]
+        image_normalizer._cache_put(only_key, smaller_parts)
+        assert len(image_normalizer._image_part_cache) == 1
+        assert image_normalizer._image_part_cache_bytes == len(smaller_parts[0].image_base64)
+
+        # 连续写入经裁剪/切分的结果，触发按字节预算的 LRU 淘汰。
+        _reset_normalizer_cache()
+        for height in (2000, 2001, 2002, 2003, 2004, 2005):
+            normalize_image_part(picture((20, height)), max_side=100, min_side=32)
+            assert len(image_normalizer._image_part_cache) <= image_normalizer._IMAGE_PART_CACHE_MAX
+            assert image_normalizer._image_part_cache_bytes <= budget
+
+        cached_sum = sum(
+            sum(len(part.image_base64) for part in entry[0]) for entry in image_normalizer._image_part_cache.values()
+        )
+        assert image_normalizer._image_part_cache_bytes == cached_sum
+        assert len(image_normalizer._image_part_cache) < 6
+
+        # 单项超过总预算时，直接返回归一化结果并跳过缓存，不挤掉已有缓存条目。
+        _reset_normalizer_cache()
+        monkeypatch.setattr(global_config.visual, "image_normalizer_cache_max_mb", 1)
+        small_key = ("small", "png", 100, 1)
+        image_normalizer._cache_put(small_key, [ContextImagePart("png", "BBBB" * 10)])
+        before_bytes = image_normalizer._image_part_cache_bytes
+
+        oversized_result = normalize_image_part(picture((20, 2000)), max_side=100, min_side=32)
+        assert sum(len(part.image_base64) for part in oversized_result) > 1024
+        assert list(image_normalizer._image_part_cache.keys()) == [small_key]
+        assert image_normalizer._image_part_cache_bytes == before_bytes
+    finally:
+        _reset_normalizer_cache()
+
+
+def test_normalizer_cache_zero_budget_disables_and_clears_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    _reset_normalizer_cache()
+    try:
+        monkeypatch.setattr(global_config.visual, "image_normalizer_cache_max_mb", 64)
+        transformed = normalize_image_part(picture((200, 200)), max_side=100, min_side=1)
+        assert len(transformed) == 1
+        assert len(image_normalizer._image_part_cache) == 1
+        assert image_normalizer._image_part_cache_bytes > 0
+
+        monkeypatch.setattr(global_config.visual, "image_normalizer_cache_max_mb", 0)
+        after_disable = normalize_image_part(picture((240, 240)), max_side=100, min_side=1)
+        assert len(after_disable) == 1
+        assert len(image_normalizer._image_part_cache) == 0
+        assert image_normalizer._image_part_cache_bytes == 0
+    finally:
+        _reset_normalizer_cache()
+
+
+def test_normalize_image_base64_for_model_skips_exif_transpose_for_large_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_transpose = ImageOps.exif_transpose
+
+    def forbid_transpose(_image: Image.Image) -> Image.Image:
+        raise AssertionError("合规大图不应触发 exif_transpose 整帧像素解码")
+
+    monkeypatch.setattr(ImageOps, "exif_transpose", forbid_transpose)
+    large = picture((128, 128))
+    b64, fmt, resized = ImageUtils.normalize_image_base64_for_model(large.image_base64, "png")
+    assert b64 == large.image_base64
+    assert fmt == "png"
+    assert resized is False
+
+    monkeypatch.setattr(ImageOps, "exif_transpose", real_transpose)
+    tiny = picture((16, 16))
+    resized_b64, resized_fmt, resized_flag = ImageUtils.normalize_image_base64_for_model(tiny.image_base64, "png")
+    assert resized_flag is True
+    assert resized_fmt == "png"
+    with Image.open(BytesIO(base64.b64decode(resized_b64))) as image:
+        assert min(image.size) >= 64
