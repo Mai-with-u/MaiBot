@@ -1641,7 +1641,12 @@
     grid-column: 1 / -1;
     min-width: 0;
   }
-  [data-observation-hero] {
+  [data-observation-home='true'] [data-board-screen='true'] > div:has(> [data-observation-hero]) {
+    flex-wrap: wrap;
+    row-gap: 0.5rem;
+  }
+  [data-observation-home='true'] [data-observation-hero] {
+    font-size: 2rem;
     white-space: nowrap;
   }
   [data-observation-home='true'] [data-board-divider='true'] {
