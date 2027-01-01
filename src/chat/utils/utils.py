@@ -183,7 +183,9 @@ def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
         "《": "》",
     }
     inside_quote = [False] * len_text
+    opening_quote_char = ""
     closing_quote_char = ""
+    quote_depth = 0
     for idx, ch in enumerate(text):
         is_word_apostrophe = (
             ch in {"'", "’"}
@@ -192,12 +194,23 @@ def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
             and is_english_letter(text[idx + 1])
         )
         if closing_quote_char:
-            is_closing_quote = ch == closing_quote_char and not is_word_apostrophe
-            inside_quote[idx] = not is_closing_quote
-            if is_closing_quote:
-                closing_quote_char = ""
+            if opening_quote_char != closing_quote_char and ch == opening_quote_char:
+                quote_depth += 1
+                inside_quote[idx] = True
+            elif ch == closing_quote_char and not is_word_apostrophe:
+                quote_depth -= 1
+                if quote_depth == 0:
+                    opening_quote_char = ""
+                    closing_quote_char = ""
+                    inside_quote[idx] = False
+                else:
+                    inside_quote[idx] = True
+            else:
+                inside_quote[idx] = True
         elif ch in quote_pairs and not is_word_apostrophe:
+            opening_quote_char = ch
             closing_quote_char = quote_pairs[ch]
+            quote_depth = 1
             inside_quote[idx] = False
         else:
             inside_quote[idx] = False

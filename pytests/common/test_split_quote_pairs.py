@@ -35,6 +35,17 @@ def test_movie_title_keeps_its_comma() -> None:
     assert segments == [("我推荐《你好，李焕英》", "。"), ("你看过吗？", "")]
 
 
+def test_nested_book_titles_keep_outer_comma() -> None:
+    assert _split_into_sentence_segments("《有关“《电影》影评，推荐”的文章》。后续句子。") == [
+        ("《有关“《电影》影评，推荐”的文章》", "。"),
+        ("后续句子", "。"),
+    ]
+    assert _split_into_sentence_segments("《关于《你好，李焕英》的影评，值得看》。后续句子。") == [
+        ("《关于《你好，李焕英》的影评，值得看》", "。"),
+        ("后续句子", "。"),
+    ]
+
+
 def test_corner_brackets_close_before_following_sentence() -> None:
     segments = _split_into_sentence_segments("书名是「解题方法，进阶篇」。下一本叫『复习指南，第二版』，先记着。")
     assert segments == [
