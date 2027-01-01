@@ -301,6 +301,35 @@ async def test_passive_reply_failure_only_suppresses_silence_for_handled_rejecti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interval", "armed"),
+    [(scheduling.SILENCE_CHECK_MAX_AGE_SECONDS, True), (8 * 3600.0, False)],
+)
+async def test_silence_check_skips_when_predicted_interval_exceeds_max_age(
+    monkeypatch: pytest.MonkeyPatch, interval: float, armed: bool,
+) -> None:
+    scheduler = _silence_scheduler(monkeypatch)
+    monkeypatch.setattr(scheduler, "_context_interval", lambda: interval)
+
+    scheduler._arm_silence_check()
+
+    assert (scheduler._silence_task is not None) == armed
+    scheduler.close()
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "expired"),
+    [(scheduling.SILENCE_CHECK_MAX_AGE_SECONDS, False), (scheduling.SILENCE_CHECK_MAX_AGE_SECONDS + 1, True)],
+)
+def test_silence_check_expires_after_max_age(
+    monkeypatch: pytest.MonkeyPatch, elapsed: float, expired: bool,
+) -> None:
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.time.time", lambda: 100.0 + elapsed)
+
+    assert scheduling.GroupTurnScheduler._silence_expired(100.0) == expired
+
+
+@pytest.mark.asyncio
 async def test_silence_task_is_cancelled_on_close() -> None:
     scheduler = make_scheduler()
     task = asyncio.create_task(asyncio.sleep(3600))
