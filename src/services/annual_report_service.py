@@ -353,8 +353,43 @@ def _has_module_error(report: AnnualReportResponse) -> bool:
     )
 
 
+def _current_date() -> date:
+    """获取当前本地日期（独立封装以支持跨年窗口测试）。"""
+    return date.today()
+
+
+def _resolve_preferred_report_year(today: Optional[date] = None) -> int:
+    """计算年度总结的目标年份：12 月总结当年，1–11 月总结刚结束的上一年，且不早于起始年。"""
+    current_date = today or _current_date()
+    target_year = current_date.year if current_date.month == 12 else current_date.year - 1
+    return max(DEFAULT_FALLBACK_YEAR, target_year)
+
+
+def _select_default_year(
+    year_summaries: Sequence[YearSummaryItem],
+    *,
+    today: Optional[date] = None,
+) -> int:
+    """选择年度总结默认年份：1–11 月优先展示刚结束的上一年，12 月起切换为当年。"""
+    current_date = today or _current_date()
+    preferred_year = _resolve_preferred_report_year(current_date)
+    real_items = [item for item in year_summaries if item.real_messages > 0]
+    if any(item.year == preferred_year for item in real_items):
+        return preferred_year
+    non_future_real = next((item.year for item in real_items if item.year <= current_date.year), None)
+    if non_future_real is not None:
+        return non_future_real
+    if real_items:
+        return real_items[0].year
+    if any(item.year == preferred_year for item in year_summaries):
+        return preferred_year
+    return year_summaries[0].year
+
+
 def get_annual_report_meta() -> AnnualReportMetaResponse:
     """读取可用年份、各年消息分级与 Bot 基础档案。"""
+    today = _current_date()
+    preferred_year = _resolve_preferred_report_year(today)
     local_expr = _local_message_sql_predicate()
     dedupe_expr = _migration_dedupe_sql("mai_messages")
     with get_db_session(auto_commit=False) as session:
@@ -401,7 +436,7 @@ def get_annual_report_meta() -> AnnualReportMetaResponse:
     if not year_summaries:
         year_summaries = [
             YearSummaryItem(
-                year=DEFAULT_FALLBACK_YEAR,
+                year=preferred_year,
                 tier="empty",
                 real_messages=0,
                 local_messages=0,
@@ -409,8 +444,7 @@ def get_annual_report_meta() -> AnnualReportMetaResponse:
         ]
 
     available_years = [item.year for item in year_summaries]
-    real_year = next((item.year for item in year_summaries if item.real_messages > 0), None)
-    default_year = real_year if real_year is not None else available_years[0]
+    default_year = _select_default_year(year_summaries, today=today)
 
     return AnnualReportMetaResponse(
         available_years=available_years,

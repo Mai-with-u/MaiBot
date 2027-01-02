@@ -5,6 +5,14 @@ import { backendApi } from '@/lib/http'
 
 const API_BASE = '/api/webui/annual-report'
 
+export const DEFAULT_ANNUAL_REPORT_YEAR = 2026
+
+/** 计算年度总结的目标年份：12 月总结当年，1–11 月总结刚结束的上一年，且不早于 2026。 */
+export function getPreferredAnnualReportYear(now: Date = new Date()): number {
+  const targetYear = now.getMonth() === 11 ? now.getFullYear() : now.getFullYear() - 1
+  return Math.max(DEFAULT_ANNUAL_REPORT_YEAR, targetYear)
+}
+
 export type ReportTier = 'empty' | 'starter' | 'light' | 'full'
 export type ModuleStatus = 'ok' | 'empty' | 'disabled' | 'error'
 

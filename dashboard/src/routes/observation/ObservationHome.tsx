@@ -40,6 +40,7 @@ import { Tooltip as UiTooltip, TooltipContent, TooltipTrigger } from '@/componen
 import { matchSearchItems, useSearchIndex } from '@/hooks/use-search-index'
 import type { NewsItem } from '@/lib/news-api'
 import { useHostRuntime } from '@/host/state'
+import { getPreferredAnnualReportYear } from '@/lib/annual-report-api'
 import { backendApi } from '@/lib/http'
 import { stashQuickChatMessage } from '@/lib/quick-chat'
 import { useRestart } from '@/lib/restart-context'
@@ -819,7 +820,7 @@ export function ObservationHome() {
         >
           <Link to="/annual-report" aria-label={t('header.viewAnnualSummary')}>
             <Sparkles className="text-primary size-3.5" aria-hidden="true" />
-            <span>{t('header.annualSummary', { year: 2026 })}</span>
+            <span>{t('header.annualSummary', { year: getPreferredAnnualReportYear() })}</span>
           </Link>
         </Button>
         <UiTooltip>

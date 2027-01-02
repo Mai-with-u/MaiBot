@@ -1,7 +1,7 @@
 """年度报告后端接口与服务单元测试。"""
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pathlib import Path
@@ -304,9 +304,15 @@ def test_router_handlers_are_plain_def_and_mounted_in_routes() -> None:
     assert "/api/webui/annual-report/{year}" in openapi_paths
 
 
-def test_empty_database_returns_clean_empty_tier(isolated_annual_env: Tuple[Engine, Path, TestClient]) -> None:
+def test_empty_database_returns_clean_empty_tier(
+    isolated_annual_env: Tuple[Engine, Path, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """空数据库时返回合法的 empty 分级与兜底 2026 年份元信息。"""
+    from src.services import annual_report_service
+
     _engine, _tmp_path, client = isolated_annual_env
+    monkeypatch.setattr(annual_report_service, "_current_date", lambda: date(2027, 1, 2))
 
     meta_resp = client.get("/api/webui/annual-report/meta")
     assert meta_resp.status_code == 200
@@ -360,6 +366,7 @@ def test_year_boundaries_dedupe_local_exclusion_and_private_grouping(
         "get_session_name",
         lambda sid: session_names.get(sid),
     )
+    monkeypatch.setattr(annual_report_service, "_current_date", lambda: date(2027, 1, 2))
 
     with Session(engine) as session:
         session.add(
@@ -551,10 +558,10 @@ def test_year_boundaries_dedupe_local_exclusion_and_private_grouping(
         )
         session.commit()
 
-    # 1) meta 检查多年度统计与分级
+    # 1) meta 检查多年度统计与分级（2027-01 默认展示刚结束的 2026，同时保留 2027 可手动切换）
     meta = client.get("/api/webui/annual-report/meta").json()
     assert meta["available_years"] == [2027, 2026, 2025]
-    assert meta["default_year"] == 2027
+    assert meta["default_year"] == 2026
     summary_2026 = next(item for item in meta["year_summaries"] if item["year"] == 2026)
     assert summary_2026 == {"year": 2026, "tier": "starter", "real_messages": 4, "local_messages": 2}
 
@@ -1573,3 +1580,61 @@ def test_owner_message_memory_tool_calling_loop(
     assert "喜欢冰美式" in tool_outputs[1].output
 
     store.close()
+
+
+def test_select_default_year_prefers_completed_year_over_new_year() -> None:
+    """跨年后 1–11 月优先展示刚结束的上一年，12 月切换到当年，并兼容仅当年开服的新 Bot。"""
+    from src.services import annual_report_service
+    from src.webui.schemas.annual_report import YearSummaryItem
+
+    def item(year: int, real_messages: int, local_messages: int = 0) -> YearSummaryItem:
+        return YearSummaryItem(
+            year=year,
+            tier=annual_report_service._classify_tier(real_messages),
+            real_messages=real_messages,
+            local_messages=local_messages,
+        )
+
+    assert (
+        annual_report_service._select_default_year(
+            [item(2027, 12), item(2026, 10000), item(2025, 500)],
+            today=date(2027, 1, 2),
+        )
+        == 2026
+    )
+    assert (
+        annual_report_service._select_default_year(
+            [item(2027, 25)],
+            today=date(2027, 1, 2),
+        )
+        == 2027
+    )
+    assert (
+        annual_report_service._select_default_year(
+            [item(2027, 5), item(2026, 10000), item(2025, 500)],
+            today=date(2026, 12, 20),
+        )
+        == 2026
+    )
+    assert (
+        annual_report_service._select_default_year(
+            [item(2027, 8000), item(2026, 10000)],
+            today=date(2027, 12, 20),
+        )
+        == 2027
+    )
+    assert (
+        annual_report_service._select_default_year(
+            [item(2099, 5), item(2026, 100)],
+            today=date(2027, 1, 2),
+        )
+        == 2026
+    )
+    assert (
+        annual_report_service._select_default_year(
+            [item(2027, 0, local_messages=10), item(2026, 50)],
+            today=date(2027, 1, 2),
+        )
+        == 2026
+    )
+    assert annual_report_service._resolve_preferred_report_year(date(2026, 4, 15)) == 2026

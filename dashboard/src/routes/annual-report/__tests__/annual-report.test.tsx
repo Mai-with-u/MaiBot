@@ -3,10 +3,11 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type {
-  AnnualOwnerMessageResponse,
-  AnnualReportMetaResponse,
-  AnnualReportResponse,
+import {
+  getPreferredAnnualReportYear,
+  type AnnualOwnerMessageResponse,
+  type AnnualReportMetaResponse,
+  type AnnualReportResponse,
 } from '@/lib/annual-report-api'
 
 const mockNavigate = vi.fn()
@@ -74,36 +75,40 @@ vi.mock('@/host/state', () => ({
   }),
 }))
 
-vi.mock('@/lib/annual-report-api', () => ({
-  fetchAnnualReportMeta: () => mockFetchAnnualReportMeta(),
-  fetchAnnualReport: (
-    year: number,
-    opts?: { includeLocal?: boolean; refresh?: boolean; signal?: AbortSignal }
-  ) => mockFetchAnnualReport(year, opts),
-  generateAnnualOwnerMessage: (
-    year: number,
-    opts?: { locale?: string; vow?: string; signal?: AbortSignal }
-  ) => mockGenerateAnnualOwnerMessage(year, opts),
-  annualReportMetaQueryOptions: (botId?: string | null) => ({
-    queryKey: ['annual-report', 'meta', botId ?? 'standalone'] as const,
-    queryFn: () => mockFetchAnnualReportMeta(),
-  }),
-  annualReportQueryOptions: (
-    year: number,
-    opts?: { includeLocal?: boolean; botId?: string | null; enabled?: boolean }
-  ) => ({
-    queryKey: [
-      'annual-report',
-      'detail',
-      opts?.botId ?? 'standalone',
-      year,
-      Boolean(opts?.includeLocal),
-    ] as const,
-    queryFn: ({ signal }: { signal?: AbortSignal }) =>
-      mockFetchAnnualReport(year, { includeLocal: opts?.includeLocal, signal }),
-    enabled: opts?.enabled ?? true,
-  }),
-}))
+vi.mock('@/lib/annual-report-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/annual-report-api')>()
+  return {
+    ...actual,
+    fetchAnnualReportMeta: () => mockFetchAnnualReportMeta(),
+    fetchAnnualReport: (
+      year: number,
+      opts?: { includeLocal?: boolean; refresh?: boolean; signal?: AbortSignal }
+    ) => mockFetchAnnualReport(year, opts),
+    generateAnnualOwnerMessage: (
+      year: number,
+      opts?: { locale?: string; vow?: string; signal?: AbortSignal }
+    ) => mockGenerateAnnualOwnerMessage(year, opts),
+    annualReportMetaQueryOptions: (botId?: string | null) => ({
+      queryKey: ['annual-report', 'meta', botId ?? 'standalone'] as const,
+      queryFn: () => mockFetchAnnualReportMeta(),
+    }),
+    annualReportQueryOptions: (
+      year: number,
+      opts?: { includeLocal?: boolean; botId?: string | null; enabled?: boolean }
+    ) => ({
+      queryKey: [
+        'annual-report',
+        'detail',
+        opts?.botId ?? 'standalone',
+        year,
+        Boolean(opts?.includeLocal),
+      ] as const,
+      queryFn: ({ signal }: { signal?: AbortSignal }) =>
+        mockFetchAnnualReport(year, { includeLocal: opts?.includeLocal, signal }),
+      enabled: opts?.enabled ?? true,
+    }),
+  }
+})
 
 import { AnnualReportPage } from '../index'
 import * as posterRendererModule from '../poster-renderer'
@@ -878,5 +883,13 @@ describe('AnnualReportPage 交互故事与边界状态', () => {
 
     await user.click(screen.getByRole('button', { name: '重试' }))
     await screen.findByText('01 · 全年对话总量')
+  })
+
+  it('1–11 月默认选中刚结束的上一年，12 月切换到当年且不早于 2026', () => {
+    expect(getPreferredAnnualReportYear(new Date(2027, 0, 2))).toBe(2026)
+    expect(getPreferredAnnualReportYear(new Date(2026, 11, 20))).toBe(2026)
+    expect(getPreferredAnnualReportYear(new Date(2026, 5, 15))).toBe(2026)
+    expect(getPreferredAnnualReportYear(new Date(2027, 11, 1))).toBe(2027)
+    expect(getPreferredAnnualReportYear(new Date(2028, 0, 2))).toBe(2027)
   })
 })

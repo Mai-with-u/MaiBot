@@ -9,6 +9,7 @@ import { Board, BoardRule } from '@/components/ui/board'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Skeleton } from '@/components/ui/skeleton'
+import { getPreferredAnnualReportYear } from '@/lib/annual-report-api'
 import '@/styles/statistics.css'
 
 import { ActivitySection } from './sections/ActivitySection'
@@ -101,7 +102,7 @@ export function StatisticsPage({
         }}
       >
         <Sparkles className="text-primary size-3.5" aria-hidden="true" />
-        <span>{t('header.annualSummary', { year: 2026 })}</span>
+        <span>{t('header.annualSummary', { year: getPreferredAnnualReportYear() })}</span>
       </a>
     </Button>
   )

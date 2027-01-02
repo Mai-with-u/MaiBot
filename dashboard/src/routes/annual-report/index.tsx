@@ -11,6 +11,7 @@ import {
   annualReportQueryOptions,
   fetchAnnualReport,
   generateAnnualOwnerMessage,
+  getPreferredAnnualReportYear,
   type AnnualOwnerMessageResponse,
   type AnnualReportResponse,
 } from '@/lib/annual-report-api'
@@ -154,19 +155,20 @@ export function AnnualReportPage() {
 
   const metaYears = metaQuery.data?.available_years
   const metaDefaultYear = metaQuery.data?.default_year
+  const preferredYear = useMemo(() => getPreferredAnnualReportYear(), [])
 
   const availableYears = useMemo(() => {
     if (metaYears && metaYears.length > 0) return metaYears
-    const fallback = parsedRouteYear ?? manualYear ?? new Date().getFullYear()
+    const fallback = parsedRouteYear ?? manualYear ?? preferredYear
     return [fallback]
-  }, [metaYears, parsedRouteYear, manualYear])
+  }, [metaYears, parsedRouteYear, manualYear, preferredYear])
 
   const activeYear = useMemo(() => {
     if (parsedRouteYear !== null) return parsedRouteYear
     if (manualYear !== null) return manualYear
     if (metaDefaultYear) return metaDefaultYear
-    return availableYears[0] ?? 2026
-  }, [parsedRouteYear, manualYear, metaDefaultYear, availableYears])
+    return availableYears[0] ?? preferredYear
+  }, [parsedRouteYear, manualYear, metaDefaultYear, availableYears, preferredYear])
 
   const shouldEnableReport =
     !metaQuery.isError && (parsedRouteYear !== null || manualYear !== null || Boolean(metaQuery.data))
