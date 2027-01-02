@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 import base64
 import binascii
@@ -267,17 +267,18 @@ def _rewrite_mention_tokens(
 
     display_names: Dict[str, str] = {}
     card_names: Dict[str, str] = {}
+    self_mention_ids: Set[str] = set()
     for mention in payload.get("mentions") or []:
         if not isinstance(mention, Mapping):
             continue
-        mention_id = next(
-            (
-                candidate
-                for key in ("id", "openid", "user_openid", "member_openid")
-                if (candidate := str(mention.get(key) or "").strip())
-            ),
-            "",
-        )
+        candidate_ids = [
+            candidate
+            for key in ("id", "openid", "user_openid", "member_openid")
+            if (candidate := str(mention.get(key) or "").strip())
+        ]
+        if mention.get("is_you") is True:
+            self_mention_ids.update(candidate_ids)
+        mention_id = candidate_ids[0] if candidate_ids else ""
         name = str(mention.get("username") or mention.get("nickname") or mention.get("nick") or "").strip()
         if mention_id and name:
             display_names[mention_id] = name
@@ -293,7 +294,7 @@ def _rewrite_mention_tokens(
         pieces.append(content[cursor : match.start()])
         cursor = match.end()
         mention_id = match.group(1)
-        if mention_id == account_id:
+        if mention_id == account_id or mention_id in self_mention_ids:
             pieces.append(
                 (
                     {
@@ -361,14 +362,20 @@ def _is_bot_mentioned(event_type: str, payload: Mapping[str, Any], content: str,
 
     if event_type == GROUP_EVENT:
         return True
-    if event_type != GROUP_MESSAGE_EVENT or not account_id:
+    if event_type != GROUP_MESSAGE_EVENT:
         return False
     for mention in payload.get("mentions") or []:
-        if isinstance(mention, Mapping) and any(
+        if not isinstance(mention, Mapping):
+            continue
+        if mention.get("is_you") is True:
+            return True
+        if account_id and any(
             str(mention.get(key) or "").strip() == account_id
             for key in ("id", "openid", "user_openid", "member_openid")
         ):
             return True
+    if not account_id:
+        return False
     if _tree_mentions_bot(payload.get("msg_elements"), account_id):
         return True
     # 频道式 <@id>/<@!id> 协议标记，以及 @机器人AppID/@裸 ID 的文本写法。

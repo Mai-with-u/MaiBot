@@ -101,6 +101,79 @@ def test_mentions_use_group_card_and_preserve_platform_fields() -> None:
     assert message["message_info"]["additional_config"]["qq_official_mentions"] == data["mentions"]
 
 
+@pytest.mark.parametrize("is_you", [True, False])
+def test_full_group_message_uses_official_self_mention_flag(is_you: bool) -> None:
+    data = payload()
+    data["content"] = "<@group-member-openid> /pm help"
+    data["mentions"] = [
+        {
+            "id": "group-member-openid",
+            "member_openid": "group-member-openid",
+            "username": "群友",
+            "is_you": is_you,
+        }
+    ]
+
+    message, _, _ = decode_message(
+        "GROUP_MESSAGE_CREATE",
+        data,
+        "gateway-bot-id",
+        bot_name="麦麦",
+        unified_account_id="bot-unified-id",
+    )
+
+    assert message["is_at"] is is_you
+    assert message["is_mentioned"] is is_you
+    assert message["is_command"] is True
+    mention = next(segment["data"] for segment in message["raw_message"] if segment["type"] == "at")
+    if is_you:
+        assert mention == {
+            "target_user_id": "bot-unified-id",
+            "target_user_nickname": "麦麦",
+            "target_user_cardname": None,
+        }
+        assert message["processed_plain_text"] == "@麦麦 /pm help"
+    else:
+        assert mention == {
+            "target_user_id": "group-member-openid",
+            "target_user_nickname": "群友",
+            "target_user_cardname": None,
+        }
+        assert message["processed_plain_text"] == "@群友 /pm help"
+
+
+def test_self_mention_flag_matches_alternate_openid_and_requires_strict_bool() -> None:
+    data = payload()
+    data["content"] = "<@group-member-openid> 你好"
+    data["mentions"] = [
+        {
+            "id": "alt-id",
+            "member_openid": "group-member-openid",
+            "is_you": True,
+        }
+    ]
+
+    message, _, _ = decode_message("GROUP_MESSAGE_CREATE", data, "gateway-bot-id")
+    assert message["is_at"] is True
+    mention = next(segment["data"] for segment in message["raw_message"] if segment["type"] == "at")
+    assert mention["target_user_id"] == "gateway-bot-id"
+
+    data_non_bool = payload()
+    data_non_bool["content"] = "<@group-member-openid> 你好"
+    data_non_bool["mentions"] = [
+        {
+            "id": "group-member-openid",
+            "member_openid": "group-member-openid",
+            "is_you": "true",
+        }
+    ]
+
+    message_non_bool, _, _ = decode_message("GROUP_MESSAGE_CREATE", data_non_bool, "gateway-bot-id")
+    assert message_non_bool["is_at"] is False
+    mention_non_bool = next(segment["data"] for segment in message_non_bool["raw_message"] if segment["type"] == "at")
+    assert mention_non_bool["target_user_id"] == "group-member-openid"
+
+
 @pytest.mark.asyncio
 async def test_message_avatar_is_available_under_openid_and_mapped_id(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = QQOfficialAdapterPlugin()
