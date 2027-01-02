@@ -3,3 +3,8 @@ display_name = "WebUI AI 搜索"
 advanced = true
 description = "用于根据自然语言意图从 WebUI 提供的真实页面与配置候选中选择搜索结果。"
 
+[webui_annual_owner_message]
+display_name = "年度总结主人寄语"
+advanced = true
+description = "在年度总结中结合机器人的人格设定、全年真实数据与记忆系统检索，提前生成想对主人说的话。"
+

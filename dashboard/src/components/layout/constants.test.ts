@@ -58,6 +58,19 @@ describe('menuSections 菜单结构', () => {
     expect(homeItem.searchDescription).toBe('search.items.homeDesc')
   })
 
+  it('年度总结位于概览分组聊天之后', () => {
+    const overviewItems = menuSections[0].items
+    const chatIndex = overviewItems.findIndex((item) => item.path === '/chat')
+    const annualReportItem = overviewItems[chatIndex + 1]
+
+    expect(chatIndex).toBeGreaterThanOrEqual(0)
+    expect(annualReportItem).toMatchObject({
+      label: 'sidebar.menu.annualReport',
+      path: '/annual-report',
+      searchDescription: 'search.items.annualReportDesc',
+    })
+  })
+
   it('麦麦观察合并进聊天工作区后不再占用主侧边栏入口', () => {
     expect(allItems).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ path: '/planner-monitor' })])

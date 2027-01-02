@@ -3,3 +3,8 @@ display_name = "WebUI AI Search"
 advanced = true
 description = "Selects relevant results from real WebUI page and configuration candidates based on natural-language intent."
 
+[webui_annual_owner_message]
+display_name = "Annual Summary Owner Message"
+advanced = true
+description = "Generates a personalized message from the bot to its owner for the annual summary using personality config, yearly highlights, and memory recall."
+

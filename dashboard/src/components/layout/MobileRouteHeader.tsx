@@ -17,6 +17,10 @@ import type { MenuSection } from './types'
 /** 这些页面自己画手机页头（首页、聊天、管理），布局不再重复 */
 const SELF_HEADED_PATHS = new Set(['/', '/chat', '/manage'])
 
+function isSelfHeadedPath(pathname: string): boolean {
+  return SELF_HEADED_PATHS.has(pathname)
+}
+
 /** 在菜单里找当前路径对应的入口名称：取最长的路径前缀匹配 */
 function findMenuLabel(
   menuSections: MenuSection[],
@@ -59,7 +63,7 @@ export function MobileRouteHeader({
   const { t } = useTranslation()
   const navigate = useNavigate()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
-  if (SELF_HEADED_PATHS.has(pathname)) return null
+  if (isSelfHeadedPath(pathname)) return null
 
   const tab = resolveMobileTab(pathname)
 

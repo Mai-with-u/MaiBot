@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from src.common.logger import get_logger
 from src.webui.routers.chat_migration import router as chat_migration_router
 from src.webui.routers.agent import router as agent_router
+from src.webui.routers.annual_report import router as annual_report_router
 from src.webui.routers.desktop_pet import router as desktop_pet_router
 from src.webui.routers.desktop_pet_remote import router as desktop_pet_remote_router
 from src.webui.routers.files import router as files_router
@@ -46,6 +47,8 @@ router.include_router(chat_migration_router)
 router.include_router(mcp_router)
 # 注册统计数据路由
 router.include_router(statistics_router)
+# 注册年度报告路由
+router.include_router(annual_report_router)
 # 注册人物信息管理路由
 router.include_router(person_router)
 # 注册表达方式管理路由

@@ -3,3 +3,8 @@ display_name = "WebUI AI 検索"
 advanced = true
 description = "自然言語の意図に基づき、WebUI が提供する実在のページと設定候補から関連結果を選択します。"
 
+[webui_annual_owner_message]
+display_name = "年間サマリー・オーナー宛メッセージ"
+advanced = true
+description = "年間サマリー向けに、ボットの人格設定・年間実績・記憶システム検索をもとにオーナーへ贈るメッセージを事前・リアルタイム生成します。"
+

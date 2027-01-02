@@ -105,6 +105,7 @@ const LOG_PATHS = ['/logs', '/statistics', '/reasoning-process']
 
 /** 侧栏键位空间有限，常用入口用短名；完整名称仍在悬停提示和读屏里。 */
 const SHORT_LABELS: Record<string, string> = {
+  '/annual-report': 'observation.keys.annualReport',
   '/config/bot': 'observation.keys.bot',
   '/config/model': 'observation.keys.model',
   '/adapter-management': 'observation.keys.adapter',

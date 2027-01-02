@@ -1,6 +1,7 @@
 import { createElement } from 'react'
 import {
   Box,
+  CalendarDays,
   Database,
   FileText,
   HardDrive,
@@ -20,6 +21,7 @@ import type { MenuIcon, MenuSection } from './types'
 
 const HomeIcon = createStreamlineIcon('allergens-fish-remix', Home)
 const LocalChatIcon = createStreamlineIcon('desktop-chat-remix', MessageCircle)
+const AnnualReportIcon: MenuIcon = (props) => createElement(CalendarDays, props)
 const BotConfigIcon = createStreamlineIcon('page-setting-remix', Settings)
 const ModelIcon = createStreamlineIcon('module-remix', Box)
 const PromptIcon = createStreamlineIcon('script-1-remix', FileText)
@@ -65,6 +67,12 @@ export const menuSections: MenuSection[] = [
         label: 'workspace.chat',
         path: '/chat',
         searchDescription: 'search.items.chatDesc',
+      },
+      {
+        icon: AnnualReportIcon,
+        label: 'sidebar.menu.annualReport',
+        path: '/annual-report',
+        searchDescription: 'search.items.annualReportDesc',
       },
     ],
   },

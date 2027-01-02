@@ -810,6 +810,17 @@ export function ObservationHome() {
             <span data-observation-version-value="true">V{APP_VERSION}</span>
           </button>
         </div>
+        <Button
+          asChild
+          variant="outline"
+          size="sm"
+          className="h-9 shrink-0 gap-1.5 px-3 text-xs font-medium whitespace-nowrap"
+        >
+          <Link to="/annual-report" aria-label={t('header.viewAnnualSummary')}>
+            <Sparkles className="text-primary size-3.5" aria-hidden="true" />
+            <span>{t('header.annualSummary', { year: 2026 })}</span>
+          </Link>
+        </Button>
         <UiTooltip>
           <TooltipTrigger asChild>
             <Button

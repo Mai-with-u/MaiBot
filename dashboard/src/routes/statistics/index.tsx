@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertCircle, RefreshCw } from 'lucide-react'
+import { useRouter } from '@tanstack/react-router'
+import { AlertCircle, RefreshCw, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -54,6 +55,7 @@ export function StatisticsPage({
   toolbarVisible = true,
 }: StatisticsPageProps = {}) {
   const { t, i18n } = useTranslation()
+  const router = useRouter({ warn: false })
   const [toolbarRoot, setToolbarRoot] = useState<HTMLElement | null>(null)
 
   useEffect(() => {
@@ -86,6 +88,23 @@ export function StatisticsPage({
       {t('statisticsPage.generatedAt', { time: formatDateTime(data.generated_at, locale) })}
     </span>
   )
+  const annualReportLink = (
+    <Button asChild variant="outline" size="sm" className="shrink-0 whitespace-nowrap">
+      <a
+        href="/annual-report"
+        aria-label={t('header.viewAnnualSummary')}
+        onClick={(event) => {
+          if (router) {
+            event.preventDefault()
+            void router.navigate({ to: '/annual-report' })
+          }
+        }}
+      >
+        <Sparkles className="text-primary size-3.5" aria-hidden="true" />
+        <span>{t('header.annualSummary', { year: 2026 })}</span>
+      </a>
+    </Button>
+  )
   const refreshButton = (
     <Button
       type="button"
@@ -103,6 +122,7 @@ export function StatisticsPage({
     <div data-stats-ticker="true" className="w-full">
       {generatedAt}
       <span className="flex-1" />
+      {annualReportLink}
       {refreshButton}
     </div>
   )
@@ -125,6 +145,7 @@ export function StatisticsPage({
             </div>
             <span className="flex-1" />
             {generatedAt}
+            {annualReportLink}
             {refreshButton}
           </header>
         )}

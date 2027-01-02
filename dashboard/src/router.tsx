@@ -112,6 +112,27 @@ const statisticsRoute = createRoute({
   component: lazyRouteComponent(() => import('./routes/logs'), 'StatisticsLogViewerPage'),
 })
 
+// 年度总结路由（独立全屏，不挂载麦麦观察侧栏）
+const annualReportRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/annual-report',
+  component: lazyRouteComponent(
+    () => import('./routes/annual-report/standalone'),
+    'AnnualReportStandalonePage'
+  ),
+  errorComponent: ({ error }) => <RouteErrorBoundary error={error} />,
+})
+
+const annualReportYearRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/annual-report/$year',
+  component: lazyRouteComponent(
+    () => import('./routes/annual-report/standalone'),
+    'AnnualReportStandalonePage'
+  ),
+  errorComponent: ({ error }) => <RouteErrorBoundary error={error} />,
+})
+
 // 配置路由 - 麦麦主程序配置
 const botConfigRoute = createRoute({
   getParentRoute: () => protectedRoute,
@@ -483,6 +504,8 @@ const routeTree = rootRoute.addChildren([
   pluginsEmbedRoute,
   pluginConfigEmbedRoute,
   pluginMirrorsEmbedRoute,
+  annualReportRoute,
+  annualReportYearRoute,
   protectedRoute.addChildren([
     pluginWebUIRoute,
     pluginWebUIManagerRoute,
