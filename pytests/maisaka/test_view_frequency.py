@@ -301,6 +301,67 @@ async def test_passive_reply_failure_only_suppresses_silence_for_handled_rejecti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interval", "armed"),
+    [(scheduling.SILENCE_CHECK_MAX_AGE_SECONDS, True), (8 * 3600.0, False)],
+)
+async def test_silence_check_skips_when_predicted_interval_exceeds_max_age(
+    monkeypatch: pytest.MonkeyPatch, interval: float, armed: bool,
+) -> None:
+    scheduler = _silence_scheduler(monkeypatch)
+    monkeypatch.setattr(scheduler, "_context_interval", lambda: interval)
+
+    scheduler._arm_silence_check()
+
+    assert (scheduler._silence_task is not None) == armed
+    scheduler.close()
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "expired"),
+    [(scheduling.SILENCE_CHECK_MAX_AGE_SECONDS, False), (scheduling.SILENCE_CHECK_MAX_AGE_SECONDS + 1, True)],
+)
+def test_silence_check_expires_after_max_age(
+    monkeypatch: pytest.MonkeyPatch, elapsed: float, expired: bool,
+) -> None:
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.time.time", lambda: 100.0 + elapsed)
+
+    assert scheduling.GroupTurnScheduler._silence_expired(100.0) == expired
+
+
+@pytest.mark.asyncio
+async def test_check_silence_drops_expired_wakeup_and_keeps_next_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scheduler = _silence_scheduler(monkeypatch)
+    runtime = scheduler._runtime
+    runtime._STATE_WAIT = "wait"
+    runtime._get_message_quiet_period_remaining_seconds = lambda: 0
+    runtime._get_effective_reply_frequency = Mock(return_value=1.0)
+    runtime._enqueue_message_turn = Mock()
+    now = [100.0 + scheduling.SILENCE_CHECK_MAX_AGE_SECONDS + 1.0]
+    monkeypatch.setattr("src.maisaka.scenes.group_scheduling.time.time", lambda: now[0])
+
+    expired_task = asyncio.create_task(scheduler._check_silence(10.0))
+    scheduler._silence_task = expired_task
+    await expired_task
+
+    runtime._enqueue_message_turn.assert_not_called()
+    assert not scheduler.consume_silence_trigger()
+    assert scheduler._silence_task is None
+
+    runtime._last_message_received_at = now[0] - 1.0
+    now[0] += 10.0
+    scheduler.observe_message()
+    next_task = cast(Optional[asyncio.Task[None]], scheduler._silence_task)
+    assert next_task is not None
+    await next_task
+    runtime._enqueue_message_turn.assert_called_once()
+    assert scheduler.consume_silence_trigger()
+    assert scheduler._silence_task is None
+
+
+@pytest.mark.asyncio
 async def test_silence_task_is_cancelled_on_close() -> None:
     scheduler = make_scheduler()
     task = asyncio.create_task(asyncio.sleep(3600))

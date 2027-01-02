@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 logger = get_logger("maisaka_turn_scheduler")
 LOW_FREQUENCY_ROUND_LIMIT = 8
+# 最后一次收到外部消息后静默查看的有效期，超过后不再按预测间隔唤醒。
+SILENCE_CHECK_MAX_AGE_SECONDS = 2 * 60 * 60
 
 
 def group_view_probability(frequency: float) -> float:
@@ -236,8 +238,12 @@ class GroupTurnScheduler(MessageTurnScheduler):
         ):
             return
         interval = predict_message_interval(self._context_interval(), self._previous_context_interval)
-        if interval is not None:
+        if interval is not None and interval <= SILENCE_CHECK_MAX_AGE_SECONDS:
             self._silence_task = asyncio.create_task(self._check_silence(interval))
+
+    @staticmethod
+    def _silence_expired(received_at: float) -> bool:
+        return time.time() - received_at > SILENCE_CHECK_MAX_AGE_SECONDS
 
     async def _check_silence(self, interval: float) -> None:
         runtime = self._runtime
@@ -249,6 +255,7 @@ class GroupTurnScheduler(MessageTurnScheduler):
                 if (
                     runtime._last_message_received_at != received_at
                     or received_at <= self._silence_handled_at
+                    or self._silence_expired(received_at)
                     or not self.allows_timed_wakeup
                     or runtime._focus_group is not None
                     or runtime._agent_state == runtime._STATE_RUNNING
