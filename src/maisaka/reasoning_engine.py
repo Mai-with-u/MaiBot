@@ -47,6 +47,7 @@ from src.llm_models.payload_content.context_item import (
 )
 from src.llm_models.payload_content.tool_option import ToolCall, ToolDefinitionInput
 from src.services import database_service as database_api
+from src.services.bot_account_service import is_bot_self
 from src.maisaka.display.display_utils import format_tool_call_for_display
 from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
 from src.maisaka.display.reasoning_steps import reasoning_trace_id
@@ -148,6 +149,7 @@ class TurnStartContext:
     proactive_triggered: bool
     silent_reply_frequency: bool
     logical_turn_id: str | None = None
+    caller_message: Optional[SessionMessage] = None
 
 
 @dataclass(slots=True)
@@ -170,6 +172,8 @@ class CycleRuntimeState:
     tool_result_summaries: list[str] = field(default_factory=list)
     tool_monitor_results: list[dict[str, Any]] = field(default_factory=list)
     reply_delivery_notice: str = ""
+    # 本轮触发调用者消息，请求模型前固定；群聊插件工具据此补充 user_id。
+    caller_message: Optional[SessionMessage] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1078,6 +1082,7 @@ class MaisakaReasoningEngine:
 
         cached_messages = self._runtime._collect_pending_messages() if self._runtime._has_pending_messages() else []
         continuation_logical_turn_id: str | None = None
+        caller_message: Optional[SessionMessage] = None
         if cached_messages:
             self._runtime._enter_running_state()
             self._runtime._update_stage_status(
@@ -1088,6 +1093,8 @@ class MaisakaReasoningEngine:
                 wait_message = self._build_wait_completed_message(has_new_messages=True)
                 continuation_logical_turn_id = wait_message.logical_turn_id
                 self._runtime._chat_history.append(wait_message)
+            forced_message_id = self._runtime._forced_turn_message_id if self._runtime._has_forced_turn_trigger() else ""
+            caller_message = self._select_batch_caller(cached_messages, forced_message_id=forced_message_id)
             await self._ingest_messages(cached_messages)
             trigger_message = cached_messages[-1]
         elif proactive_triggered:
@@ -1135,6 +1142,7 @@ class MaisakaReasoningEngine:
             proactive_triggered,
             silent_reply_frequency,
             continuation_logical_turn_id,
+            caller_message,
         )
 
     async def _finalize_cycle(
@@ -1248,6 +1256,7 @@ class MaisakaReasoningEngine:
 
                 cached_messages = turn_start_context.cached_messages
                 trigger_message = turn_start_context.trigger_message
+                caller_message = turn_start_context.caller_message
 
                 if turn_start_context.silent_reply_frequency:
                     await self._handle_silent_turn(
@@ -1273,11 +1282,21 @@ class MaisakaReasoningEngine:
                         # 工具执行或整理上下文期间收到的消息，在下一次模型请求前补齐。
                         pending_round_messages = await self._ingest_pending_messages()
                         if pending_round_messages:
-                            cached_messages = (
-                                [*cached_messages, *pending_round_messages]
-                                if round_index == 0 and cached_messages
-                                else pending_round_messages
-                            )
+                            if round_index == 0 and cached_messages:
+                                cached_messages = [*cached_messages, *pending_round_messages]
+                                if caller_message is None:
+                                    caller_message = self._select_batch_caller(pending_round_messages)
+                                elif (
+                                    pending_forced := self._select_batch_caller(
+                                        pending_round_messages,
+                                        forced_only=True,
+                                    )
+                                ) is not None:
+                                    caller_message = pending_forced
+                            else:
+                                cached_messages = pending_round_messages
+                                if (pending_caller := self._select_batch_caller(pending_round_messages)) is not None:
+                                    caller_message = pending_caller
                             trigger_message = pending_round_messages[-1]
                         if (
                             round_index == self._runtime._max_internal_rounds - 1
@@ -1287,7 +1306,7 @@ class MaisakaReasoningEngine:
                             self._force_reply_without_tools = True
 
                         cycle_detail, round_text = await self._start_cycle_round(round_index)
-                        state = CycleRuntimeState()
+                        state = CycleRuntimeState(caller_message=caller_message)
                         try:
                             await self._refresh_visual_placeholders_for_cycle(cycle_detail)
                             await self._post_process_chat_history_after_cycle(cycle_detail, consume_references=False)
@@ -1336,6 +1355,7 @@ class MaisakaReasoningEngine:
 
                             cached_messages = interrupt_result.retry_messages
                             trigger_message = interrupt_result.retry_messages[-1]
+                            caller_message = self._select_batch_caller(interrupt_result.retry_messages)
                             continue
                         except asyncio.CancelledError:
                             state.cycle_end = CycleEnd("cancelled", "思考任务已取消，本轮结束。")
@@ -1791,20 +1811,64 @@ class MaisakaReasoningEngine:
             platform=chat_stream.platform.strip(),
         )
 
+    def _caller_anchor(self, message: Optional[SessionMessage]) -> Optional[SessionMessage]:
+        """校验消息能否作为本轮工具调用者：同会话、非通知、非空用户 ID、非机器人自身。"""
+
+        if (
+            not isinstance(message, SessionMessage)
+            or not hasattr(message, "session_id")
+            or not hasattr(message, "message_info")
+        ):
+            return None
+        if message.session_id != self._runtime.session_id or message.is_notify:
+            return None
+        user_id = message.message_info.user_info.user_id.strip()
+        if not user_id or is_bot_self(message.platform, user_id):
+            return None
+        return message
+
+    def _select_batch_caller(
+        self,
+        messages: Sequence[SessionMessage],
+        *,
+        forced_message_id: str = "",
+        forced_only: bool = False,
+    ) -> Optional[SessionMessage]:
+        """从新收消息批次中选择本轮调用者，优先命中强制触发或 @/提及消息。"""
+
+        if forced_message_id:
+            for message in reversed(messages):
+                if isinstance(message, SessionMessage) and message.message_id == forced_message_id:
+                    if (anchor := self._caller_anchor(message)) is not None:
+                        return anchor
+                    break
+        for message in reversed(messages):
+            if (anchor := self._caller_anchor(message)) is not None and (anchor.is_at or anchor.is_mentioned):
+                return anchor
+        if forced_only:
+            return None
+        for message in reversed(messages):
+            if (anchor := self._caller_anchor(message)) is not None:
+                return anchor
+        return None
+
     def _build_tool_execution_context(
         self,
         latest_thought: str,
+        caller_message: Optional[SessionMessage] = None,
     ) -> ToolExecutionContext:
         """构造统一工具执行上下文。
 
         Args:
             latest_thought: 当前轮的最新思考文本。
+            caller_message: 本轮调用者消息；群聊插件工具据此补充 user_id。
 
         Returns:
             ToolExecutionContext: 统一工具执行上下文。
         """
 
         chat_stream = self._runtime.chat_stream
+        anchor_message = self._caller_anchor(caller_message)
         return ToolExecutionContext(
             session_id=self._runtime.session_id,
             stream_id=self._runtime.session_id,
@@ -1813,6 +1877,7 @@ class MaisakaReasoningEngine:
             group_id=(chat_stream.group_id or "").strip(),
             user_id=(chat_stream.user_id or "").strip(),
             platform=chat_stream.platform.strip(),
+            metadata={"anchor_message": anchor_message} if anchor_message is not None else {},
         )
 
     @staticmethod
@@ -2385,7 +2450,10 @@ class MaisakaReasoningEngine:
         reply_wait_seconds: Optional[int] = None
         reply_pause_call_id = ""
 
-        execution_context = self._build_tool_execution_context(latest_thought)
+        execution_context = self._build_tool_execution_context(
+            latest_thought,
+            caller_message=state.caller_message,
+        )
         tool_spec_map = state.planned_tools
         execution_context.planned_tools = tool_spec_map
         total_tool_count = len(tool_calls)
