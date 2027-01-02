@@ -33,28 +33,48 @@ export function MobilePageHeader({
   className,
   children,
 }: MobilePageHeaderProps) {
+  const inlineTitle = Boolean(back && (title || eyebrow) && !trailing)
+
   return (
     <header
       data-mobile-page-header="true"
+      data-mobile-header-layout={inlineTitle ? 'inline' : 'stacked'}
       className={cn('flex flex-col gap-3 px-1 lg:hidden', className)}
     >
       {back && (
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center justify-between gap-3">
           <Link
             to={back.to}
             aria-label={back.label}
             data-mobile-page-back="true"
             className={cn(
-              'text-foreground flex h-11 w-11 items-center justify-center rounded-full',
+              'text-foreground flex h-11 w-11 shrink-0 items-center justify-center rounded-full',
               MOBILE_GLASS_CLASS
             )}
           >
             <ChevronLeft className="h-[22px] w-[22px]" strokeWidth={1.7} aria-hidden="true" />
           </Link>
+          {inlineTitle && (
+            <div className="min-w-0 flex-1">
+              {eyebrow && (
+                <div className="text-muted-foreground truncate text-[12px] font-medium">
+                  {eyebrow}
+                </div>
+              )}
+              {title && (
+                <h1
+                  data-mobile-large-title="true"
+                  className="truncate text-[24px] leading-tight font-bold tracking-tight"
+                >
+                  {title}
+                </h1>
+              )}
+            </div>
+          )}
           {backTrailing}
         </div>
       )}
-      {(title || eyebrow || trailing) && (
+      {!inlineTitle && (title || eyebrow || trailing) && (
         <div className="flex items-end justify-between gap-3">
           <div className="min-w-0">
             {eyebrow && (

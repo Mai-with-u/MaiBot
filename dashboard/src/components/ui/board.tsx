@@ -113,7 +113,7 @@ export function BoardModule({
         {
           ...style,
           '--board-span': span,
-          '--board-span-narrow': spanNarrow ?? Math.min(12, span * 2),
+          '--board-span-narrow': spanNarrow ?? (span <= 3 ? 6 : 12),
         } as CSSProperties
       }
     >

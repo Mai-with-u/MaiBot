@@ -17,6 +17,7 @@
     'Helvetica Neue', sans-serif;
   background-color: var(--stage-bg);
   color: var(--stage-ink);
+  overflow-x: hidden;
   padding-top: max(8px, env(safe-area-inset-top));
   padding-bottom: max(8px, env(safe-area-inset-bottom));
   transition-property: background-color, color;
@@ -134,12 +135,21 @@
     opacity 320ms cubic-bezier(0.16, 1, 0.3, 1),
     transform 320ms cubic-bezier(0.16, 1, 0.3, 1),
     visibility 0s linear 320ms;
+  overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior-x: none;
+  touch-action: pan-y;
   scrollbar-width: none;
 }
 
 .wrapped-root .slide-view::-webkit-scrollbar {
   display: none;
+}
+
+.wrapped-root .slide-view .overflow-y-auto {
+  overflow-x: hidden;
+  overscroll-behavior-x: none;
+  touch-action: pan-y;
 }
 
 .wrapped-root .slide-view.is-active {

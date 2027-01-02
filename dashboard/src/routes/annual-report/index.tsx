@@ -130,6 +130,7 @@ export function AnnualReportPage() {
   const speechTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const stageSwipeXRef = useRef(0)
+  const stageSwipeYRef = useRef(0)
   const stageSwipingRef = useRef(false)
   const ownerAbortRef = useRef<AbortController | null>(null)
   const ownerAutoKeyRef = useRef<string | null>(null)
@@ -831,11 +832,14 @@ export function AnnualReportPage() {
             }
             stageSwipingRef.current = true
             stageSwipeXRef.current = e.clientX
+            stageSwipeYRef.current = e.clientY
           }}
           onPointerUp={(e) => {
             if (!stageSwipingRef.current) return
             stageSwipingRef.current = false
             const dx = e.clientX - stageSwipeXRef.current
+            const dy = e.clientY - stageSwipeYRef.current
+            if (Math.abs(dx) <= Math.abs(dy) * 1.2) return
             if (dx < -55 && slideIdx < TOTAL_SLIDES - 1) {
               playMicroTick(soundEnabled, 620, 0.03)
               activateSlide(slideIdx + 1)

@@ -283,7 +283,7 @@ export function ProviderForm({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="max-w-[95vw] sm:[--dialog-width:50rem]"
+        className="sm:max-w-[95vw] sm:[--dialog-width:50rem]"
         aria-describedby={undefined}
         data-tour="provider-dialog"
         hideCloseButton={saving}
@@ -341,13 +341,16 @@ export function ProviderForm({
                             </Button>
                           </PopoverTrigger>
                           <PopoverContent
-                            className="p-0"
+                            className="max-w-[calc(100vw-2rem)] p-0"
                             align="start"
-                            style={{ width: 'var(--radix-popover-trigger-width)' }}
+                            style={{
+                              width:
+                                'max(var(--radix-popover-trigger-width), min(20rem, calc(100vw - 2rem)))',
+                            }}
                           >
                             <Command>
                               <CommandInput placeholder="搜索提供商模板..." />
-                              <ScrollArea className="h-[300px]">
+                              <ScrollArea className="h-[min(300px,45dvh)]">
                                 <CommandList className="max-h-none overflow-visible">
                                   <CommandEmpty>未找到匹配的模板</CommandEmpty>
                                   <CommandGroup>
@@ -356,15 +359,18 @@ export function ProviderForm({
                                         key={template.id}
                                         value={template.display_name}
                                         onSelect={() => handleTemplateChange(template.id)}
+                                        className="gap-1.5"
                                       >
                                         <Check
-                                          className={`mr-2 h-4 w-4 ${
+                                          className={`h-4 w-4 shrink-0 ${
                                             selectedTemplate === template.id
                                               ? 'opacity-100'
                                               : 'opacity-0'
                                           }`}
                                         />
-                                        {template.display_name}
+                                        <span className="min-w-0 flex-1 truncate">
+                                          {template.display_name}
+                                        </span>
                                         {template.description && (
                                           <TemplateInfo description={template.description} />
                                         )}
@@ -751,7 +757,7 @@ function TemplateInfo({ description }: { description: string }) {
         <TooltipTrigger asChild>
           <button
             type="button"
-            className="text-muted-foreground ml-1 inline-flex cursor-help border-0 bg-transparent p-0"
+            className="text-muted-foreground ml-1 inline-flex shrink-0 cursor-help border-0 bg-transparent p-0"
             aria-label={description}
           >
             <Info className="h-4 w-4" />

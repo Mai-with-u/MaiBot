@@ -814,6 +814,7 @@ export function ObservationHome() {
           asChild
           variant="outline"
           size="sm"
+          data-observation-annual-button="true"
           className="h-9 shrink-0 gap-1.5 px-3 text-xs font-medium whitespace-nowrap"
         >
           <Link to="/annual-report" aria-label={t('header.viewAnnualSummary')}>

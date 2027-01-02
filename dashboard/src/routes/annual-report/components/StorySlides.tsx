@@ -540,7 +540,7 @@ export function StorySlides({
   )
 
   return (
-    <div id="slides-stage" className="relative w-full flex-1" style={{ height: 'calc(100% - 62px)' }}>
+    <div id="slides-stage" className="relative w-full flex-1 overflow-hidden" style={{ height: 'calc(100% - 62px)' }}>
       {/* SLIDE 1: 年度总览 */}
       <article
         className={`slide-view theme-obsidian ${slideIdx === 0 ? 'is-active' : ''}`}
@@ -881,12 +881,14 @@ export function StorySlides({
         className={`slide-view theme-pink ${slideIdx === 2 ? 'is-active' : ''}`}
         aria-hidden={slideIdx !== 2}
       >
-        <div className="pointer-events-none absolute -top-6 -right-8 -left-8 -rotate-12 overflow-hidden opacity-60 select-none">
-          <div className="outline-watermark text-[46px] leading-none whitespace-nowrap">
-            {report.year} MAIBOT WRAPPED
-          </div>
-          <div className="outline-watermark pl-10 text-[46px] leading-none whitespace-nowrap">
-            24H RHYTHM NIGHT OWL
+        <div className="pointer-events-none absolute inset-0 overflow-hidden select-none">
+          <div className="absolute -top-6 -right-8 -left-8 -rotate-12 opacity-60">
+            <div className="outline-watermark text-[46px] leading-none whitespace-nowrap">
+              {report.year} MAIBOT WRAPPED
+            </div>
+            <div className="outline-watermark pl-10 text-[46px] leading-none whitespace-nowrap">
+              24H RHYTHM NIGHT OWL
+            </div>
           </div>
         </div>
 

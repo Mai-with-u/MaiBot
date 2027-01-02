@@ -364,6 +364,15 @@
     line-height: 1.15;
   }
 
+  /* 二级页面紧凑页头：返回键与页面名称同行，避免上方留白并与右侧操作按钮保持合理比例 */
+  :root[data-dashboard-style='modern']
+    [data-mobile-page-header='true'][data-mobile-header-layout='inline']
+    [data-mobile-large-title='true'] {
+    font-size: 24px;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }
+
   /* ---------- 2. 统一页面容器：消除方框与“框套框” ---------- */
 
   /* 常规 Card 与插件市场卡片统一为 24px 无投影大圆角卡片 */

@@ -499,3 +499,69 @@
   font-weight: 600;
   color: hsl(var(--foreground));
 }
+
+/* 现代风格自定义滚动条：统一 VirtualList 等原生滚动容器的视觉，与 Radix ScrollArea 保持一致；
+   置于 @layer base 中，确保 [scrollbar-width:none]、Radix Viewport 与独立页面样式继续优先生效。 */
+@layer base {
+  @supports not selector(::-webkit-scrollbar) {
+    :root[data-dashboard-style='modern'],
+    :root[data-dashboard-style='modern'] * {
+      scrollbar-width: thin;
+      scrollbar-color: hsl(var(--foreground) / 0.18) transparent;
+    }
+
+    :root[data-dashboard-style='modern'].dark,
+    :root[data-dashboard-style='modern'].dark * {
+      scrollbar-color: hsl(var(--foreground) / 0.22) transparent;
+    }
+  }
+
+  @supports selector(::-webkit-scrollbar) {
+    :root[data-dashboard-style='modern']::-webkit-scrollbar,
+    :root[data-dashboard-style='modern'] *::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+
+    :root[data-dashboard-style='modern']::-webkit-scrollbar-track,
+    :root[data-dashboard-style='modern'] *::-webkit-scrollbar-track,
+    :root[data-dashboard-style='modern']::-webkit-scrollbar-corner,
+    :root[data-dashboard-style='modern'] *::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+
+    :root[data-dashboard-style='modern']::-webkit-scrollbar-thumb,
+    :root[data-dashboard-style='modern'] *::-webkit-scrollbar-thumb {
+      background-color: hsl(var(--foreground) / 0.16);
+      background-clip: content-box;
+      border: 2px solid transparent;
+      border-radius: 9999px;
+      min-height: 28px;
+    }
+
+    :root[data-dashboard-style='modern']::-webkit-scrollbar-thumb:hover,
+    :root[data-dashboard-style='modern'] *::-webkit-scrollbar-thumb:hover {
+      background-color: hsl(var(--foreground) / 0.28);
+    }
+
+    :root[data-dashboard-style='modern']::-webkit-scrollbar-thumb:active,
+    :root[data-dashboard-style='modern'] *::-webkit-scrollbar-thumb:active {
+      background-color: hsl(var(--foreground) / 0.38);
+    }
+
+    :root[data-dashboard-style='modern'].dark::-webkit-scrollbar-thumb,
+    :root[data-dashboard-style='modern'].dark *::-webkit-scrollbar-thumb {
+      background-color: hsl(var(--foreground) / 0.18);
+    }
+
+    :root[data-dashboard-style='modern'].dark::-webkit-scrollbar-thumb:hover,
+    :root[data-dashboard-style='modern'].dark *::-webkit-scrollbar-thumb:hover {
+      background-color: hsl(var(--foreground) / 0.32);
+    }
+
+    :root[data-dashboard-style='modern'].dark::-webkit-scrollbar-thumb:active,
+    :root[data-dashboard-style='modern'].dark *::-webkit-scrollbar-thumb:active {
+      background-color: hsl(var(--foreground) / 0.44);
+    }
+  }
+}

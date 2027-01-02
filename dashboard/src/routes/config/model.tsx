@@ -1162,7 +1162,7 @@ export function ModelConfigPage() {
         </Dialog>
 
         <Dialog open={manageVersionsDialogOpen} onOpenChange={setManageVersionsDialogOpen}>
-          <DialogContent className="max-w-[95vw] sm:max-w-2xl">
+          <DialogContent className="sm:max-w-[min(95vw,42rem)]">
             <DialogHeader>
               <DialogTitle>分工方案</DialogTitle>
               <DialogDescription>
@@ -1243,7 +1243,7 @@ export function ModelConfigPage() {
             if (!open) setSelectedModelTestResult(null)
           }}
         >
-          <DialogContent className="max-w-[95vw] gap-3 p-4 sm:gap-4 sm:p-6 sm:[--dialog-width:38rem]">
+          <DialogContent className="gap-3 p-4 sm:max-w-[95vw] sm:gap-4 sm:p-6 sm:[--dialog-width:38rem]">
             <DialogHeader>
               <DialogTitle>模型测试详情</DialogTitle>
               <DialogDescription>
@@ -1491,7 +1491,7 @@ export function ModelConfigPage() {
         {/* 编辑模型对话框 */}
         <Dialog open={editDialogOpen} onOpenChange={handleModelEditDialogOpenChange}>
           <DialogContent
-            className="max-w-[95vw] gap-3 p-4 sm:gap-4 sm:p-6 sm:[--dialog-width:64rem]"
+            className="gap-3 p-4 sm:max-w-[95vw] sm:gap-4 sm:p-6 sm:[--dialog-width:64rem]"
             data-tour="model-dialog"
             hideCloseButton={saving}
             // 模型编辑是数据录入弹窗，只通过关闭按钮和底部操作显式退出。

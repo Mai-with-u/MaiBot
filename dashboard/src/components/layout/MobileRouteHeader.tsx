@@ -103,27 +103,35 @@ export function MobileRouteHeader({
           : { to: '/manage', label: t('mobileNav.backManage') }
       }
       backTrailing={
-        <div className="flex min-w-0 flex-1 items-center justify-end gap-2.5">
-          {extensionPages.length > 1 && (
-            <Select value={pathname} onValueChange={(path) => void navigate({ to: path })}>
-              <SelectTrigger className="max-w-64 min-w-0 flex-1" aria-label="切换插件页面">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {extensionPages.map((item) => (
-                  <SelectItem key={item.path} value={item.path}>
-                    {item.literalLabel ? item.label : t(item.label)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
+        fromExtension ? (
+          <div className="flex min-w-0 flex-1 items-center justify-end gap-2.5">
+            {extensionPages.length > 1 && (
+              <Select value={pathname} onValueChange={(path) => void navigate({ to: path })}>
+                <SelectTrigger className="max-w-64 min-w-0 flex-1" aria-label="切换插件页面">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {extensionPages.map((item) => (
+                    <SelectItem key={item.path} value={item.path}>
+                      {item.literalLabel ? item.label : t(item.label)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            <div
+              ref={actionsRef}
+              data-mobile-header-actions="true"
+              className="flex shrink-0 items-center gap-2 empty:hidden"
+            />
+          </div>
+        ) : (
           <div
             ref={actionsRef}
             data-mobile-header-actions="true"
-            className="flex shrink-0 gap-2.5"
+            className="flex shrink-0 items-center gap-2 empty:hidden"
           />
-        </div>
+        )
       }
       className="px-4 pt-3 pb-2"
     />

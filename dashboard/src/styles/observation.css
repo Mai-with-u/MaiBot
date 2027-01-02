@@ -1634,8 +1634,37 @@
 
 /* 手机首页卡片独占一行，保留快捷操作的两列布局。 */
 @media (max-width: 767.98px) {
+  [data-observation-home='true'] {
+    padding: 0.5rem 1rem 1.25rem;
+  }
+  [data-observation-home-head='true'] {
+    gap: 0.5rem 0.75rem;
+    min-height: 0;
+  }
+  [data-observation-head-spacer='true'] {
+    display: none;
+  }
+  [data-observation-news-strip='true'] {
+    flex: 1 1 100%;
+  }
+  [data-observation-versions='true'] {
+    flex-direction: row;
+    align-items: center;
+    gap: 0.75rem;
+    margin-right: auto;
+    padding-right: 0;
+    border-right: 0;
+    text-align: left;
+  }
+  [data-observation-annual-button='true'] {
+    order: 10;
+    flex: 1 0 100%;
+    height: 2.5rem;
+    justify-content: center;
+  }
   [data-observation-home='true'] [data-board-grid='true'] {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
   }
   [data-observation-home='true'] [data-board-module='true'] {
     grid-column: 1 / -1;
@@ -1666,9 +1695,6 @@
   }
   [data-observation-news-row='true'] {
     padding-block: 0.375rem;
-  }
-  [data-observation-news-strip='true']:has([data-home-news-strip='true']) {
-    flex: 0 0 100%;
   }
 }
 

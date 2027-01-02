@@ -75,6 +75,21 @@
   border-top-color: var(--retro-line);
 }
 
+@media (max-width: 560px) {
+  [data-provider-source] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  [data-provider-source='template'] [data-provider-source-note],
+  [data-provider-source='custom'] [data-provider-source-pick] {
+    display: none;
+  }
+
+  [data-provider-source-note] {
+    white-space: normal;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   [data-provider-source],
   [data-provider-source-pick],

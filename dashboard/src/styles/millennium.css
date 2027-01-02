@@ -1953,6 +1953,13 @@
   letter-spacing: 0;
 }
 
+:root[data-dashboard-style='millennium']
+  [data-mobile-page-header='true'][data-mobile-header-layout='inline']
+  [data-mobile-large-title='true'] {
+  font-size: 22px;
+  line-height: 1.2;
+}
+
 /* ---------- 手机端聊天：会话各在一块下沉屏幕里，对话页顶栏是一排键帽 ---------- */
 
 :root[data-dashboard-style='millennium'] [data-mobile-chat-list='true'] {
