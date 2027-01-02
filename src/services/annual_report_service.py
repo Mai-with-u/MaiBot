@@ -106,6 +106,9 @@ LOCAL_PLATFORMS = frozenset({"webui", "internal", "bot_console", "maisaka_cli", 
 _CACHE_FILE_PATTERN = re.compile(r"^annual_report_(\d{4})(?:_local)?\.json$")
 _SNIPPET_MAX_LEN = 80
 _TOP_LIMIT = 5
+# SQLite 3.45 等版本在 strftime() 中会将微秒级时间戳四舍五入到毫秒，导致 23:59:59.999999 进位到次日/次年；
+# 统一截断到秒（YYYY-MM-DD HH:MM:SS）再做年/日/时/周几提取，确保与字符串半开区间边界一致。
+_MESSAGE_TS_SECOND_EXPR = "substr(COALESCE(received_at, timestamp), 1, 19)"
 
 _year_locks_guard = threading.Lock()
 _year_locks: Dict[Tuple[Path, int], threading.Lock] = {}
@@ -399,7 +402,7 @@ def get_annual_report_meta() -> AnnualReportMetaResponse:
                 text(
                     f"""
                     SELECT
-                        CAST(strftime('%Y', COALESCE(received_at, timestamp)) AS INTEGER) AS yr,
+                        CAST(strftime('%Y', {_MESSAGE_TS_SECOND_EXPR}) AS INTEGER) AS yr,
                         COALESCE(SUM(CASE WHEN {local_expr} THEN 0 ELSE 1 END), 0) AS real_messages,
                         COALESCE(SUM(CASE WHEN {local_expr} THEN 1 ELSE 0 END), 0) AS local_messages
                     FROM mai_messages
@@ -654,7 +657,7 @@ def _compute_annual_report(*, year: int, include_local: bool) -> AnnualReportRes
                         MIN(CASE WHEN {filtered_cond} THEN COALESCE(received_at, timestamp) ELSE NULL END) AS min_ts,
                         MAX(CASE WHEN {filtered_cond} THEN COALESCE(received_at, timestamp) ELSE NULL END) AS max_ts,
                         COALESCE(SUM(CASE WHEN {filtered_cond}
-                            AND CAST(strftime('%H', COALESCE(received_at, timestamp)) AS INTEGER) < 5
+                            AND CAST(strftime('%H', {_MESSAGE_TS_SECOND_EXPR}) AS INTEGER) < 5
                             THEN 1 ELSE 0 END), 0) AS midnight_count
                     FROM mai_messages
                     WHERE message_id != 'notice'
@@ -686,7 +689,7 @@ def _compute_annual_report(*, year: int, include_local: bool) -> AnnualReportRes
                 text(
                     f"""
                     SELECT
-                        strftime('%Y-%m-%d', COALESCE(received_at, timestamp)) AS day_str,
+                        strftime('%Y-%m-%d', {_MESSAGE_TS_SECOND_EXPR}) AS day_str,
                         COUNT(*) AS cnt
                     FROM mai_messages
                     WHERE {base_where}
@@ -732,8 +735,8 @@ def _compute_annual_report(*, year: int, include_local: bool) -> AnnualReportRes
                 text(
                     f"""
                     SELECT
-                        CAST(strftime('%H', COALESCE(received_at, timestamp)) AS INTEGER) AS hr,
-                        CAST(strftime('%w', COALESCE(received_at, timestamp)) AS INTEGER) AS dow,
+                        CAST(strftime('%H', {_MESSAGE_TS_SECOND_EXPR}) AS INTEGER) AS hr,
+                        CAST(strftime('%w', {_MESSAGE_TS_SECOND_EXPR}) AS INTEGER) AS dow,
                         COUNT(*) AS cnt
                     FROM mai_messages
                     WHERE {base_where}
@@ -952,8 +955,8 @@ def _fetch_highlights(
         "SELECT COALESCE(received_at, timestamp) AS ts, session_id, platform, user_id, "
         f"group_id, group_name, user_cardname, user_nickname, ({is_bot_expr}) AS is_bot "
         f"FROM mai_messages WHERE {base_where} AND {clean_clause} "
-        "AND CAST(strftime('%H', COALESCE(received_at, timestamp)) AS INTEGER) < 5 "
-        "ORDER BY is_bot ASC, strftime('%H:%M:%S', COALESCE(received_at, timestamp)) DESC, "
+        f"AND CAST(strftime('%H', {_MESSAGE_TS_SECOND_EXPR}) AS INTEGER) < 5 "
+        f"ORDER BY is_bot ASC, strftime('%H:%M:%S', {_MESSAGE_TS_SECOND_EXPR}) DESC, "
         "COALESCE(received_at, timestamp) DESC, id DESC LIMIT 1"
     )
     midnight_row = db_session.exec(
@@ -965,8 +968,8 @@ def _fetch_highlights(
             "SELECT COALESCE(received_at, timestamp) AS ts, session_id, platform, user_id, "
             f"group_id, group_name, user_cardname, user_nickname, ({is_bot_expr}) AS is_bot "
             f"FROM mai_messages WHERE {base_where} "
-            "AND CAST(strftime('%H', COALESCE(received_at, timestamp)) AS INTEGER) < 5 "
-            "ORDER BY is_bot ASC, strftime('%H:%M:%S', COALESCE(received_at, timestamp)) DESC, "
+            f"AND CAST(strftime('%H', {_MESSAGE_TS_SECOND_EXPR}) AS INTEGER) < 5 "
+            f"ORDER BY is_bot ASC, strftime('%H:%M:%S', {_MESSAGE_TS_SECOND_EXPR}) DESC, "
             "COALESCE(received_at, timestamp) DESC, id DESC LIMIT 1"
         )
         midnight_row = db_session.exec(
