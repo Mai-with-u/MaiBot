@@ -35,10 +35,17 @@ updates:
     commit-message:
       prefix: "ci"
       include: "scope"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       github-actions:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   # Python runtime dependencies (excluding internal MaiBot packages published by this org).
   - package-ecosystem: pip
@@ -55,10 +62,16 @@ updates:
       - dependency-name: maibot-dashboard
       - dependency-name: maibot-plugin-sdk
       - dependency-name: maim-message
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       python-dependencies:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   # Dashboard frontend dependencies (Bun).
   - package-ecosystem: bun
@@ -71,10 +84,17 @@ updates:
     commit-message:
       prefix: "build"
       include: "scope"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       dashboard-dependencies:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   # Desktop pet client (Node/Tauri CLI + Rust Cargo).
   - package-ecosystem: npm
@@ -87,10 +107,17 @@ updates:
     commit-message:
       prefix: "build"
       include: "scope"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       pet-desktop-npm:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: cargo
     directory: /pet-clients/desktop/src-tauri
@@ -102,10 +129,30 @@ updates:
     commit-message:
       prefix: "build"
       include: "scope"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+      # In Cargo semver, 0.x minor bumps are breaking API changes.
+      - dependency-name: "windows-core"
+        update-types:
+          - "version-update:semver-minor"
+      - dependency-name: "sha2"
+        update-types:
+          - "version-update:semver-minor"
+      - dependency-name: "base64"
+        update-types:
+          - "version-update:semver-minor"
+      - dependency-name: "xcap"
+        update-types:
+          - "version-update:semver-minor"
     groups:
       pet-desktop-cargo:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   # Android pet client (Gradle).
   - package-ecosystem: gradle
@@ -118,7 +165,14 @@ updates:
     commit-message:
       prefix: "build"
       include: "scope"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       pet-android-gradle:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"

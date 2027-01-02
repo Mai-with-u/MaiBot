@@ -190,13 +190,16 @@
     "prettier-plugin-tailwindcss": "^0.7.2",
     "tailwindcss": "^4.2.1",
     "typescript": "~5.9.3",
-    "typescript-eslint": "^8.49.0",
+    "typescript-eslint": "^8.79.0",
     "vite": "^7.3.8",
     "vitest": "4.1.12"
   },
   "overrides": {
+    "@isaacs/nonrecursive-glob-match": "1.1.15",
     "deepmerge-ts": "8.0.2",
+    "js-yaml": "4.4.1",
     "katex": "0.18.11",
-    "tar": "8.1.3"
+    "tar": "8.2.5",
+    "ws": "8.23.4"
   }
 }
