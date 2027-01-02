@@ -17,6 +17,7 @@ from src.common.logger import get_logger
 from src.common.runtime_loop import run_on_main_loop
 from src.common.utils.utils_message import MessageUtils
 from src.config.config import global_config
+from src.core.bot_mute import bot_mute_manager
 from src.core.chat_pause import chat_pause_state
 from src.core.commands.plugin_management import PluginManagementCommand, match_pm_command
 from src.core.commands.pm_aliases import PM_COMMAND_ID
@@ -746,6 +747,7 @@ class ChatBot:
                     if session.is_group_session and (
                         session.session_id in heartflow_manager.heartflow_chat_list
                         or chat_pause_state.is_paused(session.session_id, True)
+                        or bot_mute_manager.is_muted(session.session_id)
                     )
                 ),
                 key=lambda session: (session.platform, session.session_id),
@@ -754,7 +756,16 @@ class ChatBot:
             for session in sessions:
                 name = chat_manager.get_session_name(session.session_id) or session.group_id or session.user_id
                 kind = "群聊" if session.is_group_session else "私聊"
-                status = "已暂停" if chat_pause_state.is_paused(session.session_id, session.is_group_session) else "未暂停"
+                is_paused = chat_pause_state.is_paused(session.session_id, session.is_group_session)
+                is_muted = bot_mute_manager.is_muted(session.session_id)
+                if is_paused and is_muted:
+                    status = "已暂停（禁言中）"
+                elif is_muted:
+                    status = "禁言暂停中"
+                elif is_paused:
+                    status = "已暂停"
+                else:
+                    status = "未暂停"
                 lines.append(f"{name} [{session.platform} / {kind} / {status}]\nID: {session.session_id}")
             # 分批发送，避免聊天流较多时超出平台单条消息限制。
             for start in range(0, len(lines), 10):
@@ -996,6 +1007,11 @@ class ChatBot:
         try:
             if not message.session_id:
                 message.session_id = chat_manager.resolve_inbound_session_id(message)
+
+            if bot_mute_manager.has_mute_event(message):
+                await bot_mute_manager.on_message(message)
+                mark_inbound_consumed()
+                return
 
             image_process_report = await to_thread(
                 process_received_images_in_message,

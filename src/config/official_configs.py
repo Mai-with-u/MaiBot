@@ -883,6 +883,20 @@ class ChatConfig(ConfigBase):
     )
     """允许麦麦在回复开头 @ 一个或多个用户，由模型根据聊天内容决定是否使用。"""
 
+    bot_mute_pause: bool = Field(
+        default=True,
+        json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 35},
+            "label": {
+                "zh_CN": "被禁言时暂停群聊回复",
+                "en_US": "Pause group replies when muted",
+                "ja_JP": "ミュート中はグループ返信を一時停止",
+            },
+            "x-widget": "switch",
+        },
+    )
+    """当机器人在群内被单独禁言或群开启全体禁言时，自动暂停该群的回复调度；消息仍会正常入库并参与学习，解除禁言或到期后恢复。"""
+
     max_context_size: int = Field(
         default=50,
         json_schema_extra={

@@ -109,6 +109,9 @@ class MainSystem:
         from src.services.chat_migration_service import initialize_migrations
 
         await initialize_migrations()
+        from src.core.bot_mute import bot_mute_manager
+
+        await bot_mute_manager.start()
 
         try:
             # 启动现场采样默认开启，完成初始化后关闭；常驻看门狗仍由原配置控制。
@@ -364,6 +367,9 @@ class MainSystem:
             success = await run_step(desktop_pet_service.stop(), timeout=6.0, step_name="停止桌宠") and success
             # 消息生产者先于插件、电脑及存储关闭，避免在依赖销毁后继续调用工具。
             success = await run_step(heartflow_manager.shutdown(), timeout=5.0, step_name="停止聊天循环") and success
+            from src.core.bot_mute import bot_mute_manager
+
+            success = await run_step(bot_mute_manager.stop(), timeout=5.0, step_name="停止禁言状态管理") and success
             success = await run_step(agent_service.stop(), timeout=8.0, step_name="停止外接 Agent") and success
             success = (
                 await run_step(config_manager.stop_file_watcher(), timeout=5.0, step_name="停止配置监听") and success

@@ -8,6 +8,7 @@ from src.chat.message_receive.chat_manager import chat_manager
 # from src.chat.utils.chat_message_builder import replace_user_references
 from src.common.utils.utils_message import MessageUtils
 from src.common.logger import get_logger
+from src.core.bot_mute import bot_mute_manager
 from src.core.chat_pause import chat_pause_state
 from src.person_info.person_info import Person
 from src.platform_io.dedupe import mark_inbound_consumed
@@ -22,6 +23,11 @@ logger = get_logger("chat")
 def _is_runtime_stopped(chat: Any) -> bool:
     """判断获取到的心流运行时是否已停止或正在停止。"""
     return getattr(chat, "stop_pending", False) is True or getattr(chat, "_running", True) is False
+
+
+def _is_chat_silenced(session_id: str, is_group: bool) -> bool:
+    """判断会话当前是否因人工暂停或群禁言而处于静默状态。"""
+    return chat_pause_state.is_paused(session_id, is_group) or bot_mute_manager.is_muted(session_id)
 
 
 async def store_inbound_message(message: "SessionMessage") -> None:
@@ -84,16 +90,14 @@ class HeartFCMessageReceiver:
             await store_inbound_message(message)  # 存储消息到数据库
             if chat is not None and _is_runtime_stopped(chat):
                 chat = await self._acquire_chat_runtime(message.session_id)
-            if chat is not None and not chat_pause_state.is_paused(
-                message.session_id, chat.chat_stream.is_group_session
-            ):
+            if chat is not None and not _is_chat_silenced(message.session_id, chat.chat_stream.is_group_session):
                 try:
                     await chat.register_message(message)
                 except RuntimeError:
                     if not _is_runtime_stopped(chat):
                         raise
                     chat = await self._acquire_chat_runtime(message.session_id)
-                    if chat is not None and not chat_pause_state.is_paused(
+                    if chat is not None and not _is_chat_silenced(
                         message.session_id, chat.chat_stream.is_group_session
                     ):
                         await chat.register_message(message)
